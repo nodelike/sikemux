@@ -822,7 +822,10 @@ pub(crate) async fn spawn(core: &Arc<Core>, request: &HarnessRequest) -> Result<
         ),
     });
     let answer = match (&saved, &request.agent_id) {
-        (None, Some(lead)) => with_overlap(core, lead, &started.agent_id, &prompt, answer).await,
+        (None, Some(lead)) => {
+            let answer = with_overlap(core, lead, &started.agent_id, &prompt, answer).await;
+            with_team(core, lead, &started.agent_id, answer)
+        }
         _ => answer,
     };
     let core = core.clone();
@@ -970,6 +973,119 @@ async fn with_overlap(
         }
     }
     answer
+}
+
+const MAX_TEAM_IDLE_WARM: usize = 5;
+const TEAM_WARM_TITLE_CHARS: usize = 40;
+
+/// Adds a compact in-memory team snapshot when other workers are active or idle
+/// workers hold warm checkouts that could be reused.
+fn with_team(core: &Core, lead: &str, started: &str, mut answer: Value) -> Value {
+    let Some(team) = team_fact(core, lead, started) else {
+        return answer;
+    };
+    if let Some(object) = answer.as_object_mut() {
+        object.insert("team".to_owned(), team);
+    }
+    answer
+}
+
+fn team_fact(core: &Core, lead: &str, started: &str) -> Option<Value> {
+    let agents = core.workspaces().agents();
+    let project = agents
+        .iter()
+        .find(|agent| agent.id == lead)
+        .map(|agent| agent.project.as_str())?;
+    let mut active = 1usize;
+    let mut idle_warm: Vec<(u64, String)> = Vec::new();
+    for agent in &agents {
+        if agent.project != project || agent.id == lead || agent.id == started {
+            continue;
+        }
+        let unstarted = core
+            .chats()
+            .get(&agent.id)
+            .is_some_and(|chat| chat.unstarted());
+        let now = core.agent_now(&agent.id);
+        let busy = (!unstarted && now.working_or_starting())
+            || now.in_background()
+            || core.harness().mailbox.has_waiting(&agent.id);
+        if busy {
+            if agent.lead.as_deref() == Some(lead) {
+                active += 1;
+            }
+            continue;
+        }
+        let Some(worktree) = agent
+            .worktree
+            .as_ref()
+            .filter(|worktree| !worktree.branch.is_empty())
+        else {
+            continue;
+        };
+        if core.inbox().stopped_by(&agent.id).is_some()
+            || core.harness().questions.has_open(&agent.id)
+            || !(now.resting() || agent.asleep)
+        {
+            continue;
+        }
+        let name = core.names().name_or_id(&agent.id);
+        let label = format_warm_worker(
+            &name,
+            &agent.provider,
+            agent.titled.then_some(agent.title.as_str()),
+            &worktree.branch,
+        );
+        idle_warm.push((agent.created_at, label));
+    }
+    for foreign in core.hosts().team.all() {
+        if foreign.agent_id == started || foreign.parent.as_deref() != Some(lead) {
+            continue;
+        }
+        if matches!(
+            foreign.status,
+            sikemux_wire::protocol::AgentStatus::Working
+                | sikemux_wire::protocol::AgentStatus::Starting
+        ) {
+            active += 1;
+        }
+    }
+    if active <= 1 && idle_warm.is_empty() {
+        return None;
+    }
+    idle_warm.sort_by_key(|a| std::cmp::Reverse(a.0));
+    let total_warm = idle_warm.len();
+    let shown: Vec<String> = idle_warm
+        .into_iter()
+        .take(MAX_TEAM_IDLE_WARM)
+        .map(|(_, label)| label)
+        .collect();
+    let mut fact = serde_json::Map::new();
+    fact.insert("active".to_owned(), active.into());
+    if !shown.is_empty() {
+        fact.insert("idleWarmCheckouts".to_owned(), shown.into());
+        if total_warm > MAX_TEAM_IDLE_WARM {
+            fact.insert(
+                "moreIdleWarmCheckouts".to_owned(),
+                (total_warm - MAX_TEAM_IDLE_WARM).into(),
+            );
+        }
+    }
+    Some(Value::Object(fact))
+}
+
+fn format_warm_worker(name: &str, cli: &str, title: Option<&str>, branch: &str) -> String {
+    let shown = super::names::at_name(name);
+    let title = title
+        .map(crate::text::one_line)
+        .filter(|title| !title.is_empty() && !title.eq_ignore_ascii_case(cli));
+    match title {
+        Some(title) => format!(
+            "{shown} ({branch}): \"{}\"",
+            crate::text::clipped(&title, TEAM_WARM_TITLE_CHARS).replace('"', "'")
+        ),
+        None => format!("{shown} ({branch})"),
+    }
 }
 
 /// A lead that started a teammate reporting back hears from it without asking.

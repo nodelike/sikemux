@@ -36,7 +36,7 @@ pub fn instructions_for(guide: &str, simulator: bool) -> String {
          - Skills: only through the skills tool.\n\
          - Other agents (always prefix names with @, like @Otter): agent_list, agent_sessions, agent_send, agent_spawn and agent_read, never your CLI's SendMessage; load together; read {guide}'s agents topic first. Uncommitted lines you didn't write in a file you'd change: another agent is on it; pass the request with agent_send instead of editing. Another agent's commit, build or test in your way is its owner's to fix: message or resume it.\n\
          - A local page differs from the code: workspace_inspect shows which checkout serves it.\n\
-         - Hand a change the person calls big or long, or one over a few minutes, to a teammate with agent_spawn (they can watch and stop it) and tell them; a long command is a process; subagents are for short pieces.\n\
+         - Finish small or sequential work inline or via a subagent; reuse a warm idle worker with agent_send first; use agent_spawn for independent parallel, specialized, isolated, or multi-minute work (and changes the person calls big or long, so they can watch and stop it — tell them) with clear done criteria; don't recursively spawn without an independent subtask. A long command is a process.\n\
          - When a request fits more than one place in the code, ask which before changing any.\n\
          - who_wrote, before git log, gh or a CI's API: who broke or wrote something.\n\
          - A tool refuses: do what its error says, such as messaging an agent, or tell the person; never get around it another way, such as raw git or a cd in a command.\n\

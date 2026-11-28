@@ -302,17 +302,28 @@ pub(crate) async fn list(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
     .map_err(|error| error.to_string())
 }
 
+const LIST_TITLE_CHARS: usize = 60;
+
 /// One line for an agent's row: who it is, how it stands and what it last did.
 fn line(row: &Value) -> String {
     let field = |key: &str| row.get(key).and_then(Value::as_str);
+    let cli = field("cli").unwrap_or_default();
     let mut line = format!(
         "@{} ({}) {}, {}",
         field("name").unwrap_or("?"),
         field("agentId").unwrap_or_default(),
-        field("cli").unwrap_or_default(),
+        cli,
         field("status").unwrap_or_default(),
     );
+    if let Some(title) = field("title") {
+        let title = crate::text::one_line(title);
+        if !title.is_empty() && !title.eq_ignore_ascii_case(cli) {
+            let clipped = crate::text::clipped(&title, LIST_TITLE_CHARS).replace('"', "'");
+            line.push_str(&format!("; \"{clipped}\""));
+        }
+    }
     for (label, key) in [
+        ("branch ", "branch"),
         ("", "turn"),
         ("started by @", "startedBy"),
         ("on ", "host"),
@@ -347,6 +358,15 @@ pub(crate) fn rows(core: &Core, project: Option<&str>, caller: &str) -> Vec<Valu
         .iter()
         .filter_map(|agent| Some((agent.agent_id.clone(), agent.name.clone()?)))
         .collect();
+    let branches: HashMap<String, String> = core
+        .workspaces()
+        .agents()
+        .into_iter()
+        .filter_map(|agent| {
+            let branch = agent.worktree?.branch;
+            (!branch.is_empty()).then_some((agent.id, branch))
+        })
+        .collect();
     let now = epoch_ms();
     let turns = super::turn_state::all(core);
     agents
@@ -380,6 +400,9 @@ pub(crate) fn rows(core: &Core, project: Option<&str>, caller: &str) -> Vec<Valu
                 "canMessage": agent.reach != Reach::Stopped && agent.agent_id != caller,
             });
             if let Some(fields) = row.as_object_mut() {
+                if let Some(branch) = branches.get(&agent.agent_id) {
+                    fields.insert("branch".into(), branch.clone().into());
+                }
                 if let Some(parent) = &agent.parent {
                     fields.insert(
                         "startedBy".into(),
