@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use sikemux_view::inbox::ShipKind;
 
 use crate::git_guard::{
-    base_name, command_words, env_folder, git_args, pieces, shell_file, shell_script, Piece,
+    base_name, command_words, env_folder, git_args, is_shell, pieces, shell_script, Piece,
     Unwrapped,
 };
 
@@ -3305,23 +3305,9 @@ fn path_folders(
         .collect()
 }
 
-/// The text of the script file `words` runs from `here`: their program when it is a file given
-/// by a path or found on PATH, or the file a shell is given. None when that is no text file.
-fn script_run(
-    words: &[String],
-    here: &Path,
-    set: &dyn Fn(&str) -> Option<String>,
-    env: &dyn Fn(&str) -> Option<String>,
-) -> Option<String> {
+/// The text of `file` when it is a text file, as far as it is read.
+fn script_text(file: &Path) -> Option<String> {
     use std::io::Read;
-    let program = words.first()?;
-    let file = match shell_file(words) {
-        Some(given) => landed(Some(here), given, set)?,
-        None if program.contains('/') => landed(Some(here), program, set)?,
-        None => (path_folders(set, env).into_iter())
-            .map(|folder| here.join(folder).join(program))
-            .find(|found| found.is_file())?,
-    };
     if !file.is_file() {
         return None;
     }
@@ -3329,6 +3315,57 @@ fn script_run(
     let opened = std::fs::File::open(file).ok()?;
     opened.take(SCRIPT_READ).read_to_end(&mut read).ok()?;
     (!read.contains(&0)).then(|| String::from_utf8_lossy(&read).into_owned())
+}
+
+/// Whether `program`, a shell, may look on PATH for a script it is given by a bare name.
+fn finds_on_path(program: &str) -> bool {
+    is_shell(program) || matches!(program, "ksh" | "fish" | "source" | ".")
+}
+
+/// Whether `program` runs the script file it is given: a shell, or a language's interpreter.
+fn runs_a_file(program: &str) -> bool {
+    const INTERPRETERS: [&str; 8] = [
+        "node", "bun", "deno", "ruby", "perl", "php", "tsx", "ts-node",
+    ];
+    finds_on_path(program) || program.starts_with("python") || INTERPRETERS.contains(&program)
+}
+
+/// The Supabase project whose SQL endpoint the script that `program` runs with `args` from
+/// `here` names, and the arguments that script is given. The script is `program` itself when
+/// that is a file, given by a path or found on PATH. A shell or an interpreter runs a file among
+/// `args`, and which one depends on flags not read here, so each is looked at, one given on
+/// standard input as `<file` too.
+fn script_sql<'a>(
+    program: &str,
+    args: &'a [String],
+    here: &Path,
+    set: &dyn Fn(&str) -> Option<String>,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Option<(String, &'a [String])> {
+    let name = base_name(program);
+    if let Some((inner, rest)) = wrapped(name, args) {
+        return script_sql(inner, rest, here, set, env);
+    }
+    let on_path = |named: &str| {
+        (path_folders(set, env).into_iter())
+            .map(|folder| here.join(folder).join(named))
+            .find(|found| found.is_file())
+    };
+    let names = |file: PathBuf| names_supabase_sql(&script_text(&file)?);
+    if !runs_a_file(name) {
+        let file = match program.contains('/') {
+            true => landed(Some(here), program, set)?,
+            false => on_path(program)?,
+        };
+        return Some((names(file)?, args));
+    }
+    args.iter().enumerate().find_map(|(at, word)| {
+        let word = word.strip_prefix('<').unwrap_or(word);
+        let searched = finds_on_path(name) && !word.contains('/');
+        let project = (landed(Some(here), word, set).and_then(names))
+            .or_else(|| searched.then(|| on_path(word)).flatten().and_then(names))?;
+        Some((project, args.get(at + 1..)?))
+    })
 }
 
 /// Whether every body `program`, curl or wget, sends is a SQL query that only reads, as
@@ -3775,9 +3812,8 @@ fn of_command_at(
                 }
                 None => {
                     let reads_its_own = matches!(base_name(program), "curl" | "wget");
-                    let named = (typed.clone().filter(|_| !reads_its_own)).or_else(|| {
-                        names_supabase_sql(&script_run(effective, run_cwd, &set, env)?)
-                    });
+                    let named = (typed.clone().filter(|_| !reads_its_own))
+                        .or_else(|| Some(script_sql(program, args, run_cwd, &set, env)?.0));
                     let Some(project) = named else {
                         continue;
                     };
@@ -4584,6 +4620,45 @@ mod environment_tests {
             let ships = seen(line);
             assert_eq!(ships.len(), 1, "{line}");
             assert_eq!(ships[0].kind, ShipKind::ProductionWrite, "{line}");
+        }
+    }
+
+    /// A script is also run by handing it to an interpreter, to a shell on standard input or
+    /// after a flag that takes a value, or to a shell by a bare name it finds on PATH.
+    #[test]
+    fn a_script_given_to_an_interpreter_or_a_shell_is_read_wherever_it_sits() {
+        let folder = tempfile::tempdir().unwrap();
+        let cwd = folder.path();
+        let query = "https://api.supabase.com/v1/projects/abcdefghijklmnopqrst/database/query";
+        std::fs::create_dir_all(cwd.join("bin")).unwrap();
+        for file in ["q.py", "q.mjs", "q.sh", "bin/helper"] {
+            std::fs::write(cwd.join(file), format!("post(\"{query}\", argv)\n")).unwrap();
+        }
+        std::fs::write(cwd.join("rc"), "set -e\n").unwrap();
+        std::fs::write(cwd.join("plain.py"), "print(1)\n").unwrap();
+        let on_path = cwd.join("bin").to_string_lossy().into_owned();
+        let env = |name: &str| (name == "PATH").then(|| on_path.clone());
+        let seen = |line: &str| of_command(line, &[], Looks::PastTheShim, cwd, &env);
+        for line in [
+            "python3 q.py 'delete from orders'",
+            "python3 -W ignore q.py 'delete from orders'",
+            "node q.mjs 'delete from orders'",
+            "bun run q.mjs 'delete from orders'",
+            "npx tsx q.mjs 'delete from orders'",
+            "bash -s 'delete from orders' < q.sh",
+            "bash --rcfile rc q.sh 'delete from orders'",
+            "bash helper 'delete from orders'",
+        ] {
+            let ships = seen(line);
+            assert_eq!(ships.len(), 1, "{line}");
+            assert_eq!(ships[0].kind, ShipKind::ProductionWrite, "{line}");
+        }
+        for line in [
+            "python3 plain.py 'delete from orders'",
+            "python3 -c 'print(1)'",
+            "cat q.py",
+        ] {
+            assert_eq!(seen(line), Vec::new(), "{line}");
         }
     }
 

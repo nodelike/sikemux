@@ -142,29 +142,6 @@ pub(crate) fn shell_script(words: &[String]) -> Option<String> {
     None
 }
 
-/// The file `sh file`, `sh < file`, `source file` or `. file` reads its script from.
-pub(crate) fn shell_file(words: &[String]) -> Option<&str> {
-    let (shell, rest) = words.split_first()?;
-    if matches!(shell.as_str(), "source" | ".") {
-        return rest.first().map(String::as_str);
-    }
-    if !is_shell(shell) {
-        return None;
-    }
-    let mut words = rest.iter();
-    while let Some(word) = words.next() {
-        match word.as_str() {
-            "-o" | "+o" => {
-                words.next();
-            }
-            "<" => return words.next().map(String::as_str),
-            flag if flag.starts_with(['-', '+']) => {}
-            file => return Some(file.strip_prefix('<').unwrap_or(file)),
-        }
-    }
-    None
-}
-
 /// Why `git` with `args` may not run, if it may not. `git` starts the real
 /// git where the command runs, to find the repository with.
 /// `private_index` says the command stages into an index of its own rather
@@ -1291,7 +1268,7 @@ pub(crate) fn base_name(word: &str) -> &str {
     word.rsplit('/').next().unwrap_or(word)
 }
 
-fn is_shell(word: &str) -> bool {
+pub(crate) fn is_shell(word: &str) -> bool {
     matches!(base_name(word), "sh" | "bash" | "zsh" | "dash")
 }
 
