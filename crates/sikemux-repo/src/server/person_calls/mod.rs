@@ -85,13 +85,24 @@ impl Kept {
     fn sources(&self) -> impl Iterator<Item = &Source> {
         std::iter::once(&self.source).chain(self.also.iter().map(|also| &also.source))
     }
+
+    /// Whether a gate raised it. Its agent runs what a yes lets run, and that is marked started
+    /// only when the run is judged at the call's own place again, so a call never marked may
+    /// have run all the same.
+    fn gated(&self) -> bool {
+        matches!(self.source, Source::Raised) && self.call.place.is_some() && self.key.is_some()
+    }
 }
 
 /// Calls a restart caught between the person's answer and what came of it.
 #[derive(Default)]
 pub(super) struct AfterStart {
-    /// Calls whose yes had not started what it lets run: their askers hear it lapsed.
+    /// Calls whose yes was never used, where Sikemux runs what it lets run or counts its one
+    /// use: their askers hear it lapsed.
     pub(super) lapsed: Vec<String>,
+    /// A gate's calls whose yes no run was matched to, though what it allowed may have run:
+    /// their askers hear it no longer stands.
+    pub(super) unused: Vec<String>,
     /// Calls whose yes had started what it lets run, unseen to its end: their askers hear it may
     /// have run.
     pub(super) interrupted: Vec<String>,
@@ -535,9 +546,15 @@ impl PersonCalls {
                 after_start.undelivered.push(id);
                 continue;
             }
+            let told = match (kept.gated(), picked.is_some_and(sets_level)) {
+                // The level it set outlasts the restart, so nothing lapsed to tell of.
+                (true, true) => continue,
+                (true, false) => &mut after_start.unused,
+                (false, _) => &mut after_start.lapsed,
+            };
+            told.push(id.clone());
             let mut outcome = outcome(CallResult::NotShipped);
             outcome.why = Some(CallWhy::Restarted);
-            after_start.lapsed.push(id.clone());
             closing.push(Entry::Came { id, outcome });
         }
         for entry in closing {
@@ -866,8 +883,12 @@ impl PersonCalls {
 
 /// Whether answering `option` lets what the call holds run.
 fn allows(kept: &Kept, option: &str) -> bool {
-    kept.yes.as_deref() == Some(option)
-        || (kept.yes.is_some() && matches!(option, super::ship::FROM_NOW_ON | super::ship::ALWAYS))
+    kept.yes.as_deref() == Some(option) || (kept.yes.is_some() && sets_level(option))
+}
+
+/// Whether answering `option` also sets how its place asks from now on.
+fn sets_level(option: &str) -> bool {
+    matches!(option, super::ship::FROM_NOW_ON | super::ship::ALWAYS)
 }
 
 /// Whether `source` raised the call, first or since.
@@ -1161,11 +1182,8 @@ impl PersonCalls {
                 return Ok(());
             };
             let picked = (kept.call.answer.as_ref()).and_then(|answer| answer.option.as_deref());
-            let gate = matches!(kept.source, Source::Raised)
-                && kept.call.place.is_some()
-                && kept.key.is_some();
             let now = !matches!(kept.source, Source::Hold(_))
-                && !gate
+                && !kept.gated()
                 && picked.is_some_and(|option| allows(kept, option));
             if !now || kept.started.is_some() {
                 return Ok(());
@@ -1270,6 +1288,7 @@ impl super::part::Part for PersonCalls {
     fn start(&self, core: &Arc<Core>) -> Vec<tokio::task::JoinHandle<()>> {
         let left = std::mem::take(&mut *self.after_start.locked());
         let nothing = left.lapsed.is_empty()
+            && left.unused.is_empty()
             && left.interrupted.is_empty()
             && left.dropped.is_empty()
             && left.gated.is_empty()
