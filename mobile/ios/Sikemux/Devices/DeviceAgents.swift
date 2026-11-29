@@ -229,13 +229,14 @@ struct DeviceAgents: View {
     }
 }
 
-private struct ChatRow: View {
+struct ChatRow: View {
     @Environment(\.palette) private var palette
     let core: String
     let shown: AgentShown
     let now: Date
     let onHold: (() -> Void)?
     var lead: String?
+    var hostTag: String? = nil
     /// How many hang below it, when it has a team to fold.
     var fold: Int?
     var teamNeedsYou = false
@@ -262,6 +263,7 @@ private struct ChatRow: View {
                 .opacity(dim ? 0.55 : 1)
             },
             end: {
+                if let hostTag { HostTag(name: hostTag) }
                 if let until = shown.snoozedUntil.map(Format.date(millis:)) {
                     WakeTime(at: until, now: now)
                 } else {
@@ -277,12 +279,13 @@ private struct ChatRow: View {
 }
 
 /// An agent running in a terminal, listed with the chats as the host's rail lists it.
-private struct TerminalAgentRow: View {
+struct TerminalAgentRow: View {
     let shown: AgentShown
     let now: Date
     let onOpen: () -> Void
     let onHold: (() -> Void)?
     var lead: String?
+    var hostTag: String? = nil
     var fold: Int?
     var teamNeedsYou = false
 
@@ -307,6 +310,7 @@ private struct TerminalAgentRow: View {
                 .opacity(dim ? 0.55 : 1)
             },
             end: {
+                if let hostTag { HostTag(name: hostTag) }
                 if let until = shown.snoozedUntil.map(Format.date(millis:)) {
                     WakeTime(at: until, now: now)
                 } else {
@@ -319,7 +323,7 @@ private struct TerminalAgentRow: View {
 }
 
 /// Snoozed under the main list, folding on a tap of its label as the Mac's rail does.
-private struct AwayGroup<Content: View>: View {
+struct AwayGroup<Content: View>: View {
     @Environment(\.palette) private var palette
     let label: String
     let fold: Folded.Group

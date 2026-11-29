@@ -19,6 +19,8 @@ struct ChiefRow: View {
     var foldCount: Int?
     /// A hidden agent inside this folded team needs the person.
     var teamNeedsYou = false
+    /// Host badge shown on the project header when viewing All across multiple hosts.
+    var hostTag: String? = nil
     @State private var opening = false
     @State private var refused: String?
     /// The row is on screen, so the chat it asked for may open over it.
@@ -44,12 +46,15 @@ struct ChiefRow: View {
             onPress: open,
             mark: { AskerMark(agentId: shown?.agentId ?? "", provider: shown?.cli ?? "", chief: true) },
             end: {
-                HStack(spacing: 8) {
+                HStack(spacing: 6) {
                     if mixed {
                         HStack(spacing: 4) {
                             IconView(icon: Icons.folder, size: 11).foregroundStyle(palette.live)
                             Text(project.name).font(Theme.ui(12)).foregroundStyle(palette.tertiary).lineLimit(1)
                         }
+                    }
+                    if let hostTag {
+                        HostTag(name: hostTag)
                     }
                     if opening {
                         Working()

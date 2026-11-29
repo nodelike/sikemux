@@ -12,39 +12,29 @@ private struct HostData: Identifiable {
     let statusLine: String
 
     var id: String { device.core }
+    var core: String { device.core }
+    var full: Bool { device.access == .full }
 }
 
-private enum NeedItem: Identifiable {
-    case call(host: HostData, call: PersonCall)
-    case agent(host: HostData, agent: AgentShown)
-
-    var id: String {
-        switch self {
-        case .call(let host, let call): "call:\(host.device.core):\(call.id)"
-        case .agent(let host, let agent): "need:\(host.device.core):\(agent.agentId)"
-        }
-    }
-
-    var raisedAt: Int {
-        if case .call(_, let call) = self { return call.raisedAt }
-        return 0
-    }
-}
-
-private struct HostAgentItem: Identifiable {
+private struct UnifiedItem {
+    let id: String
     let host: HostData
-    let agent: AgentShown
-    let projectName: String?
-
-    var id: String { "\(host.device.core):\(agent.agentId)" }
+    let lead: String?
+    let project: String?
+    let snoozed: Bool
+    let away: Bool
+    let chiefLed: Bool
+    let startedAt: Int?
+    var agent: AgentShown?
+    var worker: RemoteAgent?
 }
 
-private struct HostProjectItem: Identifiable {
-    let host: HostData
-    let project: ProjectInfo
-    let rank: Int
-
-    var id: String { "\(host.device.core):\(project.id)" }
+private struct UnifiedTeam: Identifiable {
+    let id: String
+    let host: HostData?
+    let project: ProjectInfo?
+    let chief: AgentShown?
+    let items: [UnifiedItem]
 }
 
 private struct HostRecentItem: Identifiable {
@@ -52,28 +42,30 @@ private struct HostRecentItem: Identifiable {
     let chat: RecentInfo
     let projectName: String?
 
-    var id: String { "\(host.device.core):\(chat.id)" }
+    var id: String { "\(host.core):\(chat.id)" }
 }
 
-/// Unified cross-device Home ("All" mode when 2+ hosts are paired): surfaces needs-you asks, active/working agents,
-/// open chats, projects, recent chats, terminals, calls, and artifacts across every paired host with subtle host tags.
-/// Cached KeptView snapshots render immediately on cold open without blocking behind a connecting wall.
+/// Unified cross-device Home ("All" mode when 2+ hosts are paired): draws the desktop tab rail's All Projects tree
+/// across every paired host (folded projects ranked by standing, @Chief headers with host badges, collapsible
+/// parent-child agent trees, snoozed, and recent), plus Terminals, open Asks, and Artifacts.
 struct UnifiedHome: View {
     @Environment(\.palette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var still
     let devices: [PairedDevice]
     let accountHosts: [WireDevice]
     let unpaired: [WireDevice]
-    let onSelectHost: (String) -> Void
 
     @State private var tab: Route.DeviceTab = .agents
     @State private var showAllRecent = false
     @State private var resuming: String?
     @State private var resumeNote: (text: String, failed: Bool)?
     @State private var snoozing: (core: String, agentId: String)?
+    @State private var held: [String]?
     private static let recentShown = 10
 
     var body: some View {
         let hosts = buildHosts()
+        let showHostTags = hosts.count > 1
         let openCallsTotal = hosts.reduce(0) { $0 + ($1.view?.calls ?? []).filter { $0.state == .open }.count }
 
         VStack(spacing: 0) {
@@ -87,13 +79,13 @@ struct UnifiedHome: View {
                     VStack(alignment: .leading, spacing: 0) {
                         switch tab {
                         case .terminals:
-                            UnifiedTerminals(hosts: hosts)
+                            UnifiedTerminals(hosts: hosts, showHostTags: showHostTags)
                         case .calls:
-                            UnifiedCalls(hosts: hosts, now: now)
+                            UnifiedCalls(hosts: hosts, now: now, showHostTags: showHostTags)
                         case .artifacts:
-                            UnifiedArtifacts(hosts: hosts, now: now)
+                            UnifiedArtifacts(hosts: hosts, now: now, showHostTags: showHostTags)
                         default:
-                            agentsTab(hosts: hosts, now: now)
+                            agentsTab(hosts: hosts, now: now, showHostTags: showHostTags)
                         }
                     }
                     .padding(.horizontal, 16)
@@ -104,7 +96,7 @@ struct UnifiedHome: View {
                     AccountHosts.shared.retry()
                     if tab == .artifacts {
                         for host in hosts where host.live.isOpen {
-                            await HostArtifacts.of(host.device.core).refresh()
+                            await HostArtifacts.of(host.core).refresh()
                         }
                     }
                     await Hub.shared.reloadDevices()
@@ -123,9 +115,13 @@ struct UnifiedHome: View {
     }
 
     @ViewBuilder
-    private func agentsTab(hosts: [HostData], now: Date) -> some View {
+    private func agentsTab(hosts: [HostData], now: Date, showHostTags: Bool) -> some View {
         let data = collectAgents(hosts: hosts)
+        let teams = keptStill(data.teams)
+        let folded = Folded.shared.teams
+        let away = AgentTree.tree(data.snoozed, id: \.id, lead: \.lead, root: 0, folded: [])
         let shownRecent = showAllRecent ? data.recent : Array(data.recent.prefix(Self.recentShown))
+        let hasTeams = teams.contains { $0.project != nil || !$0.items.isEmpty }
 
         if !unpaired.isEmpty {
             VStack(spacing: 10) {
@@ -135,98 +131,57 @@ struct UnifiedHome: View {
         }
         AwayNoteView()
 
-        if !data.needs.isEmpty {
-            SectionLabel("Needs you", count: data.needs.count)
+        if hasTeams {
             Rows {
-                ForEach(data.needs) { item in
-                    switch item {
-                    case .call(let host, let call):
-                        Row(
-                            title: CallWords.headline(call),
-                            place: callProjectName(host: host, call: call),
-                            onPress: { Router.shared.push(.call(core: host.device.core, call: call.id)) },
-                            mark: {
-                                AskerMark(
-                                    agentId: call.asker.agentId, provider: call.asker.cli,
-                                    chief: call.asker.chief == true, asking: true)
-                            },
-                            end: {
-                                HStack(spacing: 6) {
-                                    HostTag(name: host.name)
-                                    Text(Format.age(Format.date(millis: call.raisedAt), now: now))
-                                        .font(Theme.ui(12))
-                                        .monospacedDigit()
-                                        .foregroundStyle(palette.warn)
-                                    NeedsYou()
-                                }
-                            }
+                ForEach(teams) { team in
+                    let (led, own) = byStarter(team)
+                    let chiefFoldId = team.project.map { "chief:\($0.id)" }
+                    let chiefShut = chiefFoldId.map { !led.isEmpty && folded.contains($0) } == true
+                    let ledNeedsYou = led.contains { $0.agent?.group == .blocked }
+                    let placed =
+                        chiefShut
+                        ? [] : AgentTree.tree(led, id: \.id, lead: \.lead, root: 1, folded: folded)
+                    if let project = team.project, let host = team.host, let chiefFoldId {
+                        ChiefRow(
+                            core: host.core, project: project, shown: team.chief, mixed: true, now: now,
+                            foldId: led.isEmpty ? nil : chiefFoldId, foldCount: led.isEmpty ? nil : led.count,
+                            teamNeedsYou: chiefShut && ledNeedsYou,
+                            hostTag: showHostTags ? host.name : nil
                         )
-                        .opacity(host.stale ? 0.55 : 1)
-                        .environment(\.faces, Faces(host.view))
-                        .environment(\.crew, Crew(host.view))
-                    case .agent(let host, let agent):
-                        let projectName = agent.project.flatMap { host.view?.project(id: $0)?.name }
-                        Row(
-                            title: agent.title, name: agent.name, place: projectName,
-                            onPress: { Router.shared.push(.chat(core: host.device.core, agent: agent.agentId)) },
-                            mark: {
-                                AskerMark(
-                                    agentId: agent.agentId, provider: agent.cli, chief: agent.chief == true,
-                                    turn: agent.turn)
-                            },
-                            end: {
-                                HStack(spacing: 6) {
-                                    HostTag(name: host.name)
-                                    NeedsYou()
-                                }
-                            }
-                        )
+                        .modifier(TreeLines(open: !placed.isEmpty))
                         .opacity(host.stale ? 0.55 : 1)
                         .environment(\.faces, Faces(host.view))
                         .environment(\.crew, Crew(host.view))
                     }
+                    ForEach(placed, id: \.item.id) { entry in
+                        treeRow(
+                            entry, folds: true, teamHostCore: team.host?.core, names: data.names,
+                            needingAbove: data.needingAbove, now: now, showHostTags: showHostTags)
+                    }
+                    let apart = AgentTree.tree(own, id: \.id, lead: \.lead, root: 0, folded: folded)
+                    ForEach(apart, id: \.item.id) { entry in
+                        treeRow(
+                            entry, folds: true, teamHostCore: team.host?.core, names: data.names,
+                            needingAbove: data.needingAbove, now: now, showHostTags: showHostTags)
+                    }
                 }
             }
-        }
-
-        if !data.working.isEmpty {
-            SectionLabel("Working", count: data.working.count)
-            Rows {
-                ForEach(data.working) { item in
-                    agentRow(item: item, now: now)
+            .animation(still ? nil : .snappy(duration: 0.28), value: teams.map(\.id))
+            .onTouch { touching in
+                if !touching {
+                    held = nil
+                } else if held == nil {
+                    held = teams.map(\.id)
                 }
             }
+            .padding(.top, 10)
         }
 
-        if !data.agents.isEmpty {
-            SectionLabel("Agents", count: data.agents.count)
-            Rows {
-                ForEach(data.agents) { item in
-                    agentRow(item: item, now: now)
-                }
-            }
-        }
-
-        if !data.projects.isEmpty {
-            SectionLabel("Projects", count: data.projects.count)
-            Rows {
-                ForEach(data.projects) { item in
-                    Row(
-                        title: item.project.name, folder: true,
-                        onPress: { openProject(host: item.host, project: item.project) },
-                        mark: { EmptyView() },
-                        end: {
-                            HStack(spacing: 6) {
-                                HostTag(name: item.host.name)
-                                if let view = item.host.view {
-                                    ProjectTail(view: view, project: item.project)
-                                }
-                            }
-                        }
-                    )
-                    .opacity(item.host.stale ? 0.55 : 1)
-                    .environment(\.faces, Faces(item.host.view))
-                }
+        AwayGroup(label: String(localized: "Snoozed"), fold: .snoozed, count: away.count) {
+            ForEach(away, id: \.item.id) { entry in
+                treeRow(
+                    entry, folds: false, teamHostCore: nil, names: data.names,
+                    needingAbove: [], now: now, showHostTags: showHostTags)
             }
         }
 
@@ -240,7 +195,7 @@ struct UnifiedHome: View {
                         mark: { AgentMark(provider: item.chat.provider, size: 20) },
                         end: {
                             HStack(spacing: 6) {
-                                HostTag(name: item.host.name)
+                                if showHostTags { HostTag(name: item.host.name) }
                                 if resuming == item.id {
                                     Working()
                                 } else {
@@ -281,7 +236,7 @@ struct UnifiedHome: View {
         ForEach(data.uncached) { host in
             Button {
                 Haptics.tap()
-                if !host.connecting { Hub.shared.retry(host.device.core) }
+                if !host.connecting { Hub.shared.retry(host.core) }
             } label: {
                 HStack(spacing: 9) {
                     if host.connecting {
@@ -305,46 +260,43 @@ struct UnifiedHome: View {
             .buttonStyle(.plain)
         }
 
-        if data.needs.isEmpty && data.working.isEmpty && data.agents.isEmpty && data.recent.isEmpty
-            && data.uncached.isEmpty
-        {
+        if !hasTeams && away.isEmpty && data.recent.isEmpty && data.uncached.isEmpty {
             EmptyState(icon: Icons.agentLine, text: String(localized: "No agents running."))
         }
     }
 
-    private func agentRow(item: HostAgentItem, now: Date) -> some View {
-        let host = item.host
-        let agent = item.agent
-        let canHold = host.device.access == .full
-        let onPress: () -> Void =
-            agent.session != nil
-            ? {
-                Haptics.select()
-                onSelectHost(host.device.core)
-            }
-            : { Router.shared.push(.chat(core: host.device.core, agent: agent.agentId)) }
+    @ViewBuilder
+    private func treeRow(
+        _ placed: AgentTree.Placed<UnifiedItem>, folds: Bool, teamHostCore: String?,
+        names: [String: String], needingAbove: Set<String>, now: Date, showHostTags: Bool
+    ) -> some View {
+        let item = placed.item
+        let lead = placed.leadApart.flatMap { names[$0] }
+        let fold = folds && placed.below > 0 ? placed.below : nil
+        let shutNeedsYou = fold != nil && Folded.shared.teams.contains(item.id) && needingAbove.contains(item.id)
+        let rowHostTag: String? =
+            showHostTags && (teamHostCore == nil || item.host.core != teamHostCore) ? item.host.name : nil
+        let onHold: (() -> Void)? = item.host.full ? { snoozing = (item.host.core, item.id) } : nil
 
-        return Row(
-            title: agent.title, name: agent.name, place: item.projectName,
-            onPress: onPress,
-            onLongPress: canHold ? { snoozing = (host.device.core, agent.agentId) } : nil,
-            mark: {
-                AskerMark(
-                    agentId: agent.agentId, provider: agent.cli, chief: agent.chief == true, turn: agent.turn)
-            },
-            end: {
-                HStack(spacing: 6) {
-                    HostTag(name: host.name)
-                    if agent.subagents > 0 { SubagentCount(count: agent.subagents) }
-                    if agent.tasks > 0 { ShellCount(count: agent.tasks) }
-                    if let line = agent.line { LinePlace(line: line) }
-                    TurnMark(turn: agent.turn, now: now)
+        Group {
+            if let worker = item.worker {
+                WorkerRow(worker: worker, now: now, lead: lead, fold: fold)
+            } else if let agent = item.agent {
+                if agent.session == nil {
+                    ChatRow(
+                        core: item.host.core, shown: agent, now: now, onHold: onHold, lead: lead,
+                        hostTag: rowHostTag, fold: fold, teamNeedsYou: shutNeedsYou)
+                } else {
+                    TerminalAgentRow(
+                        shown: agent, now: now, onOpen: { tab = .terminals }, onHold: onHold, lead: lead,
+                        hostTag: rowHostTag, fold: fold, teamNeedsYou: shutNeedsYou)
                 }
             }
-        )
-        .opacity(host.stale ? 0.55 : 1)
-        .environment(\.faces, Faces(host.view))
-        .environment(\.crew, Crew(host.view))
+        }
+        .modifier(TreeLines(depth: placed.depth, lines: placed.lines, open: placed.open))
+        .opacity(item.host.stale ? 0.55 : 1)
+        .environment(\.faces, Faces(item.host.view))
+        .environment(\.crew, Crew(item.host.view))
     }
 
     private func buildHosts() -> [HostData] {
@@ -361,14 +313,88 @@ struct UnifiedHome: View {
         }
     }
 
+    private func rank(_ project: ProjectInfo) -> Int {
+        switch project.standing {
+        case .needsYou: 0
+        case .atWork: 1
+        default: 2
+        }
+    }
+
+    private func leadsOf(_ items: [UnifiedItem]) -> [String: String] {
+        Dictionary(
+            items.compactMap { item in item.lead.map { (item.id, $0) } }, uniquingKeysWith: { first, _ in first })
+    }
+
+    private func byStarter(_ team: UnifiedTeam) -> (led: [UnifiedItem], own: [UnifiedItem]) {
+        let items = team.items
+        guard team.project != nil else { return ([], items) }
+        let lead = leadsOf(items)
+        let ids = Set(items.map(\.id))
+        let led = Set(items.filter(\.chiefLed).map(\.id))
+        let byChief = { (item: UnifiedItem) in led.contains(AgentTree.top(of: item.id, lead, among: ids)) }
+        return (items.filter(byChief), items.filter { !byChief($0) })
+    }
+
+    private func keptStill(_ teams: [UnifiedTeam]) -> [UnifiedTeam] {
+        guard let held else { return teams }
+        let at = Dictionary(held.enumerated().map { ($1, $0) }, uniquingKeysWith: { first, _ in first })
+        return teams.enumerated()
+            .sorted { (at[$0.element.id] ?? held.count + $0.offset) < (at[$1.element.id] ?? held.count + $1.offset) }
+            .map(\.element)
+    }
+
+    private func mergeHostLists(_ lists: [[UnifiedItem]]) -> [UnifiedItem] {
+        if lists.count <= 1 { return lists.first ?? [] }
+        var queues: [[[UnifiedItem]]] = lists.map { list in
+            var groups: [[UnifiedItem]] = []
+            for item in list {
+                if let lead = item.lead, let last = groups.last, last.contains(where: { $0.id == lead }) {
+                    groups[groups.count - 1].append(item)
+                } else {
+                    groups.append([item])
+                }
+            }
+            return groups
+        }
+        var merged: [UnifiedItem] = []
+        while true {
+            var bestIndex = -1
+            var bestStart = Int.max
+            for index in queues.indices {
+                guard let head = queues[index].first?.first else { continue }
+                let start = head.startedAt ?? Int.max
+                if bestIndex == -1 || start < bestStart {
+                    bestIndex = index
+                    bestStart = start
+                }
+            }
+            if bestIndex == -1 { return merged }
+            merged.append(contentsOf: queues[bestIndex].removeFirst())
+        }
+    }
+
     private func collectAgents(hosts: [HostData]) -> (
-        needs: [NeedItem], working: [HostAgentItem], agents: [HostAgentItem],
-        projects: [HostProjectItem], recent: [HostRecentItem], uncached: [HostData]
+        teams: [UnifiedTeam], snoozed: [UnifiedItem], names: [String: String],
+        needingAbove: Set<String>, recent: [HostRecentItem], uncached: [HostData]
     ) {
-        var needs: [NeedItem] = []
-        var working: [HostAgentItem] = []
-        var agents: [HostAgentItem] = []
-        var projects: [HostProjectItem] = []
+        struct Copy {
+            let host: HostData
+            let hostIndex: Int
+            let project: ProjectInfo
+            let projectIndex: Int
+        }
+        struct FoldedGroup {
+            let key: String
+            var copies: [Copy]
+            var rank: Int
+            let firstHostIndex: Int
+            let firstProjectIndex: Int
+        }
+
+        var chiefs = Set<String>()
+        var names: [String: String] = [:]
+        var openProjectsByHost: [String: Set<String>] = [:]
         var recent: [HostRecentItem] = []
         var uncached: [HostData] = []
 
@@ -377,67 +403,185 @@ struct UnifiedHome: View {
                 uncached.append(host)
                 continue
             }
+            var openProjects = Set<String>()
+            for agent in view.inbox.agents {
+                if let name = agent.name { names[agent.agentId] = name }
+                if agent.chief == true { chiefs.insert(agent.agentId) }
+                if let project = agent.project, agent.snoozedUntil == nil, agent.settledAt == nil {
+                    openProjects.insert(project)
+                }
+            }
+            for worker in view.inbox.remoteAgents {
+                if let name = worker.name, names[worker.agentId] == nil { names[worker.agentId] = name }
+            }
+            openProjectsByHost[host.core] = openProjects
+
             let projectById = Dictionary(
                 view.workspace.projects.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
-            let openCalls = (view.calls ?? []).filter { $0.state == .open }
-            let callAgents = Set(openCalls.map(\.asker.agentId))
-            for call in openCalls {
-                needs.append(.call(host: host, call: call))
-            }
-            for agent in view.inbox.agents {
-                guard agent.snoozedUntil == nil, agent.settledAt == nil else { continue }
-                let projectName = agent.project.flatMap { projectById[$0] }
-                if agent.group == .blocked || agent.turn?.state == .needsYou {
-                    if !callAgents.contains(agent.agentId) {
-                        needs.append(.agent(host: host, agent: agent))
-                    }
-                    continue
-                }
-                if agent.turn?.state == .working || agent.background {
-                    working.append(HostAgentItem(host: host, agent: agent, projectName: projectName))
-                } else {
-                    agents.append(HostAgentItem(host: host, agent: agent, projectName: projectName))
-                }
-            }
-            for project in view.workspace.projects {
-                let active =
-                    project.chief != nil || project.chiefHome != nil || (project.agents ?? 0) > 0
-                    || view.sessions.contains { $0.project == project.id && $0.running }
-                guard active else { continue }
-                let rank: Int =
-                    switch project.standing {
-                    case .needsYou: 0
-                    case .atWork: 1
-                    default: 2
-                    }
-                projects.append(HostProjectItem(host: host, project: project, rank: rank))
-            }
             for chat in view.recent where chat.agentId == nil {
                 recent.append(HostRecentItem(host: host, chat: chat, projectName: projectById[chat.project]))
             }
         }
 
-        needs.sort { $0.raisedAt > $1.raisedAt }
-        projects.sort { $0.rank < $1.rank }
+        var foldedGroups: [FoldedGroup] = []
+        var byIdentity: [String: Int] = [:]
+        var copyToGroupKey: [String: String] = [:]
+
+        for (hostIndex, host) in hosts.enumerated() {
+            guard let view = host.view else { continue }
+            let openProjects = openProjectsByHost[host.core] ?? []
+            for (projectIndex, project) in view.workspace.projects.enumerated() {
+                let shown =
+                    project.chief != nil || project.chiefHome != nil || (project.agents ?? 0) > 0
+                    || openProjects.contains(project.id)
+                guard shown else { continue }
+
+                let copy = Copy(host: host, hostIndex: hostIndex, project: project, projectIndex: projectIndex)
+                let projectRank = rank(project)
+                if let identity = project.identity, !identity.isEmpty, let existingIndex = byIdentity[identity] {
+                    foldedGroups[existingIndex].copies.append(copy)
+                    if projectRank < foldedGroups[existingIndex].rank {
+                        foldedGroups[existingIndex].rank = projectRank
+                    }
+                    copyToGroupKey["\(host.core):\(project.id)"] = foldedGroups[existingIndex].key
+                } else {
+                    let key =
+                        project.identity.flatMap { $0.isEmpty ? nil : "id:\($0)" } ?? "\(host.core):\(project.id)"
+                    let group = FoldedGroup(
+                        key: key, copies: [copy], rank: projectRank,
+                        firstHostIndex: hostIndex, firstProjectIndex: projectIndex)
+                    if let identity = project.identity, !identity.isEmpty {
+                        byIdentity[identity] = foldedGroups.count
+                    }
+                    foldedGroups.append(group)
+                    copyToGroupKey["\(host.core):\(project.id)"] = key
+                }
+            }
+        }
+
+        foldedGroups.sort {
+            ($0.rank, $0.firstHostIndex, $0.firstProjectIndex) < ($1.rank, $1.firstHostIndex, $1.firstProjectIndex)
+        }
+
+        func pickPrimary(_ group: FoldedGroup) -> Copy {
+            let owners = group.copies.filter { $0.project.chief != nil && $0.project.chiefHome == nil }
+            if let best = owners.max(by: { ($0.project.chiefCount ?? 0) < ($1.project.chiefCount ?? 0) }) {
+                return best
+            }
+            for copy in group.copies {
+                if let homeHost = copy.project.chiefHome?.host,
+                    let target = group.copies.first(where: { $0.host.core == homeHost })
+                {
+                    return target
+                }
+            }
+            return group.copies[0]
+        }
+
+        var remoteLeadByAgent: [String: (lead: String?, projectKey: String?)] = [:]
+        for host in hosts {
+            guard let view = host.view else { continue }
+            for worker in view.inbox.remoteAgents where remoteLeadByAgent[worker.agentId] == nil {
+                remoteLeadByAgent[worker.agentId] = (
+                    lead: worker.lead,
+                    projectKey: worker.project.flatMap { copyToGroupKey["\(host.core):\($0)"] }
+                )
+            }
+        }
+
+        let hostIndexOf = Dictionary(hosts.enumerated().map { ($1.core, $0) }, uniquingKeysWith: { first, _ in first })
+        var allItems: [UnifiedItem] = []
+        var seen = Set<String>()
+
+        for host in hosts {
+            guard let view = host.view else { continue }
+            for shown in view.inbox.agents where shown.chief != true && !seen.contains(shown.agentId) {
+                seen.insert(shown.agentId)
+                let rawLead = shown.lead ?? remoteLeadByAgent[shown.agentId]?.lead
+                let isChiefLed = rawLead.map { chiefs.contains($0) } == true
+                let lead = rawLead.flatMap { chiefs.contains($0) ? nil : $0 }
+                let groupKey =
+                    shown.project.flatMap { copyToGroupKey["\(host.core):\($0)"] }
+                    ?? remoteLeadByAgent[shown.agentId]?.projectKey
+                allItems.append(
+                    UnifiedItem(
+                        id: shown.agentId, host: host, lead: lead, project: groupKey,
+                        snoozed: shown.snoozedUntil != nil,
+                        away: shown.snoozedUntil != nil || shown.settledAt != nil,
+                        chiefLed: isChiefLed, startedAt: shown.startedAt, agent: shown))
+            }
+        }
+
+        for host in hosts {
+            guard let view = host.view else { continue }
+            for worker in view.inbox.remoteAgents where !seen.contains(worker.agentId) {
+                seen.insert(worker.agentId)
+                let rawLead = worker.lead
+                let isChiefLed = rawLead.map { chiefs.contains($0) } == true
+                let lead = rawLead.flatMap { chiefs.contains($0) ? nil : $0 }
+                let groupKey = worker.project.flatMap { copyToGroupKey["\(host.core):\($0)"] }
+                allItems.append(
+                    UnifiedItem(
+                        id: worker.agentId, host: host, lead: lead, project: groupKey,
+                        snoozed: worker.snoozedUntil != nil,
+                        away: worker.snoozedUntil != nil || worker.settledAt != nil,
+                        chiefLed: isChiefLed, startedAt: worker.startedAt, worker: worker))
+            }
+        }
+
+        let leading = AgentTree.above(leadsOf(allItems), from: allItems.filter { !$0.away }.map(\.id))
+        let main = allItems.filter { !$0.away || leading.contains($0.id) }
+        let snoozed = allItems.filter { $0.snoozed && !leading.contains($0.id) }
+        let needingAbove = AgentTree.above(leadsOf(main), from: main.filter { $0.agent?.group == .blocked }.map(\.id))
+
+        let mainLead = leadsOf(main)
+        let mainIds = Set(main.map(\.id))
+        let projectByItemId = Dictionary(main.map { ($0.id, $0.project) }, uniquingKeysWith: { first, _ in first })
+        let placedGroups = Set(foldedGroups.map(\.key))
+
+        var groupedByTeam: [String: [Int: [UnifiedItem]]] = [:]
+        var looseByHost: [Int: [UnifiedItem]] = [:]
+
+        for item in main {
+            let topId = AgentTree.top(of: item.id, mainLead, among: mainIds)
+            let groupKey = projectByItemId[topId] ?? nil
+            let hIndex = hostIndexOf[item.host.core] ?? 0
+            if let groupKey, placedGroups.contains(groupKey) {
+                groupedByTeam[groupKey, default: [:]][hIndex, default: []].append(item)
+            } else {
+                looseByHost[hIndex, default: []].append(item)
+            }
+        }
+
+        func mergePerHost(_ perHost: [Int: [UnifiedItem]]?) -> [UnifiedItem] {
+            guard let perHost, !perHost.isEmpty else { return [] }
+            let ordered = perHost.keys.sorted().compactMap { perHost[$0] }
+            return mergeHostLists(ordered)
+        }
+
+        var teams: [UnifiedTeam] = foldedGroups.map { group in
+            let primary = pickPrimary(group)
+            let chief = primary.host.view?.inbox.agents.first {
+                $0.chief == true && $0.project == primary.project.id
+            }
+            return UnifiedTeam(
+                id: group.key, host: primary.host, project: primary.project, chief: chief,
+                items: mergePerHost(groupedByTeam[group.key]))
+        }
+
+        let loose = mergePerHost(looseByHost)
+        if !loose.isEmpty {
+            teams.append(UnifiedTeam(id: "", host: nil, project: nil, chief: nil, items: loose))
+        }
+
         recent.sort { $0.chat.activeAt > $1.chat.activeAt }
-        return (needs, working, agents, projects, recent, uncached)
-    }
-
-    private func callProjectName(host: HostData, call: PersonCall) -> String {
-        host.view?.workspace.projects.first { $0.path == call.project }?.name ?? folderName(call.project)
-    }
-
-    private func openProject(host: HostData, project: ProjectInfo) {
-        Haptics.select()
-        ShareExtension.noteOpenProject(core: host.device.core, project: project.id)
-        Task { await Hub.shared.update(host.device.core) { $0.project = project.id } }
-        onSelectHost(host.device.core)
+        return (teams, snoozed, names, needingAbove, recent, uncached)
     }
 
     private func resumeRecent(host: HostData, chat: RecentInfo) {
-        let key = "\(host.device.core):\(chat.id)"
+        let key = "\(host.core):\(chat.id)"
         guard resuming == nil else { return }
-        guard host.device.access == .full else {
+        guard host.full else {
             Haptics.warning()
             resumeNote = (String(localized: "This phone can only watch \(host.name)."), false)
             return
@@ -454,7 +598,7 @@ struct UnifiedHome: View {
             defer { resuming = nil }
             do {
                 let agentId = try await connection.resumeChat(recent: chat.id)
-                Router.shared.push(.chat(core: host.device.core, agent: agentId))
+                Router.shared.push(.chat(core: host.core, agent: agentId))
             } catch {
                 Haptics.failure()
                 resumeNote = (problem(error), true)
@@ -466,16 +610,23 @@ struct UnifiedHome: View {
 private struct UnifiedTerminals: View {
     @Environment(\.palette) private var palette
     let hosts: [HostData]
+    let showHostTags: Bool
+
+    private struct TerminalEntry: Identifiable {
+        let host: HostData
+        let session: SessionInfo
+        var id: String { "\(host.core):\(session.id)" }
+    }
 
     var body: some View {
         var order: [String] = []
-        var groups: [String: [(host: HostData, session: SessionInfo)]] = [:]
+        var groups: [String: [TerminalEntry]] = [:]
         for host in hosts {
             guard let view = host.view else { continue }
             for session in view.sessions {
                 let project = view.project(id: session.project)?.name ?? String(localized: "Other")
                 if groups[project] == nil { order.append(project) }
-                groups[project, default: []].append((host, session))
+                groups[project, default: []].append(TerminalEntry(host: host, session: session))
             }
         }
 
@@ -484,21 +635,29 @@ private struct UnifiedTerminals: View {
                 EmptyState(icon: Icons.terminal, text: String(localized: "No terminals open."))
             }
             ForEach(order, id: \.self) { project in
-                SectionLabel(project)
+                let items = groups[project] ?? []
+                let uniqueCores = Set(items.map(\.host.core))
+                let singleHost = uniqueCores.count == 1 ? items.first?.host : nil
+                SectionLabel(text: project) {
+                    if showHostTags, let singleHost {
+                        HostTag(name: singleHost.name)
+                    }
+                }
                 Rows {
-                    ForEach(groups[project] ?? [], id: \.session.id) { entry in
-                        terminalRow(host: entry.host, session: entry.session)
+                    ForEach(items) { entry in
+                        terminalRow(
+                            host: entry.host, session: entry.session, showRowHost: showHostTags && singleHost == nil)
                     }
                 }
             }
         }
     }
 
-    private func terminalRow(host: HostData, session: SessionInfo) -> some View {
+    private func terminalRow(host: HostData, session: SessionInfo, showRowHost: Bool) -> some View {
         let title: String = {
             if let task = session.task { return task.label }
             if session.agentName != nil {
-                return session.title ?? Catalog.label(session.agentType ?? "agent", core: host.device.core)
+                return session.title ?? Catalog.label(session.agentType ?? "agent", core: host.core)
             }
             return session.agentType ?? String(localized: "Terminal")
         }()
@@ -517,7 +676,7 @@ private struct UnifiedTerminals: View {
             },
             end: {
                 HStack(spacing: 6) {
-                    HostTag(name: host.name)
+                    if showRowHost { HostTag(name: host.name) }
                     if session.running {
                         if session.task != nil {
                             Working()
@@ -536,86 +695,52 @@ private struct UnifiedCalls: View {
     @Environment(\.palette) private var palette
     let hosts: [HostData]
     let now: Date
+    let showHostTags: Bool
 
     private struct CallEntry: Identifiable {
         let host: HostData
         let call: PersonCall
-        var id: String { "\(host.device.core):\(call.id)" }
+        var id: String { "\(host.core):\(call.id)" }
     }
 
     var body: some View {
         let open: [CallEntry] = hosts.flatMap { host in
-            HostCalls.of(host.device.core).open(in: nil).map { CallEntry(host: host, call: $0) }
+            HostCalls.of(host.core).open(in: nil).map { CallEntry(host: host, call: $0) }
         }
         .sorted { $0.call.raisedAt > $1.call.raisedAt }
 
-        let settled: [CallEntry] = hosts.flatMap { host in
-            HostCalls.of(host.device.core).settled(in: nil).map { CallEntry(host: host, call: $0) }
-        }
-        .sorted {
-            ($0.call.outcome?.at ?? $0.call.answer?.at ?? $0.call.raisedAt)
-                > ($1.call.outcome?.at ?? $1.call.answer?.at ?? $1.call.raisedAt)
-        }
-
         VStack(alignment: .leading, spacing: 0) {
             if open.isEmpty {
-                Text(CallWords.noCalls)
-                    .font(Theme.ui(14))
-                    .foregroundStyle(palette.tertiary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.vertical, 18)
-                    .padding(.horizontal, 4)
+                EmptyState(icon: Icons.message, text: CallWords.noCalls)
             } else {
                 Rows {
                     ForEach(open) { entry in
-                        callRow(entry, place: projectName(entry)) {
-                            HostTag(name: entry.host.name)
-                            Text(Format.age(Format.date(millis: entry.call.raisedAt), now: now))
-                                .monospacedDigit()
-                                .foregroundStyle(palette.warn)
-                        }
+                        Row(
+                            title: CallWords.headline(entry.call), place: projectName(entry),
+                            onPress: { Router.shared.push(.call(core: entry.host.core, call: entry.call.id)) },
+                            mark: {
+                                AskerMark(
+                                    agentId: entry.call.asker.agentId, provider: entry.call.asker.cli,
+                                    chief: entry.call.asker.chief == true, asking: true)
+                            },
+                            end: {
+                                HStack(spacing: 6) {
+                                    if showHostTags { HostTag(name: entry.host.name) }
+                                    Text(Format.age(Format.date(millis: entry.call.raisedAt), now: now))
+                                        .monospacedDigit()
+                                        .foregroundStyle(palette.warn)
+                                }
+                                .font(Theme.ui(12.5))
+                                .fixedSize()
+                            }
+                        )
+                        .opacity(entry.host.stale ? 0.55 : 1)
+                        .environment(\.faces, Faces(entry.host.view))
                     }
                 }
                 .padding(.top, 10)
             }
-            if !settled.isEmpty {
-                SectionLabel(text: CallWords.answered) { EmptyView() }
-                    .padding(.top, 22)
-                Rows {
-                    ForEach(settled) { entry in
-                        callRow(entry, place: nil) {
-                            HostTag(name: entry.host.name)
-                            Text(CallWords.cameOf(entry.call)).foregroundStyle(palette.tertiary).lineLimit(1)
-                        }
-                    }
-                }
-            }
         }
-    }
-
-    private func callRow<End: View>(
-        _ entry: CallEntry, place: String?, @ViewBuilder end: () -> End
-    ) -> some View {
-        let call = entry.call
-        let core = entry.host.device.core
-        let press: (() -> Void)? = {
-            if call.state == .open { return { Router.shared.push(.call(core: core, call: call.id)) } }
-            guard entry.host.view?.chats.contains(where: { $0.agentId == call.asker.agentId }) == true else {
-                return nil
-            }
-            return { Router.shared.push(.chat(core: core, agent: call.asker.agentId)) }
-        }()
-        return Row(
-            title: CallWords.headline(call), place: place, onPress: press,
-            mark: {
-                AskerMark(
-                    agentId: call.asker.agentId, provider: call.asker.cli,
-                    chief: call.asker.chief == true, asking: call.state == .open)
-            },
-            end: { HStack(spacing: 6) { end() }.font(Theme.ui(12.5)).fixedSize() }
-        )
-        .opacity(entry.host.stale ? 0.55 : 1)
-        .environment(\.faces, Faces(entry.host.view))
     }
 
     private func projectName(_ entry: CallEntry) -> String {
@@ -628,20 +753,21 @@ private struct UnifiedArtifacts: View {
     @Environment(\.palette) private var palette
     let hosts: [HostData]
     let now: Date
+    let showHostTags: Bool
     @State private var query = ""
     @FocusState private var searching: Bool
 
     private struct Entry: Identifiable {
         let host: HostData
         let item: ArtifactItem
-        var id: String { "\(host.device.core):\(item.id)" }
+        var id: String { "\(host.core):\(item.id)" }
     }
 
     var body: some View {
         let words = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let terms = words.lowercased().split(whereSeparator: \.isWhitespace).map(String.init)
         let all: [Entry] = hosts.flatMap { host in
-            HostArtifacts.of(host.device.core).items.compactMap { item in
+            HostArtifacts.of(host.core).items.compactMap { item in
                 if !terms.isEmpty {
                     let haystack = "\(item.title) \(item.agent ?? "") \(host.name)".lowercased()
                     guard terms.allSatisfy({ haystack.contains($0) }) else { return nil }
@@ -653,8 +779,8 @@ private struct UnifiedArtifacts: View {
         let shared = all.filter { $0.item.shared != nil }
         let expiring = all.filter { $0.item.shared == nil && !$0.item.life.isKept }
         let kept = all.filter { $0.item.shared == nil && $0.item.life.isKept }
-        let loading = hosts.contains { $0.live.isOpen && HostArtifacts.of($0.device.core).loading } && all.isEmpty
-        let openKey = hosts.filter(\.live.isOpen).map(\.device.core).joined(separator: ",")
+        let loading = hosts.contains { $0.live.isOpen && HostArtifacts.of($0.core).loading } && all.isEmpty
+        let openKey = hosts.filter(\.live.isOpen).map(\.core).joined(separator: ",")
 
         VStack(alignment: .leading, spacing: 0) {
             searchBar
@@ -694,7 +820,7 @@ private struct UnifiedArtifacts: View {
             guard !Task.isCancelled else { return }
             await withTaskGroup(of: Void.self) { group in
                 for host in hosts where host.live.isOpen {
-                    let core = host.device.core
+                    let core = host.core
                     let store = HostArtifacts.of(core)
                     group.addTask { await store.load(project: nil, words: words, silent: store.hasLoaded) }
                 }
@@ -746,7 +872,7 @@ private struct UnifiedArtifacts: View {
             place: project,
             onPress: {
                 Haptics.tap()
-                Router.shared.push(.artifact(core: entry.host.device.core, id: item.id, title: item.title))
+                Router.shared.push(.artifact(core: entry.host.core, id: item.id, title: item.title))
             },
             mark: {
                 IconView(icon: Icons.presentation, size: 15)
@@ -754,7 +880,7 @@ private struct UnifiedArtifacts: View {
             },
             end: {
                 HStack(spacing: 6) {
-                    HostTag(name: entry.host.name)
+                    if showHostTags { HostTag(name: entry.host.name) }
                     if item.shared != nil || item.life.isKept {
                         IconView(icon: ArtifactIcons.pinFilled, size: 13).foregroundStyle(palette.accent)
                     } else if case .goes(let at) = item.life {

@@ -380,13 +380,7 @@ export function HomeScreen({ devices }: { devices: PairedDevice[] }) {
               setHostsOpen(true);
             }}
           />
-          <UnifiedHome
-            devices={devices}
-            accountHosts={accountHosts}
-            unpaired={unpaired}
-            watching={focused}
-            onSelectHost={(core) => setSelectedCore(core)}
-          />
+          <UnifiedHome devices={devices} accountHosts={accountHosts} unpaired={unpaired} watching={focused} />
         </Screen>
       )}
       <HostsSheet

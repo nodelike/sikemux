@@ -117,8 +117,7 @@ struct HomeScreen: View {
                 })
 
             UnifiedHome(
-                devices: devices, accountHosts: accountHosts.hosts, unpaired: unpaired,
-                onSelectHost: { selectedCore = $0 })
+                devices: devices, accountHosts: accountHosts.hosts, unpaired: unpaired)
         }
     }
 

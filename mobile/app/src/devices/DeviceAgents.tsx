@@ -17,6 +17,7 @@ import { Icon } from '@/ui/Icon';
 import { Row, Rows, SectionLabel } from '@/ui/list';
 import { EmptyState } from '@/ui/prompt';
 import { LinePlace, NeedsYou, ShellCount, SubagentCount, TurnMark, WakeTime } from '@/devices/AgentMarks';
+import { HostTag } from '@/devices/HostOnboarding';
 import { ChiefRow } from '@/calls/ChiefRow';
 import { useColors, useStyles } from '@/ui/theme';
 import { listed, Recent } from '@/devices/DeviceRecent';
@@ -320,17 +321,18 @@ function ChiefTeamRow({
   );
 }
 
-/** What a row of the tree carries besides its agent: the lead it names, and the fold of the team under it. */
-type Hung = { lead?: string; foldCount?: number; foldOpen?: boolean; teamNeedsYou?: boolean };
+/** What a row of the tree carries besides its agent: the lead it names, host tag when mixed across hosts, and the fold of the team under it. */
+type Hung = { lead?: string; hostTag?: string; foldCount?: number; foldOpen?: boolean; teamNeedsYou?: boolean };
 
 /* A host sends its whole view several times a second while an agent works; each row redraws only when its own
    item changed, which the hub keeps as the same object otherwise. */
-const ChatRow = memo(function ChatRow({
+export const ChatRow = memo(function ChatRow({
   core,
   shown,
   minute,
   onHold,
   lead,
+  hostTag,
   foldCount,
   foldOpen = true,
   teamNeedsYou = false,
@@ -358,9 +360,13 @@ const ChatRow = memo(function ChatRow({
       after={foldCount ? <TreeFold agentId={shown.agentId} count={foldCount} open={foldOpen} /> : undefined}
       end={
         away ? (
-          <WakeTime at={Number(shown.snoozedUntil)} now={minute * 60_000} />
+          <>
+            {hostTag ? <HostTag name={hostTag} /> : null}
+            <WakeTime at={Number(shown.snoozedUntil)} now={minute * 60_000} />
+          </>
         ) : (
           <>
+            {hostTag ? <HostTag name={hostTag} /> : null}
             {shown.subagents ? <SubagentCount count={shown.subagents} /> : null}
             {shown.tasks ? <ShellCount count={shown.tasks} /> : null}
             {shown.line ? <LinePlace line={shown.line} /> : null}
@@ -381,7 +387,7 @@ function Faded({ away, children }: { away: boolean; children: ReactNode }) {
 }
 
 /** Snoozed under the main list, folding on a tap of its label as the Mac's rail does. */
-function AwayGroup({ label, fold, count, children }: { label: string; fold: string; count: number; children: ReactNode }) {
+export function AwayGroup({ label, fold, count, children }: { label: string; fold: string; count: number; children: ReactNode }) {
   const colors = useColors();
   const folded = useFolded(fold);
   if (!count) return null;
@@ -408,12 +414,13 @@ function AwayGroup({ label, fold, count, children }: { label: string; fold: stri
 }
 
 /** An agent running in a terminal, listed with the chats as the host's rail lists it. */
-const TerminalAgentRow = memo(function TerminalAgentRow({
+export const TerminalAgentRow = memo(function TerminalAgentRow({
   shown,
   minute,
   onOpen,
   onHold,
   lead,
+  hostTag,
   foldCount,
   foldOpen = true,
   teamNeedsYou = false,
@@ -439,9 +446,13 @@ const TerminalAgentRow = memo(function TerminalAgentRow({
       after={foldCount ? <TreeFold agentId={shown.agentId} count={foldCount} open={foldOpen} /> : undefined}
       end={
         away ? (
-          <WakeTime at={Number(shown.snoozedUntil)} now={minute * 60_000} />
+          <>
+            {hostTag ? <HostTag name={hostTag} /> : null}
+            <WakeTime at={Number(shown.snoozedUntil)} now={minute * 60_000} />
+          </>
         ) : (
           <>
+            {hostTag ? <HostTag name={hostTag} /> : null}
             {teamNeedsYou && shown.turn?.state !== 'needsYou' ? <NeedsYou /> : null}
             <TurnMark turn={shown.turn} now={minute * 60_000} />
           </>

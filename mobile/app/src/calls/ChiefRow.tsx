@@ -10,6 +10,7 @@ import { problem } from '@/core/problem';
 import { NeedsYou, TurnMark, Working } from '@/devices/AgentMarks';
 import { TreeFold } from '@/devices/AgentTree';
 import { ChiefMark } from '@/devices/Crew';
+import { HostTag } from '@/devices/HostOnboarding';
 import { connectionOf, liveOf, useDevices } from '@/devices/hub';
 import { useT } from '@/i18n';
 import { Icon } from '@/ui/Icon';
@@ -32,6 +33,7 @@ export function ChiefRow({
   foldCount,
   foldOpen = true,
   teamNeedsYou = false,
+  hostTag,
 }: {
   core: string;
   project: ProjectInfo;
@@ -44,6 +46,8 @@ export function ChiefRow({
   foldCount?: number;
   foldOpen?: boolean;
   teamNeedsYou?: boolean;
+  /** Host badge shown on the project header when viewing All across multiple hosts. */
+  hostTag?: string;
 }) {
   const colors = useColors();
   const styles = useStyles(makeStyles);
@@ -121,6 +125,7 @@ export function ChiefRow({
               </Text>
             </View>
           ) : null}
+          {hostTag ? <HostTag name={hostTag} /> : null}
           {opening ? (
             <Working />
           ) : away != null && full ? (
@@ -142,8 +147,8 @@ export function ChiefRow({
 
 const makeStyles = (colors: Palette) => {
   return StyleSheet.create({
-    end: { flexDirection: 'row', alignItems: 'center', gap: 8 },
-    project: { flexDirection: 'row', alignItems: 'center', gap: 4, maxWidth: 120 },
+    end: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+    project: { flexDirection: 'row', alignItems: 'center', gap: 4, maxWidth: 110 },
     projectText: { fontFamily: fonts.ui, fontSize: 12, color: colors.tertiary },
     takeOver: {
       height: 28,

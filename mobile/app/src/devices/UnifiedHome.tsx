@@ -1,52 +1,54 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { Pressable, RefreshControl, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
+import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { LayoutAnimation, Pressable, RefreshControl, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { router, useIsFocused } from 'expo-router';
 import type { Device } from '@sikemux/protocol';
 
 import { agentLabel } from '@shared/agents/catalog';
-import { ANSWERED, cameOf, headline, NO_CALLS } from '@shared/calls/words';
+import { headline, NO_CALLS } from '@shared/calls/words';
 import { formatAge } from '@shared/lib/format';
-import type { AgentShown, PersonCall, ProjectInfo, RecentInfo, SessionInfo } from '@shared/wire.generated';
+import type { PersonCall, RecentInfo, SessionInfo } from '@shared/wire.generated';
+import { retryHosts } from '@/account/session';
 import { AskerMark } from '@/calls/AskerMark';
-import { openCalls, settledCalls } from '@/calls/hostCalls';
+import { ChiefRow } from '@/calls/ChiefRow';
+import { openCalls } from '@/calls/hostCalls';
 import { problem as problemOf } from '@/core/problem';
 import type { Snapshot } from '@/core/protocol';
-import { Dot, LinePlace, NeedsYou, ShellCount, SubagentCount, TurnMark, Working } from '@/devices/AgentMarks';
+import { Dot, Working } from '@/devices/AgentMarks';
+import { TreeLines, teamFold } from '@/devices/AgentTree';
 import { AwayNote, AwaySheet } from '@/devices/AwaySheet';
-import { AgentFace, FacesContext } from '@/devices/Buddy';
-import { ChiefMark, CrewContext, useCrewOf } from '@/devices/Crew';
-import type { Tab } from '@/devices/DeviceAgents';
-import { HostTabs, ProjectTail } from '@/devices/HostContent';
+import { FacesContext } from '@/devices/Buddy';
+import { CrewContext, useCrewOf } from '@/devices/Crew';
+import { AwayGroup, ChatRow, TerminalAgentRow, type Tab } from '@/devices/DeviceAgents';
+import { useFoldedKeys } from '@/devices/folded';
+import { HostTabs } from '@/devices/HostContent';
 import { AccountHostCard, HostTag } from '@/devices/HostOnboarding';
 import { connectionOf, isQuietReconnect, reloadDevices, retry, useAllLive, type Live } from '@/devices/hub';
-import { deviceName, type PairedDevice, updateDevice } from '@/devices/paired';
+import { deviceName, type PairedDevice } from '@/devices/paired';
+import { WorkerRow } from '@/devices/RemoteWorker';
 import { hostStatus } from '@/devices/status';
+import { tree, type Placed } from '@/devices/tree';
+import { buildUnifiedTeams, byStarter, keptStillTeams, type UnifiedHostRef, type UnifiedItem } from '@/devices/unifiedTree';
 import { useT } from '@/i18n';
 import { listPages, rememberPages, type ListedPage } from '@/pages/api';
 import { expiryShort, projectNameOf } from '@/pages/life';
-import { noteOpenProject } from '@/stash/chats';
-import { retryHosts } from '@/account/session';
 import { haptics } from '@/ui/haptics';
 import { AgentIcon, Icon } from '@/ui/Icon';
 import { Row, Rows, SectionLabel } from '@/ui/list';
-import { useMinute } from '@/ui/motion';
+import { useAnimating, useMinute } from '@/ui/motion';
 import { EmptyState } from '@/ui/prompt';
 import { useBottomGap } from '@/ui/screen';
-import { fonts, keyboardFor, type Palette, translucent, typeFor, useColors, useStyles, useType } from '@/ui/theme';
+import { fonts, keyboardFor, type Palette, typeFor, useColors, useStyles, useType } from '@/ui/theme';
 
-type HostData = {
+type HostData = UnifiedHostRef & {
   device: PairedDevice;
-  name: string;
   live: Live;
-  snapshot?: Snapshot;
   online: boolean;
   connecting: boolean;
-  stale: boolean;
   statusLine: string;
 };
 
 const RECENT_SHOWN = 10;
-const PROJECT_RANK: Record<string, number> = { needsYou: 0, atWork: 1 };
+const leafOf = (item: UnifiedItem<HostData>) => item;
 
 function HostRowScope({ snapshot, children }: { snapshot?: Snapshot; children: ReactNode }) {
   const agents = snapshot?.workspace.agents;
@@ -64,22 +66,20 @@ function HostRowScope({ snapshot, children }: { snapshot?: Snapshot; children: R
 }
 
 /**
- * Unified cross-device Home ("All" mode when 2+ hosts are paired): surfaces needs-you asks, active/working agents,
- * open chats, projects, recent chats, terminals, calls, and artifacts across every paired host with subtle host tags.
- * Cached keptView snapshots render immediately on cold open without blocking behind a connecting wall.
+ * Unified cross-device Home ("All" mode when 2+ hosts are paired): draws the desktop tab rail's All Projects tree
+ * across every paired host (folded projects ranked by standing, @Chief headers with host badges, collapsible
+ * parent-child agent trees, snoozed, and recent), plus Terminals, open Asks, and Artifacts.
  */
 export function UnifiedHome({
   devices,
   accountHosts,
   unpaired,
   watching,
-  onSelectHost,
 }: {
   devices: PairedDevice[];
   accountHosts: readonly Device[];
   unpaired: readonly Device[];
   watching: boolean;
-  onSelectHost: (core: string) => void;
 }) {
   const colors = useColors();
   const styles = useStyles(makeStyles);
@@ -87,8 +87,14 @@ export function UnifiedHome({
   const bottom = useBottomGap();
   const minute = useMinute();
   const now = minute * 60_000;
+  const animating = useAnimating();
   const cores = useMemo(() => devices.map((device) => device.core), [devices]);
   const lives = useAllLive(cores, watching);
+  const foldedKeys = useFoldedKeys();
+  const folded = useMemo(
+    () => new Set(foldedKeys.flatMap((key) => (key.startsWith(teamFold('')) ? [key.slice(teamFold('').length)] : []))),
+    [foldedKeys],
+  );
 
   const [tab, setTab] = useState<Tab>('agents');
   const [refreshing, setRefreshing] = useState(false);
@@ -97,6 +103,7 @@ export function UnifiedHome({
   const [resumeNote, setResumeNote] = useState<{ text: string; failed: boolean }>();
   const [snoozing, setSnoozing] = useState<{ core: string; agentId: string }>();
   const [pagesRefresh, setPagesRefresh] = useState(0);
+  const [touchOrder, setTouchOrder] = useState<string[]>();
 
   const hosts: HostData[] = useMemo(
     () =>
@@ -108,6 +115,7 @@ export function UnifiedHome({
         const connecting = !showOnline && status.connecting && !status.problem;
         const onAccount = accountHosts.find((host) => host.key === device.core);
         return {
+          core: device.core,
           device,
           name: onAccount?.name || deviceName(device, t),
           live,
@@ -115,12 +123,14 @@ export function UnifiedHome({
           online: showOnline,
           connecting,
           stale: !showOnline && !!live.snapshot,
+          full: device.access === 'full',
           statusLine: status.line,
         };
       }),
     [devices, lives, accountHosts, t],
   );
 
+  const showHostTags = hosts.length > 1;
   const totalOpenCalls = useMemo(() => hosts.reduce((sum, host) => sum + openCalls(host.snapshot).length, 0), [hosts]);
 
   const switchTo = (next: Tab) => {
@@ -137,9 +147,9 @@ export function UnifiedHome({
   };
 
   const resumeRecent = async (host: HostData, chat: RecentInfo) => {
-    const key = `${host.device.core}:${chat.id}`;
+    const key = `${host.core}:${chat.id}`;
     if (resuming) return;
-    if (host.device.access !== 'full') {
+    if (!host.full) {
       haptics.warning();
       setResumeNote({ text: t('This phone can only watch {host}.', { host: host.name }), failed: false });
       return;
@@ -155,7 +165,7 @@ export function UnifiedHome({
     setResuming(key);
     try {
       const agentId = await connection.resumeChat(chat.id);
-      router.push(`/device/${host.device.core}/chat/${agentId}`);
+      router.push(`/device/${host.core}/chat/${agentId}`);
     } catch (error) {
       haptics.failure();
       setResumeNote({ text: problemOf(error), failed: true });
@@ -164,29 +174,16 @@ export function UnifiedHome({
     }
   };
 
-  const openProject = (host: HostData, project: ProjectInfo) => {
-    haptics.select();
-    noteOpenProject(host.device.core, project.id);
-    updateDevice(host.device.core, { project: project.id })
-      .then(reloadDevices)
-      .catch(() => {});
-    onSelectHost(host.device.core);
-  };
-
-  // Aggregate cross-host Needs You (open calls + blocked agents without a duplicate call), Working, Agents, Projects, Recent.
-  const { needsItems, workingItems, agentItems, projectItems, recentItems, uncachedHosts } = useMemo(() => {
-    type NeedItem =
-      | { kind: 'call'; key: string; host: HostData; call: PersonCall; raisedAt: number }
-      | { kind: 'agent'; key: string; host: HostData; agent: AgentShown };
-    type AgentEntry = { key: string; host: HostData; agent: AgentShown; projectName?: string };
-    type ProjectEntry = { key: string; host: HostData; project: ProjectInfo; rank: number };
-    type RecentEntry = { key: string; host: HostData; chat: RecentInfo; projectName?: string };
-
-    const needs: NeedItem[] = [];
-    const working: AgentEntry[] = [];
-    const agents: AgentEntry[] = [];
-    const projects: ProjectEntry[] = [];
-    const recent: RecentEntry[] = [];
+  const {
+    teams: rawTeams,
+    snoozed,
+    names,
+    needingAbove,
+    recentItems,
+    uncachedHosts,
+  } = useMemo(() => {
+    const built = buildUnifiedTeams(hosts);
+    const recent: { key: string; host: HostData; chat: RecentInfo; projectName?: string }[] = [];
     const uncached: HostData[] = [];
 
     for (const host of hosts) {
@@ -196,52 +193,10 @@ export function UnifiedHome({
         continue;
       }
       const projectById = new Map(snapshot.workspace.projects.map((project) => [project.id, project.name]));
-      const calls = openCalls(snapshot);
-      const callAgentIds = new Set<string>();
-      for (const call of calls) {
-        callAgentIds.add(call.asker.agentId);
-        needs.push({ kind: 'call', key: `call:${host.device.core}:${call.id}`, host, call, raisedAt: call.raisedAt });
-      }
-
-      const needAgentIds = new Set<string>(callAgentIds);
-      for (const agent of snapshot.inbox.agents) {
-        if (agent.snoozedUntil != null || agent.settledAt != null) continue;
-        const pName = agent.project ? projectById.get(agent.project) : undefined;
-        const isBlocked = agent.group === 'blocked' || agent.turn?.state === 'needsYou';
-        if (isBlocked) {
-          if (!callAgentIds.has(agent.agentId)) {
-            needAgentIds.add(agent.agentId);
-            needs.push({ kind: 'agent', key: `need:${host.device.core}:${agent.agentId}`, host, agent });
-          }
-          continue;
-        }
-        const isWorking = agent.turn?.state === 'working' || agent.background;
-        if (isWorking) {
-          working.push({ key: `work:${host.device.core}:${agent.agentId}`, host, agent, projectName: pName });
-        } else {
-          agents.push({ key: `agent:${host.device.core}:${agent.agentId}`, host, agent, projectName: pName });
-        }
-      }
-
-      for (const project of snapshot.workspace.projects) {
-        const hasActivity =
-          project.chief != null ||
-          project.chiefHome != null ||
-          (project.agents ?? 0) > 0 ||
-          snapshot.sessions.some((s) => s.project === project.id && s.running);
-        if (!hasActivity) continue;
-        projects.push({
-          key: `proj:${host.device.core}:${project.id}`,
-          host,
-          project,
-          rank: PROJECT_RANK[project.standing ?? 'atRest'] ?? 2,
-        });
-      }
-
       for (const chat of snapshot.recent) {
         if (chat.agentId) continue;
         recent.push({
-          key: `rec:${host.device.core}:${chat.id}`,
+          key: `rec:${host.core}:${chat.id}`,
           host,
           chat,
           projectName: chat.project ? projectById.get(chat.project) : undefined,
@@ -249,69 +204,71 @@ export function UnifiedHome({
       }
     }
 
-    needs.sort((a, b) => {
-      const aTime = a.kind === 'call' ? a.raisedAt : 0;
-      const bTime = b.kind === 'call' ? b.raisedAt : 0;
-      return bTime - aTime;
-    });
-    projects.sort((a, b) => a.rank - b.rank);
     recent.sort((a, b) => Number(b.chat.activeAt) - Number(a.chat.activeAt));
-
-    return {
-      needsItems: needs,
-      workingItems: working,
-      agentItems: agents,
-      projectItems: projects,
-      recentItems: recent,
-      uncachedHosts: uncached,
-    };
+    return { ...built, recentItems: recent, uncachedHosts: uncached };
   }, [hosts]);
 
-  const snoozingHost = snoozing ? hosts.find((host) => host.device.core === snoozing.core) : undefined;
+  const teams = keptStillTeams(rawTeams, touchOrder);
+  const order = teams.map((team) => team.id).join('|');
+  const [shownOrder, setShownOrder] = useState(order);
+  if (shownOrder !== order) {
+    setShownOrder(order);
+    if (animating) LayoutAnimation.configureNext(LayoutAnimation.create(280, 'easeInEaseOut', 'opacity'));
+  }
+
+  const snoozingHost = snoozing ? hosts.find((host) => host.core === snoozing.core) : undefined;
   const snoozingShown =
     snoozing && snoozingHost?.snapshot ? snoozingHost.snapshot.inbox.agents.find((agent) => agent.agentId === snoozing.agentId) : undefined;
 
   const shownRecent = showAllRecent ? recentItems : recentItems.slice(0, RECENT_SHOWN);
-  const callProjectName = (host: HostData, call: PersonCall) =>
-    host.snapshot?.workspace.projects.find((project) => project.path === call.project)?.name ??
-    call.project.split('/').pop() ??
-    call.project;
+  const awayPlaced = tree(snoozed, leafOf, 0, new Set());
 
-  const renderAgentRow = (host: HostData, agent: AgentShown, projectName?: string, key?: string) => {
-    const canHold = host.device.access === 'full';
-    const onPress =
-      agent.session != null
-        ? () => {
-            haptics.select();
-            onSelectHost(host.device.core);
-          }
-        : () => router.push(`/device/${host.device.core}/chat/${agent.agentId}`);
+  const renderTreeRow = (placed: Placed<UnifiedItem<HostData>>, folds: boolean, teamHostCore?: string) => {
+    const { item } = placed;
+    const fold = folds && placed.below > 0 ? { count: placed.below, open: !folded.has(item.id) } : undefined;
+    const teamNeedsYou = fold != null && !fold.open && needingAbove.has(item.id);
+    const lead = placed.leadApart ? names.get(placed.leadApart) : undefined;
+    const rowHostTag = showHostTags && (!teamHostCore || item.host.core !== teamHostCore) ? item.host.name : undefined;
+    const onHold = item.host.full ? () => setSnoozing({ core: item.host.core, agentId: item.id }) : undefined;
+
     return (
-      <HostRowScope key={key ?? `${host.device.core}:${agent.agentId}`} snapshot={host.snapshot}>
-        <View style={host.stale ? styles.staleRow : undefined}>
-          <Row
-            mark={
-              agent.chief ? <ChiefMark size={20} /> : <AgentFace agentId={agent.agentId} provider={agent.cli} turn={agent.turn} size={20} />
-            }
-            title={agent.title}
-            name={agent.name}
-            place={projectName}
-            end={
-              <>
-                <HostTag name={host.name} />
-                {agent.subagents ? <SubagentCount count={agent.subagents} /> : null}
-                {agent.tasks ? <ShellCount count={agent.tasks} /> : null}
-                {agent.line ? <LinePlace line={agent.line} /> : null}
-                <TurnMark turn={agent.turn} now={now} />
-              </>
-            }
-            onPress={onPress}
-            onLongPress={canHold ? () => setSnoozing({ core: host.device.core, agentId: agent.agentId }) : undefined}
-          />
+      <HostRowScope key={`${item.host.core}:${item.id}`} snapshot={item.host.snapshot}>
+        <View style={item.host.stale ? styles.staleRow : undefined}>
+          <TreeLines depth={placed.depth} lines={placed.lines} open={placed.open}>
+            {item.worker ? (
+              <WorkerRow worker={item.worker} lead={lead} foldCount={fold?.count} foldOpen={fold?.open} />
+            ) : !item.agent ? null : item.agent.session == null ? (
+              <ChatRow
+                core={item.host.core}
+                shown={item.agent}
+                minute={minute}
+                onHold={onHold}
+                lead={lead}
+                hostTag={rowHostTag}
+                foldCount={fold?.count}
+                foldOpen={fold?.open}
+                teamNeedsYou={teamNeedsYou}
+              />
+            ) : (
+              <TerminalAgentRow
+                shown={item.agent}
+                minute={minute}
+                onOpen={() => switchTo('terminals')}
+                onHold={onHold}
+                lead={lead}
+                hostTag={rowHostTag}
+                foldCount={fold?.count}
+                foldOpen={fold?.open}
+                teamNeedsYou={teamNeedsYou}
+              />
+            )}
+          </TreeLines>
         </View>
       </HostRowScope>
     );
   };
+
+  const hasTeams = teams.some((team) => team.project || team.items.length > 0);
 
   return (
     <View style={styles.wrap}>
@@ -342,115 +299,59 @@ export function UnifiedHome({
               </View>
             ) : null}
             <AwayNote />
-            {needsItems.length ? (
-              <>
-                <SectionLabel count={needsItems.length}>{t('Needs you')}</SectionLabel>
-                <Rows>
-                  {needsItems.map((item) =>
-                    item.kind === 'call' ? (
-                      <HostRowScope key={item.key} snapshot={item.host.snapshot}>
-                        <View style={item.host.stale ? styles.staleRow : undefined}>
-                          <Row
-                            mark={
-                              <AskerMark
-                                agentId={item.call.asker.agentId}
-                                provider={item.call.asker.cli}
-                                chief={item.call.asker.chief}
-                                asking
-                              />
-                            }
-                            title={headline(item.call)}
-                            place={callProjectName(item.host, item.call)}
-                            end={
-                              <>
-                                <HostTag name={item.host.name} />
-                                <Text style={[styles.age, { color: colors.warn }]}>{formatAge(item.call.raisedAt, now, t)}</Text>
-                                <NeedsYou />
-                              </>
-                            }
-                            onPress={() => router.push(`/device/${item.host.device.core}/call/${item.call.id}`)}
-                          />
-                        </View>
-                      </HostRowScope>
-                    ) : (
-                      <HostRowScope key={item.key} snapshot={item.host.snapshot}>
-                        <View style={item.host.stale ? styles.staleRow : undefined}>
-                          <Row
-                            mark={
-                              item.agent.chief ? (
-                                <ChiefMark size={20} />
-                              ) : (
-                                <AgentFace agentId={item.agent.agentId} provider={item.agent.cli} turn={item.agent.turn} size={20} />
-                              )
-                            }
-                            title={item.agent.title}
-                            name={item.agent.name}
-                            place={
-                              item.agent.project
-                                ? item.host.snapshot?.workspace.projects.find((p) => p.id === item.agent.project)?.name
-                                : undefined
-                            }
-                            end={
-                              <>
-                                <HostTag name={item.host.name} />
-                                <NeedsYou />
-                              </>
-                            }
-                            onPress={() => router.push(`/device/${item.host.device.core}/chat/${item.agent.agentId}`)}
-                          />
-                        </View>
-                      </HostRowScope>
-                    ),
-                  )}
+            {hasTeams ? (
+              <View
+                onTouchStart={() => setTouchOrder((current) => current ?? teams.map((team) => team.id))}
+                onTouchEnd={() => setTouchOrder(undefined)}
+                onTouchCancel={() => setTouchOrder(undefined)}>
+                <Rows style={styles.topGap}>
+                  {teams.map((team) => {
+                    const { led, own } = team.project ? byStarter(team.items) : { led: [], own: team.items };
+                    const chiefFoldId = team.project ? `chief:${team.project.id}` : undefined;
+                    const chiefShut = chiefFoldId != null && led.length > 0 && folded.has(chiefFoldId);
+                    const ledNeedsYou = led.some((item) => item.agent?.group === 'blocked');
+                    const placed = chiefShut ? [] : tree(led, leafOf, 1, folded);
+                    return (
+                      <Fragment key={team.id}>
+                        {team.project && team.host && chiefFoldId ? (
+                          <HostRowScope snapshot={team.host.snapshot}>
+                            <View style={team.host.stale ? styles.staleRow : undefined}>
+                              <TreeLines open={placed.length > 0}>
+                                <ChiefRow
+                                  core={team.host.core}
+                                  project={team.project}
+                                  shown={team.chief}
+                                  mixed
+                                  now={now}
+                                  foldId={led.length > 0 ? chiefFoldId : undefined}
+                                  foldCount={led.length > 0 ? led.length : undefined}
+                                  foldOpen={!chiefShut}
+                                  teamNeedsYou={chiefShut && ledNeedsYou}
+                                  hostTag={showHostTags ? team.host.name : undefined}
+                                />
+                              </TreeLines>
+                            </View>
+                          </HostRowScope>
+                        ) : null}
+                        {placed.map((entry) => renderTreeRow(entry, true, team.host?.core))}
+                        {tree(own, leafOf, 0, folded).map((entry) => renderTreeRow(entry, true, team.host?.core))}
+                      </Fragment>
+                    );
+                  })}
                 </Rows>
-              </>
+              </View>
             ) : null}
 
-            {workingItems.length ? (
-              <>
-                <SectionLabel count={workingItems.length}>{t('Working')}</SectionLabel>
-                <Rows>{workingItems.map((item) => renderAgentRow(item.host, item.agent, item.projectName, item.key))}</Rows>
-              </>
-            ) : null}
-
-            {agentItems.length ? (
-              <>
-                <SectionLabel count={agentItems.length}>{t('Agents')}</SectionLabel>
-                <Rows>{agentItems.map((item) => renderAgentRow(item.host, item.agent, item.projectName, item.key))}</Rows>
-              </>
-            ) : null}
-
-            {projectItems.length ? (
-              <>
-                <SectionLabel count={projectItems.length}>{t('Projects')}</SectionLabel>
-                <Rows>
-                  {projectItems.map(({ key, host, project }) => (
-                    <HostRowScope key={key} snapshot={host.snapshot}>
-                      <View style={host.stale ? styles.staleRow : undefined}>
-                        <Row
-                          folder
-                          title={project.name}
-                          end={
-                            <>
-                              <HostTag name={host.name} />
-                              {host.snapshot ? <ProjectTail snapshot={host.snapshot} project={project} /> : null}
-                            </>
-                          }
-                          onPress={() => openProject(host, project)}
-                        />
-                      </View>
-                    </HostRowScope>
-                  ))}
-                </Rows>
-              </>
-            ) : null}
+            <AwayGroup label={t('Snoozed')} fold="snoozed" count={awayPlaced.length}>
+              {awayPlaced.map((entry) => renderTreeRow(entry, false))}
+            </AwayGroup>
 
             {recentItems.length ? (
               <>
                 <SectionLabel>{t('Recent')}</SectionLabel>
                 <Rows>
                   {shownRecent.map(({ key, host, chat, projectName }) => {
-                    const resumeKey = `${host.device.core}:${chat.id}`;
+                    const resumeKey = `${host.core}:${chat.id}`;
                     return (
                       <View key={key} style={host.stale ? styles.staleRow : undefined}>
                         <Row
@@ -459,7 +360,7 @@ export function UnifiedHome({
                           place={projectName}
                           end={
                             <>
-                              <HostTag name={host.name} />
+                              {showHostTags ? <HostTag name={host.name} /> : null}
                               {resuming === resumeKey ? (
                                 <Working />
                               ) : (
@@ -491,10 +392,10 @@ export function UnifiedHome({
 
             {uncachedHosts.map((host) => (
               <Pressable
-                key={host.device.core}
+                key={host.core}
                 onPress={() => {
                   haptics.tap();
-                  if (!host.connecting) retry(host.device.core);
+                  if (!host.connecting) retry(host.core);
                 }}
                 accessibilityRole="button"
                 style={styles.reaching}>
@@ -505,24 +406,24 @@ export function UnifiedHome({
               </Pressable>
             ))}
 
-            {!needsItems.length && !workingItems.length && !agentItems.length && !recentItems.length && !uncachedHosts.length ? (
+            {!hasTeams && !awayPlaced.length && !recentItems.length && !uncachedHosts.length ? (
               <EmptyState icon="IconAgent" text={t('No agents running.')} />
             ) : null}
           </>
         ) : tab === 'terminals' ? (
-          <UnifiedTerminals hosts={hosts} />
+          <UnifiedTerminals hosts={hosts} showHostTags={showHostTags} />
         ) : tab === 'calls' ? (
-          <UnifiedCalls hosts={hosts} now={now} />
+          <UnifiedCalls hosts={hosts} now={now} showHostTags={showHostTags} />
         ) : (
-          <UnifiedArtifacts hosts={hosts} now={now} refreshSignal={pagesRefresh} />
+          <UnifiedArtifacts hosts={hosts} now={now} refreshSignal={pagesRefresh} showHostTags={showHostTags} />
         )}
       </ScrollView>
-      {snoozingHost ? <AwaySheet core={snoozingHost.device.core} shown={snoozingShown} onClose={() => setSnoozing(undefined)} /> : null}
+      {snoozingHost ? <AwaySheet core={snoozingHost.core} shown={snoozingShown} onClose={() => setSnoozing(undefined)} /> : null}
     </View>
   );
 }
 
-function UnifiedTerminals({ hosts }: { hosts: HostData[] }) {
+function UnifiedTerminals({ hosts, showHostTags }: { hosts: HostData[]; showHostTags: boolean }) {
   const colors = useColors();
   const styles = useStyles(makeStyles);
   const type = useType();
@@ -558,128 +459,99 @@ function UnifiedTerminals({ hosts }: { hosts: HostData[] }) {
 
   return (
     <>
-      {groups.map(([project, items]) => (
-        <View key={project}>
-          <SectionLabel>{project}</SectionLabel>
-          <Rows>
-            {items.map(({ host, session }) => (
-              <View key={`${host.device.core}:${session.id}`} style={host.stale ? styles.staleRow : undefined}>
-                <Row
-                  dim={!session.running}
-                  mark={<Icon name="IconTerminal" size={15} color={session.running ? colors.live : colors.tertiary} />}
-                  name={session.task ? undefined : session.agentName}
-                  title={titleOf(session)}
-                  detail={<Text style={type.mono}>{detailOf(session)}</Text>}
-                  end={
-                    <>
-                      <HostTag name={host.name} />
-                      {session.running ? session.task ? <Working /> : <View style={styles.liveDot} /> : null}
-                    </>
-                  }
-                />
-              </View>
-            ))}
-          </Rows>
-        </View>
-      ))}
+      {groups.map(([project, items]) => {
+        const uniqueHostCores = new Set(items.map((item) => item.host.core));
+        const singleHost = uniqueHostCores.size === 1 ? items[0].host : undefined;
+        return (
+          <View key={project}>
+            <SectionLabel action={showHostTags && singleHost ? <HostTag name={singleHost.name} /> : undefined}>{project}</SectionLabel>
+            <Rows>
+              {items.map(({ host, session }) => (
+                <View key={`${host.core}:${session.id}`} style={host.stale ? styles.staleRow : undefined}>
+                  <Row
+                    dim={!session.running}
+                    mark={<Icon name="IconTerminal" size={15} color={session.running ? colors.live : colors.tertiary} />}
+                    name={session.task ? undefined : session.agentName}
+                    title={titleOf(session)}
+                    detail={<Text style={type.mono}>{detailOf(session)}</Text>}
+                    end={
+                      <>
+                        {showHostTags && !singleHost ? <HostTag name={host.name} /> : null}
+                        {session.running ? session.task ? <Working /> : <View style={styles.liveDot} /> : null}
+                      </>
+                    }
+                  />
+                </View>
+              ))}
+            </Rows>
+          </View>
+        );
+      })}
     </>
   );
 }
 
-function UnifiedCalls({ hosts, now }: { hosts: HostData[]; now: number }) {
+function UnifiedCalls({ hosts, now, showHostTags }: { hosts: HostData[]; now: number; showHostTags: boolean }) {
   const colors = useColors();
   const styles = useStyles(makeStyles);
   const t = useT();
 
-  const { open, settled } = useMemo(() => {
+  const open = useMemo(() => {
     const openAll: { host: HostData; call: PersonCall }[] = [];
-    const settledAll: { host: HostData; call: PersonCall }[] = [];
     for (const host of hosts) {
       if (!host.snapshot) continue;
       for (const call of openCalls(host.snapshot)) openAll.push({ host, call });
-      for (const call of settledCalls(host.snapshot)) settledAll.push({ host, call });
     }
     openAll.sort((a, b) => b.call.raisedAt - a.call.raisedAt);
-    settledAll.sort(
-      (a, b) => (b.call.outcome?.at ?? b.call.answer?.at ?? b.call.raisedAt) - (a.call.outcome?.at ?? a.call.answer?.at ?? a.call.raisedAt),
-    );
-    return { open: openAll, settled: settledAll };
+    return openAll;
   }, [hosts]);
+
+  if (!open.length) {
+    return <EmptyState icon="IconMessage" text={t(NO_CALLS)} />;
+  }
 
   const projectName = (host: HostData, call: PersonCall) =>
     host.snapshot?.workspace.projects.find((project) => project.path === call.project)?.name ??
     call.project.split('/').pop() ??
     call.project;
 
-  const renderCall = (host: HostData, call: PersonCall, end: ReactNode) => {
-    const chatless = !host.snapshot?.chats.some((chat) => chat.agentId === call.asker.agentId);
-    return (
-      <HostRowScope key={`${host.device.core}:${call.id}`} snapshot={host.snapshot}>
-        <View style={host.stale ? styles.staleRow : undefined}>
-          <Row
-            mark={
-              <AskerMark agentId={call.asker.agentId} provider={call.asker.cli} chief={call.asker.chief} asking={call.state === 'open'} />
-            }
-            title={headline(call)}
-            place={call.state === 'open' ? projectName(host, call) : undefined}
-            end={end}
-            onPress={
-              call.state === 'open'
-                ? () => router.push(`/device/${host.device.core}/call/${call.id}`)
-                : chatless
-                  ? undefined
-                  : () => router.push(`/device/${host.device.core}/chat/${call.asker.agentId}`)
-            }
-          />
-        </View>
-      </HostRowScope>
-    );
-  };
-
   return (
-    <>
-      {open.length ? (
-        <Rows style={styles.topGap}>
-          {open.map(({ host, call }) =>
-            renderCall(
-              host,
-              call,
-              <>
-                <HostTag name={host.name} />
-                <Text style={[styles.age, { color: colors.warn }]}>{formatAge(call.raisedAt, now, t)}</Text>
-              </>,
-            ),
-          )}
-        </Rows>
-      ) : (
-        <Text style={styles.none}>{t(NO_CALLS)}</Text>
-      )}
-      {settled.length ? (
-        <>
-          <SectionLabel>{t(ANSWERED)}</SectionLabel>
-          <Rows>
-            {settled.map(({ host, call }) =>
-              renderCall(
-                host,
-                call,
+    <Rows style={styles.topGap}>
+      {open.map(({ host, call }) => (
+        <HostRowScope key={`${host.core}:${call.id}`} snapshot={host.snapshot}>
+          <View style={host.stale ? styles.staleRow : undefined}>
+            <Row
+              mark={<AskerMark agentId={call.asker.agentId} provider={call.asker.cli} chief={call.asker.chief} asking />}
+              title={headline(call)}
+              place={projectName(host, call)}
+              end={
                 <>
-                  <HostTag name={host.name} />
-                  <Text style={styles.callEnd} numberOfLines={1}>
-                    {cameOf(call, t)}
-                  </Text>
-                </>,
-              ),
-            )}
-          </Rows>
-        </>
-      ) : null}
-    </>
+                  {showHostTags ? <HostTag name={host.name} /> : null}
+                  <Text style={[styles.age, { color: colors.warn }]}>{formatAge(call.raisedAt, now, t)}</Text>
+                </>
+              }
+              onPress={() => router.push(`/device/${host.core}/call/${call.id}`)}
+            />
+          </View>
+        </HostRowScope>
+      ))}
+    </Rows>
   );
 }
 
 type HostPage = { host: HostData; page: ListedPage };
 
-function UnifiedArtifacts({ hosts, now, refreshSignal }: { hosts: HostData[]; now: number; refreshSignal: number }) {
+function UnifiedArtifacts({
+  hosts,
+  now,
+  refreshSignal,
+  showHostTags,
+}: {
+  hosts: HostData[];
+  now: number;
+  refreshSignal: number;
+  showHostTags: boolean;
+}) {
   const colors = useColors();
   const styles = useStyles(makeStyles);
   const type = useType();
@@ -701,7 +573,7 @@ function UnifiedArtifacts({ hosts, now, refreshSignal }: { hosts: HostData[]; no
 
   const connectedKey = hosts
     .filter((host) => connectionOf(host.live))
-    .map((host) => host.device.core)
+    .map((host) => host.core)
     .join(',');
 
   const hostsRef = useRef(hosts);
@@ -724,7 +596,7 @@ function UnifiedArtifacts({ hosts, now, refreshSignal }: { hosts: HostData[]; no
         const connection = connectionOf(host.live);
         if (!connection) return [] as HostPage[];
         const listed = await listPages(connection, words ? { words } : {});
-        rememberPages(host.device.core, listed);
+        rememberPages(host.core, listed);
         return listed.map((page) => ({ host, page }));
       }),
     ).then((results) => {
@@ -800,14 +672,14 @@ function UnifiedArtifacts({ hosts, now, refreshSignal }: { hosts: HostData[]; no
                 const kept = page.life === 'kept' || !!page.shared;
                 return (
                   <Row
-                    key={`${host.device.core}:${page.id}`}
+                    key={`${host.core}:${page.id}`}
                     mark={<Icon name="IconPresentation" size={16} color={page.shared ? colors.accent : colors.tertiary} />}
                     title={page.title}
                     place={place}
                     detail={formatAge(page.shownAt, now, t)}
                     end={
                       <View style={styles.artifactEnd}>
-                        <HostTag name={host.name} />
+                        {showHostTags ? <HostTag name={host.name} /> : null}
                         {kept ? (
                           <Icon name="IconPin" size={13} color={colors.accent} filled />
                         ) : left ? (
@@ -819,7 +691,7 @@ function UnifiedArtifacts({ hosts, now, refreshSignal }: { hosts: HostData[]; no
                       haptics.tap();
                       router.push({
                         pathname: '/device/[core]/page/[id]',
-                        params: { core: host.device.core, id: page.id, title: page.title },
+                        params: { core: host.core, id: page.id, title: page.title },
                       });
                     }}
                   />
@@ -851,8 +723,6 @@ const makeStyles = (colors: Palette) => {
     reaching: { flexDirection: 'row', alignItems: 'center', gap: 9, paddingHorizontal: 8, paddingVertical: 12 },
     reachingText: { ...type.meta, flex: 1 },
     liveDot: { width: 7, height: 7, borderRadius: 4, backgroundColor: colors.live },
-    callEnd: { fontFamily: fonts.ui, fontSize: 12.5, color: colors.tertiary, maxWidth: 110 },
-    none: { fontFamily: fonts.ui, fontSize: 14, color: colors.tertiary, paddingVertical: 18, paddingHorizontal: 4 },
     search: {
       flexDirection: 'row',
       alignItems: 'center',
@@ -869,8 +739,5 @@ const makeStyles = (colors: Palette) => {
     clear: { width: 22, height: 22, alignItems: 'center', justifyContent: 'center' },
     loading: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 10, paddingTop: 48, paddingBottom: 24 },
     artifactEnd: { flexDirection: 'row', alignItems: 'center', gap: 6 },
-    sharedBadge: {
-      backgroundColor: translucent(colors.accent, 0.12),
-    },
   });
 };
