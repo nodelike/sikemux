@@ -2407,14 +2407,11 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
                     if let Some(check) = &known.check {
                         entry.insert("check".into(), json!(check));
                     }
-                    if let Some(stale) = stale {
-                        entry.insert("stale".into(), json!(stale));
-                    }
-                    if yours {
-                        entry.insert("yours".into(), json!(true));
-                    }
                     if known.sensitive {
                         entry.insert("sensitive".into(), json!(true));
+                    }
+                    if let Some(stale) = stale {
+                        entry.insert("stale".into(), json!(stale));
                     }
                     if known.pinned {
                         entry.insert("pinned".into(), json!(true));
