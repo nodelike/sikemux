@@ -17,7 +17,90 @@ import {
   type Env,
 } from "./http.ts";
 import { standingDevices } from "./devices/standing.ts";
+import type { AccountWatcher } from "./live/listener.ts";
 import { reportAs } from "./sentry.ts";
+
+const STANDING_CACHE_TTL_MS = 30_000;
+const STANDING_CACHE_MAX = 50_000;
+
+export class StandingCache implements AccountWatcher {
+  private readonly entries = new Map<
+    string,
+    { userId: string; until: number }
+  >();
+  private readonly byUser = new Map<string, Set<string>>();
+  private readonly now: () => number;
+  private readonly ttlMs: number;
+  private readonly maxEntries: number;
+
+  constructor({
+    now = Date.now,
+    ttlMs = STANDING_CACHE_TTL_MS,
+    maxEntries = STANDING_CACHE_MAX,
+  }: {
+    now?: () => number;
+    ttlMs?: number;
+    maxEntries?: number;
+  } = {}) {
+    this.now = now;
+    this.ttlMs = ttlMs;
+    this.maxEntries = maxEntries;
+  }
+
+  has(key: string): boolean {
+    const entry = this.entries.get(key);
+    if (!entry) return false;
+    if (entry.until > this.now()) return true;
+    this.remove(key);
+    return false;
+  }
+
+  remember(userId: string, key: string) {
+    const now = this.now();
+    if (this.entries.has(key)) this.remove(key);
+    if (this.entries.size >= this.maxEntries) this.sweep(now);
+    this.entries.set(key, { userId, until: now + this.ttlMs });
+    let keys = this.byUser.get(userId);
+    if (!keys) {
+      keys = new Set();
+      this.byUser.set(userId, keys);
+    }
+    keys.add(key);
+  }
+
+  changed(userId: string) {
+    const keys = this.byUser.get(userId);
+    if (!keys) return;
+    for (const key of keys) this.entries.delete(key);
+    this.byUser.delete(userId);
+  }
+
+  missed() {
+    this.entries.clear();
+    this.byUser.clear();
+  }
+
+  private remove(key: string) {
+    const entry = this.entries.get(key);
+    if (!entry) return;
+    this.entries.delete(key);
+    const keys = this.byUser.get(entry.userId);
+    keys?.delete(key);
+    if (keys?.size === 0) this.byUser.delete(entry.userId);
+  }
+
+  private sweep(now: number) {
+    for (const [key, entry] of this.entries)
+      if (entry.until <= now) this.remove(key);
+    if (this.entries.size >= this.maxEntries) this.missed();
+  }
+}
+
+const standingCaches = new WeakMap<Kysely<Tables>, StandingCache>();
+
+export function attachStandingCache(db: Kysely<Tables>, cache: StandingCache) {
+  standingCaches.set(db, cache);
+}
 
 export interface Identity {
   userId: string;
@@ -190,6 +273,15 @@ export async function checkStanding(
   const macSignedInAt =
     identity.macSignedInAt ??
     (identity.via === "mac" ? identity.issuedAt : undefined);
+  const cache =
+    identity.via === "session" && macSignedInAt === undefined
+      ? standingCaches.get(db)
+      : undefined;
+  const cacheKey = cache
+    ? `${identity.userId}\0${identity.sessionId ?? ""}\0${allowDeleted ? 1 : 0}`
+    : undefined;
+  if (cache && cacheKey && cache.has(cacheKey)) return;
+
   const { rows } = await sql<{
     deleted: boolean;
     frozen: boolean;
@@ -238,6 +330,7 @@ export async function checkStanding(
     throw unauthorized(
       "This account is still being signed out of what a removed work address opened. Try again in a few minutes.",
     );
+  if (cache && cacheKey) cache.remember(identity.userId, cacheKey);
 }
 
 /**

@@ -8,8 +8,8 @@ import { clientAddress, limit, perUser } from "../limits.ts";
 import type { StashFiles } from "../stash/files.ts";
 import { plainName, plainTitle } from "./preview/words.ts";
 import {
-  countView,
   MAX_PAGE_DAYS,
+  PageViewBatcher,
   pageState,
   putPage,
   shownPage,
@@ -101,7 +101,12 @@ export function pageRoutes({
   limiter,
   stash,
   log,
-}: Pick<Services, "database" | "verifier" | "limiter" | "stash" | "log">) {
+  pageViews: providedViews,
+}: Pick<
+  Services,
+  "database" | "verifier" | "limiter" | "stash" | "log" | "pageViews"
+>) {
+  const views = providedViews ?? new PageViewBatcher(db, log, 0);
   const asHost = requireIdentity(verifier, db, { accept: ["host"] });
   const asUploadingHost = requireIdentity(verifier, db, {
     accept: ["host"],
@@ -118,6 +123,10 @@ export function pageRoutes({
     return stash;
   };
   const hostKey = (c: Context<AuthEnv>) => c.get("identity").deviceKey ?? "";
+  const withPending = <T extends { id: string; views: number }>(row: T): T => ({
+    ...row,
+    views: row.views + views.pending(row.id),
+  });
 
   return new Hono<AuthEnv>()
     .put(
@@ -126,28 +135,36 @@ export function pageRoutes({
       limit<AuthEnv>(limiter, "pages-put", 60, hostKey),
       async (c) =>
         c.json(
-          await putPage(
-            db,
-            stored(),
-            { userId: c.get("identity").userId, hostKey: hostKey(c) },
-            pageId(c),
-            readSettings(c),
-            Number(c.req.header("content-length") ?? 0),
-            c.req.raw.body ?? (async function* () {})(),
-            c.get("checkBody"),
-            c.get("log"),
+          withPending(
+            await putPage(
+              db,
+              stored(),
+              { userId: c.get("identity").userId, hostKey: hostKey(c) },
+              pageId(c),
+              readSettings(c),
+              Number(c.req.header("content-length") ?? 0),
+              c.req.raw.body ?? (async function* () {})(),
+              c.get("checkBody"),
+              c.get("log"),
+            ),
           ),
         ),
     )
     .delete("/:id", asHost, perUser(limiter, "pages-stop", 120), async (c) =>
-      c.json(await stopPage(db, stash, c.get("identity").userId, pageId(c))),
+      c.json(
+        withPending(
+          await stopPage(db, stash, c.get("identity").userId, pageId(c)),
+        ),
+      ),
     )
     .get(
       "/:id/state",
       asHost,
       perUser(limiter, "pages-state", 240),
       async (c) =>
-        c.json(await pageState(db, c.get("identity").userId, pageId(c))),
+        c.json(
+          withPending(await pageState(db, c.get("identity").userId, pageId(c))),
+        ),
     )
     .get(
       "/:id",
@@ -168,7 +185,7 @@ export function pageRoutes({
         }
         const directUrl = await stored().sealedPageUrl(page.storedAs);
         if (directUrl) {
-          await countView(db, id);
+          views.record(id);
           const accept = c.req.header("accept") ?? "";
           if (accept.includes("application/vnd.sikemux.page-url+json")) {
             return c.body(JSON.stringify({ url: directUrl }), 200, {
@@ -190,7 +207,7 @@ export function pageRoutes({
           log.error({ id }, "a shared page's file is missing");
           throw notFound("No page is shared under that link.");
         }
-        await countView(db, id);
+        views.record(id);
         return c.body(stream, 200, {
           etag,
           "content-type": "text/plain; charset=utf-8",

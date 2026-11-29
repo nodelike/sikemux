@@ -10,6 +10,8 @@ export interface LiveOptions extends SocketOptions {
   sweepMs: number;
   /** A connection writes its acknowledged cursor at most this often. */
   cursorFlushMs: number;
+  /** How often buffered devices.last_seen_at timestamps flush in a batch. */
+  lastSeenFlushMs: number;
   maxSockets: number;
   socketsPerUser: number;
   messagesPerSecond: number;
@@ -33,6 +35,7 @@ export const LIVE_OPTIONS: LiveOptions = {
   coalesceMs: 50,
   sweepMs: 60_000,
   cursorFlushMs: 1_000,
+  lastSeenFlushMs: 30_000,
   socketsPerUser: 20,
   messagesPerSecond: 20,
   maxPayloadBytes: 8 * 1024,

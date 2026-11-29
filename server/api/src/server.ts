@@ -17,7 +17,7 @@ import { PaddleProvider } from "./billing/paddle.ts";
 import { PaddleApi } from "./billing/paddle-api.ts";
 import { endSandboxPlans } from "./billing/sandbox.ts";
 import { createApp } from "./app.ts";
-import { clerkVerifier } from "./auth.ts";
+import { attachStandingCache, clerkVerifier, StandingCache } from "./auth.ts";
 import type { Config } from "./config.ts";
 import { openDatabase } from "./db.ts";
 import { RateLimiter } from "./limits.ts";
@@ -26,6 +26,7 @@ import { attachHooks } from "./hooks/server.ts";
 import { Presence } from "./live/hub.ts";
 import { attachLive } from "./live/server.ts";
 import { openPreviews } from "./pages/preview/previews.ts";
+import { PageViewBatcher } from "./pages/store.ts";
 import { resendInviteMailer } from "./orgs/mail.ts";
 import { NO_PLACES, openPlaces } from "./places.ts";
 import type { Logger } from "./log.ts";
@@ -37,6 +38,7 @@ import { attachShares } from "./share/server.ts";
 import { StashFiles } from "./stash/files.ts";
 import { R2Client } from "./storage/r2.ts";
 import { StandInProvider } from "./billing/stand-in.ts";
+import { invalidateManifestCache } from "./updates/routes.ts";
 
 /** How long a stop waits for requests in flight before closing them anyway. */
 const DRAIN_MS = 25_000;
@@ -152,6 +154,9 @@ export async function startServer(config: Config, log: Logger) {
   const inviteMail = config.resend ? resendInviteMailer(config.resend) : null;
   if (!inviteMail)
     log.warn("RESEND_API_KEY is not set: email org invites answer unavailable");
+  const standing = new StandingCache();
+  attachStandingCache(database.db, standing);
+  const pageViews = new PageViewBatcher(database.db, log);
   const relayAccess = new RelayAccess(database.db);
   const hookHosts = new HookHosts();
   const presence = config.presenceLiveOnly
@@ -201,6 +206,7 @@ export async function startServer(config: Config, log: Logger) {
     stash: config.stash ? new StashFiles({ ...config.stash, r2 }) : null,
     r2,
     previews: openPreviews(log),
+    pageViews,
     hookHosts,
     presence,
     txtRecords: async (name) =>
@@ -238,7 +244,8 @@ export async function startServer(config: Config, log: Logger) {
     appOrigin: config.appOrigin,
     pusher,
     presence,
-    watchers: [shares, relayAccess, hooks],
+    watchers: [shares, relayAccess, hooks, standing],
+    onUpdates: () => invalidateManifestCache(database.db),
   });
   let sweeping = false;
   const sweep = setInterval(() => {
@@ -295,6 +302,9 @@ export async function startServer(config: Config, log: Logger) {
     server.close(() => {
       clearTimeout(force);
       liveStopped
+        .then(() =>
+          Promise.allSettled([live.flush(), pusher.stop(), pageViews.stop()]),
+        )
         .then(() => database.close())
         .then(
           () => {

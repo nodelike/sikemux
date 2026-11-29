@@ -86,14 +86,14 @@ pub fn watch_network(core: &Arc<Core>) {
                 refresh.notified().await;
                 continue;
             }
-            let fetched = network::fetch(&base).await;
+            let fetched = fetch_network(&base).await;
             let Some(core) = core.upgrade() else {
                 return;
             };
             let wait = match fetched {
-                Some(fetched) => {
-                    apply_network(&core, fetched).await;
-                    if let Some(off) = read_flags_off(&base).await {
+                Some((network, flags_off)) => {
+                    apply_network(&core, network).await;
+                    if let Some(off) = flags_off {
                         apply_flags_off(&core, off).await;
                     }
                     NETWORK_REFRESH
@@ -119,8 +119,7 @@ struct Switched {
     flags: crate::accounts::protocol::Flags,
 }
 
-/// The features the accounts server has switched off, read beside the network.
-async fn read_flags_off(base: &str) -> Option<Vec<String>> {
+async fn fetch_network(base: &str) -> Option<(Network, Option<Vec<String>>)> {
     let url = format!("{}/v1/network", base.trim_end_matches('/'));
     let response = crate::accounts::client()
         .ok()?
@@ -130,7 +129,12 @@ async fn read_flags_off(base: &str) -> Option<Vec<String>> {
         .await
         .and_then(reqwest::Response::error_for_status)
         .ok()?;
-    Some(response.json::<Switched>().await.ok()?.flags.off)
+    let bytes = response.bytes().await.ok()?;
+    let network = serde_json::from_slice::<Network>(&bytes).ok()?;
+    let flags_off = serde_json::from_slice::<Switched>(&bytes)
+        .ok()
+        .map(|switched| switched.flags.off);
+    Some((network, flags_off))
 }
 
 /// Keeps the features switched off, and shows the account again when they change, since

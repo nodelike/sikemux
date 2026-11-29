@@ -59,6 +59,7 @@ import { modRoutes } from "./mods/routes.ts";
 import type { Previews } from "./pages/preview/previews.ts";
 import { previewRoutes } from "./pages/preview/routes.ts";
 import { pageRoutes } from "./pages/routes.ts";
+import type { PageViewBatcher } from "./pages/store.ts";
 import { clerkWebhookRoutes } from "./webhooks/clerk.ts";
 
 export interface Services {
@@ -99,6 +100,8 @@ export interface Services {
   r2: R2Client | null;
   /** Where a share link's preview comes from, or null when the API does not run from a release. */
   previews: Previews | null;
+  /** Batches shared-page view increments when wired by the server. */
+  pageViews?: PageViewBatcher;
   /** The hosts connected for their webhooks, which hear at once of a request for them. */
   hookHosts: HookHosts;
   /** Which devices are connected to /v1/live now. */
@@ -133,7 +136,7 @@ export function createApp(services: Services) {
   // has its own limit instead of the address's.
   app.route("/v1/hooks", hookReceiveRoutes(services));
   app.route("/v1/billing/provider", billingProviderRoutes(services));
-  app.use(limit<Env>(limiter, "address", 600, clientAddress));
+  app.use(limit<Env>(limiter, "address", 1800, clientAddress));
   app.route("/internal/shared-pages", previewRoutes(services));
   app.use(
     cors({

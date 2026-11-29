@@ -103,6 +103,8 @@ Table update_channels {
 
   indexes {
     (channel, update_id) [pk]
+    update_id [name: 'update_channels_by_update']
+    (channel, assigned_at) [name: 'update_channels_live', note: 'assigned_at desc; where (withdrawn_at IS NULL)']
   }
 }
 
@@ -187,6 +189,9 @@ Table shares {
 
   indexes {
     host_key [name: 'shares_by_host', note: 'where (ended_at IS NULL)']
+    user_id [name: 'shares_by_user']
+    ended_at [name: 'shares_ended_by_age', note: 'where (ended_at IS NOT NULL)']
+    expires_at [name: 'shares_open_by_expiry', note: 'where (ended_at IS NULL)']
     user_id [name: 'shares_open_by_user', note: 'where (ended_at IS NULL)']
   }
 

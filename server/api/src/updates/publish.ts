@@ -13,8 +13,10 @@ import type { Kysely, Transaction } from "kysely";
 
 import { audit } from "../audit.ts";
 import type { Tables } from "../db.ts";
+import { notifyUpdates } from "../events/log.ts";
 import type { R2Client } from "../storage/r2.ts";
 import { updateAssetKey } from "./assets.ts";
+import { invalidateManifestCache } from "./routes.ts";
 import {
   ASSET_URL,
   isChannel,
@@ -347,6 +349,7 @@ export async function publishUpdate(
       .insertInto("update_channels")
       .values({ update_id: update.id, channel: update.channel })
       .execute();
+    await notifyUpdates(trx);
     await audit(trx, {
       userId: null,
       actor: "deploy",
@@ -362,6 +365,7 @@ export async function publishUpdate(
     return true;
   });
 
+  if (added) invalidateManifestCache(db);
   return {
     id: update.id,
     platform: update.platform,
@@ -419,7 +423,7 @@ export async function promoteUpdate(
   db: Kysely<Tables>,
   id: string,
 ): Promise<Promoted> {
-  return db.transaction().execute(async (trx) => {
+  const promoted = await db.transaction().execute(async (trx) => {
     const update = await lockUpdate(trx, id);
     const result = {
       id,
@@ -443,6 +447,7 @@ export async function promoteUpdate(
       .insertInto("update_channels")
       .values({ update_id: id, channel: "stable" })
       .execute();
+    await notifyUpdates(trx);
     await audit(trx, {
       userId: null,
       actor: "deploy",
@@ -457,6 +462,8 @@ export async function promoteUpdate(
     });
     return { ...result, added: true };
   });
+  if (promoted.added) invalidateManifestCache(db);
+  return promoted;
 }
 
 async function lockUpdate(
@@ -499,7 +506,7 @@ export async function withdrawUpdate(
   db: Kysely<Tables>,
   id: string,
 ): Promise<Withdrawn> {
-  return db.transaction().execute(async (trx) => {
+  const withdrawn = await db.transaction().execute(async (trx) => {
     const update = await lockUpdate(trx, id);
     const channels = await withdrawFromChannels(trx, id);
     const result = {
@@ -509,6 +516,7 @@ export async function withdrawUpdate(
       channels,
     };
     if (channels.length === 0) return result;
+    await notifyUpdates(trx);
     await audit(trx, {
       userId: null,
       actor: "deploy",
@@ -522,4 +530,6 @@ export async function withdrawUpdate(
     });
     return result;
   });
+  if (withdrawn.channels.length > 0) invalidateManifestCache(db);
+  return withdrawn;
 }

@@ -117,7 +117,12 @@ describe("GET /updates/manifest", () => {
     );
     expect(response.headers.get("expo-protocol-version")).toBe("1");
     expect(response.headers.get("expo-sfv-version")).toBe("0");
-    expect(response.headers.get("cache-control")).toBe("private, max-age=0");
+    expect(response.headers.get("cache-control")).toBe(
+      "public, max-age=60, s-maxage=60",
+    );
+    expect(response.headers.get("vary")).toContain(
+      "expo-protocol-version, expo-platform, expo-runtime-version, expo-channel-name",
+    );
 
     const part = await servedManifest(response);
     expect(part.body.equals(published.manifest)).toBe(true);

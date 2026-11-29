@@ -23,8 +23,8 @@ manual_key_path = "/etc/sikemux-relay/tls.key"
 # What one device may send through the relay. Relayed traffic is the fallback when two devices
 # cannot reach each other directly, so this only stops one device from taking the whole link.
 [limits]
-accept_conn_limit = 50.0
-accept_conn_burst = 200
+accept_conn_limit = 500.0
+accept_conn_burst = 1000
 
 [limits.client.rx]
 bytes_per_second = 4000000

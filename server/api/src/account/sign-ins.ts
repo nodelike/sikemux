@@ -11,6 +11,7 @@ import {
 } from "./admission.ts";
 import { CLERK_CLOCK_SLACK_MS } from "../auth.ts";
 import { removeDevice } from "../devices/removal.ts";
+import { notifyAccount } from "../events/log.ts";
 import { retryLater } from "../retry.ts";
 import { alertStaff } from "../sentry.ts";
 import {
@@ -571,6 +572,7 @@ async function endSessions(
       .where("done_at", "is", null)
       .where("expires_at", ">", new Date())
       .execute();
+    await notifyAccount(trx, userId);
     return added.length;
   });
   const live = opened.filter((session) => session.live).map(({ id }) => id);
@@ -957,6 +959,7 @@ async function freeze(
     .set({ frozen_at: sql<Date>`coalesce(frozen_at, now())` })
     .where("id", "=", userId)
     .execute();
+  await notifyAccount(db, userId);
   log.warn({ userId, why }, "froze an account a work sign-in may have taken");
 }
 function waysLeft(

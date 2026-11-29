@@ -4,7 +4,7 @@ import { sql, type Kysely, type Transaction } from "kysely";
 import { audit } from "../audit.ts";
 import { PLAN_PRODUCTS } from "../billing/catalog.ts";
 import type { Tables } from "../db.ts";
-import { appendEvent, appendEvents } from "../events/log.ts";
+import { appendEvent, appendEvents, notifyAccount } from "../events/log.ts";
 import { membersOf, orgsChanged, seatsChanged } from "../orgs/shared.ts";
 import { dropUnshared } from "../orgvault/projects.ts";
 import { PURGE_AFTER_DAYS } from "./deletion.ts";
@@ -320,6 +320,7 @@ async function mergeUserRow(
       .set(patch)
       .where("id", "=", target.id)
       .execute();
+    if (patch.frozen_at) await notifyAccount(trx, target.id);
   }
 }
 

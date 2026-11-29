@@ -26,6 +26,7 @@ export class RelayAccess implements AccountWatcher {
     string,
     { userId: string; until: number }
   >();
+  private readonly byUser = new Map<string, Set<string>>();
   private readonly db: Kysely<Tables>;
   private readonly now: () => number;
 
@@ -43,27 +44,50 @@ export class RelayAccess implements AccountWatcher {
       .where("devices.key", "=", key)
       .executeTakeFirst();
     if (!device) {
-      this.allowed.delete(key);
+      this.remove(key);
       return false;
     }
     if (this.allowed.size >= MAX_REMEMBERED) this.sweep(now);
-    this.allowed.set(key, { userId: device.user_id, until: now + REMEMBER_MS });
+    this.remember(key, device.user_id, now + REMEMBER_MS);
     return true;
   }
 
   changed(userId: string) {
-    for (const [key, entry] of this.allowed)
-      if (entry.userId === userId) this.allowed.delete(key);
+    const keys = this.byUser.get(userId);
+    if (!keys) return;
+    for (const key of keys) this.allowed.delete(key);
+    this.byUser.delete(userId);
   }
 
   missed() {
     this.allowed.clear();
+    this.byUser.clear();
+  }
+
+  private remember(key: string, userId: string, until: number) {
+    if (this.allowed.has(key)) this.remove(key);
+    this.allowed.set(key, { userId, until });
+    let keys = this.byUser.get(userId);
+    if (!keys) {
+      keys = new Set();
+      this.byUser.set(userId, keys);
+    }
+    keys.add(key);
+  }
+
+  private remove(key: string) {
+    const entry = this.allowed.get(key);
+    if (!entry) return;
+    this.allowed.delete(key);
+    const keys = this.byUser.get(entry.userId);
+    keys?.delete(key);
+    if (keys?.size === 0) this.byUser.delete(entry.userId);
   }
 
   private sweep(now: number) {
     for (const [key, entry] of this.allowed)
-      if (entry.until <= now) this.allowed.delete(key);
-    if (this.allowed.size >= MAX_REMEMBERED) this.allowed.clear();
+      if (entry.until <= now) this.remove(key);
+    if (this.allowed.size >= MAX_REMEMBERED) this.missed();
   }
 }
 

@@ -573,6 +573,7 @@ describe("a host's push", () => {
         body: { data: { b: message.blob, c: message.collapseId, t: "alert" } },
       },
     ]);
+    await api?.pusher.flush();
     expect((await storedTokens())[0]?.last_ok_at).not.toBeNull();
   });
 
@@ -690,6 +691,7 @@ describe("a host's push", () => {
 
     fcm.replies.push(fcmError(429, "QUOTA_EXCEEDED"));
     expect(await pushed(peer, push(phone.key, { ref: 2 }))).toBe("sent");
+    await api?.pusher.flush();
     expect(await storedTokens()).toMatchObject([{ failures: 0 }]);
   });
 

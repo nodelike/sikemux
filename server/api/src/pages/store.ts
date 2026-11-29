@@ -276,6 +276,73 @@ export async function previewedPage(
   return { userId: row.user_id, title: row.title, sharedBy: row.shared_by };
 }
 
+const VIEW_FLUSH_MS = 30_000;
+const VIEW_PENDING_MAX = 50_000;
+
+export class PageViewBatcher {
+  private queued = new Map<string, number>();
+  private inFlight = new Map<string, number>();
+  private timer: NodeJS.Timeout | undefined;
+  private flushing: Promise<void> = Promise.resolve();
+  private readonly db: Kysely<Tables>;
+  private readonly log: Logger;
+
+  constructor(db: Kysely<Tables>, log: Logger, intervalMs = VIEW_FLUSH_MS) {
+    this.db = db;
+    this.log = log;
+    if (intervalMs > 0) {
+      this.timer = setInterval(() => void this.flush(), intervalMs);
+      this.timer.unref();
+    }
+  }
+
+  record(id: string) {
+    const current = this.queued.get(id);
+    if (current === undefined && this.queued.size >= VIEW_PENDING_MAX) return;
+    this.queued.set(id, (current ?? 0) + 1);
+  }
+
+  pending(id: string): number {
+    return (this.queued.get(id) ?? 0) + (this.inFlight.get(id) ?? 0);
+  }
+
+  flush(): Promise<void> {
+    this.flushing = this.flushing.then(() => this.write());
+    return this.flushing;
+  }
+
+  async stop(): Promise<void> {
+    clearInterval(this.timer);
+    this.timer = undefined;
+    await this.flush();
+  }
+
+  private async write() {
+    if (this.queued.size === 0) return;
+    const batch = this.queued;
+    this.queued = new Map();
+    this.inFlight = batch;
+    const ids = [...batch.keys()];
+    const deltas = [...batch.values()];
+    try {
+      await sql`
+        update pages
+        set views = pages.views + v.delta
+        from unnest(${ids}::text[], ${deltas}::int[]) as v(id, delta)
+        where pages.id = v.id`.execute(this.db);
+    } catch (error) {
+      for (const [id, delta] of batch) {
+        const existing = this.queued.get(id);
+        if (existing !== undefined || this.queued.size < VIEW_PENDING_MAX)
+          this.queued.set(id, (existing ?? 0) + delta);
+      }
+      this.log.warn({ err: error }, "could not flush pages.views");
+    } finally {
+      this.inFlight = new Map();
+    }
+  }
+}
+
 export async function countView(db: Kysely<Tables>, id: string): Promise<void> {
   await db
     .updateTable("pages")

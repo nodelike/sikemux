@@ -13,7 +13,7 @@ import {
   type Listener,
 } from "./listener.ts";
 import { LIVE_OPTIONS, type LiveOptions } from "./options.ts";
-import { LIVE_SOCKET, LiveSocket } from "./socket.ts";
+import { LastSeenBatcher, LIVE_SOCKET, LiveSocket } from "./socket.ts";
 
 interface LiveServices {
   database: Database;
@@ -27,11 +27,15 @@ interface LiveServices {
   presence: Presence;
   /** Told of every account change the hub hears of. */
   watchers?: AccountWatcher[];
+  /** Told when phone update channels change or the listener reconnects. */
+  onUpdates?: () => void;
   options?: Partial<LiveOptions>;
 }
 
 export interface Live {
   hub: Hub;
+  /** Flushes buffered devices.last_seen_at writes immediately. */
+  flush(): Promise<void>;
   /** Stops taking connections, says bye to every open one and waits for their cursors. */
   stop(): Promise<void>;
 }
@@ -43,6 +47,11 @@ export function attachLive(server: Server, services: LiveServices): Live {
   const options = { ...LIVE_OPTIONS, ...services.options };
   const { database, limiter, log, appOrigin } = services;
   const hub = new Hub(options);
+  const lastSeen = new LastSeenBatcher(
+    database.db,
+    log,
+    options.lastSeenFlushMs,
+  );
   services.presence.attach(hub);
   const context = {
     db: database.db,
@@ -52,6 +61,7 @@ export function attachLive(server: Server, services: LiveServices): Live {
     log,
     options,
     pusher: services.pusher,
+    lastSeen,
   };
   const sockets = routeSockets(server, {
     path: LIVE_PATH,
@@ -77,7 +87,9 @@ export function attachLive(server: Server, services: LiveServices): Live {
     () => {
       hub.wakeAll();
       for (const watcher of watchers) watcher.missed();
+      services.onUpdates?.();
     },
+    services.onUpdates,
   );
   const sweep = setInterval(() => {
     hub
@@ -89,12 +101,16 @@ export function attachLive(server: Server, services: LiveServices): Live {
 
   return {
     hub,
+    flush() {
+      return lastSeen.flush();
+    },
     async stop() {
       if (stopping) return;
       stopping = true;
       sockets.stop();
       clearInterval(sweep);
       await hub.closeAll(options.reconnectSpreadMs);
+      await lastSeen.stop();
       await listener?.close();
       listener = undefined;
     },

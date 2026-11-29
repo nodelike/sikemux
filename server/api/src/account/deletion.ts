@@ -6,7 +6,7 @@ import type { Tables } from "../db.ts";
 import { removeDevice } from "../devices/removal.ts";
 import { holdsOpenSubscriptions } from "../billing/deleted.ts";
 import { payerLeft } from "../billing/payer.ts";
-import { appendEvent } from "../events/log.ts";
+import { appendEvent, notifyAccount } from "../events/log.ts";
 import { conflict } from "../http.ts";
 import type { Logger } from "../log.ts";
 import { membersOf, orgsChanged } from "../orgs/shared.ts";
@@ -271,6 +271,7 @@ export async function restoreAccount(
       })
       .where("id", "=", userId)
       .execute();
+    await notifyAccount(trx, userId);
     await audit(trx, {
       userId,
       actor: `user:${userId}`,

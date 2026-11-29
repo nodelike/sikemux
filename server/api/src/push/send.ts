@@ -35,6 +35,8 @@ const PASSING: ReadonlySet<PushResult> = new Set(["throttled", "failed"]);
 
 /** A token that failed this many times in a row, with no success in 30 days, is deleted. */
 const FAILURES_BEFORE_FORGETTING = 20;
+const OK_FLUSH_MS = 30_000;
+const OK_PENDING_MAX = 50_000;
 
 interface Sender {
   userId: string;
@@ -47,6 +49,7 @@ export interface PusherOptions {
   limiter: RateLimiter;
   providers: PushProviders;
   limits?: Partial<PushLimits>;
+  flushMs?: number;
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
 }
@@ -68,6 +71,12 @@ export class Pusher {
     string,
     { result: Promise<PushResult>; expiresAt: number }
   >();
+  private pendingOk = new Map<
+    string,
+    { deviceKey: string; token: string; at: Date }
+  >();
+  private flushTimer: NodeJS.Timeout | undefined;
+  private flushing: Promise<void> = Promise.resolve();
 
   constructor(options: PusherOptions) {
     this.db = options.db;
@@ -77,6 +86,63 @@ export class Pusher {
     this.limits = { ...PUSH_LIMITS, ...options.limits };
     this.now = options.now ?? Date.now;
     this.sleep = options.sleep ?? sleep;
+    const flushMs = options.flushMs ?? OK_FLUSH_MS;
+    if (flushMs > 0) {
+      this.flushTimer = setInterval(() => void this.flush(), flushMs);
+      this.flushTimer.unref();
+    }
+  }
+
+  flush(): Promise<void> {
+    this.flushing = this.flushing.then(() => this.writeOk());
+    return this.flushing;
+  }
+
+  async stop(): Promise<void> {
+    clearInterval(this.flushTimer);
+    this.flushTimer = undefined;
+    await this.flush();
+  }
+
+  private queueOk(deviceKey: string, token: string) {
+    const key = `${deviceKey}\0${token}`;
+    if (this.pendingOk.size >= OK_PENDING_MAX && !this.pendingOk.has(key))
+      return;
+    this.pendingOk.set(key, { deviceKey, token, at: new Date(this.now()) });
+  }
+
+  private async writeOk() {
+    if (this.pendingOk.size === 0) return;
+    const batch = this.pendingOk;
+    this.pendingOk = new Map();
+    const deviceKeys: string[] = [];
+    const tokens: string[] = [];
+    const times: Date[] = [];
+    for (const entry of batch.values()) {
+      deviceKeys.push(entry.deviceKey);
+      tokens.push(entry.token);
+      times.push(entry.at);
+    }
+    try {
+      await sql`
+        update push_tokens
+        set last_ok_at = greatest(coalesce(push_tokens.last_ok_at, v.ok_at), v.ok_at),
+            failures = 0
+        from unnest(${deviceKeys}::text[], ${tokens}::text[], ${times}::timestamptz[])
+          as v(device_key, token, ok_at)
+        where push_tokens.device_key = v.device_key
+          and push_tokens.token = v.token`.execute(this.db);
+    } catch (error) {
+      for (const [key, entry] of batch) {
+        const newer = this.pendingOk.get(key);
+        if (
+          (!newer || newer.at < entry.at) &&
+          (this.pendingOk.has(key) || this.pendingOk.size < OK_PENDING_MAX)
+        )
+          this.pendingOk.set(key, entry);
+      }
+      this.log.warn({ err: error }, "could not flush push_tokens.last_ok_at");
+    }
   }
 
   /**
@@ -200,14 +266,10 @@ export class Pusher {
       );
     switch (delivery.outcome) {
       case "sent":
-        await this.db
-          .updateTable("push_tokens")
-          .set({ last_ok_at: sql<Date>`now()`, failures: 0 })
-          .where("device_key", "=", push.to)
-          .where("token", "=", token)
-          .execute();
+        this.queueOk(push.to, token);
         return finish("sent", detail);
       case "dead":
+        this.pendingOk.delete(`${push.to}\0${token}`);
         await this.db
           .deleteFrom("push_tokens")
           .where("device_key", "=", push.to)
@@ -216,6 +278,7 @@ export class Pusher {
         return finish("no_token", { ...detail, forgot: true });
       case "retry":
       case "failed":
+        this.pendingOk.delete(`${push.to}\0${token}`);
         await this.countFailure(push.to, token);
         return finish("failed", detail);
     }
