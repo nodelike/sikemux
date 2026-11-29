@@ -107,7 +107,7 @@ private struct ArtifactViewer: View {
         .task(id: "\(id)|\(live.isOpen)") {
             if item == nil { item = store.item(id) }
             if html == nil {
-                let cached: CachedHtml?
+                let cached: CachedArtifactHtml?
                 if let memory = store.cachedHtml(id) {
                     cached = memory
                 } else {
