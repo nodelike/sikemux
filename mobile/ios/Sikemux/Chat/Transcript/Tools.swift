@@ -230,6 +230,7 @@ private struct ToolRowView: View {
                     if let agents = tool.row.agents, !agents.isEmpty {
                         AgentTargets(row: tool.row, agents: agents, running: running)
                             .frame(maxWidth: .infinity, alignment: .leading)
+                            .clipped()
                     } else if running {
                         Shimmer(
                             text: tool.row.target + (tool.row.detail.map { " \($0)" } ?? ""), font: Theme.mono(11.5),
@@ -322,12 +323,15 @@ struct AgentPills: View {
         let names = row.target.components(separatedBy: ", ").map { name in name.drop(while: { $0 == "@" }) }
         HStack(spacing: 4) {
             ForEach(Array(agents.enumerated()), id: \.offset) { at, id in
+                let bare = at < names.count ? String(names[at]) : ""
                 AgentPill(
                     agent: crew?.agent(id)
                         ?? Crew.Named(
-                            id: id, written: "@\(at < names.count ? String(names[at]) : "")", chief: false,
+                            id: id, written: "@\(bare)", chief: bare == "Chief",
                             provider: context.provider, face: nil, project: nil),
-                    size: 11)
+                    size: 11
+                )
+                .fixedSize()
             }
         }
     }

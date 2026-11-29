@@ -312,9 +312,16 @@ export function AgentPills({ row, agents }: { row: ToolCall['row']; agents: stri
   const crew = useCrew();
   const provider = useContext(ProviderContext);
   const names = row.target.split(', ').map((name) => name.replace(/^@+/, ''));
-  return agents.map((id, at) => (
-    <AgentPill key={id} agent={namedAgent(crew, id) ?? { id, written: `@${names[at] ?? ''}`, chief: false, provider }} size={11} />
-  ));
+  return agents.map((id, at) => {
+    const bare = names[at] ?? '';
+    return (
+      <AgentPill
+        key={`${id}:${at}`}
+        agent={namedAgent(crew, id) ?? { id, written: `@${bare}`, chief: bare === 'Chief', provider }}
+        size={11}
+      />
+    );
+  });
 }
 
 /** The agents a call reached, then what it said of them: for an agent it started, the task in full ink and its model. */
@@ -524,7 +531,7 @@ const makeStyles = (colors: Palette) => {
     mono: { fontFamily: fonts.mono, fontSize: 11.5 },
     target: { flex: 1, color: colors.ink },
     targetLayout: { flex: 1 },
-    agents: { flex: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center', gap: 4 },
+    agents: { flex: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center', gap: 4, overflow: 'hidden' },
     agentDetail: { flexShrink: 1, minWidth: 0, marginLeft: 4 },
     task: { fontFamily: fonts.ui, fontSize: 12.5 },
     end: { flexDirection: 'row', alignItems: 'center', gap: 6 },

@@ -1,5 +1,5 @@
 import { createContext, Fragment, useContext, useState, type ReactNode } from 'react';
-import { Pressable, StyleSheet, Text, View, type StyleProp, type TextStyle } from 'react-native';
+import { Platform, Pressable, StyleSheet, Text, View, type StyleProp, type TextStyle } from 'react-native';
 import { router } from 'expo-router';
 
 import type { AgentFace as Face, DeviceView, NamedAgent, TurnState } from '@shared/wire.generated';
@@ -243,7 +243,11 @@ const makeStyles = (colors: Palette) =>
       backgroundColor: colors.active,
       flexShrink: 0,
     },
-    pillName: { fontFamily: fonts.uiMedium, color: colors.ink },
+    pillName: {
+      fontFamily: fonts.uiMedium,
+      color: colors.ink,
+      ...Platform.select({ android: { includeFontPadding: false } }),
+    },
     trail: { flexDirection: 'row', alignItems: 'center', gap: 4, flexShrink: 0 },
     cut: { fontFamily: fonts.ui, fontSize: 13, color: colors.tertiary },
   });
