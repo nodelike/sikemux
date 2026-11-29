@@ -311,7 +311,7 @@ pub(super) async fn after_restart(core: &Arc<Core>, left: AfterStart) {
         ),
         (
             unused,
-            "Sikemux restarted, so the person's yes to \"{}\" no longer stands. Sikemux doesn't know whether what it allowed ran before the restart, so check before you run it again.",
+            "Sikemux restarted. The person's yes to \"{}\" no longer stands, and Sikemux doesn't know whether what it allowed ran before that. Check what happened before you run it again; running it again asks them again if its place still asks.",
         ),
         (
             left.interrupted,
