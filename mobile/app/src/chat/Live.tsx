@@ -460,7 +460,7 @@ const makeStyles = (colors: Palette) => {
     pieces: { flex: 1, flexDirection: 'row', alignItems: 'center', gap: 12, overflow: 'hidden' },
     piecesAfter: { flex: 0, gap: 10 },
     live: { flex: 1, minWidth: 0 },
-    liveLayout: { flexShrink: 1 },
+    liveLayout: { alignSelf: 'flex-start', maxWidth: '100%' },
     liveText: { fontFamily: fonts.ui, fontSize: 12.5, color: colors.secondary },
     piece: { flexDirection: 'row', alignItems: 'center', gap: 5, flexShrink: 1 },
     pieceText: { fontFamily: fonts.ui, fontSize: 12, color: colors.tertiary },

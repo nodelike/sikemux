@@ -29,8 +29,9 @@ export function Shimmer({
   const animating = useAnimating();
   const [width, setWidth] = useState(0);
   const [sweep] = useState(() => new Animated.Value(0));
+  const sweeping = animating && width > 0;
   useEffect(() => {
-    if (!animating || !width) return;
+    if (!animating || width <= 0) return;
     sweep.setValue(0);
     const loop = Animated.loop(Animated.timing(sweep, { toValue: 1, duration: SWEEP_MS, easing: Easing.linear, useNativeDriver: true }));
     loop.start();
@@ -43,40 +44,49 @@ export function Shimmer({
       </Text>
     );
   }
-  const base = (StyleSheet.flatten(style).color as string | undefined) ?? colors.inkDim;
+  const base = (StyleSheet.flatten(style)?.color as string | undefined) ?? colors.inkDim;
   const band = Math.max(48, width * 0.5);
   const travel = sweep.interpolate({ inputRange: [0, 1], outputRange: [-band, width] });
   return (
     <MaskedView
-      style={layout}
+      style={[styles.clip, layout]}
       maskElement={
         <Text style={style} numberOfLines={numberOfLines}>
           {children}
         </Text>
       }>
-      <View onLayout={(event) => setWidth(event.nativeEvent.layout.width)}>
+      <View
+        style={styles.clip}
+        onLayout={(event) => {
+          const { width: measuredWidth, height: measuredHeight } = event.nativeEvent.layout;
+          const next = measuredWidth > 0 && measuredHeight > 0 ? Math.round(measuredWidth) : 0;
+          setWidth((current) => (current === next ? current : next));
+        }}>
         <Text style={[style, styles.hidden]} numberOfLines={numberOfLines} importantForAccessibility="no" accessibilityElementsHidden>
           {children}
         </Text>
         <View style={[StyleSheet.absoluteFill, { backgroundColor: base }]} />
-        <Animated.View style={[styles.band, { width: band, transform: [{ translateX: travel }] }]}>
-          <Svg width={band} height="100%">
-            <Defs>
-              <LinearGradient id="shimmer" x1="0" y1="0" x2="1" y2="0">
-                <Stop offset="0" stopColor={colors.ink} stopOpacity={0} />
-                <Stop offset="0.5" stopColor={colors.ink} stopOpacity={1} />
-                <Stop offset="1" stopColor={colors.ink} stopOpacity={0} />
-              </LinearGradient>
-            </Defs>
-            <Rect x="0" y="0" width="100%" height="100%" fill="url(#shimmer)" />
-          </Svg>
-        </Animated.View>
+        {sweeping ? (
+          <Animated.View style={[styles.band, { width: band, transform: [{ translateX: travel }] }]}>
+            <Svg width={band} height="100%">
+              <Defs>
+                <LinearGradient id="shimmer" x1="0" y1="0" x2="1" y2="0">
+                  <Stop offset="0" stopColor={colors.ink} stopOpacity={0} />
+                  <Stop offset="0.5" stopColor={colors.ink} stopOpacity={1} />
+                  <Stop offset="1" stopColor={colors.ink} stopOpacity={0} />
+                </LinearGradient>
+              </Defs>
+              <Rect x="0" y="0" width="100%" height="100%" fill="url(#shimmer)" />
+            </Svg>
+          </Animated.View>
+        ) : null}
       </View>
     </MaskedView>
   );
 }
 
 const styles = StyleSheet.create({
+  clip: { overflow: 'hidden' },
   hidden: { opacity: 0 },
   band: { position: 'absolute', top: 0, bottom: 0, left: 0 },
 });

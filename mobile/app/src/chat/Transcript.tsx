@@ -12,6 +12,7 @@ import {
   shownParts,
   SUBAGENT_MARKS,
   SUBAGENT_WORDS,
+  subagentActivity,
   subagentCost,
   subagentTask,
   type SubagentMark,
@@ -89,7 +90,8 @@ function Subagent({ subagent }: { subagent: SubagentCard }) {
   const cost = subagentCost(subagent, t);
   const running = subagent.state === 'running';
   const row = subagent.lastTool?.row;
-  const doing = running ? (row?.activity ?? row?.subject ?? row?.target) : undefined;
+  const doing = running ? (row?.activity ?? subagentActivity(subagent, t)) || t(SUBAGENT_WORDS.running) : undefined;
+  const task = subagentTask(subagent.task);
   const said = t('Subagent {name}, {state}', { name: subagent.name, state: doing ?? t(SUBAGENT_WORDS[subagent.state]) });
   return (
     <View style={styles.subagent}>
@@ -100,25 +102,40 @@ function Subagent({ subagent }: { subagent: SubagentCard }) {
         accessibilityLabel={`${said}${cost ? `, ${cost}` : ''}`}
         accessibilityState={{ expanded: open }}>
         <AgentIcon provider={provider} size={16} />
-        <Text style={styles.subagentName} numberOfLines={1}>
-          {subagent.name}
-        </Text>
-        <Text style={styles.subagentTask} numberOfLines={1}>
-          {subagentTask(subagent.task)}
-        </Text>
-        {doing ? (
-          <Shimmer style={styles.subagentDoing} layout={styles.subagentDoingLayout}>
-            {doing}
-          </Shimmer>
-        ) : (
-          <SubagentEnd state={subagent.state} />
-        )}
-        <View style={styles.subagentSpacer} />
-        {cost ? (
-          <Text style={styles.subagentCalls} numberOfLines={1}>
-            {cost}
-          </Text>
-        ) : null}
+        <View style={styles.subagentMain}>
+          <View style={styles.subagentTop}>
+            <Text style={styles.subagentName} numberOfLines={1}>
+              {subagent.name}
+            </Text>
+            {running ? (
+              cost ? (
+                <Text style={styles.subagentCalls} numberOfLines={1}>
+                  {cost}
+                </Text>
+              ) : null
+            ) : (
+              <SubagentEnd state={subagent.state} />
+            )}
+          </View>
+          {doing ? (
+            <Shimmer style={styles.subagentDoing} layout={styles.subagentDoingLayout}>
+              {doing}
+            </Shimmer>
+          ) : task || cost ? (
+            <View style={styles.subagentBottom}>
+              {task ? (
+                <Text style={styles.subagentTask} numberOfLines={1}>
+                  {task}
+                </Text>
+              ) : null}
+              {cost ? (
+                <Text style={styles.subagentCalls} numberOfLines={1}>
+                  {cost}
+                </Text>
+              ) : null}
+            </View>
+          ) : null}
+        </View>
         <View style={open && styles.turned}>
           <Icon name="IconChevron" size={11} color={colors.inkDim} />
         </View>
@@ -808,17 +825,34 @@ const makeStyles = (colors: Palette) => {
     thought: { marginVertical: 6 },
     thoughtText: { fontFamily: fonts.ui, fontSize: 14.5, lineHeight: 24.5, color: colors.secondary },
     subagent: { marginVertical: 4, borderRadius: 10, backgroundColor: translucent(colors.raised, 0.55) },
-    subagentHead: { flexDirection: 'row', alignItems: 'center', gap: 8, height: 34, paddingHorizontal: 12, borderRadius: 10 },
+    subagentHead: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 8,
+      minHeight: 34,
+      paddingHorizontal: 12,
+      paddingVertical: 7,
+      borderRadius: 10,
+    },
     subagentPressed: { backgroundColor: colors.active },
     turned: { transform: [{ rotate: '90deg' }] },
-    subagentName: { flexShrink: 0, maxWidth: '35%', fontFamily: fonts.uiSemibold, fontSize: 12.5, color: colors.ink },
-    subagentTask: { flexShrink: 1, minWidth: 0, fontFamily: fonts.ui, fontSize: 12.5, color: colors.inkDim },
-    subagentDoing: { fontFamily: fonts.ui, fontSize: 12.5, color: colors.secondary },
-    subagentDoingLayout: { flexShrink: 1, minWidth: 0 },
-    subagentEnd: { flexDirection: 'row', alignItems: 'center', gap: 6, flexShrink: 0 },
-    subagentWord: { fontFamily: fonts.ui, fontSize: 12.5, color: colors.inkDim },
-    subagentSpacer: { flex: 1 },
-    subagentCalls: { flexShrink: 0, fontFamily: fonts.ui, fontSize: 12, fontVariant: ['tabular-nums'], color: colors.inkFaint },
+    subagentMain: { flex: 1, minWidth: 0, gap: 2 },
+    subagentTop: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 },
+    subagentBottom: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 },
+    subagentName: { flexShrink: 1, minWidth: 0, fontFamily: fonts.uiSemibold, fontSize: 12.5, color: colors.ink },
+    subagentTask: { flexShrink: 1, minWidth: 0, fontFamily: fonts.ui, fontSize: 12, color: colors.inkDim },
+    subagentDoing: { fontFamily: fonts.ui, fontSize: 12, color: colors.inkDim },
+    subagentDoingLayout: { alignSelf: 'flex-start', maxWidth: '100%' },
+    subagentEnd: { flexDirection: 'row', alignItems: 'center', gap: 5, flexShrink: 0 },
+    subagentWord: { fontFamily: fonts.ui, fontSize: 12, color: colors.inkDim },
+    subagentCalls: {
+      flexShrink: 1,
+      minWidth: 0,
+      fontFamily: fonts.ui,
+      fontSize: 11.5,
+      fontVariant: ['tabular-nums'],
+      color: colors.inkFaint,
+    },
     subagentBody: { paddingLeft: 25, paddingRight: 10, paddingTop: 2, paddingBottom: 8, gap: 2 },
     empty: { fontFamily: fonts.ui, fontSize: 12.5, color: colors.inkFaint, paddingVertical: 6 },
   });
