@@ -1151,6 +1151,94 @@ async fn a_push_that_deploys_offers_to_always_allow_deploys_at_its_place() {
     }
 }
 
+/// On 2026-11-29 one push to a project's own main was held nine times, a new call each try.
+/// Each named another project's Vercel place, which the push never touched, and offered to
+/// stop asking at that place: a deploy on Vercel names no project, so each of them asks.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_other_projects_ask_about_waits_on_one_call_naming_them_all() {
+    let (ours, site, blog) = (repo(), repo(), repo());
+    let (cwd, project) = work_of(&ours);
+    let named = |dir: &tempfile::TempDir, name: &str| {
+        let work = dir.path().join("work");
+        let config = format!(r#"{{"name": "{name}"}}"#);
+        std::fs::write(work.join("vercel.json"), config).unwrap();
+        work
+    };
+    named(&ours, "shop");
+    git(&cwd, &["add", "vercel.json"]);
+    git(&cwd, &["commit", "-m", "deploys on Vercel"]);
+    let core = core_at(None, &project, found::in_files(&cwd));
+    for (dir, name) in [(&site, "site"), (&blog, "blog")] {
+        core.workspaces().project_for(&named(dir, name)).unwrap();
+    }
+    let push = || Ship {
+        kind: ShipKind::Push,
+        what: "git push origin HEAD:main".to_owned(),
+        target: None,
+    };
+    let offers = |call: &PersonCall| -> Vec<String> {
+        (call.options.iter())
+            .map(|option| option.id.clone())
+            .collect()
+    };
+
+    assert!(run(&core, push(), &cwd).is_err());
+    let own = open_calls(&core).remove(0);
+    assert!(own.question.contains("shop on Vercel"), "{}", own.question);
+    assert!(!own.question.contains("site on Vercel"), "{}", own.question);
+    assert_eq!(
+        offers(&own),
+        ["allow", ship::FROM_NOW_ON, ship::ALWAYS, "refuse"]
+    );
+    answer(&core, &own.id, ship::ALWAYS).await;
+
+    assert!(run(&core, push(), &cwd).is_err());
+    let asked = open_calls(&core);
+    assert_eq!(asked.len(), 1);
+    let question = &asked[0].question;
+    assert!(question.contains("site on Vercel"), "{question}");
+    assert!(question.contains("blog on Vercel"), "{question}");
+    assert!(!question.contains("shop on Vercel"), "{question}");
+    assert_eq!(offers(&asked[0]), ["allow", "refuse"]);
+    answer(&core, &asked[0].id, "allow").await;
+
+    let tree = ours.path().join("tree");
+    git(
+        &cwd,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            tree.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    let ran = run(&core, deploy("vercel --prod"), &cwd);
+    assert!(ran.is_err(), "the yes ran another command");
+    let ran = run(&core, push(), &tree);
+    assert!(ran.is_err(), "the yes ran the push from another folder");
+    assert!(run(&core, push(), &cwd).is_ok_and(|deploy| deploy.is_some()));
+    for other in core.workspaces().project_paths() {
+        let (places, _) = current(&core, &other.to_string_lossy());
+        let untouched =
+            |place: &Place| place.shown.level == Level::Mine && place.shown.said_by.is_none();
+        assert!(places.iter().all(untouched), "{}", other.display());
+    }
+
+    let before: Vec<String> = (open_calls(&core).into_iter())
+        .map(|call| call.id)
+        .collect();
+    assert!(run(&core, push(), &cwd).is_err(), "the yes ran it twice");
+    let again = (open_calls(&core).into_iter())
+        .find(|call| !before.contains(&call.id))
+        .unwrap();
+    assert_eq!(offers(&again), ["allow", "refuse"]);
+    answer(&core, &again.id, "refuse").await;
+    let said = run(&core, push(), &cwd).err().unwrap_or_default();
+    assert!(said.starts_with("Not yet"), "{said}");
+    assert!(said.contains("site on Vercel or blog on Vercel"), "{said}");
+}
+
 /// On a list nobody had confirmed no ask offered "always allow deploys there", and nothing in
 /// the ask said that confirming the list brings it: the person was asked 44 times at one place.
 #[tokio::test(flavor = "multi_thread")]
