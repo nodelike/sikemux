@@ -208,7 +208,7 @@ pub enum CallResult {
     /// The asker was told the answer.
     Heard,
     Shipped,
-    /// The person said no, so it did not ship.
+    /// The person said no, or their yes ended with nothing seen to run on it.
     NotShipped,
     /// It went, and failed.
     Failed,
