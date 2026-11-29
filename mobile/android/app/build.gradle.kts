@@ -1,0 +1,348 @@
+import org.gradle.api.DefaultTask
+import org.gradle.api.GradleException
+import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.file.RegularFileProperty
+import org.gradle.api.tasks.InputDirectory
+import org.gradle.api.tasks.InputFile
+import org.gradle.api.tasks.OutputDirectory
+import org.gradle.api.tasks.PathSensitive
+import org.gradle.api.tasks.PathSensitivity
+import org.gradle.api.tasks.TaskAction
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+
+plugins {
+    alias(libs.plugins.android.application)
+    alias(libs.plugins.kotlin.android)
+    alias(libs.plugins.kotlin.compose)
+    alias(libs.plugins.kotlin.serialization)
+    alias(libs.plugins.google.services)
+    alias(libs.plugins.ktlint)
+    alias(libs.plugins.detekt)
+}
+
+abstract class SyncFontsTask : DefaultTask() {
+    @get:InputFile
+    @get:PathSensitive(PathSensitivity.NONE)
+    abstract val figtreeRegular: RegularFileProperty
+
+    @get:InputFile
+    @get:PathSensitive(PathSensitivity.NONE)
+    abstract val figtreeMedium: RegularFileProperty
+
+    @get:InputFile
+    @get:PathSensitive(PathSensitivity.NONE)
+    abstract val figtreeSemiBold: RegularFileProperty
+
+    @get:InputFile
+    @get:PathSensitive(PathSensitivity.NONE)
+    abstract val figtreeItalic: RegularFileProperty
+
+    @get:InputFile
+    @get:PathSensitive(PathSensitivity.NONE)
+    abstract val jetbrainsMonoRegular: RegularFileProperty
+
+    @get:OutputDirectory
+    abstract val outputDir: DirectoryProperty
+
+    @TaskAction
+    fun sync() {
+        val fontDir = outputDir.get().asFile.resolve("font")
+        fontDir.mkdirs()
+        val copies =
+            listOf(
+                figtreeRegular.get().asFile to "figtree_regular.ttf",
+                figtreeMedium.get().asFile to "figtree_medium.ttf",
+                figtreeSemiBold.get().asFile to "figtree_semibold.ttf",
+                figtreeItalic.get().asFile to "figtree_italic.ttf",
+                jetbrainsMonoRegular.get().asFile to "jetbrains_mono_regular.ttf",
+            )
+        for ((src, destName) in copies) {
+            src.copyTo(fontDir.resolve(destName), overwrite = true)
+        }
+    }
+}
+
+abstract class CheckArchitectureTask : DefaultTask() {
+    @get:InputDirectory
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val sourceDir: DirectoryProperty
+
+    @TaskAction
+    fun verify() {
+        val violations = mutableListOf<String>()
+        val forbiddenPackages = setOf("utils", "helpers", "common")
+        val leafPackages = setOf("design", "haptics")
+        val root = sourceDir.get().asFile
+        if (!root.exists()) return
+
+        root.walkTopDown()
+            .filter { it.isFile && it.extension == "kt" }
+            .forEach { file ->
+                val rel = file.relativeTo(root).path
+                val lines = file.readLines()
+                if (lines.size > 400) {
+                    violations += "$rel exceeds 400 lines (${lines.size} lines)"
+                }
+                val pkgLine =
+                    lines.firstOrNull {
+                        it.startsWith(
+                            "package ",
+                        )
+                    }?.removePrefix("package ")?.trim().orEmpty()
+                val segments = pkgLine.split(".")
+                segments.firstOrNull { it in forbiddenPackages }?.let { bad ->
+                    violations += "$rel uses forbidden package segment '$bad'"
+                }
+                val pkgBucket = segments.getOrNull(3)
+                val imports =
+                    lines.filter { it.startsWith("import ") }
+                        .map { it.removePrefix("import ").trim() }
+                if (pkgBucket in leafPackages) {
+                    imports.filter { it.startsWith("com.nodelike.sikemux.") }.forEach { imp ->
+                        val targetBucket = imp.removePrefix("com.nodelike.sikemux.").substringBefore(".")
+                        val allowed = targetBucket == pkgBucket || targetBucket == "R" || targetBucket == "BuildConfig"
+                        if (!allowed) {
+                            violations += "$rel ($pkgBucket/) must not import '$imp'"
+                        }
+                    }
+                }
+                if (pkgBucket != null && pkgBucket != "app") {
+                    imports.filter { it.startsWith("com.nodelike.sikemux.app.") }.forEach { imp ->
+                        violations += "$rel ($pkgBucket/) must not depend upward on app/ ('$imp')"
+                    }
+                }
+            }
+
+        if (violations.isNotEmpty()) {
+            throw GradleException("Architecture check failed:\n" + violations.joinToString("\n") { " - $it" })
+        }
+    }
+}
+
+val cargoLockProvider = providers.fileContents(layout.projectDirectory.file("../../../Cargo.lock")).asText
+val expectedRustlsVersion = libs.versions.rustlsPlatformVerifier.get()
+cargoLockProvider.orNull?.let { lockText ->
+    val match = Regex("""name = "rustls-platform-verifier-android"\r?\nversion = "([^"]+)"""").find(lockText)
+    if (match != null && match.groupValues[1] != expectedRustlsVersion) {
+        throw GradleException(
+            "rustls-platform-verifier version mismatch: Cargo.lock has ${match.groupValues[1]}, " +
+                "libs.versions.toml has $expectedRustlsVersion",
+        )
+    }
+}
+
+fun computeVersionCode(version: String): Int {
+    val match =
+        Regex("""^(\d+)\.(\d+)\.(\d+)(?:-nightly\.(\d+))?$""").matchEntire(version)
+            ?: throw GradleException("$version is not a valid Sikemux version (e.g. 0.2.1 or 0.2.1-nightly.3)")
+    val major = match.groupValues[1].toInt()
+    val minor = match.groupValues[2].toInt()
+    val patch = match.groupValues[3].toInt()
+    val nightly = match.groupValues[4].takeIf { it.isNotEmpty() }?.toInt()
+    require(minor <= 99 && patch <= 99 && (nightly == null || nightly <= 998)) {
+        "$version does not fit the Play versionCode scheme"
+    }
+    return major * 10_000_000 + minor * 100_000 + patch * 1_000 + (nightly ?: 999)
+}
+
+val appVersionName = providers.environmentVariable("SIKEMUX_MOBILE_VERSION").orElse("0.2.1").get()
+val appVersionCode = computeVersionCode(appVersionName)
+val isBundleBuild = gradle.startParameter.taskNames.any { it.contains("bundle", ignoreCase = true) }
+
+android {
+    namespace = "com.nodelike.sikemux"
+    compileSdk = 36
+    ndkVersion = "27.1.12297006"
+
+    defaultConfig {
+        applicationId = "com.nodelike.sikemux.mobile"
+        minSdk = 28
+        targetSdk = 36
+        versionCode = appVersionCode
+        versionName = appVersionName
+    }
+
+    androidResources {
+        localeFilters += listOf("en")
+    }
+
+    flavorDimensions += "environment"
+    productFlavors {
+        create("prod") {
+            dimension = "environment"
+            manifestPlaceholders["appName"] = "Sikemux"
+            manifestPlaceholders["appScheme"] = "sikemux"
+        }
+        create("dev") {
+            dimension = "environment"
+            applicationIdSuffix = ".dev"
+            manifestPlaceholders["appName"] = "Sikemux Dev"
+            manifestPlaceholders["appScheme"] = "sikemux-dev"
+        }
+    }
+
+    signingConfigs {
+        create("upload") {
+            val keystorePath = System.getenv("SIKEMUX_UPLOAD_KEYSTORE")
+            val password = System.getenv("SIKEMUX_UPLOAD_PASSWORD")
+            if (!keystorePath.isNullOrBlank()) {
+                storeFile = file(keystorePath)
+                storePassword = password
+                keyAlias = "upload"
+                keyPassword = password
+            }
+        }
+    }
+
+    buildTypes {
+        debug {
+            isMinifyEnabled = false
+        }
+        release {
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
+            val keystorePath = System.getenv("SIKEMUX_UPLOAD_KEYSTORE")
+            signingConfig = if (!keystorePath.isNullOrBlank()) signingConfigs.getByName("upload") else null
+        }
+    }
+
+    splits {
+        abi {
+            isEnable = !isBundleBuild
+            reset()
+            include("arm64-v8a", "x86_64")
+            isUniversalApk = false
+        }
+    }
+
+    packaging {
+        jniLibs {
+            useLegacyPackaging = false
+        }
+        dex {
+            useLegacyPackaging = true
+        }
+        resources {
+            excludes +=
+                listOf(
+                    "/META-INF/{AL2.0,LGPL2.1}",
+                    "/META-INF/versions/9/previous-compilation-data.bin",
+                )
+        }
+    }
+
+    sourceSets {
+        getByName("main") {
+            java.srcDirs(
+                layout.buildDirectory.dir("generated/uniffi"),
+                layout.buildDirectory.dir("generated/wire"),
+                layout.buildDirectory.dir("generated/icons"),
+            )
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    buildFeatures {
+        compose = true
+        buildConfig = true
+    }
+
+    testOptions {
+        unitTests.all {
+            it.useJUnitPlatform()
+        }
+    }
+}
+
+kotlin {
+    compilerOptions {
+        jvmTarget.set(JvmTarget.JVM_17)
+        allWarningsAsErrors.set(true)
+    }
+}
+
+composeCompiler {
+    if (project.findProperty("enableComposeCompilerReports") == "true") {
+        reportsDestination.set(layout.buildDirectory.dir("compose_compiler"))
+        metricsDestination.set(layout.buildDirectory.dir("compose_compiler"))
+    }
+}
+
+val syncFonts =
+    tasks.register<SyncFontsTask>("syncFonts") {
+        val repoRoot = layout.projectDirectory.dir("../../..")
+        figtreeRegular.set(repoRoot.file("helpers/notch/Fonts/Figtree_400Regular.ttf"))
+        figtreeMedium.set(repoRoot.file("helpers/notch/Fonts/Figtree_500Medium.ttf"))
+        figtreeSemiBold.set(repoRoot.file("helpers/notch/Fonts/Figtree_600SemiBold.ttf"))
+        figtreeItalic.set(repoRoot.file("shared/fonts/Figtree_400Regular_Italic.ttf"))
+        jetbrainsMonoRegular.set(repoRoot.file("shared/fonts/JetBrainsMono_400Regular.ttf"))
+        outputDir.set(layout.buildDirectory.dir("generated/res/fonts"))
+    }
+
+androidComponents {
+    onVariants { variant ->
+        variant.sources.res?.addGeneratedSourceDirectory(syncFonts, SyncFontsTask::outputDir)
+    }
+}
+
+val checkArchitecture =
+    tasks.register<CheckArchitectureTask>("checkArchitecture") {
+        sourceDir.set(layout.projectDirectory.dir("src/main/java"))
+    }
+
+ktlint {
+    android.set(true)
+    ignoreFailures.set(false)
+    filter {
+        exclude { entry -> entry.file.path.contains("/build/generated/") }
+    }
+}
+
+detekt {
+    buildUponDefaultConfig = true
+    config.setFrom(files("${rootProject.projectDir}/config/detekt.yml"))
+    source.setFrom(files("src/main/java"))
+}
+
+tasks.named("detekt") {
+    dependsOn(checkArchitecture)
+}
+
+dependencies {
+    implementation(platform(libs.androidx.compose.bom))
+    implementation(libs.androidx.compose.ui)
+    implementation(libs.androidx.compose.ui.graphics)
+    implementation(libs.androidx.compose.ui.tooling.preview)
+    implementation(libs.androidx.compose.foundation)
+    implementation(libs.androidx.compose.animation)
+    implementation(libs.androidx.compose.material3)
+    debugImplementation(libs.androidx.compose.ui.tooling)
+
+    implementation(libs.androidx.activity.compose)
+    implementation(libs.androidx.core.ktx)
+    implementation(libs.androidx.core.splashscreen)
+    implementation(libs.androidx.lifecycle.runtime.compose)
+    implementation(libs.androidx.lifecycle.process)
+
+    implementation(libs.kotlinx.coroutines.android)
+    implementation(libs.kotlinx.serialization.json)
+
+    implementation(libs.jna) {
+        artifact {
+            type = "aar"
+        }
+    }
+    implementation(libs.rustls.platform.verifier)
+
+    testImplementation(libs.junit.jupiter.api)
+    testRuntimeOnly(libs.junit.jupiter.engine)
+    testRuntimeOnly(libs.junit.platform.launcher)
+}

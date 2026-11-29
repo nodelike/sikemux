@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <cache-path name="shared_files" path="share/" />
+    <cache-path name="stash_files" path="stash/" />
+    <cache-path name="camera_captures" path="camera/" />
+    <cache-path name="apk_updates" path="updates/" />
+</paths>
