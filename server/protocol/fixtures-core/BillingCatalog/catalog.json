@@ -1,31 +1,6 @@
 {
   "products": [
     {
-      "id": "pro",
-      "name": "Pro",
-      "kind": "plan",
-      "plan": "pro",
-      "unit": "account",
-      "payer": "person",
-      "maxQuantity": 1,
-      "prices": [
-        {
-          "interval": "month",
-          "unit": {
-            "amount": 800,
-            "currency": "usd"
-          }
-        },
-        {
-          "interval": "year",
-          "unit": {
-            "amount": 8000,
-            "currency": "usd"
-          }
-        }
-      ]
-    },
-    {
       "id": "team",
       "name": "Team",
       "kind": "plan",

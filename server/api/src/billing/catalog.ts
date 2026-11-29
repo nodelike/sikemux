@@ -22,19 +22,6 @@ const shedPrices = (monthCents: number) => [
 
 export const PRODUCTS: readonly BillingProduct[] = [
   {
-    id: "pro",
-    name: "Pro",
-    kind: "plan",
-    plan: "pro",
-    unit: "account",
-    payer: "person",
-    maxQuantity: 1,
-    prices: [
-      { interval: "month", unit: usd(800) },
-      { interval: "year", unit: usd(8000) },
-    ],
-  },
-  {
     id: "team",
     name: "Team",
     kind: "plan",

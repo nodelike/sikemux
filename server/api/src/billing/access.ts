@@ -20,23 +20,3 @@ export function requireBillingAccess(
     await next();
   };
 }
-
-/**
- * After requireIdentity: once plans are live, refuses an account whose plan lacks `feature`.
- * What the account already keeps stays.
- */
-export function requireFeature(
-  db: Kysely<Tables>,
-  live: boolean,
-  feature: PlanFeature,
-): MiddlewareHandler<AuthEnv> {
-  return async (c, next) => {
-    if (live) {
-      const { userId } = c.get("identity");
-      const { features } = await allowance(db, { userId }, { live });
-      if (!features.includes(feature))
-        throw new ApiFailure(403, "forbidden", "Syncing needs Pro.");
-    }
-    await next();
-  };
-}

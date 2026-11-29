@@ -246,7 +246,6 @@ async function changeItems(
     if (
       row.cancel_asked_at &&
       !sub.cancelAtPeriodEnd &&
-      !pausing &&
       updated.status !== "ended"
     )
       await callLater(trx, provider, [
@@ -316,35 +315,6 @@ function renewedAfterCancel(rows: readonly Row[], periodStart: Date) {
   return rows.some(
     (row) => row.cancel_asked_at !== null && row.cancel_asked_at < periodStart,
   );
-}
-
-/**
- * Whether a payment is the first charge after we asked the provider to resume a plan paused for a
- * seat. The provider may call it a change, but it pays for a new period as a renewal does.
- */
-async function chargedOnResume(
-  trx: Transaction<Tables>,
-  rows: readonly Row[],
-  event: Extract<ProviderEvent, { type: "payment.made" | "payment.failed" }>,
-  periodStart: Date,
-) {
-  if (event.reason !== "change") return false;
-  const asked = rows.flatMap((row) =>
-    row.resume_asked_at && startsOnResume(row, periodStart)
-      ? [row.resume_asked_at]
-      : [],
-  );
-  if (!asked.length) return false;
-  const since = new Date(Math.max(...asked.map((at) => at.getTime())));
-  const renewal = await trx
-    .selectFrom("invoices")
-    .select("id")
-    .where("provider_subscription_id", "=", event.providerSubscriptionId)
-    .where("provider_payment_id", "<>", event.providerPaymentId)
-    .where("reason", "in", ["first_payment", "renewal"])
-    .where("at", ">=", since)
-    .executeTakeFirst();
-  return !renewal;
 }
 
 /**
@@ -726,59 +696,6 @@ async function refundGiven(
     first.refund_requested_at !== null &&
     !(await refundPending(trx, customerId, providerSubscriptionId))
   );
-}
-
-/**
- * Whether staff have refunded by hand the kept time of a cancelled plan whose payment never came in
- * time to refund it: the refunds made since, of any of its payments, reach what the kept time is
- * worth at the plan's last price, short of a day's worth. Less is goodwill, and the plan keeps its
- * time.
- */
-async function keptTimeRefunded(
-  trx: Transaction<Tables>,
-  customerId: string,
-  providerSubscriptionId: string,
-) {
-  const kept = await trx
-    .selectFrom("subscriptions")
-    .select([
-      "kept_without_refund_at",
-      sql<number>`extract(epoch from current_period_end - (current_period_end - case interval when 'year' then interval '1 year' else interval '1 month' end))::float8`.as(
-        "period_seconds",
-      ),
-      sql<number>`greatest(extract(epoch from coalesce(paid_left, greatest(resumes_at - now(), interval '0')))::float8 - 86400, 0)`.as(
-        "kept_seconds",
-      ),
-    ])
-    .where("customer_id", "=", customerId)
-    .where("provider_subscription_id", "=", providerSubscriptionId)
-    .where("status", "<>", "ended")
-    .where("kept_without_refund_at", "is not", null)
-    .where("cancel_asked_at", "is not", null)
-    .executeTakeFirst();
-  if (!kept?.kept_without_refund_at) return false;
-  const ofPlan = trx
-    .selectFrom("invoices")
-    .where("customer_id", "=", customerId)
-    .where("provider_subscription_id", "=", providerSubscriptionId);
-  const price = await ofPlan
-    .select("amount")
-    .where("reason", "in", ["first_payment", "renewal"])
-    .where("status", "in", ["paid", "refunded"])
-    .orderBy("at", "desc")
-    .limit(1)
-    .executeTakeFirst();
-  const refunds = await ofPlan
-    .innerJoin("invoice_refunds", "invoice_refunds.invoice_id", "invoices.id")
-    .select(
-      sql<string>`coalesce(sum(invoice_refunds.amount), 0)`.as("refunded"),
-    )
-    .where("invoice_refunds.at", ">=", kept.kept_without_refund_at)
-    .executeTakeFirstOrThrow();
-  const worth = Math.floor(
-    (Number(price?.amount ?? 0) * kept.kept_seconds) / kept.period_seconds,
-  );
-  return Number(refunds.refunded) >= worth;
 }
 
 /** A plan refunded, or whose payment the bank took back, ends now, here and with the provider. */

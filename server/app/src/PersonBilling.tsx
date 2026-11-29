@@ -256,62 +256,6 @@ function PersonBill({
         </Section>
       ) : null}
 
-      {planSub && pays && !refunding && !planSub.cancelAtPeriodEnd ? (
-        <Ending
-          title={`Cancel ${planName}`}
-          actions={
-            <>
-              {canRefundPlan ? (
-                <Txt onClick={() => setRefundSub(planSub)}>
-                  Ask for a refund
-                </Txt>
-              ) : null}
-              <Btn bad onClick={() => setCancelling(true)}>
-                Cancel {planName}
-              </Btn>
-            </>
-          }
-        >
-          {planSub.seatPause
-            ? `${planName} ends now, and the days you'd already paid are refunded.`
-            : `You keep it until ${ends}.${canRefundPlan ? ` What you pay in its first ${catalog.refundDays} days can be refunded.` : ""}`}
-        </Ending>
-      ) : planSub && pays && !refunding && canRefundPlan ? (
-        <Ending
-          title="Something wrong with a charge?"
-          actions={
-            <Txt onClick={() => setRefundSub(planSub)}>Ask for a refund</Txt>
-          }
-        >
-          What you pay for a plan in its first {catalog.refundDays} days comes
-          back in full if you ask within them, once for each plan.
-        </Ending>
-      ) : null}
-
-      {planSub && planAsk ? (
-        <ChangePlanDialog
-          sub={planSub}
-          catalog={catalog}
-          asked={planAsk}
-          onAsk={setPlanAsk}
-          onClose={() => setPlanAsk(undefined)}
-          onChanged={(text) => {
-            reload();
-            show(text);
-          }}
-        />
-      ) : null}
-
-      {planSub && cancelling ? (
-        <CancelPlanConfirm
-          sub={planSub}
-          name={planName}
-          onClose={() => setCancelling(false)}
-          reload={reload}
-          show={show}
-        />
-      ) : null}
-
       {refundSub ? (
         <RefundConfirm
           sub={refundSub}

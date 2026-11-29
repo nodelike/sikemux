@@ -142,12 +142,6 @@ impl Workbench {
         !self.other_copies().is_empty()
     }
 
-    /// Whether the account's plan lets a search reach the other hosts.
-    pub fn may_search_hosts(&self) -> bool {
-        let account = self.this_view().and_then(|view| view.account.as_deref());
-        sikemux_corekit::accounts::allows(account, PlanFeature::HistorySearch)
-    }
-
     /// The hosts other than the one in front that hold a copy of the project in front, by key.
     fn other_copies(&self) -> Vec<String> {
         let (front, Some(folded)) = (self.place(), self.folded_in_front()) else {

@@ -119,7 +119,6 @@ export function billingProviderRoutes({
 function subscriptionBody(
   row: SubscriptionRow,
   refund: PlanRefund,
-  seatPause: SeatPause | undefined,
 ): Subscription {
   return {
     id: row.id,
@@ -1003,14 +1002,6 @@ function invoiceBody(
     at: row.at.toISOString(),
     ...(row.refund_requested_at && row.status !== "refunded"
       ? { refundRequestedAt: row.refund_requested_at.toISOString() }
-      : {}),
-    ...(row.kept_refunded_at && row.status !== "refunded"
-      ? {
-          partlyRefunded: {
-            amount: Number(row.kept_refund),
-            currency: row.currency,
-          },
-        }
       : {}),
     ...(refundableUntil
       ? { refundableUntil: refundableUntil.toISOString() }
