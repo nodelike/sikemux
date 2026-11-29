@@ -1244,7 +1244,7 @@ impl Workbench {
             .filter(|row| matches!(row.status, AgentStatus::Working | AgentStatus::Blocked))
             .map(|row| row.agent_id.clone())
             .collect();
-        let sim_active = sim_active_agents(view);
+        let sim_active = sim_active_agents(&view.inbox);
         let asleep: Vec<String> = agents
             .iter()
             .filter(|agent| {
@@ -4323,17 +4323,16 @@ fn place_in(view: &DeviceView, kind: PaneKind, agent: &str) -> Option<(Strip, St
     })
 }
 
-fn sim_active_agents(view: &DeviceView) -> HashSet<String> {
-    let awaiting_need = view
-        .inbox
+fn sim_active_agents(inbox: &sikemux_view::inbox::Inbox) -> HashSet<String> {
+    let awaiting_need = inbox
         .items
         .iter()
         .filter(|item| item.need.is_some())
         .filter_map(|item| item.agent_id.clone());
-    view.inbox
+    inbox
         .agents
         .iter()
-        .chain(&view.inbox.kept)
+        .chain(&inbox.kept)
         .filter(|row| {
             matches!(row.status, AgentStatus::Working | AgentStatus::Blocked)
                 || row.background
@@ -4464,17 +4463,41 @@ mod tests {
 
     #[test]
     fn sim_active_keeps_asleep_agents_waiting_on_triggers_or_turns() {
-        let mut view = DeviceView::default();
-        let mut triggered: sikemux_view::inbox::AgentShown =
-            serde_json::from_value(serde_json::json!({
-                "agentId": "agent-triggered",
-                "cli": "claude",
-                "title": "Tooru",
-                "status": "asleep",
-                "triggers": 1,
-            }))
-            .unwrap();
-        triggered.turn = Some(sikemux_view::turn::TurnState {
+        let mut inbox = sikemux_view::inbox::Inbox::default();
+        let kept_row = |id: &str, triggers: u32, turn| sikemux_view::inbox::AgentShown {
+            agent_id: id.into(),
+            chief: false,
+            name: None,
+            cli: "claude".into(),
+            title: id.into(),
+            titled: false,
+            session: None,
+            status: AgentStatus::Idle,
+            group: sikemux_wire::protocol::AgentGroup::Idle,
+            label: "Ready".into(),
+            turn,
+            unread: false,
+            subagents: 0,
+            tasks: 0,
+            busy: false,
+            failed: false,
+            background: false,
+            active_at: None,
+            started_at: None,
+            next_trigger: None,
+            triggers,
+            line: None,
+            called_at: None,
+            face: None,
+            lead: None,
+            project: None,
+            project_name: None,
+            reconnecting: None,
+            snoozed_until: None,
+            settled_at: None,
+            tags: Vec::new(),
+        };
+        let waiting_turn = Some(sikemux_view::turn::TurnState {
             state: TurnPhase::Waiting,
             since: 1,
             seen: false,
@@ -4485,17 +4508,12 @@ mod tests {
             stopped: None,
             failed: None,
         });
-        let idle: sikemux_view::inbox::AgentShown = serde_json::from_value(serde_json::json!({
-            "agentId": "agent-idle",
-            "cli": "claude",
-            "title": "Idle",
-            "status": "asleep",
-            "triggers": 0,
-        }))
-        .unwrap();
-        view.inbox.kept = vec![triggered, idle];
+        inbox.kept = vec![
+            kept_row("agent-triggered", 1, waiting_turn),
+            kept_row("agent-idle", 0, None),
+        ];
 
-        let active = sim_active_agents(&view);
+        let active = sim_active_agents(&inbox);
         assert!(active.contains("agent-triggered"));
         assert!(!active.contains("agent-idle"));
     }
