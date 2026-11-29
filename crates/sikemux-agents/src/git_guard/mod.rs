@@ -648,6 +648,7 @@ pub(crate) enum Unwrapped<'a> {
     Command {
         words: Cow<'a, [String]>,
         prefix_len: usize,
+        fed: bool,
     },
     UnknownWrapperFlag {
         prefix_len: usize,
@@ -768,6 +769,7 @@ fn unwrapped(words: &[String], through: bool) -> Unwrapped<'_> {
     let mut at = 0;
     let mut prefix_len = 0;
     let mut split_depth = 0;
+    let mut fed = false;
 
     loop {
         let current: &[String] = owned.as_deref().unwrap_or(words);
@@ -798,6 +800,7 @@ fn unwrapped(words: &[String], through: bool) -> Unwrapped<'_> {
             return Unwrapped::Command {
                 words: cow_tail(owned, words, at),
                 prefix_len,
+                fed,
             };
         };
         at += 1;
@@ -1164,60 +1167,69 @@ fn unwrapped(words: &[String], through: bool) -> Unwrapped<'_> {
                 at = (at + 1).min(owned.as_deref().unwrap_or(words).len());
                 sync_prefix(at, &owned, &mut prefix_len);
             }
-            "xargs" => loop {
-                let current: &[String] = owned.as_deref().unwrap_or(words);
-                let Some(arg) = current.get(at) else {
-                    return Unwrapped::None;
-                };
-                if arg == "--" {
-                    at += 1;
-                    sync_prefix(at, &owned, &mut prefix_len);
+            "xargs" => {
+                fed = true;
+                loop {
+                    let current: &[String] = owned.as_deref().unwrap_or(words);
+                    let Some(arg) = current.get(at) else {
+                        return Unwrapped::None;
+                    };
+                    if arg == "--" {
+                        at += 1;
+                        sync_prefix(at, &owned, &mut prefix_len);
+                        break;
+                    }
+                    const XARGS_VALUED_LONG: &[&str] = &[
+                        "--arg-file",
+                        "--delimiter",
+                        "--max-args",
+                        "--max-chars",
+                        "--max-procs",
+                        "--process-slot-var",
+                    ];
+                    const XARGS_BOOL_LONG: &[&str] = &[
+                        "--null",
+                        "--no-run-if-empty",
+                        "--verbose",
+                        "--interactive",
+                        "--exit",
+                        "--open-tty",
+                        "--show-limits",
+                        "--replace",
+                        "--max-lines",
+                        "--eof",
+                    ];
+                    if XARGS_VALUED_LONG.contains(&arg.as_str()) {
+                        at = (at + 2).min(current.len());
+                        sync_prefix(at, &owned, &mut prefix_len);
+                        continue;
+                    }
+                    if XARGS_BOOL_LONG.contains(&arg.as_str())
+                        || (arg.starts_with("--") && arg.contains('='))
+                    {
+                        at += 1;
+                        sync_prefix(at, &owned, &mut prefix_len);
+                        continue;
+                    }
+                    if consume_short_cluster(
+                        arg,
+                        "0eiloprtx",
+                        "EIJLRSPadns",
+                        &mut at,
+                        current.len(),
+                    ) {
+                        sync_prefix(at, &owned, &mut prefix_len);
+                        continue;
+                    }
+                    if arg.starts_with('-') {
+                        return Unwrapped::UnknownWrapperFlag {
+                            prefix_len,
+                            rest: cow_tail(owned, words, at),
+                        };
+                    }
                     break;
                 }
-                const XARGS_VALUED_LONG: &[&str] = &[
-                    "--arg-file",
-                    "--delimiter",
-                    "--max-args",
-                    "--max-chars",
-                    "--max-procs",
-                    "--process-slot-var",
-                ];
-                const XARGS_BOOL_LONG: &[&str] = &[
-                    "--null",
-                    "--no-run-if-empty",
-                    "--verbose",
-                    "--interactive",
-                    "--exit",
-                    "--open-tty",
-                    "--show-limits",
-                    "--replace",
-                    "--max-lines",
-                    "--eof",
-                ];
-                if XARGS_VALUED_LONG.contains(&arg.as_str()) {
-                    at = (at + 2).min(current.len());
-                    sync_prefix(at, &owned, &mut prefix_len);
-                    continue;
-                }
-                if XARGS_BOOL_LONG.contains(&arg.as_str())
-                    || (arg.starts_with("--") && arg.contains('='))
-                {
-                    at += 1;
-                    sync_prefix(at, &owned, &mut prefix_len);
-                    continue;
-                }
-                if consume_short_cluster(arg, "0eiloprtx", "EIJLRSPadns", &mut at, current.len()) {
-                    sync_prefix(at, &owned, &mut prefix_len);
-                    continue;
-                }
-                if arg.starts_with('-') {
-                    return Unwrapped::UnknownWrapperFlag {
-                        prefix_len,
-                        rest: cow_tail(owned, words, at),
-                    };
-                }
-                break;
-            },
+            }
             "nohup" | "builtin" => {
                 let current: &[String] = owned.as_deref().unwrap_or(words);
                 if let Some(arg) = current.get(at) {
@@ -1377,6 +1389,10 @@ fn pieces_at(line: &str, depth: u8) -> Vec<Piece> {
                 let opens = c == '(' || (c == '`' && !in_backticks);
                 in_backticks ^= c == '`';
                 pieces.push(if opens { Piece::Open } else { Piece::Close });
+            }
+            '{' if chars.peek() == Some(&'}') => {
+                chars.next();
+                word.get_or_insert_with(String::new).push_str("{}");
             }
             ';' | '&' | '|' | '\n' | '{' | '}' => {
                 end_words(&mut word, &mut words, &mut pieces, &mut nested);

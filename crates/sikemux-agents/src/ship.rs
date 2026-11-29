@@ -3351,10 +3351,89 @@ fn script_text(file: &Path) -> Option<String> {
     if !file.is_file() {
         return None;
     }
-    let mut read = Vec::new();
-    let opened = std::fs::File::open(file).ok()?;
-    opened.take(SCRIPT_READ).read_to_end(&mut read).ok()?;
-    (!read.contains(&0)).then(|| String::from_utf8_lossy(&read).into_owned())
+    let mut opened = std::fs::File::open(file).ok()?;
+    let mut probe = [0u8; 512];
+    let head_len = opened.read(&mut probe).ok()?;
+    let head = probe.get(..head_len)?;
+    if head.contains(&0) {
+        return None;
+    }
+    let mut read = Vec::from(head);
+    if head_len > 0 {
+        opened
+            .take(SCRIPT_READ.saturating_sub(head_len as u64))
+            .read_to_end(&mut read)
+            .ok()?;
+        if read.get(head_len..).is_some_and(|rest| rest.contains(&0)) {
+            return None;
+        }
+    }
+    Some(String::from_utf8_lossy(&read).into_owned())
+}
+
+/// Reuses PATH lookups and scanned files across the commands of one shell line.
+struct ScriptCache {
+    own_path: String,
+    own_folders: Option<Vec<PathBuf>>,
+    on_own_path: std::collections::HashMap<String, Option<PathBuf>>,
+    files: std::collections::HashMap<PathBuf, Option<String>>,
+}
+
+impl ScriptCache {
+    fn new(env: &dyn Fn(&str) -> Option<String>) -> Self {
+        let own_path = env("PATH").unwrap_or_default();
+        let plain_absolute = !own_path.contains(['$', '~']);
+        let own_folders = plain_absolute.then(|| {
+            let folders: Vec<PathBuf> = std::env::split_paths(&own_path)
+                .filter(|folder| !folder.as_os_str().is_empty())
+                .collect();
+            folders
+                .iter()
+                .all(|folder| folder.is_absolute())
+                .then_some(folders)
+        });
+        Self {
+            own_path,
+            own_folders: own_folders.flatten(),
+            on_own_path: std::collections::HashMap::new(),
+            files: std::collections::HashMap::new(),
+        }
+    }
+
+    fn find_on_path(
+        &mut self,
+        named: &str,
+        here: &Path,
+        set: &dyn Fn(&str) -> Option<String>,
+        env: &dyn Fn(&str) -> Option<String>,
+    ) -> Option<PathBuf> {
+        let same_path = set("PATH").is_none_or(|said| said == self.own_path);
+        if same_path {
+            if let Some(folders) = &self.own_folders {
+                if let Some(found) = self.on_own_path.get(named) {
+                    return found.clone();
+                }
+                let found = folders
+                    .iter()
+                    .map(|folder| folder.join(named))
+                    .find(|found| found.is_file());
+                self.on_own_path.insert(named.to_owned(), found.clone());
+                return found;
+            }
+        }
+        (path_folders(here, set, env).into_iter())
+            .map(|folder| folder.join(named))
+            .find(|found| found.is_file())
+    }
+
+    fn names(&mut self, file: PathBuf) -> Option<String> {
+        if let Some(found) = self.files.get(&file) {
+            return found.clone();
+        }
+        let found = script_text(&file).and_then(|text| names_supabase_sql(&text));
+        self.files.insert(file, found.clone());
+        found
+    }
 }
 
 /// Whether `program`, a shell, may look on PATH for a script it is given by a bare name.
@@ -3381,30 +3460,46 @@ fn script_sql<'a>(
     here: &Path,
     set: &dyn Fn(&str) -> Option<String>,
     env: &dyn Fn(&str) -> Option<String>,
+    cache: &mut ScriptCache,
 ) -> Option<(String, &'a [String])> {
     let name = base_name(program);
     if let Some((inner, rest)) = wrapped(name, args) {
-        return script_sql(inner, rest, here, set, env);
+        return script_sql(inner, rest, here, set, env, cache);
     }
-    let on_path = |named: &str| {
-        (path_folders(here, set, env).into_iter())
-            .map(|folder| folder.join(named))
-            .find(|found| found.is_file())
-    };
-    let names = |file: PathBuf| names_supabase_sql(&script_text(&file)?);
     if !runs_a_file(name) {
         let file = match program.contains('/') {
             true => landed(Some(here), program, set)?,
-            false => on_path(program)?,
+            false => cache.find_on_path(program, here, set, env)?,
         };
-        return Some((names(file)?, args));
+        return Some((cache.names(file)?, args));
     }
-    args.iter().enumerate().find_map(|(at, word)| {
-        let word = word.strip_prefix('<').unwrap_or(word);
+    args.iter().enumerate().find_map(|(at, raw)| {
+        let operator = raw.trim_start_matches(|c: char| c.is_ascii_digit());
+        let (attached_stdin, word) = match operator.strip_prefix('<') {
+            Some(word) => (true, word),
+            None => (false, raw.as_str()),
+        };
         let searched = finds_on_path(name) && !word.contains('/');
-        let project = (landed(Some(here), word, set).and_then(names))
-            .or_else(|| searched.then(|| on_path(word)).flatten().and_then(names))?;
-        Some((project, args.get(at + 1..)?))
+        let project =
+            (landed(Some(here), word, set).and_then(|file| cache.names(file))).or_else(|| {
+                searched
+                    .then(|| cache.find_on_path(word, here, set, env))
+                    .flatten()
+                    .and_then(|file| cache.names(file))
+            })?;
+        let fed_stdin = attached_stdin
+            || at
+                .checked_sub(1)
+                .and_then(|prev| args.get(prev))
+                .is_some_and(|prev| {
+                    prev.trim_start_matches(|c: char| c.is_ascii_digit())
+                        .starts_with('<')
+                });
+        let given = match fed_stdin {
+            true => &[][..],
+            false => args.get(at + 1..)?,
+        };
+        Some((project, given))
     })
 }
 
@@ -3689,6 +3784,7 @@ fn of_command_at(
     let mut ships = Vec::new();
     let mut line_gh_aliases: Vec<(String, String)> = Vec::new();
     let mut line_git_aliases: Vec<(String, String)> = Vec::new();
+    let mut scripts = ScriptCache::new(env);
     let mut parts = pieces(line).into_iter().peekable();
     while let Some(piece) = parts.next() {
         let all = match piece {
@@ -3745,10 +3841,14 @@ fn of_command_at(
         if folder.moves(&all, &set_on_line) {
             continue;
         }
-        let (words, prefix_len, unknown_flag) = match command_words(&all) {
+        let (words, prefix_len, unknown_flag, fed) = match command_words(&all) {
             Unwrapped::None => continue,
-            Unwrapped::Command { words, prefix_len } => (words, prefix_len, false),
-            Unwrapped::UnknownWrapperFlag { prefix_len, rest } => (rest, prefix_len, true),
+            Unwrapped::Command {
+                words,
+                prefix_len,
+                fed,
+            } => (words, prefix_len, false, fed),
+            Unwrapped::UnknownWrapperFlag { prefix_len, rest } => (rest, prefix_len, true, false),
         };
         let set_before = all.get(..prefix_len).unwrap_or_default();
         let bypassed = shim_bypassed || unknown_flag || prefix_bypasses_shim(set_before);
@@ -3913,12 +4013,11 @@ fn of_command_at(
                         None => {
                             let run = with_program_read(effective, &set);
                             let script = (run.split_first()).and_then(|(program, args)| {
-                                script_sql(program, args, run_cwd, &set, env)
+                                script_sql(program, args, run_cwd, &set, env, &mut scripts)
                             });
                             let Some((project, given)) = script else {
                                 continue;
                             };
-                            let fed = set_before.iter().any(|word| base_name(word) == "xargs");
                             if !(more_given || unknown_flag || fed)
                                 && given_only_reads(given, run_cwd, &set)
                             {
@@ -4704,6 +4803,8 @@ mod environment_tests {
             "./q.sh 'select 1' `cat cleanup.sql`".to_owned(),
             "./q.sh 'select 1' 2>&1 'delete from orders'".to_owned(),
             "echo 'delete from orders' | xargs ./q.sh 'select 1'".to_owned(),
+            "echo '1; delete from orders' | xargs -I {} ./q.sh 'select {}'".to_owned(),
+            "echo 'delete from orders' | env -S 'A=1' xargs ./q.sh 'select 1'".to_owned(),
         ] {
             let ships = seen(&line);
             assert_eq!(ships.len(), 1, "{line}");
@@ -4789,6 +4890,9 @@ mod environment_tests {
             "bun run q.mjs 'delete from orders'",
             "npx tsx q.mjs 'delete from orders'",
             "bash -s 'delete from orders' < q.sh",
+            "bash -s 'delete from orders' < q.sh 'select 1'",
+            "bash -s 'delete from orders' <q.sh 'select 1'",
+            "bash -s 'delete from orders' 0<q.sh 'select 1'",
             "bash --rcfile rc q.sh 'delete from orders'",
             "bash helper 'delete from orders'",
             "PY=python3; $PY q.py 'delete from orders'",
