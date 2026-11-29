@@ -38,11 +38,6 @@ pub fn key_of(
     let target = (ship.target.as_ref())
         .and_then(|target| serde_json::to_string(target).ok())
         .unwrap_or_default();
-    let digest = |text: &str| {
-        use sha2::Digest;
-        let hash = sha2::Sha256::digest(text.as_bytes());
-        hex::encode(hash).get(..16).unwrap_or_default().to_owned()
-    };
     let id = &place.shown.id;
     match (ship.kind, work) {
         (ShipKind::Deploy, Some(work)) if !tool => (
@@ -61,6 +56,38 @@ pub fn key_of(
             (format!("place:{id}:work::action:{action}"), true)
         }
     }
+}
+
+fn digest(text: &str) -> String {
+    use sha2::Digest;
+    let hash = sha2::Sha256::digest(text.as_bytes());
+    hex::encode(hash).get(..16).unwrap_or_default().to_owned()
+}
+
+/// Ends the key of a call another project's places raised, before what its yes is tied to.
+const EXACTLY: &str = ":for:";
+
+/// `key`, tied also to `named`: the command, its folder and the places the call names. A yes
+/// to another project's places covers the change only as they were named to the person.
+pub(super) fn exactly(key: &str, named: &str) -> String {
+    format!("{key}{EXACTLY}{}", digest(named))
+}
+
+/// The newest call of `project` the person refused about the change `key` is kept under. For
+/// a call another project's places raised, that is the same change however it was run, so a no
+/// holds for the work as it does at the project's own place.
+pub(super) fn refused_about(core: &Core, project: &str, key: &str) -> Option<PersonCall> {
+    let Some((change, _)) = key.split_once(EXACTLY) else {
+        return person_calls::find_key(core, project, key).filter(refused);
+    };
+    let same = |held: &str| {
+        held.split_once(EXACTLY)
+            .is_some_and(|(held, _)| held == change)
+    };
+    (person_calls::find_keys(core, project, same).into_iter())
+        .map(|(_, call)| call)
+        .filter(refused)
+        .max_by_key(|call| call.answer.as_ref().map_or(0, |answer| answer.at))
 }
 
 /// Whether the Vercel command `what` changes what it names, such as an older deployment or a
@@ -149,8 +176,8 @@ fn said_yes(option: Option<&str>) -> bool {
 /// What a gate asks the person about: the place, the key its answer is kept under, and whether
 /// a yes covers the action once. A routine change offers to stop asking for the repository it
 /// goes through; where `always`, the call offers to stop asking at the place altogether. Where
-/// another project's place decided, `among` names every such place that asks, and the call
-/// offers neither.
+/// another project's place decided, `among` holds every place of every other project that
+/// asks, the call names them all, and it offers neither.
 pub(super) struct Asking<'a> {
     pub(super) place: &'a places::Place,
     pub(super) key: String,
@@ -158,18 +185,38 @@ pub(super) struct Asking<'a> {
     pub(super) routine: Option<String>,
     pub(super) always: bool,
     pub(super) attempt: Option<Attempt>,
-    pub(super) among: Vec<String>,
+    pub(super) among: Vec<places::Asker>,
 }
 
 impl Asking<'_> {
-    /// The places it asks about, by name: "A", "A or B", "A, B or C".
+    /// The places it asks about, by name: "A", "A or B", "A, B or C". Places of two projects
+    /// that share a name are told apart by their project's folder.
     fn named(&self) -> String {
-        match self.among.split_last() {
+        let shared = |name: &str| {
+            let named = (self.among.iter()).filter(|asker| asker.place.name() == name);
+            named.count() > 1
+        };
+        let names: Vec<String> = (self.among.iter())
+            .map(|asker| match shared(asker.place.name()) {
+                true => format!("{} in {}", asker.place.name(), folder(&asker.project)),
+                false => asker.place.name().to_owned(),
+            })
+            .collect();
+        match names.split_last() {
             None => self.place.name().to_owned(),
             Some((only, [])) => only.clone(),
             Some((last, others)) => format!("{} or {last}", others.join(", ")),
         }
     }
+}
+
+/// The name of the folder at `path`.
+fn folder(path: &str) -> String {
+    let name = Path::new(path).file_name();
+    name.map_or_else(
+        || path.to_owned(),
+        |name| name.to_string_lossy().into_owned(),
+    )
 }
 
 /// Whether an ask about `ship` at `place` may offer to stop asking there: the project keeps the
@@ -200,6 +247,8 @@ pub(super) fn call_for(
     asking: Option<&Asking<'_>>,
 ) -> Raise {
     let name = core.names().name_or_id(agent_id);
+    let named = asking.map_or_else(|| place.name().to_owned(), Asking::named);
+    let of_others = asking.is_some_and(|asking| !asking.among.is_empty());
     let subject = (ship.kind == ShipKind::Deploy)
         .then(|| Git::quick(cwd).trimmed(&["log", "-1", "--format=%s"]).ok())
         .flatten()
@@ -220,49 +269,59 @@ pub(super) fn call_for(
         (Some(Target::Tag { .. }), Some(deleted)) if is_git_push => {
             let repo = here().unwrap_or_else(|| "GitHub".to_owned());
             let counted = counted(&deleted);
-            let named = match deleted.len() > NAMED_AT_MOST {
+            let tags = match deleted.len() > NAMED_AT_MOST {
                 true => counted.clone(),
                 false => deleted.join(", "),
             };
             Some((
-                format!("Delete {named} on {repo}"),
+                format!("Delete {tags} on {repo}"),
                 format!("Delete {counted}"),
             ))
         }
         (Some(Target::Tag { name }), None) if is_git_push && !name.is_empty() => Some((
-            format!("Publish {name} to {}", place.name()),
+            format!("Publish {name} to {named}"),
             "Publish the tag".to_owned(),
         )),
         (Some(Target::Tag { .. }), None) if is_git_push => Some((
             match push::named_refs(&ship.what) {
-                refs if refs > 1 => format!(
-                    "Run this push of {refs} refs, which may send tags to {}",
-                    place.name()
-                ),
-                _ => format!("Run this push, which may send tags to {}", place.name()),
+                refs if refs > 1 => {
+                    format!("Run this push of {refs} refs, which may send tags to {named}")
+                }
+                _ => format!("Run this push, which may send tags to {named}"),
             },
             "Run this push".to_owned(),
         )),
         _ => None,
     };
     let write = tag
-        .or_else(|| github_release_write(&ship.what, place.name()))
+        .or_else(|| github_release_write(&ship.what, &named))
         .or_else(|| github_write(&ship.what, here).map(|said| (said.clone(), said)));
-    let named = asking.map_or_else(|| place.name().to_owned(), Asking::named);
-    let of_others = asking.is_some_and(|asking| !asking.among.is_empty());
     let on_vercel = matches!(
         ship.target.as_ref().map(Target::bare),
         Some(Target::Vercel { .. })
     );
-    let once = of_others.then(|| {
+    let once = asking.is_some_and(|asking| asking.once);
+    let covers = of_others.then(|| {
         let why = match on_vercel {
             true => " A deploy on Vercel doesn't say which project it is for, so every project's Vercel place that waits for your yes is named.",
             false => "",
         };
+        let yes = match once {
+            true => "runs this once",
+            false => "covers this command from this folder until the agent's turn ends",
+        };
         format!(
-            "This names another project's production, not this work's own.{why} Your yes runs this once and changes no place's level."
+            "This names another project's production, not this work's own.{why} Your yes {yes} and changes no place's level."
         )
     });
+    let question = match &write {
+        // A question that names a repository still says whose production it waits on.
+        Some((write, _)) if of_others && !write.contains(&named) => {
+            format!("{write}, which changes {named}?")
+        }
+        Some((write, _)) => format!("{write}?"),
+        None => format!("Change {named} with this work?"),
+    };
     let option = |id: &str, label: String| CallOption {
         id: id.to_owned(),
         label,
@@ -278,18 +337,18 @@ pub(super) fn call_for(
             name,
             chief: false,
         },
-        question: (write.as_ref().map(|(write, _)| format!("{write}?")))
-            .unwrap_or_else(|| format!("Change {named} with this work?")),
+        question,
         context: subject.map(|subject| format!("The work's latest commit: {subject}")),
         options: [
             Some(CallOption {
-                detail: once,
+                detail: covers,
                 ..option(
                     person_calls::HOLD_ALLOW,
                     write.map_or_else(
-                        || match of_others {
-                            true => "Run it once".to_owned(),
-                            false => format!("Change {}", place.name()),
+                        || match (of_others, once) {
+                            (true, true) => "Run it once".to_owned(),
+                            (true, false) => "Run it".to_owned(),
+                            (false, _) => format!("Change {}", place.name()),
                         },
                         |(_, button)| button,
                     ),
@@ -330,7 +389,7 @@ pub(super) fn call_for(
         brief: None,
         place: Some(CallPlace {
             id: place.shown.id.clone(),
-            name: place.name().to_owned(),
+            name: named,
             repository: asking.and_then(|asking| asking.routine.clone()),
         }),
         key: asking.map(|asking| asking.key.clone()),
@@ -522,7 +581,7 @@ pub(super) fn gate(
     } = &asking;
     let once = *once;
     let named = asking.named();
-    if let Some(no) = person_calls::find_key(core, project, key).filter(refused) {
+    if let Some(no) = refused_about(core, project, key) {
         let answered = no.answer.as_ref().map_or(0, |answer| answer.at);
         let spoke = core.ship().spoke_at(agent_id);
         let yes_since = person_calls::find_keys(core, project, |held| same_place(held, key))
@@ -570,9 +629,8 @@ pub(super) fn gate(
         Ok(id) => id,
         Err(why) => {
             return Err(format!(
-                "Waits for the person: `{}` changes {}, a production place, but Sikemux couldn't put the call to them ({why}). Don't run it; try again in a moment.",
-                ship.what,
-                place.name()
+                "Waits for the person: `{}` changes {named}, a production place, but Sikemux couldn't put the call to them ({why}). Don't run it; try again in a moment.",
+                ship.what
             ))
         }
     };
@@ -599,9 +657,10 @@ pub(super) fn gate(
         }
     }
     core.changed(What::Agents);
-    let covers = match once {
-        true => "this action once",
-        false => "this work's deploy there until the end of that turn",
+    let covers = match (once, asking.among.is_empty()) {
+        (true, _) => "this action once",
+        (false, true) => "this work's deploy there until the end of that turn",
+        (false, false) => "this command from this folder until the end of that turn",
     };
     let mut said = format!(
         "Waits for the person's yes: `{}` changes {named}, a production place. You will hear their answer; a yes covers {covers}. Running anything else there withdraws this call, so put every change you need there in one command. Go on with other work meanwhile.",

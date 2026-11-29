@@ -136,10 +136,17 @@ pub fn judge(
     judged
 }
 
+/// A production place of another project that asks about an action.
+#[derive(Clone, Debug)]
+pub struct Asker {
+    pub project: String,
+    pub place: Place,
+}
+
 /// [`judge`], but by another of this host's projects where one of its production places takes
 /// `ship` and asks more of it, so a change to that project's production waits as its own would.
-/// Returns the project that decided and, where that is another project asking, the name of
-/// every other project's place that asks.
+/// Returns the project that decided and, where that is another project asking, every place of
+/// every other project that asks.
 pub fn judge_anywhere(
     core: &Core,
     project: &str,
@@ -148,12 +155,12 @@ pub fn judge_anywhere(
     addresses: Option<&str>,
     plain: Option<&str>,
     rewrites: bool,
-) -> (String, Judged, Vec<String>) {
+) -> (String, Judged, Vec<Asker>) {
     let mut decided = (
         project.to_owned(),
         judge(core, project, ship, agent, addresses, plain, rewrites),
     );
-    let mut asking: Vec<String> = Vec::new();
+    let mut asking: Vec<Asker> = Vec::new();
     let others = (core.workspaces().project_paths().into_iter())
         .map(|path| path.to_string_lossy().into_owned())
         .filter(|other| other != project);
@@ -163,11 +170,12 @@ pub fn judge_anywhere(
             continue;
         }
         let theirs = judge(core, &other, ship, agent, addresses, plain, rewrites);
-        let named = |place: &&Place| asking.iter().any(|name| name == place.name());
-        let waits =
-            (theirs.place.as_ref()).filter(|place| theirs.goes == Goes::Asks && !named(place));
-        if let Some(place) = waits {
-            asking.push(place.name().to_owned());
+        if theirs.goes == Goes::Asks {
+            let places = theirs.place.iter().chain(&theirs.also).cloned();
+            asking.extend(places.map(|place| Asker {
+                project: other.clone(),
+                place,
+            }));
         }
         if holds(theirs.goes) > holds(decided.1.goes) {
             decided = (other, theirs);

@@ -31,6 +31,8 @@ pub struct Judged {
     pub place: Option<Place>,
     /// That place, when the core found it in this action and is to keep it.
     pub keep: bool,
+    /// Every other place of the list that asks about it too.
+    pub also: Vec<Place>,
     pub why: Option<String>,
 }
 
@@ -110,13 +112,27 @@ pub fn judged_reading(
             (fact_place.as_ref()).is_some_and(|(found, _)| found.shown.id == place.shown.id);
         let keep = from_fact && fact_place.as_ref().is_some_and(|(_, keep)| *keep);
         let level = level_for(place, confirmed, ship, plain, rewrites);
-        return by_level(place, level, keep);
+        let asks = |other: &&Place| {
+            other.shown.id != place.shown.id
+                && level_for(other, confirmed, ship, plain, rewrites) == Level::Mine
+        };
+        let also = (fact_place.as_ref().map(|(place, _)| place))
+            .into_iter()
+            .chain(production.iter().copied())
+            .filter(|other| level == Level::Mine && asks(other))
+            .cloned()
+            .collect();
+        return Judged {
+            also,
+            ..by_level(place, level, keep)
+        };
     }
     if let Some(place) = recognising.first() {
         return Judged {
             goes: Goes::Freely,
             place: Some((*place).clone()),
             keep: false,
+            also: Vec::new(),
             why: Some(format!("{} isn't production.", place.name())),
         };
     }
@@ -128,6 +144,7 @@ pub fn judged_reading(
         goes,
         place: None,
         keep: false,
+        also: Vec::new(),
         why: None,
     }
 }
@@ -244,6 +261,7 @@ fn by_level(place: &Place, level: Level, keep: bool) -> Judged {
         goes,
         place: Some(place.clone()),
         keep,
+        also: Vec::new(),
         why: Some(why),
     }
 }
