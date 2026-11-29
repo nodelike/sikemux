@@ -682,6 +682,7 @@
     "Waiting" : {},
     "Waiting for" : {},
     "Waiting for %@ to allow this phone" : {},
+    "Waiting for %lld subagents" : {},
     "Waiting for permission: %@" : {},
     "Waiting on %@" : {},
     "Waiting on @%@" : {},
