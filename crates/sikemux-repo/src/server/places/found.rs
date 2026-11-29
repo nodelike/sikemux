@@ -245,7 +245,7 @@ fn folder(root: &Path) -> String {
 pub fn vercel_link(root: &Path) -> Option<String> {
     let linked = read(root, ".vercel/project.json")?;
     let linked: serde_json::Value = serde_json::from_str(&linked).ok()?;
-    let name = linked["projectName"].as_str()?;
+    let name = linked.get("projectName")?.as_str()?;
     let plain = |letter: char| letter.is_ascii_alphanumeric() || "._-".contains(letter);
     let named = !name.is_empty() && name.len() <= 100 && name.chars().all(plain);
     named.then(|| name.to_owned())
