@@ -7,5 +7,3 @@ export interface BuddyStyle {
     pack: string;
     shape: string;
 }
-
-export const DEFAULT_BUDDY_STYLE: BuddyStyle = { pack: EVERY_PACK, shape: EVERY_SHAPE };

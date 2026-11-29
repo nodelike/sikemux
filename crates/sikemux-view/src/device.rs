@@ -225,7 +225,7 @@ impl Default for FaceStyle {
     fn default() -> Self {
         Self {
             on: true,
-            pack: "all".into(),
+            pack: "glow".into(),
             shape: "mixed".into(),
             motion: true,
         }
