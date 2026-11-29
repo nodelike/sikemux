@@ -2,6 +2,7 @@
 //! commands its sikemux.json lists as shipping. Agents can write these files, so what is found
 //! here only ever adds a production place; it never frees anything.
 
+use std::io::Read;
 use std::path::Path;
 
 use sikemux_view::places::Recognise;
@@ -217,8 +218,19 @@ fn strip_jsonc(text: &str) -> String {
     out
 }
 
+/// The text of a file of the project. Only an ordinary file of a config's size is read: a
+/// pipe or a device put in its place would never finish reading.
 fn read(root: &Path, file: &str) -> Option<String> {
-    std::fs::read_to_string(root.join(file)).ok()
+    const AT_MOST: u64 = 1 << 20;
+    let path = root.join(file);
+    let kept = std::fs::metadata(&path).ok()?;
+    if !kept.is_file() || kept.len() > AT_MOST {
+        return None;
+    }
+    let mut text = String::new();
+    let opened = std::fs::File::open(path).ok()?;
+    opened.take(AT_MOST).read_to_string(&mut text).ok()?;
+    Some(text)
 }
 
 fn folder(root: &Path) -> String {
