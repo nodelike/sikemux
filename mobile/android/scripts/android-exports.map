@@ -1,0 +1,9 @@
+/* What Android looks up in libsikemux_mobile.so by name; everything else stays local. */
+{
+  global:
+    JNI_OnLoad;
+    uniffi_sikemux_mobile_*;
+    ffi_sikemux_mobile_*;
+  local:
+    *;
+};

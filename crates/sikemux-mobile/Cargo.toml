@@ -6,7 +6,7 @@ publish = false
 description = "The core's client, pairing and connection, as the phone app calls them"
 
 [lib]
-crate-type = ["lib", "staticlib"]
+crate-type = ["lib", "staticlib", "cdylib"]
 
 [dependencies]
 base64.workspace = true
