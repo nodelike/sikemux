@@ -106,13 +106,21 @@ private struct ArtifactViewer: View {
         .failureAlert($failure)
         .task(id: "\(id)|\(live.isOpen)") {
             if item == nil { item = store.item(id) }
-            if html == nil, let cached = store.cachedHtml(id) ?? (await store.hydrateHtml(id)) {
-                html = cached.html
-                if item == nil, let page = cached.page { item = page }
-                let expected = currentItem?.versions
-                if expected == nil || cached.versions == nil || cached.versions == expected {
-                    fetching = false
-                    return
+            if html == nil {
+                let cached: CachedHtml?
+                if let memory = store.cachedHtml(id) {
+                    cached = memory
+                } else {
+                    cached = await store.hydrateHtml(id)
+                }
+                if let cached {
+                    html = cached.html
+                    if item == nil, let page = cached.page { item = page }
+                    let expected = currentItem?.versions
+                    if expected == nil || cached.versions == nil || cached.versions == expected {
+                        fetching = false
+                        return
+                    }
                 }
             }
             await fetch(silent: html != nil)

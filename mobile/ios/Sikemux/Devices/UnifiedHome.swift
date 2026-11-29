@@ -56,6 +56,7 @@ struct UnifiedHome: View {
     let unpaired: [WireDevice]
 
     @State private var tab: Route.DeviceTab = .agents
+    @State private var visitedTabs: Set<Route.DeviceTab> = [.agents]
     @State private var showAllRecent = false
     @State private var resuming: String?
     @State private var resumeNote: (text: String, failed: Bool)?
@@ -67,39 +68,62 @@ struct UnifiedHome: View {
         let hosts = buildHosts()
         let showHostTags = hosts.count > 1
         let openCallsTotal = hosts.reduce(0) { $0 + ($1.view?.calls ?? []).filter { $0.state == .open }.count }
+        let facesByCore = Dictionary(uniqueKeysWithValues: hosts.map { ($0.core, Faces($0.view)) })
+        let crewByCore = Dictionary(uniqueKeysWithValues: hosts.map { ($0.core, Crew($0.view)) })
 
         VStack(spacing: 0) {
             HostTabs(tab: tab, calling: openCallsTotal) { next in
                 if next != tab { Haptics.select() }
+                visitedTabs.insert(next)
                 tab = next
             }
 
             MinuteClock { now in
-                ScrollView(showsIndicators: false) {
-                    VStack(alignment: .leading, spacing: 0) {
-                        switch tab {
-                        case .terminals:
+                ZStack(alignment: .top) {
+                    if visitedTabs.contains(.agents) || (tab != .terminals && tab != .calls && tab != .artifacts) {
+                        let isAgents = tab != .terminals && tab != .calls && tab != .artifacts
+                        tabScroll(hosts: hosts, isArtifacts: false) {
+                            agentsTab(
+                                hosts: hosts, now: now, showHostTags: showHostTags,
+                                facesByCore: facesByCore, crewByCore: crewByCore)
+                        }
+                        .opacity(isAgents ? 1 : 0)
+                        .allowsHitTesting(isAgents)
+                        .accessibilityHidden(!isAgents)
+                        .zIndex(isAgents ? 1 : 0)
+                    }
+                    if visitedTabs.contains(.terminals) || tab == .terminals {
+                        let isTerminals = tab == .terminals
+                        tabScroll(hosts: hosts, isArtifacts: false) {
                             UnifiedTerminals(hosts: hosts, showHostTags: showHostTags)
-                        case .calls:
-                            UnifiedCalls(hosts: hosts, now: now, showHostTags: showHostTags)
-                        case .artifacts:
-                            UnifiedArtifacts(hosts: hosts, now: now, showHostTags: showHostTags)
-                        default:
-                            agentsTab(hosts: hosts, now: now, showHostTags: showHostTags)
                         }
+                        .opacity(isTerminals ? 1 : 0)
+                        .allowsHitTesting(isTerminals)
+                        .accessibilityHidden(!isTerminals)
+                        .zIndex(isTerminals ? 1 : 0)
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, bottomGap + 24)
-                }
-                .refreshable {
-                    for device in devices { Hub.shared.retry(device.core) }
-                    AccountHosts.shared.retry()
-                    if tab == .artifacts {
-                        for host in hosts where host.live.isOpen {
-                            await HostArtifacts.of(host.core).refresh()
+                    if visitedTabs.contains(.calls) || tab == .calls {
+                        let isCalls = tab == .calls
+                        tabScroll(hosts: hosts, isArtifacts: false) {
+                            UnifiedCalls(
+                                hosts: hosts, now: now, showHostTags: showHostTags, facesByCore: facesByCore)
                         }
+                        .opacity(isCalls ? 1 : 0)
+                        .allowsHitTesting(isCalls)
+                        .accessibilityHidden(!isCalls)
+                        .zIndex(isCalls ? 1 : 0)
                     }
-                    await Hub.shared.reloadDevices()
+                    if visitedTabs.contains(.artifacts) || tab == .artifacts {
+                        let isArtifacts = tab == .artifacts
+                        tabScroll(hosts: hosts, isArtifacts: true) {
+                            UnifiedArtifacts(
+                                hosts: hosts, now: now, showHostTags: showHostTags, active: isArtifacts)
+                        }
+                        .opacity(isArtifacts ? 1 : 0)
+                        .allowsHitTesting(isArtifacts)
+                        .accessibilityHidden(!isArtifacts)
+                        .zIndex(isArtifacts ? 1 : 0)
+                    }
                 }
             }
         }
@@ -115,7 +139,33 @@ struct UnifiedHome: View {
     }
 
     @ViewBuilder
-    private func agentsTab(hosts: [HostData], now: Date, showHostTags: Bool) -> some View {
+    private func tabScroll<Content: View>(
+        hosts: [HostData], isArtifacts: Bool, @ViewBuilder content: () -> Content
+    ) -> some View {
+        ScrollView(showsIndicators: false) {
+            LazyVStack(alignment: .leading, spacing: 0) {
+                content()
+            }
+            .padding(.horizontal, 16)
+            .padding(.bottom, bottomGap + 24)
+        }
+        .refreshable {
+            for device in devices { Hub.shared.retry(device.core) }
+            AccountHosts.shared.retry()
+            if isArtifacts {
+                for host in hosts where host.live.isOpen {
+                    await HostArtifacts.of(host.core).refresh()
+                }
+            }
+            await Hub.shared.reloadDevices()
+        }
+    }
+
+    @ViewBuilder
+    private func agentsTab(
+        hosts: [HostData], now: Date, showHostTags: Bool,
+        facesByCore: [String: Faces?], crewByCore: [String: Crew?]
+    ) -> some View {
         let data = collectAgents(hosts: hosts)
         let teams = keptStill(data.teams)
         let folded = Folded.shared.teams
@@ -150,19 +200,21 @@ struct UnifiedHome: View {
                         )
                         .modifier(TreeLines(open: !placed.isEmpty))
                         .opacity(host.stale ? 0.55 : 1)
-                        .environment(\.faces, Faces(host.view))
-                        .environment(\.crew, Crew(host.view))
+                        .environment(\.faces, facesByCore[host.core] ?? nil)
+                        .environment(\.crew, crewByCore[host.core] ?? nil)
                     }
                     ForEach(placed, id: \.item.id) { entry in
                         treeRow(
                             entry, folds: true, teamHostCore: team.host?.core, names: data.names,
-                            needingAbove: data.needingAbove, now: now, showHostTags: showHostTags)
+                            needingAbove: data.needingAbove, now: now, showHostTags: showHostTags,
+                            facesByCore: facesByCore, crewByCore: crewByCore)
                     }
                     let apart = AgentTree.tree(own, id: \.id, lead: \.lead, root: 0, folded: folded)
                     ForEach(apart, id: \.item.id) { entry in
                         treeRow(
                             entry, folds: true, teamHostCore: team.host?.core, names: data.names,
-                            needingAbove: data.needingAbove, now: now, showHostTags: showHostTags)
+                            needingAbove: data.needingAbove, now: now, showHostTags: showHostTags,
+                            facesByCore: facesByCore, crewByCore: crewByCore)
                     }
                 }
             }
@@ -181,7 +233,8 @@ struct UnifiedHome: View {
             ForEach(away, id: \.item.id) { entry in
                 treeRow(
                     entry, folds: false, teamHostCore: nil, names: data.names,
-                    needingAbove: [], now: now, showHostTags: showHostTags)
+                    needingAbove: [], now: now, showHostTags: showHostTags,
+                    facesByCore: facesByCore, crewByCore: crewByCore)
             }
         }
 
@@ -268,7 +321,8 @@ struct UnifiedHome: View {
     @ViewBuilder
     private func treeRow(
         _ placed: AgentTree.Placed<UnifiedItem>, folds: Bool, teamHostCore: String?,
-        names: [String: String], needingAbove: Set<String>, now: Date, showHostTags: Bool
+        names: [String: String], needingAbove: Set<String>, now: Date, showHostTags: Bool,
+        facesByCore: [String: Faces?], crewByCore: [String: Crew?]
     ) -> some View {
         let item = placed.item
         let lead = placed.leadApart.flatMap { names[$0] }
@@ -288,15 +342,20 @@ struct UnifiedHome: View {
                         hostTag: rowHostTag, fold: fold, teamNeedsYou: shutNeedsYou)
                 } else {
                     TerminalAgentRow(
-                        shown: agent, now: now, onOpen: { tab = .terminals }, onHold: onHold, lead: lead,
+                        shown: agent, now: now,
+                        onOpen: {
+                            visitedTabs.insert(.terminals)
+                            tab = .terminals
+                        },
+                        onHold: onHold, lead: lead,
                         hostTag: rowHostTag, fold: fold, teamNeedsYou: shutNeedsYou)
                 }
             }
         }
         .modifier(TreeLines(depth: placed.depth, lines: placed.lines, open: placed.open))
         .opacity(item.host.stale ? 0.55 : 1)
-        .environment(\.faces, Faces(item.host.view))
-        .environment(\.crew, Crew(item.host.view))
+        .environment(\.faces, facesByCore[item.host.core] ?? nil)
+        .environment(\.crew, crewByCore[item.host.core] ?? nil)
     }
 
     private func buildHosts() -> [HostData] {
@@ -696,6 +755,7 @@ private struct UnifiedCalls: View {
     let hosts: [HostData]
     let now: Date
     let showHostTags: Bool
+    let facesByCore: [String: Faces?]
 
     private struct CallEntry: Identifiable {
         let host: HostData
@@ -735,7 +795,7 @@ private struct UnifiedCalls: View {
                             }
                         )
                         .opacity(entry.host.stale ? 0.55 : 1)
-                        .environment(\.faces, Faces(entry.host.view))
+                        .environment(\.faces, facesByCore[entry.host.core] ?? nil)
                     }
                 }
                 .padding(.top, 10)
@@ -754,6 +814,7 @@ private struct UnifiedArtifacts: View {
     let hosts: [HostData]
     let now: Date
     let showHostTags: Bool
+    let active: Bool
     @State private var query = ""
     @FocusState private var searching: Bool
 
@@ -815,7 +876,8 @@ private struct UnifiedArtifacts: View {
                 }
             }
         }
-        .task(id: "\(openKey)|\(words)") {
+        .task(id: "\(openKey)|\(words)|\(active)") {
+            guard active else { return }
             if !words.isEmpty { try? await Task.sleep(for: .milliseconds(180)) }
             guard !Task.isCancelled else { return }
             await withTaskGroup(of: Void.self) { group in

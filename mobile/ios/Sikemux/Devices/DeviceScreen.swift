@@ -87,6 +87,7 @@ struct DeviceBody: View {
     private let hub = Hub.shared
 
     @State private var followedLink = false
+    @State private var visitedTabs: Set<Route.DeviceTab> = [.agents]
     @State private var filter: String?
     @State private var held: String?
     @State private var barHeight: CGFloat = 34
@@ -125,15 +126,20 @@ struct DeviceBody: View {
             }
         }
         .onAppear {
+            visitedTabs.insert(tab)
             guard !followedLink else { return }
             followedLink = true
             follow(linkedTab)
         }
         .onChange(of: linkedTab) { _, next in follow(next) }
+        .onChange(of: tab) { _, next in visitedTabs.insert(next) }
     }
 
     private func follow(_ link: Route.DeviceTab?) {
-        if let link, link != .recent { tab = link }
+        if let link, link != .recent {
+            visitedTabs.insert(link)
+            tab = link
+        }
     }
 
     @ViewBuilder
@@ -200,19 +206,47 @@ struct DeviceBody: View {
                             scrolled = -$0
                         }
                         Color.clear.frame(height: barHeight)
-                        Group {
-                            switch tab {
-                            case .terminals: Terminals(view: view, scope: scope)
-                            case .calls:
-                                CallsTab(core: core, view: view, scope: scope)
-                            case .artifacts:
-                                ArtifactsTab(core: core, view: view, scope: scope)
-                            default:
+                        ZStack(alignment: .top) {
+                            if visitedTabs.contains(.agents) || tab == .agents {
+                                let isAgents = tab != .terminals && tab != .calls && tab != .artifacts
                                 DeviceAgents(
                                     core: core, view: view, scope: scope, provider: provider,
                                     full: device?.access == .full,
-                                    hostName: hostName, onTab: { tab = $0 },
-                                    onHold: device?.access == .full ? { held = $0 } : nil)
+                                    hostName: hostName, onTab: switchTo,
+                                    onHold: device?.access == .full ? { held = $0 } : nil
+                                )
+                                .frame(height: isAgents ? nil : 0, alignment: .top)
+                                .clipped()
+                                .opacity(isAgents ? 1 : 0)
+                                .allowsHitTesting(isAgents)
+                                .accessibilityHidden(!isAgents)
+                            }
+                            if visitedTabs.contains(.terminals) || tab == .terminals {
+                                let isTerminals = tab == .terminals
+                                Terminals(view: view, scope: scope)
+                                    .frame(height: isTerminals ? nil : 0, alignment: .top)
+                                    .clipped()
+                                    .opacity(isTerminals ? 1 : 0)
+                                    .allowsHitTesting(isTerminals)
+                                    .accessibilityHidden(!isTerminals)
+                            }
+                            if visitedTabs.contains(.calls) || tab == .calls {
+                                let isCalls = tab == .calls
+                                CallsTab(core: core, view: view, scope: scope)
+                                    .frame(height: isCalls ? nil : 0, alignment: .top)
+                                    .clipped()
+                                    .opacity(isCalls ? 1 : 0)
+                                    .allowsHitTesting(isCalls)
+                                    .accessibilityHidden(!isCalls)
+                            }
+                            if visitedTabs.contains(.artifacts) || tab == .artifacts {
+                                let isArtifacts = tab == .artifacts
+                                ArtifactsTab(core: core, view: view, scope: scope, active: isArtifacts)
+                                    .frame(height: isArtifacts ? nil : 0, alignment: .top)
+                                    .clipped()
+                                    .opacity(isArtifacts ? 1 : 0)
+                                    .allowsHitTesting(isArtifacts)
+                                    .accessibilityHidden(!isArtifacts)
                             }
                         }
                         .padding(.horizontal, 16)
@@ -304,13 +338,14 @@ struct DeviceBody: View {
 
     private func switchTo(_ next: Route.DeviceTab) {
         if next != tab { Haptics.select() }
+        visitedTabs.insert(next)
         tab = next
     }
 
     private func scopeTo(_ project: String?) {
         picking = false
         if let project { ShareExtension.noteOpenProject(core: core, project: project) }
-        Task { await hub.update(core) { $0.project = project } }
+        hub.updateOptimistic(core) { $0.project = project }
     }
 
     private static func providers(_ view: DeviceView, _ scope: ProjectInfo?) -> [String] {

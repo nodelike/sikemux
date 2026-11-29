@@ -5,6 +5,7 @@ struct ArtifactsTab: View {
     let core: String
     let view: DeviceView
     let scope: ProjectInfo?
+    var active: Bool = true
 
     @State private var query = ""
     @FocusState private var searching: Bool
@@ -82,11 +83,12 @@ struct ArtifactsTab: View {
                 }
             }
         }
-        .task(id: "\(scope?.path ?? "")|\(live.isOpen)") {
+        .task(id: "\(scope?.path ?? "")|\(live.isOpen)|\(active)") {
+            guard active else { return }
             await store.load(project: scope?.path, words: words, silent: store.hasLoaded)
         }
         .task(id: words) {
-            guard store.hasLoaded else { return }
+            guard active, store.hasLoaded else { return }
             if !words.isEmpty { try? await Task.sleep(for: Self.typingRest) }
             guard !Task.isCancelled else { return }
             await store.load(project: scope?.path, words: words, silent: true)

@@ -189,6 +189,20 @@ final class Hub {
         await reloadDevices()
     }
 
+    /// Updates a paired host field synchronously in memory and persists asynchronously.
+    func updateOptimistic(_ core: String, _ edit: @escaping @Sendable (inout PairedDevice) -> Void) {
+        devices = devices.map { device in
+            guard device.core == core else { return device }
+            var changed = device
+            edit(&changed)
+            return changed
+        }
+        Task {
+            await PairedStore.shared.update(core, edit)
+            await reloadDevices()
+        }
+    }
+
     private func projectView(_ found: HostLive) -> DeviceView? {
         guard var current = found.rawView else { return nil }
         for overlay in found.overlays { current = overlay.transform(current) }

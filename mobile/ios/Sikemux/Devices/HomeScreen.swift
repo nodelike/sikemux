@@ -7,10 +7,18 @@ struct HomeScreen: View {
     private let hub = Hub.shared
     private let accountHosts = AccountHosts.shared
     @State private var selectedCore: String?
+    @State private var visitedCores: [String] = []
     @State private var hostsShown = false
     @State private var manageHost: PairedDevice?
     @State private var accountShown = false
     @State private var newChatPickShown = false
+
+    private func selectCore(_ core: String?) {
+        selectedCore = core
+        if let core, !visitedCores.contains(core) {
+            visitedCores.append(core)
+        }
+    }
 
     var body: some View {
         if let problem = hub.problem {
@@ -27,14 +35,22 @@ struct HomeScreen: View {
                 : selectedCore.flatMap { core in devices.contains { $0.core == core } ? core : nil }
             let fullAccess = devices.filter { $0.access == .full }
             let unpaired = accountHosts.hosts.filter { host in !devices.contains { $0.core == host.key } }
+            let validCores = Set(devices.map(\.core))
+            let keptCores: [String] = {
+                var list = visitedCores.filter { validCores.contains($0) }
+                if let activeCore, validCores.contains(activeCore), !list.contains(activeCore) {
+                    list.append(activeCore)
+                }
+                return list
+            }()
 
             Group {
-                if let activeCore {
-                    HostScoped(core: activeCore) {
+                if devices.count == 1, let onlyCore = activeCore {
+                    HostScoped(core: onlyCore) {
                         ScopedHostHome(
-                            core: activeCore, devices: devices, accountHosts: accountHosts.hosts,
-                            selectedCore: activeCore,
-                            onSelect: { selectedCore = $0 },
+                            core: onlyCore, devices: devices, accountHosts: accountHosts.hosts,
+                            selectedCore: onlyCore,
+                            onSelect: selectCore,
                             onOpenHosts: {
                                 manageHost = nil
                                 hostsShown = true
@@ -46,14 +62,44 @@ struct HomeScreen: View {
                             onOpenAccount: { accountShown = true })
                     }
                 } else {
-                    allHostsView(devices: devices, unpaired: unpaired, fullAccess: fullAccess)
+                    ZStack {
+                        let isAll = activeCore == nil
+                        allHostsView(devices: devices, unpaired: unpaired, fullAccess: fullAccess)
+                            .opacity(isAll ? 1 : 0)
+                            .allowsHitTesting(isAll)
+                            .accessibilityHidden(!isAll)
+                            .zIndex(isAll ? 1 : 0)
+
+                        ForEach(keptCores, id: \.self) { core in
+                            let isThis = activeCore == core
+                            HostScoped(core: core) {
+                                ScopedHostHome(
+                                    core: core, devices: devices, accountHosts: accountHosts.hosts,
+                                    selectedCore: activeCore,
+                                    onSelect: selectCore,
+                                    onOpenHosts: {
+                                        manageHost = nil
+                                        hostsShown = true
+                                    },
+                                    onManageHost: { device in
+                                        manageHost = device
+                                        hostsShown = true
+                                    },
+                                    onOpenAccount: { accountShown = true })
+                            }
+                            .opacity(isThis ? 1 : 0)
+                            .allowsHitTesting(isThis)
+                            .accessibilityHidden(!isThis)
+                            .zIndex(isThis ? 1 : 0)
+                        }
+                    }
                 }
             }
             .watchingHosts(devices.map(\.core))
             .sheet(shown: $hostsShown) {
                 HostsSheet(
                     devices: devices, selectedCore: activeCore, initialHost: manageHost,
-                    onSelect: { selectedCore = $0 },
+                    onSelect: selectCore,
                     onClose: {
                         hostsShown = false
                         manageHost = nil
@@ -106,7 +152,7 @@ struct HomeScreen: View {
 
             HostSwitcher(
                 devices: devices, accountHosts: accountHosts.hosts, selectedCore: nil,
-                onSelect: { selectedCore = $0 },
+                onSelect: selectCore,
                 onOpenHosts: {
                     manageHost = nil
                     hostsShown = true
