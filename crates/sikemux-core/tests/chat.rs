@@ -89,6 +89,7 @@ impl Drop for TestCore {
                     protocol: PROTOCOL.into(),
                     version: PROTOCOL_VERSION,
                     newest: None,
+                    compress: Vec::new(),
                 },
                 ClientMessage::Request {
                     request_id: 1,

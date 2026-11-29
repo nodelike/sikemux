@@ -87,6 +87,7 @@ impl TestCore {
                 protocol: PROTOCOL.into(),
                 version: PROTOCOL_VERSION,
                 newest: None,
+                compress: Vec::new(),
             };
             let shutdown = ClientMessage::Request {
                 request_id: 1,

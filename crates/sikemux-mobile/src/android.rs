@@ -5,14 +5,17 @@
 //! warnings go to logcat under the tag `sikemux`.
 
 use std::ffi::c_void;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
+use jni::objects::JString;
 use jni::sys::{jint, JNI_VERSION_1_6};
 use jni::{jni_sig, jni_str, Env, JavaVM};
 
 static VM: OnceLock<JavaVM> = OnceLock::new();
 static HANDED_OVER: AtomicBool = AtomicBool::new(false);
+static CACHE_DIR: OnceLock<PathBuf> = OnceLock::new();
 /// Each part is handed over once: Android's context cannot be given twice.
 static PARTS: Mutex<Parts> = Mutex::new(Parts {
     context: false,
@@ -52,11 +55,46 @@ fn hand_over(env: &mut Env, parts: &mut Parts) -> jni::errors::Result<bool> {
         std::mem::forget(context);
         parts.context = true;
     }
+    if CACHE_DIR.get().is_none() {
+        if let Ok(dir) = env
+            .call_method(
+                &app,
+                jni_str!("getCacheDir"),
+                jni_sig!("()Ljava/io/File;"),
+                &[],
+            )
+            .and_then(|value| value.l())
+        {
+            if !dir.is_null() {
+                if let Ok(path_obj) = env
+                    .call_method(
+                        &dir,
+                        jni_str!("getAbsolutePath"),
+                        jni_sig!("()Ljava/lang/String;"),
+                        &[],
+                    )
+                    .and_then(|value| value.l())
+                {
+                    if !path_obj.is_null() {
+                        if let Ok(jstr) = env.cast_local::<JString>(path_obj) {
+                            if let Ok(path) = jstr.try_to_string(env) {
+                                let _ = CACHE_DIR.set(PathBuf::from(path));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     if !parts.verifier {
         rustls_platform_verifier::android::init_with_env(env, app)?;
         parts.verifier = true;
     }
     Ok(true)
+}
+
+pub(crate) fn cache_dir() -> Option<PathBuf> {
+    CACHE_DIR.get().cloned()
 }
 
 /// iroh panics without the app's context, so the phone stays offline until

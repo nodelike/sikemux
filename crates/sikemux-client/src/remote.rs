@@ -4,11 +4,14 @@
 
 use std::sync::Arc;
 
-use iroh::endpoint::{Connection, ConnectionError, VarInt};
+use iroh::endpoint::{
+    ConnectOptions, Connection, ConnectionError, OutgoingZeroRttConnection, RecvStream, SendStream,
+    VarInt, ZeroRttStatus,
+};
 use iroh::{Endpoint, EndpointAddr};
 use tokio::sync::mpsc;
 
-use crate::client::{ClientError, ClientEvent, CoreClient, EventSink};
+use crate::client::{device_hello_frame, ClientError, ClientEvent, CoreClient, EventSink};
 
 pub use iroh::{PublicKey, SecretKey};
 
@@ -26,6 +29,54 @@ pub async fn connect_with(
         .map(|(client, _)| client)
 }
 
+async fn open_1rtt_streams(
+    connection: &Connection,
+    sink: Arc<dyn EventSink>,
+) -> Result<CoreClient, ClientError> {
+    let (send, recv) = connection
+        .open_bi()
+        .await
+        .map_err(|error| ClientError::Handshake(error.to_string()))?;
+    CoreClient::connect_device_streams(recv, send, sink).await
+}
+
+/// Sends only the strictly idempotent `Hello` frame during QUIC 0-RTT so
+/// replay cannot trigger any state mutation on the core.
+async fn open_0rtt_hello(
+    zrtt: &OutgoingZeroRttConnection,
+) -> Result<(SendStream, RecvStream), ClientError> {
+    let hello = device_hello_frame()?;
+    let (mut send, recv) = zrtt
+        .open_bi()
+        .await
+        .map_err(|error| ClientError::Handshake(error.to_string()))?;
+    send.write_all(&hello)
+        .await
+        .map_err(|error| ClientError::Handshake(error.to_string()))?;
+    Ok((send, recv))
+}
+
+fn map_close_error(reason: Option<ConnectionError>, error: ClientError) -> ClientError {
+    match reason {
+        Some(ConnectionError::ApplicationClosed(close))
+            if close.error_code == VarInt::from_u32(NOT_PAIRED) =>
+        {
+            ClientError::NotPaired
+        }
+        _ => error,
+    }
+}
+
+fn finish_open(
+    connection: Connection,
+    opened: Result<CoreClient, ClientError>,
+) -> Result<(CoreClient, Connection), ClientError> {
+    match opened {
+        Ok(client) => Ok((client, connection)),
+        Err(error) => Err(map_close_error(connection.close_reason(), error)),
+    }
+}
+
 /// Like [`connect_with`], with the connection under the session, which ends
 /// it at once when closed. The session otherwise lasts as long as a request
 /// still waits on it.
@@ -34,28 +85,46 @@ pub async fn open_with(
     core: impl Into<EndpointAddr>,
     sink: Arc<dyn EventSink>,
 ) -> Result<(CoreClient, Connection), ClientError> {
-    let connection = endpoint
-        .connect(core, CORE_ALPN)
+    let connecting = endpoint
+        .connect_with_opts(core, CORE_ALPN, ConnectOptions::new())
         .await
         .map_err(|error| ClientError::Handshake(error.to_string()))?;
-    let opened = async {
-        let (send, recv) = connection
-            .open_bi()
-            .await
-            .map_err(|error| ClientError::Handshake(error.to_string()))?;
-        CoreClient::connect_device_streams(recv, send, sink).await
-    }
-    .await;
-    match opened {
-        Ok(client) => Ok((client, connection)),
-        Err(error) => Err(match connection.close_reason() {
-            Some(ConnectionError::ApplicationClosed(close))
-                if close.error_code == VarInt::from_u32(NOT_PAIRED) =>
-            {
-                ClientError::NotPaired
+    match connecting.into_0rtt() {
+        Ok(zrtt) => {
+            let early = open_0rtt_hello(&zrtt).await;
+            let status = match zrtt.handshake_completed().await {
+                Ok(status) => status,
+                Err(error) => {
+                    return Err(map_close_error(
+                        zrtt.close_reason(),
+                        ClientError::Handshake(error.to_string()),
+                    ));
+                }
+            };
+            match status {
+                ZeroRttStatus::Accepted(connection) => {
+                    let opened = match early {
+                        Ok((send, recv)) => {
+                            CoreClient::finish_device_handshake(recv, send, sink).await
+                        }
+                        Err(_) => open_1rtt_streams(&connection, sink).await,
+                    };
+                    finish_open(connection, opened)
+                }
+                ZeroRttStatus::Rejected(connection) => {
+                    drop(early);
+                    let opened = open_1rtt_streams(&connection, sink).await;
+                    finish_open(connection, opened)
+                }
             }
-            _ => error,
-        }),
+        }
+        Err(connecting) => {
+            let connection = connecting
+                .await
+                .map_err(|error| ClientError::Handshake(error.to_string()))?;
+            let opened = open_1rtt_streams(&connection, sink).await;
+            finish_open(connection, opened)
+        }
     }
 }
 

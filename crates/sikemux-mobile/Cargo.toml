@@ -12,8 +12,8 @@ crate-type = ["lib", "staticlib"]
 base64.workspace = true
 hex = "0.4"
 iroh = { version = "1.3", default-features = false, features = ["tls-ring"] }
-serde = "1"
-serde_json = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
 sikemux-client = { path = "../sikemux-client" }
 sikemux-wire = { path = "../sikemux-wire" }
 thiserror = "1"

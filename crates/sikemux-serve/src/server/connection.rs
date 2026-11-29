@@ -11,9 +11,9 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
 use tokio::sync::{mpsc, Notify};
 
 use sikemux_wire::protocol::{
-    ask::Ask, decode_input, encode_control, fits, read_frame, ClientMessage, FrameKind, Request,
-    RequestId, Response, ServerMessage, SessionId, StreamId, OLDEST_PROTOCOL_VERSION, PROTOCOL,
-    PROTOCOL_VERSION,
+    ask::Ask, compress_frame, decode_input, encode_control, fits, read_frame, read_frame_with,
+    ClientMessage, FrameCompression, FrameKind, Request, RequestId, Response, ServerMessage,
+    SessionId, StreamId, OLDEST_PROTOCOL_VERSION, PROTOCOL, PROTOCOL_VERSION,
 };
 
 use super::access::{self, Peer};
@@ -233,7 +233,7 @@ async fn handshake(
     sikemux_binary: bool,
     reader: &mut FrameReader,
     writer: &mut FrameWriter,
-) -> Option<u32> {
+) -> Option<(u32, FrameCompression)> {
     let frame = match tokio::time::timeout(HANDSHAKE_TIMEOUT, read_frame(reader)).await {
         Ok(Ok(Some(frame))) if frame.kind == FrameKind::Control => frame,
         Ok(Ok(Some(frame))) if frame.kind == FrameKind::Frozen && peer.is_local() => {
@@ -253,17 +253,24 @@ async fn handshake(
             protocol,
             version,
             newest,
+            compress,
         }) => {
             let newest = newest.unwrap_or(version);
             let agreed = (protocol == PROTOCOL)
                 .then(|| agreed_version(peer, version, newest))
                 .flatten();
+            let compression = if peer.is_local() {
+                FrameCompression::None
+            } else {
+                FrameCompression::negotiate(&compress)
+            };
             let reply = match agreed {
                 Some(agreed) => ServerMessage::HelloAck {
                     protocol: PROTOCOL.into(),
                     version: agreed,
                     pid,
                     build: core.build().clone(),
+                    compress: compression.as_str().map(str::to_owned),
                 },
                 None => ServerMessage::HelloRejected {
                     protocol: PROTOCOL.into(),
@@ -275,7 +282,7 @@ async fn handshake(
                 },
             };
             write_direct(writer, &reply).await;
-            agreed
+            agreed.map(|version| (version, compression))
         }
         _ => {
             write_direct(
@@ -329,7 +336,8 @@ async fn serve_client_with_auth(
 ) {
     let mut reader = BufReader::new(read_half);
     let mut writer = BufWriter::with_capacity(64 * 1024, write_half);
-    let Some(version) = handshake(&core, &peer, sikemux_binary, &mut reader, &mut writer).await
+    let Some((version, compression)) =
+        handshake(&core, &peer, sikemux_binary, &mut reader, &mut writer).await
     else {
         return;
     };
@@ -343,8 +351,8 @@ async fn serve_client_with_auth(
     }
     let (work, work_queue) = mpsc::unbounded_channel();
     tokio::select! {
-        _ = read_requests(&core, &client, &mut reader, work) => {}
-        _ = write_frames(&mut writer, queue, &client, version) => {}
+        _ = read_requests(&core, &client, &mut reader, work, compression) => {}
+        _ = write_frames(&mut writer, queue, &client, version, compression) => {}
         _ = (core.above().run_requests)(&core, &client, work_queue) => {}
         _ = client.kick.notified() => {}
     }
@@ -356,19 +364,26 @@ async fn write_frames(
     mut queue: mpsc::UnboundedReceiver<Arc<[u8]>>,
     client: &ClientConn,
     version: u32,
+    compression: FrameCompression,
 ) -> std::io::Result<()> {
     let older = older_phones::needs(version);
     while let Some(frame) = queue.recv().await {
         let mut written = frame.len();
         let mut frames = 1usize;
-        writer.write_all(&older_phones::fit(older, &frame)).await?;
+        let fitted = older_phones::fit(older, &frame);
+        writer
+            .write_all(&compress_frame(compression, &fitted))
+            .await?;
         while written < WRITE_BATCH_BYTES && frames < WRITE_BATCH_FRAMES {
             let Ok(frame) = queue.try_recv() else {
                 break;
             };
             written += frame.len();
             frames += 1;
-            writer.write_all(&older_phones::fit(older, &frame)).await?;
+            let fitted = older_phones::fit(older, &frame);
+            writer
+                .write_all(&compress_frame(compression, &fitted))
+                .await?;
         }
         writer.flush().await?;
         client.queued.fetch_sub(written, Ordering::AcqRel);
@@ -381,8 +396,9 @@ async fn read_requests(
     client: &Arc<ClientConn>,
     reader: &mut FrameReader,
     work: mpsc::UnboundedSender<(RequestId, Request)>,
+    compression: FrameCompression,
 ) {
-    while let Ok(Some(frame)) = read_frame(reader).await {
+    while let Ok(Some(frame)) = read_frame_with(reader, compression).await {
         match frame.kind {
             FrameKind::Control => match serde_json::from_slice::<ClientMessage>(&frame.payload) {
                 Ok(ClientMessage::Ack { stream, frame }) => {
@@ -582,9 +598,14 @@ mod tests {
             tokio::io::BufWriter::with_capacity(64 * 1024, Box::new(sink));
         let writer_client = client.clone();
         let writer_task = tokio::spawn(async move {
-            let _ =
-                super::write_frames(&mut writer, queue, &writer_client, super::PROTOCOL_VERSION)
-                    .await;
+            let _ = super::write_frames(
+                &mut writer,
+                queue,
+                &writer_client,
+                super::PROTOCOL_VERSION,
+                super::FrameCompression::None,
+            )
+            .await;
         });
 
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
@@ -622,9 +643,14 @@ mod tests {
             tokio::io::BufWriter::with_capacity(64 * 1024, Box::new(sink));
         let writer_client = client.clone();
         let writer_task = tokio::spawn(async move {
-            let _ =
-                super::write_frames(&mut writer, queue, &writer_client, super::PROTOCOL_VERSION)
-                    .await;
+            let _ = super::write_frames(
+                &mut writer,
+                queue,
+                &writer_client,
+                super::PROTOCOL_VERSION,
+                super::FrameCompression::None,
+            )
+            .await;
         });
 
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
@@ -677,9 +703,14 @@ mod tests {
             tokio::io::BufWriter::with_capacity(64 * 1024, Box::new(sink));
         let writer_client = client.clone();
         let writer_task = tokio::spawn(async move {
-            let _ =
-                super::write_frames(&mut writer, queue, &writer_client, super::PROTOCOL_VERSION)
-                    .await;
+            let _ = super::write_frames(
+                &mut writer,
+                queue,
+                &writer_client,
+                super::PROTOCOL_VERSION,
+                super::FrameCompression::None,
+            )
+            .await;
         });
 
         tokio::time::timeout(std::time::Duration::from_secs(5), async {

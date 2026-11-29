@@ -10023,6 +10023,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sikemux-wire",
+ "socket2",
  "thiserror 1.0.69",
  "tokio",
  "tokio-rustls",
@@ -10915,6 +10916,7 @@ dependencies = [
 name = "sikemux-wire"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "serde",
  "serde_json",
  "tokio",

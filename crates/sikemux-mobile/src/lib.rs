@@ -249,7 +249,20 @@ impl Device {
         relays: Vec<RelaySetting>,
     ) -> Result<Arc<Self>, MobileError> {
         #[cfg(target_os = "android")]
-        android::ensure_context().map_err(|message| MobileError::Connection { message })?;
+        {
+            android::ensure_context().map_err(|message| MobileError::Connection { message })?;
+            if let Some(dir) = android::cache_dir() {
+                sikemux_client::device::set_direct_cache_path(
+                    dir.join("sikemux-direct-hosts.json"),
+                );
+            }
+        }
+        #[cfg(target_os = "ios")]
+        if let Some(home) = std::env::var_os("HOME") {
+            sikemux_client::device::set_direct_cache_path(
+                PathBuf::from(home).join("Library/Caches/sikemux-direct-hosts.json"),
+            );
+        }
         let key = identity.key.clone();
         let relays = sikemux_client::device::usable(relays_from(relays));
         let online =
@@ -458,6 +471,17 @@ impl EventSink for ListenerSink {
         }
     }
 
+    fn chat_event(&self, agent_id: &str, seq: u64, changes_json: &str) -> bool {
+        let _ = self
+            .deliveries
+            .send(Delivery::Event(Box::new(CoreEvent::Chat {
+                agent_id: agent_id.to_owned(),
+                seq,
+                changes_json: changes_json.to_owned(),
+            })));
+        true
+    }
+
     fn window_call(&self, _call_id: CallId, _call: WindowCall) {}
 
     fn closed(&self) {
@@ -590,6 +614,18 @@ impl Connection {
             })
     }
 
+    async fn raw_within(&self, request: Request, wait: Duration) -> Result<Vec<u8>, MobileError> {
+        let client = self.client()?;
+        on_runtime(async move {
+            let answer = client.submit_raw(request)?;
+            match tokio::time::timeout(wait, answer).await {
+                Ok(reply) => Ok(reply?),
+                Err(_) => Err(not_answered()),
+            }
+        })
+        .await?
+    }
+
     async fn reply_within(&self, request: Request, wait: Duration) -> Result<Reply, MobileError> {
         let client = self.client()?;
         on_runtime(async move {
@@ -630,11 +666,80 @@ impl Connection {
     }
 }
 
+#[derive(serde::Deserialize)]
+struct RawHostEnvelope<'a> {
+    #[serde(borrow)]
+    response: RawHostBody<'a>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawHostBody<'a> {
+    kind: &'a str,
+    #[serde(borrow)]
+    host: &'a serde_json::value::RawValue,
+}
+
+#[derive(serde::Deserialize)]
+struct RawAttachEnvelope<'a> {
+    #[serde(borrow)]
+    response: RawAttachBody<'a>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawAttachBody<'a> {
+    kind: &'a str,
+    #[serde(borrow)]
+    attachment: RawAttachFields<'a>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawAttachFields<'a> {
+    status: &'a str,
+    #[serde(borrow, default)]
+    view: Option<&'a serde_json::value::RawValue>,
+    #[serde(borrow, default)]
+    changes: Option<&'a serde_json::value::RawValue>,
+    #[serde(default)]
+    mark: Option<sikemux_wire::protocol::ChatMark>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawChatHistoryEnvelope<'a> {
+    #[serde(borrow)]
+    response: RawChatHistoryBody<'a>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawChatHistoryBody<'a> {
+    kind: &'a str,
+    #[serde(borrow)]
+    page: &'a serde_json::value::RawValue,
+}
+
+#[derive(serde::Deserialize)]
+struct RawCalledEnvelope<'a> {
+    #[serde(borrow)]
+    response: RawCalledBody<'a>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawCalledBody<'a> {
+    kind: &'a str,
+    #[serde(borrow)]
+    result: &'a serde_json::value::RawValue,
+}
+
 #[uniffi::export]
 impl Connection {
     /// The computer the core runs on, as the core's `HostInfo` JSON.
     pub async fn host(&self) -> Result<String, MobileError> {
-        Ok(records::json(&self.ask(ask::Host).await?))
+        let payload = self.raw_within(Request::Host, REQUEST_TIMEOUT).await?;
+        let parsed: RawHostEnvelope<'_> =
+            serde_json::from_slice(&payload).map_err(|_| unexpected())?;
+        if parsed.response.kind != "host" {
+            return Err(unexpected());
+        }
+        Ok(parsed.response.host.get().to_owned())
     }
 
     /// Writes the host's backdrop picture into `dir` and answers with its path,
@@ -671,7 +776,27 @@ impl Connection {
         since: Option<ChatMark>,
     ) -> Result<ChatAttachment, MobileError> {
         let since = since.map(Into::into);
-        Ok(self.ask(ask::AcpAttach { agent_id, since }).await?.into())
+        let payload = self
+            .raw_within(ask::AcpAttach { agent_id, since }.into(), REQUEST_TIMEOUT)
+            .await?;
+        let parsed: RawAttachEnvelope<'_> =
+            serde_json::from_slice(&payload).map_err(|_| unexpected())?;
+        if parsed.response.kind != "chatAttached" {
+            return Err(unexpected());
+        }
+        let attachment = parsed.response.attachment;
+        match attachment.status {
+            "live" => Ok(ChatAttachment::Live {
+                view_json: attachment.view.ok_or_else(unexpected)?.get().to_owned(),
+                mark: attachment.mark.ok_or_else(unexpected)?.into(),
+            }),
+            "resumed" => Ok(ChatAttachment::Resumed {
+                changes_json: attachment.changes.ok_or_else(unexpected)?.get().to_owned(),
+                mark: attachment.mark.ok_or_else(unexpected)?.into(),
+            }),
+            "missing" => Ok(ChatAttachment::Missing),
+            _ => Err(unexpected()),
+        }
     }
 
     /// The rows before event `before` of the chat's run `feed`, a page at a
@@ -684,15 +809,24 @@ impl Connection {
         before: u64,
         turns: u32,
     ) -> Result<String, MobileError> {
-        let page = self
-            .ask(ask::AcpHistory {
-                agent_id,
-                feed,
-                before,
-                turns,
-            })
+        let payload = self
+            .raw_within(
+                ask::AcpHistory {
+                    agent_id,
+                    feed,
+                    before,
+                    turns,
+                }
+                .into(),
+                REQUEST_TIMEOUT,
+            )
             .await?;
-        Ok(records::json(&page))
+        let parsed: RawChatHistoryEnvelope<'_> =
+            serde_json::from_slice(&payload).map_err(|_| unexpected())?;
+        if parsed.response.kind != "chatHistory" {
+            return Err(unexpected());
+        }
+        Ok(parsed.response.page.get().to_owned())
     }
 
     pub async fn detach_chat(&self, agent_id: String) -> Result<(), MobileError> {
@@ -745,7 +879,17 @@ impl Connection {
     /// its result as JSON. A host too old to know calls, or the method,
     /// refuses it.
     pub async fn call(&self, method: String, params_json: String) -> Result<String, MobileError> {
-        Ok(records::json(&self.called(method, &params_json).await?))
+        let params = serde_json::from_str(&params_json)
+            .map_err(|error| invalid(format!("the call's params are not JSON: {error}")))?;
+        let payload = self
+            .raw_within(ask::Call { method, params }.into(), CALL_TIMEOUT)
+            .await?;
+        let parsed: RawCalledEnvelope<'_> =
+            serde_json::from_slice(&payload).map_err(|_| unexpected())?;
+        if parsed.response.kind != "called" {
+            return Err(unexpected());
+        }
+        Ok(parsed.response.result.get().to_owned())
     }
 
     /// [`Self::call`], for a method whose result carries a file: the base64

@@ -498,6 +498,7 @@ pub struct LiveTask {
 pub struct Running {
     endpoint: Endpoint,
     accept: JoinHandle<()>,
+    lan_responder: Option<JoinHandle<()>>,
 }
 
 /// What a key joins this host as.

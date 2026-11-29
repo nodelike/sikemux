@@ -302,12 +302,22 @@ pub async fn listen(core: &Arc<Core>) -> CoreResult<()> {
         .await
         .map_err(|error| CoreError::from(format!("remote access did not start: {error}")))?;
     let accept = tokio::spawn(accept(core.clone(), endpoint.clone()));
+    let lan_responder = (!direct_only)
+        .then(|| sikemux_client::lan::spawn_responder(endpoint.clone()))
+        .flatten();
     let mut inner = core.remote().inner.locked();
     if inner.running.is_some() {
         accept.abort();
+        if let Some(lan) = lan_responder {
+            lan.abort();
+        }
         return Ok(());
     }
-    inner.running = Some(Running { endpoint, accept });
+    inner.running = Some(Running {
+        endpoint,
+        accept,
+        lan_responder,
+    });
     drop(inner);
     (core.remote_above().hosts_wake)(core);
     Ok(())
@@ -325,6 +335,9 @@ pub fn halt(core: &Core) -> Option<Endpoint> {
     (core.remote_above().hosts_halt)(core);
     running.map(|running| {
         running.accept.abort();
+        if let Some(lan) = running.lan_responder {
+            lan.abort();
+        }
         running.endpoint
     })
 }
@@ -378,8 +391,26 @@ pub fn accept(core: Arc<Core>, endpoint: Endpoint) -> Pin<Box<dyn Future<Output 
 }
 
 pub async fn serve_device(core: Arc<Core>, incoming: Incoming) {
-    let Ok(connection) = incoming.await else {
+    let Ok(mut accepting) = incoming.accept() else {
         return;
+    };
+    let connection = match accepting.alpn().await {
+        Ok(alpn) if alpn == CORE_ALPN => {
+            // Accept 0-RTT so a returning device's idempotent Hello arrives in
+            // the first flight, but wait for TLS client authentication before
+            // checking pairing or sending any data back.
+            let zrtt = accepting.into_0rtt();
+            let Ok(connection) = zrtt.handshake_completed().await else {
+                return;
+            };
+            connection
+        }
+        _ => {
+            let Ok(connection) = accepting.await else {
+                return;
+            };
+            connection
+        }
     };
     if connection.alpn() == JOIN_ALPN {
         crate::server::join::serve(core, connection).await;

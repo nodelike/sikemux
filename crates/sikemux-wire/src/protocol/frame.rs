@@ -3,12 +3,113 @@
 //! payload. Control frames carry JSON; terminal bytes travel raw in their own
 //! frame kinds.
 
-use std::io::{self, Read};
+use std::borrow::Cow;
+use std::io::{self, Read, Write};
 
 use crate::pty::shell_protocol::ShellMetadataSnapshot;
+use flate2::read::DeflateDecoder;
+use flate2::write::DeflateEncoder;
 use serde::{Deserialize, Serialize};
 
 use super::{RequestId, SessionId, StreamId, MAX_FRAME_BYTES};
+
+pub const COMPRESSION_DEFLATE: &str = "deflate";
+/// Frames shorter than this travel uncompressed; deflate overhead is not worth it.
+pub const COMPRESS_THRESHOLD: usize = 1536;
+const COMPRESSED_BIT: u8 = 0x80;
+
+/// Wire frame compression negotiated in `Hello` / `HelloAck`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FrameCompression {
+    #[default]
+    None,
+    Deflate,
+}
+
+impl FrameCompression {
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            COMPRESSION_DEFLATE => Some(Self::Deflate),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Deflate => Some(COMPRESSION_DEFLATE),
+        }
+    }
+
+    pub fn offered() -> Vec<String> {
+        vec![COMPRESSION_DEFLATE.into()]
+    }
+
+    pub fn negotiate(offered: &[String]) -> Self {
+        if offered.iter().any(|name| name == COMPRESSION_DEFLATE) {
+            Self::Deflate
+        } else {
+            Self::None
+        }
+    }
+}
+
+/// Compresses an encoded frame when `compression` is active and the compressed
+/// form is strictly smaller than the original frame.
+pub fn compress_frame(compression: FrameCompression, frame: &[u8]) -> Cow<'_, [u8]> {
+    if compression == FrameCompression::None {
+        return Cow::Borrowed(frame);
+    }
+    let Some((&kind, payload)) = frame.get(4..).and_then(<[u8]>::split_first) else {
+        return Cow::Borrowed(frame);
+    };
+    if (kind & COMPRESSED_BIT) != 0 || payload.len() < COMPRESS_THRESHOLD {
+        return Cow::Borrowed(frame);
+    }
+    let mut out = Vec::with_capacity(5 + payload.len() / 2);
+    out.extend_from_slice(&[0u8; 4]);
+    out.push(kind | COMPRESSED_BIT);
+    let mut encoder = DeflateEncoder::new(out, flate2::Compression::fast());
+    if encoder.write_all(payload).is_err() {
+        return Cow::Borrowed(frame);
+    }
+    let Ok(mut out) = encoder.finish() else {
+        return Cow::Borrowed(frame);
+    };
+    if out.len() >= frame.len() {
+        return Cow::Borrowed(frame);
+    }
+    let length = (out.len() - 4) as u32;
+    if let Some(header) = out.get_mut(..4) {
+        header.copy_from_slice(&length.to_be_bytes());
+    }
+    Cow::Owned(out)
+}
+
+fn decompress_payload(
+    compression: FrameCompression,
+    payload: &[u8],
+    max_payload: usize,
+) -> io::Result<Vec<u8>> {
+    match compression {
+        FrameCompression::None => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "compressed frame received without negotiated compression",
+        )),
+        FrameCompression::Deflate => {
+            let mut decoder = DeflateDecoder::new(payload).take((max_payload + 1) as u64);
+            let mut out = Vec::with_capacity(payload.len().saturating_mul(3).min(max_payload));
+            decoder.read_to_end(&mut out)?;
+            if out.len() > max_payload {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "decompressed frame exceeds maximum size",
+                ));
+            }
+            Ok(out)
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -270,13 +371,29 @@ pub fn read_frame_sync<R: Read>(reader: &mut R) -> io::Result<Option<Frame>> {
 pub async fn read_frame<R: tokio::io::AsyncRead + Unpin>(
     reader: &mut R,
 ) -> io::Result<Option<Frame>> {
-    read_frame_within(reader, MAX_FRAME_BYTES).await
+    read_frame_within_with(reader, MAX_FRAME_BYTES, FrameCompression::None).await
+}
+
+pub async fn read_frame_with<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+    compression: FrameCompression,
+) -> io::Result<Option<Frame>> {
+    read_frame_within_with(reader, MAX_FRAME_BYTES, compression).await
 }
 
 /// Refuses a frame longer than `max_payload` before reading it.
 pub async fn read_frame_within<R: tokio::io::AsyncRead + Unpin>(
     reader: &mut R,
     max_payload: usize,
+) -> io::Result<Option<Frame>> {
+    read_frame_within_with(reader, max_payload, FrameCompression::None).await
+}
+
+/// Like [`read_frame_within`], accepting frames compressed with `compression`.
+pub async fn read_frame_within_with<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+    max_payload: usize,
+    compression: FrameCompression,
 ) -> io::Result<Option<Frame>> {
     use tokio::io::AsyncReadExt;
     let mut header = [0u8; 4];
@@ -288,11 +405,17 @@ pub async fn read_frame_within<R: tokio::io::AsyncRead + Unpin>(
     let length = frame_length(header, max_payload)?;
     let mut kind_byte = [0u8; 1];
     reader.read_exact(&mut kind_byte).await?;
-    let kind = parse_kind(kind_byte[0])?;
+    let compressed = (kind_byte[0] & COMPRESSED_BIT) != 0;
+    let kind = parse_kind(kind_byte[0] & !COMPRESSED_BIT)?;
     let payload_len = length - 1;
     let mut payload = Vec::new();
     while let Some(chunk) = next_chunk(&mut payload, payload_len) {
         reader.read_exact(chunk).await?;
     }
+    let payload = if compressed {
+        decompress_payload(compression, &payload, max_payload)?
+    } else {
+        payload
+    };
     Ok(Some(Frame { kind, payload }))
 }

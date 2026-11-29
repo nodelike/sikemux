@@ -11,14 +11,14 @@ use crate::server::serving::ServeCore;
 use crate::server::serving::ServeParts;
 use crate::server::workspace_state::WorkspaceParts;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sikemux_process::sync::Locked;
 use tokio::sync::Notify;
 
-use super::connection::ClientConn;
+use super::connection::{ClientConn, ClientId};
 use super::{access, display, goals, host_stats, inbox, layout, updates, workspace, Core};
 use sikemux_view::calls::{CallKind, CallState, PersonCall};
 use sikemux_view::device::{ChiefTarget, DeviceView};
@@ -33,10 +33,18 @@ const DEVICE_VIEW_INTERVAL: Duration = Duration::from_millis(400);
 const DEVICE_VIEW_GATHER: Duration = Duration::from_millis(50);
 /// However much changes, the view is built at most this often.
 const DEVICE_VIEW_SPACING: Duration = Duration::from_millis(100);
+/// Coalesce routine full-view pushes to remote clients while agents stream.
+const REMOTE_VIEW_SPACING: Duration = Duration::from_millis(800);
+/// Backgrounded phones still converge, without flooding idle sockets.
+const BACKGROUND_VIEW_SPACING: Duration = Duration::from_secs(5);
+
+type ViewKey = (Option<String>, bool);
 
 #[derive(Default)]
 struct Sent {
-    frames: HashMap<Option<String>, Arc<[u8]>>,
+    frames: HashMap<ViewKey, Arc<[u8]>>,
+    remote_sent_at: HashMap<ClientId, Instant>,
+    remote_last_frame: HashMap<ClientId, Arc<[u8]>>,
     built_rev: u64,
 }
 
@@ -47,9 +55,10 @@ pub(crate) struct DeviceViews {
     stale: Notify,
     /// Sends it at once, without waiting for more changes to go with it.
     due: Notify,
+    due_flag: AtomicBool,
     rev: AtomicU64,
     /// The view each client was last sent: by the device with what it has in front of its
-    /// own, or under none for every other client.
+    /// own and whether it shows host load.
     sent: Mutex<Sent>,
     /// What the rows showed of this host's load in the view that last went out.
     shown_load: Mutex<Option<sikemux_view::device::HostLoad>>,
@@ -63,6 +72,7 @@ impl Default for DeviceViews {
             watched: Notify::new(),
             stale: Notify::new(),
             due: Notify::new(),
+            due_flag: AtomicBool::new(false),
             rev: AtomicU64::new(1),
             sent: Mutex::default(),
             shown_load: Mutex::default(),
@@ -82,6 +92,7 @@ impl DeviceViews {
     }
 
     pub(super) fn mark_due(&self) {
+        self.due_flag.store(true, Ordering::Release);
         self.rev.fetch_add(1, Ordering::AcqRel);
         self.due.notify_one();
     }
@@ -131,6 +142,9 @@ pub(crate) trait DeviceViewCore {
     /// The clients sent the device view: every paired device, and local clients that asked.
     fn view_watchers(&self) -> Vec<Arc<ClientConn>>;
 
+    /// Whether this client shows host load (desktop / linked hosts, never phones).
+    fn client_wants_load(&self, client: &ClientConn) -> bool;
+
     /// Whether a client that shows this host's load watches the view: the app on this host, or
     /// another host's app joined as a device. Phones show no load.
     fn shows_load(&self) -> bool;
@@ -139,8 +153,9 @@ pub(crate) trait DeviceViewCore {
     fn load_moved(&self, load: &sikemux_view::device::HostLoad) -> bool;
 
     /// Sends every paired device what it shows of this host, when that changed since they were
-    /// last sent it. Answers whether anything in the view moves by itself.
-    fn publish_device_view(&self) -> bool;
+    /// last sent it. Answers whether anything in the view moves by itself and when any paced
+    /// remote client is next due for a coalesced flush.
+    fn publish_device_view(&self, urgent: bool) -> (bool, Option<Instant>);
 
     /// A device that just connected starts from the whole view.
     fn send_device_view(&self, client: &ClientConn);
@@ -403,53 +418,66 @@ impl DeviceViewCore for Core {
             .collect()
     }
 
+    fn client_wants_load(&self, client: &ClientConn) -> bool {
+        match &client.peer {
+            access::Peer::Device { id } => !self
+                .remote()
+                .device_platform(id)
+                .is_some_and(|platform| matches!(platform.as_str(), "ios" | "android")),
+            peer => !matches!(peer, access::Peer::Share { .. }),
+        }
+    }
+
     fn shows_load(&self) -> bool {
         self.view_watchers()
             .iter()
-            .any(|client| match &client.peer {
-                access::Peer::Device { id } => !self
-                    .remote()
-                    .device_platform(id)
-                    .is_some_and(|platform| matches!(platform.as_str(), "ios" | "android")),
-                peer => !matches!(peer, access::Peer::Share { .. }),
-            })
+            .any(|client| self.client_wants_load(client))
     }
 
     fn load_moved(&self, load: &sikemux_view::device::HostLoad) -> bool {
         *self.device_view().shown_load.locked() != Some(host_stats::shown_load(load))
     }
 
-    fn publish_device_view(&self) -> bool {
+    fn publish_device_view(&self, urgent: bool) -> (bool, Option<Instant>) {
         let devices = self.view_watchers();
         if devices.is_empty() {
             let mut last = self.device_view().sent.locked();
             last.frames.clear();
+            last.remote_sent_at.clear();
+            last.remote_last_frame.clear();
             last.built_rev = 0;
-            return false;
+            return (false, None);
         }
         let rev = self.device_view().rev.load(Ordering::Acquire);
         let fronted = layout::fronted(self);
-        let targets: Vec<(Arc<ClientConn>, Option<String>)> = devices
+        let targets: Vec<(Arc<ClientConn>, ViewKey)> = devices
             .into_iter()
             .map(|client| {
-                let key = client.peer.device_id().filter(|id| fronted.contains(id));
-                (client, key)
+                let fronted_id = client.peer.device_id().filter(|id| fronted.contains(id));
+                let wants_load = self.client_wants_load(&client);
+                (client, (fronted_id, wants_load))
             })
             .collect();
         let (mut view, moving) = self.build_device_view();
-        let mut built: HashMap<Option<String>, Arc<[u8]>> = HashMap::new();
+        let host_load = view.load.take();
+        let mut built: HashMap<ViewKey, Arc<[u8]>> = HashMap::new();
         for (_, key) in &targets {
             if built.contains_key(key) {
                 continue;
             }
-            *view.layout = layout::view(self, &view.workspace, &view.sessions, key.as_deref());
+            let (fronted_id, wants_load) = key;
+            view.load = if *wants_load { host_load.clone() } else { None };
+            *view.layout =
+                layout::view(self, &view.workspace, &view.sessions, fronted_id.as_deref());
             if let Ok(frame) = encode_device_view(&view) {
                 built.insert(key.clone(), frame.into());
             }
         }
+        let now = Instant::now();
+        let mut next_remote_due: Option<Instant> = None;
         let to_send: Vec<(Arc<ClientConn>, Arc<[u8]>)> = {
             let mut last = self.device_view().sent.locked();
-            let mut changed: HashMap<Option<String>, Arc<[u8]>> = HashMap::new();
+            let mut changed_local: HashMap<ViewKey, Arc<[u8]>> = HashMap::new();
             for (key, frame) in &built {
                 let same = last
                     .frames
@@ -457,25 +485,74 @@ impl DeviceViewCore for Core {
                     .is_some_and(|prev| prev.as_ref() == frame.as_ref());
                 if !same {
                     last.frames.insert(key.clone(), frame.clone());
-                    changed.insert(key.clone(), frame.clone());
+                    changed_local.insert(key.clone(), frame.clone());
                 }
             }
             last.frames.retain(|key, _| built.contains_key(key));
+            let live_remotes: HashSet<ClientId> = targets
+                .iter()
+                .filter(|(client, _)| !client.peer.is_local())
+                .map(|(client, _)| client.id)
+                .collect();
+            last.remote_sent_at
+                .retain(|id, _| live_remotes.contains(id));
+            last.remote_last_frame
+                .retain(|id, _| live_remotes.contains(id));
             last.built_rev = rev;
-            targets
-                .into_iter()
-                .filter_map(|(client, key)| Some((client, changed.get(&key)?.clone())))
-                .collect()
+
+            let mut out = Vec::new();
+            for (client, key) in targets {
+                if client.peer.is_local() {
+                    if let Some(frame) = changed_local.get(&key) {
+                        out.push((client, frame.clone()));
+                    }
+                    continue;
+                }
+                let Some(frame) = built.get(&key) else {
+                    continue;
+                };
+                if last
+                    .remote_last_frame
+                    .get(&client.id)
+                    .is_some_and(|prev| prev.as_ref() == frame.as_ref())
+                {
+                    continue;
+                }
+                let spacing = if client.in_front() {
+                    REMOTE_VIEW_SPACING
+                } else {
+                    BACKGROUND_VIEW_SPACING
+                };
+                let ready = urgent
+                    || last
+                        .remote_sent_at
+                        .get(&client.id)
+                        .is_none_or(|sent_at| now.saturating_duration_since(*sent_at) >= spacing);
+                if ready {
+                    last.remote_sent_at.insert(client.id, now);
+                    last.remote_last_frame.insert(client.id, frame.clone());
+                    out.push((client, frame.clone()));
+                } else if let Some(&sent_at) = last.remote_sent_at.get(&client.id) {
+                    let due_at = sent_at + spacing;
+                    next_remote_due = Some(match next_remote_due {
+                        Some(existing) => existing.min(due_at),
+                        None => due_at,
+                    });
+                }
+            }
+            out
         };
         for (client, frame) in to_send {
             client.send(frame);
         }
-        moving
+        (moving, next_remote_due)
     }
 
     fn send_device_view(&self, client: &ClientConn) {
         let fronted = layout::fronted(self);
-        let key = client.peer.device_id().filter(|id| fronted.contains(id));
+        let fronted_id = client.peer.device_id().filter(|id| fronted.contains(id));
+        let wants_load = self.client_wants_load(client);
+        let key = (fronted_id, wants_load);
         let rev = self.device_view().rev.load(Ordering::Acquire);
         let cached = {
             let last = self.device_view().sent.locked();
@@ -483,15 +560,25 @@ impl DeviceViewCore for Core {
                 .then(|| last.frames.get(&key).cloned())
                 .flatten()
         };
-        if let Some(frame) = cached {
-            client.send(frame);
-            return;
+        let frame: Arc<[u8]> = if let Some(frame) = cached {
+            frame
+        } else {
+            let (mut view, _) = self.build_device_view();
+            if !wants_load {
+                view.load = None;
+            }
+            *view.layout = layout::view(self, &view.workspace, &view.sessions, key.0.as_deref());
+            let Ok(encoded) = encode_device_view(&view) else {
+                return;
+            };
+            encoded.into()
+        };
+        if !client.peer.is_local() {
+            let mut last = self.device_view().sent.locked();
+            last.remote_sent_at.insert(client.id, Instant::now());
+            last.remote_last_frame.insert(client.id, frame.clone());
         }
-        let (mut view, _) = self.build_device_view();
-        *view.layout = layout::view(self, &view.workspace, &view.sessions, key.as_deref());
-        if let Ok(frame) = encode_device_view(&view) {
-            client.send(frame.into());
-        }
+        client.send(frame);
     }
 }
 
@@ -502,27 +589,44 @@ pub(super) async fn serve(core: Arc<Core>) {
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut window = None;
     let mut moving = true;
+    let mut next_remote_due: Option<Instant> = None;
     let mut built = tokio::time::Instant::now();
     loop {
         if core.view_watchers().is_empty() {
             {
                 let mut last = core.device_view().sent.locked();
                 last.frames.clear();
+                last.remote_sent_at.clear();
+                last.remote_last_frame.clear();
                 last.built_rev = 0;
             }
+            next_remote_due = None;
             core.device_view().watched.notified().await;
             ticker.reset();
         }
+        let remote_wait = async {
+            match next_remote_due {
+                Some(deadline) => {
+                    tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await
+                }
+                None => std::future::pending().await,
+            }
+        };
         let changed = if moving {
             tokio::select! {
                 _ = ticker.tick() => false,
+                () = remote_wait => false,
                 () = core.device_view().stale.notified() => true,
+                () = core.device_view().due.notified() => true,
             }
         } else {
-            core.device_view().stale.notified().await;
-            true
+            tokio::select! {
+                () = remote_wait => false,
+                () = core.device_view().stale.notified() => true,
+                () = core.device_view().due.notified() => true,
+            }
         };
-        if changed {
+        if changed && !core.device_view().due_flag.load(Ordering::Acquire) {
             let now = tokio::time::Instant::now();
             let gathered = tokio::time::sleep_until(
                 (now + DEVICE_VIEW_GATHER).max(built + DEVICE_VIEW_SPACING),
@@ -532,6 +636,7 @@ pub(super) async fn serve(core: Arc<Core>) {
                 () = core.device_view().due.notified() => {}
             }
         }
+        let urgent = core.device_view().due_flag.swap(false, Ordering::AcqRel);
         core.show_phones();
         let now = core.window().client_id();
         if now != window {
@@ -539,9 +644,10 @@ pub(super) async fn serve(core: Arc<Core>) {
             core.changed(What::Agents);
         }
         let publishing = core.clone();
-        moving = tokio::task::spawn_blocking(move || publishing.publish_device_view())
-            .await
-            .unwrap_or(true);
+        (moving, next_remote_due) =
+            tokio::task::spawn_blocking(move || publishing.publish_device_view(urgent))
+                .await
+                .unwrap_or((true, None));
         built = tokio::time::Instant::now();
     }
 }

@@ -29,6 +29,8 @@ pub enum ClientMessage {
         version: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         newest: Option<u32>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        compress: Vec<String>,
     },
     Request {
         request_id: RequestId,
@@ -235,6 +237,8 @@ pub enum ServerMessage {
         version: u32,
         pid: u32,
         build: BuildIdentity,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        compress: Option<String>,
     },
     /// Sent instead of `HelloAck` when the client speaks no version the core
     /// does; `version` is the newest the core speaks. The core then closes

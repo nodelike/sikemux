@@ -544,7 +544,10 @@ pub(super) async fn run(
                 client.answer::<ask::ClearNotifications>(request_id, result);
             }
             Request::SetForeground(ask::SetForeground { foreground }) => {
-                client.foreground.store(foreground, Ordering::Release);
+                let was = client.foreground.swap(foreground, Ordering::AcqRel);
+                if foreground && !was {
+                    core.device_view().mark_due();
+                }
                 client.answer::<ask::SetForeground>(request_id, Ok(()));
             }
             Request::WatchView => {

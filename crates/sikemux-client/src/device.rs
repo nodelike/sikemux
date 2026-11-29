@@ -4,18 +4,22 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use iroh::address_lookup::MemoryLookup;
 use iroh::endpoint::{presets, Connection};
 use iroh::{Endpoint, EndpointAddr, PublicKey, RelayMode, RelayUrl, SecretKey, TransportAddr};
+use serde::{Deserialize, Serialize};
 use sikemux_wire::accounts::protocol::Relay;
 use sikemux_wire::protocol::{CallId, Event, StreamId, WindowCall};
 
 use crate::accounts::network;
 use crate::client::{ClientError, CoreClient, EventSink};
 use crate::join::{JoinError, JoinHello, JoinReply};
+use crate::lan;
 use crate::remote;
 
 /// Long enough to find a host through a relay on a slow network; past it the
@@ -32,16 +36,37 @@ const MIN_RENEW_GAP: Duration = Duration::from_secs(10);
 const CLOSE_TIMEOUT: Duration = Duration::from_millis(200);
 /// Maximum direct addresses remembered per host across endpoint renewals and restarts.
 const MAX_DIRECT_ADDRS: usize = 8;
+/// Maximum hosts kept in the persisted direct address cache.
+const MAX_DIRECT_HOSTS: usize = 64;
+const DIRECT_CACHE_VERSION: u32 = 1;
+const LAN_PROBE_COLD: Duration = Duration::from_millis(60);
+const LAN_PROBE_WARM: Duration = Duration::from_millis(120);
 
-/// Process-wide cache of last-seen direct IP addresses per host, so coming back
-/// after `goOffline()` still races direct + relay on the very first dial.
-fn direct_cache() -> &'static Mutex<HashMap<PublicKey, Vec<SocketAddr>>> {
-    static CACHE: OnceLock<Mutex<HashMap<PublicKey, Vec<SocketAddr>>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+#[derive(Default)]
+struct DirectCacheState {
+    entries: HashMap<PublicKey, Vec<SocketAddr>>,
+    order: Vec<PublicKey>,
+    path: Option<PathBuf>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredDirectCache {
+    version: u32,
+    hosts: Vec<(String, Vec<SocketAddr>)>,
+}
+
+static DIRECT_SAVE_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// Process-wide cache of last-seen direct IP addresses per host, optionally
+/// persisted to disk so cold launches race direct + relay on the first dial.
+fn direct_cache() -> &'static Mutex<DirectCacheState> {
+    static CACHE: OnceLock<Mutex<DirectCacheState>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(DirectCacheState::default()))
 }
 
 struct Online {
     endpoint: Endpoint,
+    lookup: MemoryLookup,
     relays: Vec<Relay>,
     generation: u64,
     reached: HashSet<PublicKey>,
@@ -136,6 +161,10 @@ impl EventSink for TrackedSink {
         self.inner.device_view(view_json);
     }
 
+    fn chat_event(&self, agent_id: &str, seq: u64, changes_json: &str) -> bool {
+        self.inner.chat_event(agent_id, seq, changes_json)
+    }
+
     fn window_call(&self, call_id: CallId, call: WindowCall) {
         self.inner.window_call(call_id, call);
     }
@@ -197,9 +226,14 @@ pub fn host_addr(host: PublicKey, relays: &[Relay]) -> EndpointAddr {
 
 /// A device finds a host through the relay the host listens on and never
 /// publishes its own addresses: no host dials a device.
-async fn bind(key: SecretKey, relays: &[Relay]) -> Result<Endpoint, ClientError> {
+async fn bind(
+    key: SecretKey,
+    relays: &[Relay],
+    lookup: MemoryLookup,
+) -> Result<Endpoint, ClientError> {
     Endpoint::builder(presets::Minimal)
         .relay_mode(RelayMode::Custom(network::relay_map(relays)))
+        .address_lookup(lookup)
         .secret_key(key)
         .bind()
         .await
@@ -236,16 +270,27 @@ impl Device {
     /// Comes online as `key`, reaching hosts through `relays`, best first.
     pub async fn bind(key: SecretKey, relays: Vec<Relay>) -> Result<Self, ClientError> {
         let relays = usable(relays);
-        let endpoint = bind(key.clone(), &relays).await?;
-        Ok(Self::on_endpoint(key, endpoint, relays))
+        let lookup = seeded_lookup();
+        let endpoint = bind(key.clone(), &relays, lookup.clone()).await?;
+        Ok(Self::on_endpoint_with_lookup(key, endpoint, lookup, relays))
     }
 
     /// A device on an endpoint already bound, such as one on loopback only.
     pub fn on_endpoint(key: SecretKey, endpoint: Endpoint, relays: Vec<Relay>) -> Self {
+        Self::on_endpoint_with_lookup(key, endpoint, MemoryLookup::new(), relays)
+    }
+
+    fn on_endpoint_with_lookup(
+        key: SecretKey,
+        endpoint: Endpoint,
+        lookup: MemoryLookup,
+        relays: Vec<Relay>,
+    ) -> Self {
         Self {
             key,
             online: Arc::new(Mutex::new(Online {
                 endpoint,
+                lookup,
                 relays,
                 generation: 0,
                 reached: HashSet::new(),
@@ -318,21 +363,43 @@ impl Device {
     /// Like [`Self::connect`], at an address known some other way.
     pub async fn connect_to(
         &self,
-        addr: EndpointAddr,
+        mut addr: EndpointAddr,
         sink: Arc<dyn EventSink>,
     ) -> Result<(CoreClient, Connection), ClientError> {
         let host = addr.id;
-        let (endpoint, generation, has_live) = {
+        let (endpoint, lookup, generation, has_live) = {
             let online = self.lock();
             if online.closed {
                 return Err(ClientError::Offline);
             }
             (
                 online.endpoint.clone(),
+                online.lookup.clone(),
                 online.generation,
                 online.has_live_work(),
             )
         };
+        if addr.relay_urls().next().is_some() {
+            if addr.ip_addrs().next().is_none() {
+                let discovered = lan::probe(host, LAN_PROBE_COLD).await;
+                if !discovered.is_empty() {
+                    remember_direct(host, discovered.iter().copied());
+                    seed_lookup_host(&lookup, host, &discovered);
+                    for ip in discovered {
+                        addr = addr.with_ip_addr(ip);
+                    }
+                }
+            } else {
+                let lookup_bg = lookup.clone();
+                tokio::spawn(async move {
+                    let discovered = lan::probe(host, LAN_PROBE_WARM).await;
+                    if !discovered.is_empty() {
+                        remember_direct(host, discovered.iter().copied());
+                        seed_lookup_host(&lookup_bg, host, &discovered);
+                    }
+                });
+            }
+        }
         let first_wait = if has_live {
             CONNECT_TIMEOUT
         } else {
@@ -486,11 +553,14 @@ impl Device {
         allow_with_live: bool,
         new_relays: Option<Vec<Relay>>,
     ) -> bool {
+        let lookup = seeded_lookup();
+        let next_lookup = lookup.clone();
         self.replace_endpoint_with(
             expected_generation,
             allow_with_live,
             new_relays,
-            |key, relays| async move { bind(key, &relays).await },
+            move |key, relays| async move { bind(key, &relays, next_lookup).await },
+            Some(lookup),
         )
         .await
     }
@@ -501,6 +571,7 @@ impl Device {
         allow_with_live: bool,
         new_relays: Option<Vec<Relay>>,
         make_endpoint: F,
+        new_lookup: Option<MemoryLookup>,
     ) -> bool
     where
         F: FnOnce(SecretKey, Vec<Relay>) -> Fut,
@@ -546,6 +617,9 @@ impl Device {
             online.joins_in_flight = 0;
             online.last_renewed = Some(Instant::now());
             online.relays = relays;
+            if let Some(lookup) = new_lookup {
+                online.lookup = lookup;
+            }
             std::mem::replace(&mut online.endpoint, fresh)
         };
         close_bounded(retired).await;
@@ -553,29 +627,180 @@ impl Device {
     }
 }
 
+/// Configures where remembered direct host addresses are persisted across app
+/// restarts and loads any existing entries from that file.
+pub fn set_direct_cache_path(path: PathBuf) {
+    let loaded = load_direct_cache_file(&path);
+    let mut guard = direct_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.path = Some(path);
+    for (host, addrs) in loaded {
+        if guard.entries.contains_key(&host) {
+            continue;
+        }
+        if guard.order.len() >= MAX_DIRECT_HOSTS {
+            break;
+        }
+        let mut bounded = addrs;
+        bounded.truncate(MAX_DIRECT_ADDRS);
+        if !bounded.is_empty() {
+            guard.order.push(host);
+            guard.entries.insert(host, bounded);
+        }
+    }
+}
+
+fn load_direct_cache_file(path: &std::path::Path) -> Vec<(PublicKey, Vec<SocketAddr>)> {
+    let Ok(bytes) = std::fs::read(path) else {
+        return Vec::new();
+    };
+    let Ok(stored) = serde_json::from_slice::<StoredDirectCache>(&bytes) else {
+        return Vec::new();
+    };
+    if stored.version != DIRECT_CACHE_VERSION {
+        return Vec::new();
+    }
+    stored
+        .hosts
+        .into_iter()
+        .filter_map(|(key, addrs)| Some((key.parse::<PublicKey>().ok()?, addrs)))
+        .collect()
+}
+
+fn save_direct_cache_snapshot(path: PathBuf, stored: StoredDirectCache) {
+    let Ok(bytes) = serde_json::to_vec(&stored) else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("direct-hosts.json");
+    let tmp = parent.join(format!(".{name}.{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, bytes).is_ok() && std::fs::rename(&tmp, &path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+fn flush_direct_cache() {
+    if DIRECT_SAVE_PENDING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let work = || loop {
+        DIRECT_SAVE_PENDING.store(false, Ordering::Release);
+        let snapshot = {
+            let guard = direct_cache()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.path.clone().map(|path| {
+                let hosts = guard
+                    .order
+                    .iter()
+                    .filter_map(|host| {
+                        let addrs = guard.entries.get(host)?;
+                        Some((host.to_string(), addrs.clone()))
+                    })
+                    .collect();
+                (
+                    path,
+                    StoredDirectCache {
+                        version: DIRECT_CACHE_VERSION,
+                        hosts,
+                    },
+                )
+            })
+        };
+        if let Some((path, stored)) = snapshot {
+            save_direct_cache_snapshot(path, stored);
+        }
+        if !DIRECT_SAVE_PENDING.load(Ordering::Acquire) {
+            break;
+        }
+    };
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn_blocking(work);
+    } else {
+        work();
+    }
+}
+
+fn seed_lookup_host(lookup: &MemoryLookup, host: PublicKey, addrs: &[SocketAddr]) {
+    if addrs.is_empty() {
+        return;
+    }
+    let addr = addrs
+        .iter()
+        .copied()
+        .fold(EndpointAddr::new(host), EndpointAddr::with_ip_addr);
+    lookup.add_endpoint_info(addr);
+}
+
+fn seeded_lookup() -> MemoryLookup {
+    let lookup = MemoryLookup::new();
+    let guard = direct_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    for (&host, addrs) in &guard.entries {
+        seed_lookup_host(&lookup, host, addrs);
+    }
+    lookup
+}
+
 fn remembered_direct(host: PublicKey) -> Vec<SocketAddr> {
     direct_cache()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .entries
         .get(&host)
         .cloned()
         .unwrap_or_default()
 }
 
-fn record_direct(host: PublicKey, addrs: impl IntoIterator<Item = SocketAddr>) {
-    let mut guard = direct_cache()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let list = guard.entry(host).or_default();
-    for addr in addrs {
-        if let Some(pos) = list.iter().position(|existing| *existing == addr) {
-            list.remove(pos);
+/// Remembers direct socket addresses for `host` and persists them if a cache
+/// path is configured.
+pub fn remember_direct(host: PublicKey, addrs: impl IntoIterator<Item = SocketAddr>) {
+    let changed = {
+        let mut guard = direct_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let prev = guard.entries.get(&host).cloned();
+        let list = guard.entries.entry(host).or_default();
+        for addr in addrs {
+            if let Some(pos) = list.iter().position(|existing| *existing == addr) {
+                list.remove(pos);
+            }
+            list.insert(0, addr);
+            if list.len() > MAX_DIRECT_ADDRS {
+                list.truncate(MAX_DIRECT_ADDRS);
+            }
         }
-        list.insert(0, addr);
-        if list.len() > MAX_DIRECT_ADDRS {
-            list.truncate(MAX_DIRECT_ADDRS);
+        let updated = list.clone();
+        if updated.is_empty() {
+            guard.entries.remove(&host);
+            return;
         }
+        if let Some(pos) = guard.order.iter().position(|existing| *existing == host) {
+            guard.order.remove(pos);
+        }
+        guard.order.insert(0, host);
+        while guard.order.len() > MAX_DIRECT_HOSTS {
+            if let Some(evicted) = guard.order.pop() {
+                guard.entries.remove(&evicted);
+            }
+        }
+        guard.path.is_some() && prev.as_deref() != Some(updated.as_slice())
+    };
+    if changed {
+        flush_direct_cache();
     }
+}
+
+fn record_direct(host: PublicKey, addrs: impl IntoIterator<Item = SocketAddr>) {
+    remember_direct(host, addrs);
 }
 
 fn record_connection_paths(host: PublicKey, connection: &Connection) {
@@ -658,9 +883,13 @@ mod tests {
         let device = Device::on_endpoint(key, initial.clone(), usable(Vec::new()));
 
         let replaced = device
-            .replace_endpoint_with(None, true, None, |_, _| async {
-                Err(ClientError::Handshake("simulated bind failure".into()))
-            })
+            .replace_endpoint_with(
+                None,
+                true,
+                None,
+                |_, _| async { Err(ClientError::Handshake("simulated bind failure".into())) },
+                None,
+            )
             .await;
 
         assert!(!replaced);
@@ -682,9 +911,13 @@ mod tests {
         let device = Device::on_endpoint(key.clone(), initial.clone(), usable(Vec::new()));
 
         let replaced = device
-            .replace_endpoint_with(Some(0), true, None, |key, _| async move {
-                Ok(loopback_endpoint(key).await)
-            })
+            .replace_endpoint_with(
+                Some(0),
+                true,
+                None,
+                |key, _| async move { Ok(loopback_endpoint(key).await) },
+                None,
+            )
             .await;
 
         assert!(replaced);
@@ -711,11 +944,17 @@ mod tests {
 
         let device_for_bind = device.clone();
         let replaced = device
-            .replace_endpoint_with(Some(0), false, None, |key, _| async move {
-                let fresh = loopback_endpoint(key).await;
-                device_for_bind.lock().joins_in_flight += 1;
-                Ok(fresh)
-            })
+            .replace_endpoint_with(
+                Some(0),
+                false,
+                None,
+                |key, _| async move {
+                    let fresh = loopback_endpoint(key).await;
+                    device_for_bind.lock().joins_in_flight += 1;
+                    Ok(fresh)
+                },
+                None,
+            )
             .await;
 
         assert!(!replaced);

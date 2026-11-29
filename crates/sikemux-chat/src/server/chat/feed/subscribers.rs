@@ -30,6 +30,58 @@ struct ChatEventPayload<'a> {
     changes: &'a [ChatChange],
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AttachResponseEnvelope<'a, T: Serialize + ?Sized> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    request_id: RequestId,
+    response: AttachResponseKind<'a, T>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AttachResponseKind<'a, T: Serialize + ?Sized> {
+    kind: &'static str,
+    attachment: DirectAttachment<'a, T>,
+}
+
+#[derive(Serialize)]
+#[serde(
+    tag = "status",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+enum DirectAttachment<'a, T: Serialize + ?Sized> {
+    Live { view: &'a T, mark: ChatMark },
+    Resumed { changes: &'a T, mark: ChatMark },
+}
+
+fn send_direct_attachment<T: Serialize + ?Sized>(
+    client: &ClientConn,
+    request_id: RequestId,
+    attachment: DirectAttachment<'_, T>,
+) {
+    let Ok(frame) = encode_control(&AttachResponseEnvelope {
+        kind: "response",
+        request_id,
+        response: AttachResponseKind {
+            kind: "chatAttached",
+            attachment,
+        },
+    }) else {
+        return;
+    };
+    if fits(&frame) {
+        client.send(frame.into());
+    } else {
+        client.respond(
+            request_id,
+            Err("the answer is larger than a connection to the core carries".into()),
+        );
+    }
+}
+
 /// A client hearing the chat, and the last change it was sent when it fell
 /// behind: a slow client is sent only how the chat stands once it catches up.
 pub struct Subscriber {
@@ -319,21 +371,25 @@ impl Feed {
             .filter(|since| since.feed == self.id && since.seq <= inner.replay.seq)
             .and_then(|since| self.fold(&mut inner).catch_up(since.seq));
         let mark = self.mark(&inner);
-        let attachment = match resumed {
-            Some(changes) => ChatAttachment::Resumed {
-                changes: serde_json::to_value(changes).unwrap_or_default(),
-                mark,
-            },
+        match resumed {
+            Some(changes) => send_direct_attachment(
+                client,
+                request_id,
+                DirectAttachment::Resumed {
+                    changes: changes.as_slice(),
+                    mark,
+                },
+            ),
             None => {
                 let older = Self::holds_older(&inner);
                 let view = self.fold(&mut inner).view(older);
-                ChatAttachment::Live {
-                    view: serde_json::to_value(view).unwrap_or_default(),
-                    mark,
-                }
+                send_direct_attachment(
+                    client,
+                    request_id,
+                    DirectAttachment::Live { view: &view, mark },
+                );
             }
-        };
-        client.answer::<ask::AcpAttach>(request_id, Ok(attachment));
+        }
         inner.subscribers.insert(
             client.id,
             Subscriber {

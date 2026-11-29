@@ -118,6 +118,7 @@ fn shutdown_sync(socket: &Path) {
         protocol: PROTOCOL.into(),
         version: PROTOCOL_VERSION,
         newest: None,
+        compress: Vec::new(),
     };
     let shutdown = ClientMessage::Request {
         request_id: 1,
@@ -340,6 +341,7 @@ async fn handshake_succeeds_and_a_wrong_version_is_rejected() {
         protocol: PROTOCOL.into(),
         version: PROTOCOL_VERSION + 1,
         newest: None,
+        compress: Vec::new(),
     };
     stream
         .write_all(&encode_control(&hello).expect("hello"))
