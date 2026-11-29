@@ -3325,9 +3325,11 @@ fn set_in<'a>(text: &'a str, name: &str) -> Option<&'a str> {
 /// How much of a script file is read for what it names.
 const SCRIPT_READ: u64 = 256 * 1024;
 
-/// The folders a bare name is looked for in: those of the PATH the line sets, its `$PATH` read
-/// from the environment, then the environment's own, as the line's is not always readable.
+/// The folders a bare name is looked for in from `here`: those of the PATH the line sets, its
+/// `$PATH` read from the environment, then the environment's own, as the line's is not always
+/// readable. A folder written with `~` or a `$NAME` is read as [`landed`] reads one.
 fn path_folders(
+    here: &Path,
     set: &dyn Fn(&str) -> Option<String>,
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Vec<PathBuf> {
@@ -3338,6 +3340,7 @@ fn path_folders(
     (said.iter().chain(std::iter::once(&own)))
         .filter(|listed| !listed.is_empty())
         .flat_map(std::env::split_paths)
+        .filter_map(|folder| landed(Some(here), &folder.to_string_lossy(), set))
         .collect()
 }
 
@@ -3383,8 +3386,8 @@ fn script_sql<'a>(
         return script_sql(inner, rest, here, set, env);
     }
     let on_path = |named: &str| {
-        (path_folders(set, env).into_iter())
-            .map(|folder| here.join(folder).join(named))
+        (path_folders(here, set, env).into_iter())
+            .map(|folder| folder.join(named))
             .find(|found| found.is_file())
     };
     let names = |file: PathBuf| names_supabase_sql(&script_text(&file)?);
@@ -4726,6 +4729,19 @@ mod environment_tests {
             let ships = seen(line);
             assert_eq!(ships.len(), 1, "{line}");
             assert_eq!(ships[0].kind, ShipKind::ProductionWrite, "{line}");
+        }
+        let home = cwd.to_string_lossy().into_owned();
+        let env = |name: &str| match name {
+            "HOME" => Some(home.clone()),
+            "PATH" => Some("/nowhere".to_owned()),
+            _ => None,
+        };
+        for line in [
+            "PATH=$HOME/bin helper 'delete from orders'",
+            "PATH=~/bin helper 'delete from orders'",
+        ] {
+            let ships = of_command(line, &[], Looks::PastTheShim, cwd, &env);
+            assert_eq!(ships.len(), 1, "{line}");
         }
     }
 
