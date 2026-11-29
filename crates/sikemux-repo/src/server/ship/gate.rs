@@ -306,12 +306,16 @@ pub(super) fn call_for(
             true => " A deploy on Vercel doesn't say which project it is for, so every project's Vercel place that waits for your yes is named.",
             false => "",
         };
+        let linked = on_vercel.then(|| places::found::vercel_link(cwd));
+        let link = linked.flatten().map_or_else(String::new, |project| {
+            format!(" This folder says it is linked to the Vercel project {project}: that is the folder's own claim, and nothing was decided by it.")
+        });
         let yes = match once {
             true => "runs this once",
             false => "covers this command from this folder until the agent's turn ends",
         };
         format!(
-            "This names another project's production, not this work's own.{why} Your yes {yes} and changes no place's level."
+            "This names another project's production, not this work's own.{why}{link} Your yes {yes} and changes no place's level."
         )
     });
     let question = match &write {
