@@ -1244,26 +1244,7 @@ impl Workbench {
             .filter(|row| matches!(row.status, AgentStatus::Working | AgentStatus::Blocked))
             .map(|row| row.agent_id.clone())
             .collect();
-        let awaiting_need: HashSet<String> = view
-            .inbox
-            .items
-            .iter()
-            .filter(|item| item.need.is_some())
-            .filter_map(|item| item.agent_id.clone())
-            .collect();
-        let sim_active: HashSet<String> = (view.inbox.agents.iter())
-            .filter(|row| {
-                matches!(row.status, AgentStatus::Working | AgentStatus::Blocked)
-                    || row.background
-                    || row.triggers > 0
-                    || matches!(
-                        row.turn.as_ref().map(|turn| turn.state),
-                        Some(TurnPhase::NeedsYou | TurnPhase::Waiting)
-                    )
-            })
-            .map(|row| row.agent_id.clone())
-            .chain(awaiting_need)
-            .collect();
+        let sim_active = sim_active_agents(view);
         let asleep: Vec<String> = agents
             .iter()
             .filter(|agent| {
@@ -4342,6 +4323,32 @@ fn place_in(view: &DeviceView, kind: PaneKind, agent: &str) -> Option<(Strip, St
     })
 }
 
+fn sim_active_agents(view: &DeviceView) -> HashSet<String> {
+    let awaiting_need = view
+        .inbox
+        .items
+        .iter()
+        .filter(|item| item.need.is_some())
+        .filter_map(|item| item.agent_id.clone());
+    view.inbox
+        .agents
+        .iter()
+        .chain(&view.inbox.kept)
+        .filter(|row| {
+            matches!(row.status, AgentStatus::Working | AgentStatus::Blocked)
+                || row.background
+                || row.triggers > 0
+                || row.line.is_some()
+                || matches!(
+                    row.turn.as_ref().map(|turn| turn.state),
+                    Some(TurnPhase::NeedsYou | TurnPhase::Waiting)
+                )
+        })
+        .map(|row| row.agent_id.clone())
+        .chain(awaiting_need)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4453,5 +4460,43 @@ mod tests {
                 assert_eq!(desks.take_page_wanted(&shown, asked), None);
             })
         });
+    }
+
+    #[test]
+    fn sim_active_keeps_asleep_agents_waiting_on_triggers_or_turns() {
+        let mut view = DeviceView::default();
+        let mut triggered: sikemux_view::inbox::AgentShown =
+            serde_json::from_value(serde_json::json!({
+                "agentId": "agent-triggered",
+                "cli": "claude",
+                "title": "Tooru",
+                "status": "asleep",
+                "triggers": 1,
+            }))
+            .unwrap();
+        triggered.turn = Some(sikemux_view::turn::TurnState {
+            state: TurnPhase::Waiting,
+            since: 1,
+            seen: false,
+            on: None,
+            call: None,
+            wait: None,
+            done: None,
+            stopped: None,
+            failed: None,
+        });
+        let idle: sikemux_view::inbox::AgentShown = serde_json::from_value(serde_json::json!({
+            "agentId": "agent-idle",
+            "cli": "claude",
+            "title": "Idle",
+            "status": "asleep",
+            "triggers": 0,
+        }))
+        .unwrap();
+        view.inbox.kept = vec![triggered, idle];
+
+        let active = sim_active_agents(&view);
+        assert!(active.contains("agent-triggered"));
+        assert!(!active.contains("agent-idle"));
     }
 }

@@ -1532,6 +1532,7 @@ pub(crate) fn view(core: &Core, chats: &[ChatInfo], sessions: &[SessionInfo]) ->
         } else if let Some((place, _)) = places.get(&agent.agent_id) {
             super::settling::show(agent, place, now);
         }
+        agent.turn = turn_state::of(core, &gathered, &agent.agent_id, agent.status);
     }
     let mut by_project: BTreeMap<String, Vec<&AgentShown>> = BTreeMap::new();
     let project_of = core.workspaces().agent_projects();
@@ -1643,6 +1644,9 @@ fn kept_agents(
             shown.tags = agent.tags.clone();
             shown.project = Some(agent.project.clone());
             shown.project_name = called(&agent.project);
+            shown.next_trigger = core.triggers().next_at(&agent.id);
+            shown.triggers = core.triggers().count(&agent.id);
+            shown.line = core.line().waiting(core, &agent.id);
             shown
         })
         .collect()
@@ -2016,4 +2020,65 @@ pub(crate) async fn read_digest(
         .transpose()?;
     let core = core.clone();
     blocking(move || Ok(digest(&core, params.since, project.as_deref()))).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::ServerCore;
+    use serde_json::{json, Value};
+    use sikemux_remote::server::workspace::AddProjectParamsExt;
+    use sikemux_view::turn::TurnPhase;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn asleep_agent_with_armed_trigger_keeps_triggers_and_waiting_turn() {
+        let core = Core::new(Default::default(), None).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let project = crate::server::workspace::add_project(
+            &core,
+            crate::server::workspace::AddProjectParams::at(dir.path().to_owned()),
+        )
+        .await
+        .expect("the project");
+        let agent: serde_json::Map<String, Value> = serde_json::from_value(json!({
+            "id": "agent-tooru",
+            "provider": "claude",
+            "project": project.id,
+            "cwd": dir.path(),
+            "title": "Tooru",
+            "permissionMode": "auto",
+        }))
+        .expect("agent draft");
+        core.workspaces()
+            .put_agent_draft(agent)
+            .expect("register agent");
+        core.workspaces().set_asleep("agent-tooru", true);
+        let request = crate::cli::protocol::HarnessRequest {
+            id: "1".to_owned(),
+            project: dir.path().to_string_lossy().into_owned(),
+            agent_id: Some("agent-tooru".to_owned()),
+            method: "trigger_add".to_owned(),
+            params: json!({
+                "title": "wait for build",
+                "prompt": "Continue after build.",
+                "in": 600,
+            }),
+        };
+        super::super::triggers::add(&core, &request)
+            .await
+            .expect("trigger added");
+
+        let inbox = view(&core, &[], &[]);
+        let kept = inbox
+            .kept
+            .iter()
+            .find(|row| row.agent_id == "agent-tooru")
+            .expect("asleep agent in inbox.kept");
+        assert_eq!(kept.status, AgentStatus::Asleep);
+        assert_eq!(kept.triggers, 1);
+        assert_eq!(
+            kept.turn.as_ref().map(|turn| turn.state),
+            Some(TurnPhase::Waiting)
+        );
+    }
 }
