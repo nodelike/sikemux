@@ -3424,12 +3424,12 @@ fn with_program_read(words: &[String], set: &dyn Fn(&str) -> Option<String>) -> 
 }
 
 /// Whether a script given `args` from `here` is given only SQL that reads: each of them, apart
-/// from a line break behind a `\` and where the shell sends the output, as `2>&1` or `> file`.
-/// An argument the shell fills in, one that names a file or feeds one in with `<`, and no
-/// argument at all are not SQL read here.
+/// from where the shell sends the output, as `2>&1` or `> file`. An argument the shell fills
+/// in, one that names a file or feeds one in with `<`, and no argument at all are not SQL
+/// read here.
 fn given_only_reads(args: &[String], here: &Path, set: &dyn Fn(&str) -> Option<String>) -> bool {
     let mut given = Vec::new();
-    let mut words = args.iter().filter(|word| word.as_str() != "\n");
+    let mut words = args.iter();
     while let Some(word) = words.next() {
         let operator = word.trim_start_matches(|c: char| c.is_ascii_digit());
         if !operator.starts_with('>') {
@@ -4689,6 +4689,7 @@ mod environment_tests {
             "bash -x q.sh 'delete from orders'".to_owned(),
             "source q.sh 'delete from orders'".to_owned(),
             "cd moved && ./renamed 'delete from orders'".to_owned(),
+            "cd moved && \\\n  ./renamed 'delete from orders'".to_owned(),
             "renamed 'delete from orders'".to_owned(),
             "S=./q.sh; $S 'delete from orders'".to_owned(),
             "./q.sh 'select 1; delete from orders'".to_owned(),

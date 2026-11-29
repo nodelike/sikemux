@@ -1368,7 +1368,10 @@ fn pieces_at(line: &str, depth: u8) -> Vec<Piece> {
                     }
                 }
             }
-            '\\' => word.get_or_insert_with(String::new).extend(chars.next()),
+            '\\' => match chars.next() {
+                Some('\n') => {}
+                escaped => word.get_or_insert_with(String::new).extend(escaped),
+            },
             '(' | ')' | '`' => {
                 end_words(&mut word, &mut words, &mut pieces, &mut nested);
                 let opens = c == '(' || (c == '`' && !in_backticks);
