@@ -650,8 +650,9 @@ Calls run one at a time, about 50 seconds each.
 
 To try an iOS app: build it as a process with `xcodebuild -sdk iphonesimulator`
 and a `-derivedDataPath` inside the project, `sim install` the `.app`, and `sim
-launch` it by bundle id. When `sim launch` answers `launching`, call it again
-to wait for that launch. Never use `expo run:ios`, `react-native run-ios`,
+launch` it by bundle id (already cold-relaunches if running; no `sim terminate`
+needed). When `sim launch` answers `launching`, call it again to wait for that
+launch. Never use `expo run:ios`, `react-native run-ios`,
 `flutter run` or `open -a Simulator`: they open Simulator over the person's
 screen. For Expo or React Native, start only the bundler as a process (`expo
 start --dev-client` or `react-native start`, no `--ios`), and reach it with
@@ -662,7 +663,8 @@ Android takes the same tools (`platform: "android"`, units in dp). With no
 Android SDK, ask the person to set up the Android Emulator from the desk's
 device menu; do not install it yourself. Build with `./gradlew assembleDebug`
 as a process, `sim install` the `.apk` (trims caches or uninstalls first if
-storage is tight) and `sim launch` it by package name; `sim button` has `back`.
+storage is tight) and `sim launch` it by package name (already force-stops and
+relaunches if running); `sim button` has `back`.
 Never use `pnpm android`, `expo run:android`,
 `react-native run-android`, `flutter run`, `./gradlew installDebug` or `adb
 install`: they may pick another agent's device or the person's phone.

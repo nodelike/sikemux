@@ -382,6 +382,15 @@ impl Simulators {
         }
     }
 
+    /// The agent went to sleep while idle: release its device and record why so it knows if it wakes.
+    pub(crate) fn sleep_agent(&mut self, agent: &str) {
+        self.engine.sleep_agent(agent);
+        if self.picked.remove(agent) {
+            self.attached.remove(agent);
+            self.stop_screen(agent);
+        }
+    }
+
     /// Lets go of the agent's device: the one it attached, or the one the person picked for it.
     pub(crate) fn let_go_device(&mut self, agent: &str) {
         self.engine.forget_agent(agent);

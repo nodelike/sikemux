@@ -160,7 +160,6 @@ pub(super) async fn run(
     let number = |key: &str| params.get(key).and_then(Value::as_f64);
     match method {
         "sim.devices" => {
-            manager.expire_leases(agent_id);
             let devices = list_devices(manager).await?;
             let claims = manager.claims.all();
             Ok(json!({
@@ -169,6 +168,9 @@ pub(super) async fn run(
                     .map(|device| {
                         let holder = claims.get(&device.udid);
                         let mine = holder.is_some_and(|claim| manager.is_mine(claim, agent_id));
+                        let active_other = holder
+                            .filter(|_| !mine)
+                            .filter(|claim| !manager.is_expired_lease(claim, agent_id));
                         json!({
                             "udid": device.udid,
                             "name": device.name,
@@ -176,7 +178,7 @@ pub(super) async fn run(
                             "booted": device.booted,
                             "platform": if is_android(&device.udid) { "android" } else { "ios" },
                             "attached": mine,
-                            "inUseBy": holder.filter(|_| !mine).map(holder_text),
+                            "inUseBy": active_other.map(holder_text),
                         })
                     })
                     .collect::<Vec<_>>(),
@@ -552,9 +554,11 @@ pub(super) async fn run(
             settled_state(manager, agent_id, Some(before), report(params)?).await
         }
         "sim.detach" => {
-            let device = manager
-                .release(agent_id)
-                .ok_or("no simulator is attached")?;
+            let device = manager.release(agent_id).ok_or_else(|| {
+                manager
+                    .detach_reason_error(agent_id)
+                    .unwrap_or_else(|| "no simulator is attached".into())
+            })?;
             Ok(
                 json!({ "detached": format!("{} ({})", device.name, device.os), "udid": device.udid }),
             )
@@ -1096,16 +1100,33 @@ fn choose_for(
                 .filter(|device| chosen || is_android(&device.udid) == android)
                 .cloned()
                 .collect();
-            match pick_device(
+            let all_held = manager.all_held_by_others(agent_id);
+            let project_name = project_device_name(project);
+            let booted = manager.booted_by_sikemux();
+            let picked = match pick_device(
                 &candidates,
-                &held,
+                &all_held,
                 desk.as_deref(),
                 remembered.as_deref(),
-                &project_device_name(project),
-                &manager.booted_by_sikemux(),
+                &project_name,
+                &booted,
             ) {
+                Pick::Use(device) => Pick::Use(device),
+                Pick::Create if all_held.len() > held.len() => pick_device(
+                    &candidates,
+                    &held,
+                    desk.as_deref(),
+                    remembered.as_deref(),
+                    &project_name,
+                    &booted,
+                ),
+                Pick::Create => Pick::Create,
+            };
+            match picked {
                 Pick::Use(device) => Ok(Some(device.clone())),
-                Pick::Create if android => any_android(&candidates, &held).map(Some),
+                Pick::Create if android => any_android(&candidates, &all_held)
+                    .or_else(|_| any_android(&candidates, &held))
+                    .map(Some),
                 Pick::Create => Ok(None),
             }
         }
@@ -1271,7 +1292,7 @@ pub(super) fn newest_iphone(runtimes: &Value) -> Option<(String, String)> {
 fn attached(manager: &SimulatorManager, agent_id: &str) -> Result<Device, String> {
     manager
         .attached(agent_id)
-        .ok_or_else(|| "no simulator is attached; call sim attach first".into())
+        .ok_or_else(|| manager.no_attachment_error(agent_id))
 }
 
 fn near_deadline() -> bool {

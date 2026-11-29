@@ -37,6 +37,7 @@ use sikemux_process::sync::Locked;
 use sikemux_view::device::DeviceView;
 use sikemux_view::goals::{AgentDesk, DeskTerminal};
 use sikemux_view::layout::{Pane, PaneKind};
+use sikemux_view::turn::TurnPhase;
 use sikemux_wire::protocol::AgentStatus;
 use tokio::sync::mpsc;
 
@@ -1239,22 +1240,38 @@ impl Workbench {
                 crate::hosts::Place::This => None,
             })
             .collect();
-        let asleep: Vec<String> = agents
-            .iter()
-            .filter(|agent| agent.asleep && self.sims.read(cx).attached_by(&agent.id))
-            .map(|agent| agent.id.clone())
-            .collect();
         let working: HashSet<String> = (view.inbox.agents.iter())
             .filter(|row| matches!(row.status, AgentStatus::Working | AgentStatus::Blocked))
             .map(|row| row.agent_id.clone())
+            .collect();
+        let awaiting_need: HashSet<String> = view
+            .inbox
+            .items
+            .iter()
+            .filter(|item| item.need.is_some())
+            .filter_map(|item| item.agent_id.clone())
             .collect();
         let sim_active: HashSet<String> = (view.inbox.agents.iter())
             .filter(|row| {
                 matches!(row.status, AgentStatus::Working | AgentStatus::Blocked)
                     || row.background
                     || row.triggers > 0
+                    || matches!(
+                        row.turn.as_ref().map(|turn| turn.state),
+                        Some(TurnPhase::NeedsYou | TurnPhase::Waiting)
+                    )
             })
             .map(|row| row.agent_id.clone())
+            .chain(awaiting_need)
+            .collect();
+        let asleep: Vec<String> = agents
+            .iter()
+            .filter(|agent| {
+                agent.asleep
+                    && !sim_active.contains(&agent.id)
+                    && self.sims.read(cx).attached_by(&agent.id)
+            })
+            .map(|agent| agent.id.clone())
             .collect();
         let place = self.place();
         let (departed, sim_ended) = self.desks.update(cx, |desks, cx| {
@@ -1294,8 +1311,11 @@ impl Workbench {
             }
             (departed, sim_ended)
         });
-        for agent in departed.iter().chain(&asleep) {
+        for agent in &departed {
             self.sims.update(cx, |sims, _| sims.let_go_device(agent));
+        }
+        for agent in &asleep {
+            self.sims.update(cx, |sims, _| sims.sleep_agent(agent));
         }
         for agent in &sim_ended {
             self.sims.update(cx, |sims, _| sims.turn_ended(agent));

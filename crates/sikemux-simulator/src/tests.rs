@@ -2673,6 +2673,153 @@ esac
         manager.android().drain();
     }
 
+    #[test]
+    fn involuntary_detach_explains_reason_and_sim_devices_does_not_drop_idle_leases() {
+        let log_dir = tempfile::tempdir().unwrap();
+        let log = log_dir.path().join("requests");
+        let (_dir, manager) = helper(&recording_helper(&log));
+
+        run_now(
+            &manager,
+            "agent-akiyama",
+            "/work/academy-mobile",
+            "sim.attach",
+            &json!({ "device": "iPhone 17" }),
+        )
+        .expect("akiyama attach");
+
+        // Age the attachment past the 10-minute idle lease.
+        manager.age_attachment("agent-akiyama", std::time::Duration::from_secs(15 * 60));
+
+        // Another agent listing devices sees it available (inUseBy: null) without dropping akiyama.
+        let listed = run_now(
+            &manager,
+            "agent-other",
+            "/work/other",
+            "sim.devices",
+            &json!({}),
+        )
+        .expect("other sim.devices");
+        assert_eq!(listed["devices"][0]["inUseBy"], json!(null));
+        assert!(
+            manager.attached("agent-akiyama").is_some(),
+            "read-only sim.devices must not silently detach an idle holder"
+        );
+
+        // When another agent actually attaches that device, it reclaims the expired lease and
+        // akiyama's next sim call explains why it was detached.
+        run_now(
+            &manager,
+            "agent-other",
+            "/work/other",
+            "sim.attach",
+            &json!({ "device": "iPhone 17" }),
+        )
+        .expect("other reclaims idle device");
+        let idle_err = run_now(
+            &manager,
+            "agent-akiyama",
+            "/work/academy-mobile",
+            "sim.state",
+            &json!({}),
+        )
+        .unwrap_err();
+        assert!(
+            idle_err.contains("iPhone 17 (U1)")
+                && idle_err.contains("15 min idle")
+                && idle_err.contains("sim attach"),
+            "{idle_err}"
+        );
+
+        // Turn ended, sleep, and person stop each record their own plain reason.
+        manager.end_turn("agent-other");
+        let turn_err = run_now(
+            &manager,
+            "agent-other",
+            "/work/other",
+            "sim.state",
+            &json!({}),
+        )
+        .unwrap_err();
+        assert!(
+            turn_err.contains("previous turn ended") && turn_err.contains("sim attach"),
+            "{turn_err}"
+        );
+
+        run_now(
+            &manager,
+            "agent-other",
+            "/work/other",
+            "sim.attach",
+            &json!({ "device": "iPhone 17" }),
+        )
+        .expect("reattach clears reason");
+        manager.sleep_agent("agent-other");
+        let sleep_err = run_now(
+            &manager,
+            "agent-other",
+            "/work/other",
+            "sim.state",
+            &json!({}),
+        )
+        .unwrap_err();
+        assert!(
+            sleep_err.contains("asleep") && sleep_err.contains("sim attach"),
+            "{sleep_err}"
+        );
+
+        run_now(
+            &manager,
+            "agent-other",
+            "/work/other",
+            "sim.attach",
+            &json!({ "device": "iPhone 17" }),
+        )
+        .expect("reattach");
+        manager.stop("agent-other");
+        let stop_err = run_now(
+            &manager,
+            "agent-other",
+            "/work/other",
+            "sim.detach",
+            &json!({}),
+        )
+        .unwrap_err();
+        assert!(
+            stop_err.contains("stopped by the person") && stop_err.contains("sim attach"),
+            "{stop_err}"
+        );
+
+        // Explicit sim.detach clears any involuntary detach reason back to the standard error.
+        run_now(
+            &manager,
+            "agent-other",
+            "/work/other",
+            "sim.attach",
+            &json!({ "device": "iPhone 17" }),
+        )
+        .expect("reattach");
+        run_now(
+            &manager,
+            "agent-other",
+            "/work/other",
+            "sim.detach",
+            &json!({}),
+        )
+        .expect("explicit detach");
+        assert_eq!(
+            run_now(
+                &manager,
+                "agent-other",
+                "/work/other",
+                "sim.state",
+                &json!({}),
+            )
+            .unwrap_err(),
+            "no simulator is attached; call sim attach first"
+        );
+    }
+
     /// An agent's whole round on a real simulator:
     /// `SIKEMUX_SIM_EXECUTABLE=… cargo test --lib simulator -- --ignored`.
     #[test]

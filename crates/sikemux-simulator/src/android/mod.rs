@@ -39,9 +39,11 @@ const LOGCAT_READY_WAIT: Duration = Duration::from_millis(500);
 const LOW_DATA_MB: u64 = 500;
 const LOW_DATA_KB: u64 = LOW_DATA_MB * 1024;
 const MAX_REPORTED_PACKAGES: usize = 5;
+const MAX_WARNING_PACKAGES: usize = 3;
 const STORAGE_CHECK_TIMEOUT: Duration = Duration::from_secs(3);
 const PIDOF_TIMEOUT: Duration = Duration::from_secs(3);
 const PACKAGE_SIZES_TIMEOUT: Duration = Duration::from_secs(10);
+const LOW_WARNING_PACKAGES_TIMEOUT: Duration = Duration::from_secs(4);
 const PACKAGE_SIZES_CMD: &str = r#"pm list packages -3 -f | while IFS= read -r line; do p=${line#package:}; [ "$p" = "$line" ] && continue; pkg=${p##*=}; apk=${p%=*}; dir=${apk%/*}; set -- $(du -sk "$dir" 2>/dev/null); kb=$1; if [ -z "$kb" ]; then set -- $(du -sk "$apk" 2>/dev/null); kb=$1; fi; printf '%s %s\n' "${kb:-0}" "$pkg"; done"#;
 const DISPLAY_PROBE_CMD: &str = "wm size; echo '---'; wm density";
 const ATTACH_PROBE_CMD: &str =
@@ -989,11 +991,17 @@ impl Android {
     }
 
     async fn third_party_package_sizes(&self, serial: &str) -> Vec<(String, u64)> {
+        self.third_party_package_sizes_within(serial, PACKAGE_SIZES_TIMEOUT)
+            .await
+    }
+
+    async fn third_party_package_sizes_within(
+        &self,
+        serial: &str,
+        timeout: Duration,
+    ) -> Vec<(String, u64)> {
         let Ok(output) = self
-            .adb(
-                &["-s", serial, "shell", PACKAGE_SIZES_CMD],
-                PACKAGE_SIZES_TIMEOUT,
-            )
+            .adb(&["-s", serial, "shell", PACKAGE_SIZES_CMD], timeout)
             .await
         else {
             return Vec::new();
@@ -1004,7 +1012,13 @@ impl Android {
     pub(crate) async fn low_storage_warning(&self, udid: &str) -> Option<String> {
         let serial = self.target(udid).serial?;
         let space = self.data_space(&serial).await?;
-        low_storage_warning_for(space)
+        if space.available_kb >= LOW_DATA_KB {
+            return None;
+        }
+        let packages = self
+            .third_party_package_sizes_within(&serial, LOW_WARNING_PACKAGES_TIMEOUT)
+            .await;
+        low_storage_warning_for(space, &packages)
     }
 
     async fn storage_error(&self, serial: &str, error: &str) -> String {
@@ -1949,9 +1963,17 @@ fn parse_df_k(output: &str) -> Option<DataSpace> {
     None
 }
 
-fn low_storage_warning_for(space: DataSpace) -> Option<String> {
+fn low_storage_warning_for(space: DataSpace, packages: &[(String, u64)]) -> Option<String> {
     if space.available_kb >= LOW_DATA_KB {
         return None;
+    }
+    if !packages.is_empty() {
+        return Some(format!(
+            "Low /data storage: {} MB free ({}% used); largest apps: {}. Free space with sim uninstall <bundleId> on unused apps.",
+            space.available_mb(),
+            space.used_percent,
+            format_package_sizes_limit(packages, MAX_WARNING_PACKAGES),
+        ));
     }
     Some(format!(
         "Low /data storage: {} MB free ({}% used); APK installs may fail. Free space with sim uninstall <bundleId> on unused apps.",
@@ -1975,16 +1997,20 @@ fn parse_package_sizes(output: &str) -> Vec<(String, u64)> {
 }
 
 fn format_package_sizes(packages: &[(String, u64)]) -> String {
+    format_package_sizes_limit(packages, MAX_REPORTED_PACKAGES)
+}
+
+fn format_package_sizes_limit(packages: &[(String, u64)], limit: usize) -> String {
     let mut shown: Vec<String> = packages
         .iter()
-        .take(MAX_REPORTED_PACKAGES)
+        .take(limit)
         .map(|(package, kb)| match *kb {
             0 => package.clone(),
             1..1024 => format!("{package} (<1 MB)"),
             kb => format!("{package} ({} MB)", (kb + 512) / 1024),
         })
         .collect();
-    if let Some(extra) = packages.len().checked_sub(MAX_REPORTED_PACKAGES) {
+    if let Some(extra) = packages.len().checked_sub(limit) {
         if extra > 0 {
             shown.push(format!("+{extra} more"));
         }
@@ -2789,12 +2815,31 @@ esac
         assert_eq!(wrapped_space.available_mb(), 393);
         assert_eq!(wrapped_space.used_percent, 94);
 
-        let warning = low_storage_warning_for(space).expect("149 MB free should warn");
+        let warning = low_storage_warning_for(space, &[]).expect("149 MB free should warn");
         assert!(
             warning.contains("149 MB free")
                 && warning.contains("98% used")
                 && warning.contains("sim uninstall"),
             "{warning}"
+        );
+
+        let with_apps = low_storage_warning_for(
+            space,
+            &[
+                ("com.a".into(), 262_144),
+                ("com.b".into(), 104_820),
+                ("com.c".into(), 98_144),
+                ("com.d".into(), 15_360),
+            ],
+        )
+        .expect("should list top 3 space hogs");
+        assert!(
+            with_apps.contains("149 MB free")
+                && with_apps.contains(
+                    "largest apps: com.a (256 MB), com.b (102 MB), com.c (96 MB), +1 more"
+                )
+                && with_apps.contains("sim uninstall <bundleId>"),
+            "{with_apps}"
         );
 
         let at_threshold = DataSpace {
@@ -2803,13 +2848,14 @@ esac
             available_kb: LOW_DATA_KB,
             used_percent: 92,
         };
-        assert_eq!(low_storage_warning_for(at_threshold), None);
+        assert_eq!(low_storage_warning_for(at_threshold, &[]), None);
 
         let just_below = DataSpace {
             available_kb: LOW_DATA_KB - 1,
             ..at_threshold
         };
-        let below_warning = low_storage_warning_for(just_below).expect("499 MB free should warn");
+        let below_warning =
+            low_storage_warning_for(just_below, &[]).expect("499 MB free should warn");
         assert!(below_warning.contains("499 MB free"), "{below_warning}");
         assert_eq!(parse_df_k("Filesystem 1K-blocks Used Available"), None);
     }
@@ -2863,6 +2909,7 @@ esac
     async fn low_storage_warning_and_install_error_use_live_device_diagnostics() {
         let dir = tempfile::tempdir().unwrap();
         let mode = dir.path().join("mode");
+        let pkg_probes = dir.path().join("pkg_probes");
         let script = format!(
             r#"#!/bin/sh
 if [ "$1" = "-s" ]; then shift 2; fi
@@ -2872,13 +2919,19 @@ case "$1" in
     shift
     case "$*" in
       "df -k /data")
-        if [ "$(cat '{mode}')" = "df-fail" ]; then
+        m=$(cat '{mode}')
+        if [ "$m" = "df-fail" ]; then
           exit 1
+        elif [ "$m" = "healthy" ]; then
+          printf 'Filesystem      1K-blocks    Used Available Use%% Mounted on\n'
+          printf '/dev/block/dm-5   6082144 3000000   3082144  50%% /data/user/0\n'
+          exit 0
         fi
         printf 'Filesystem      1K-blocks    Used Available Use%% Mounted on\n'
         printf '/dev/block/dm-5   6082144 5537104    152576  98%% /data/user/0\n'
         ;;
       *"pm list packages -3 -f"*)
+        echo probe >> '{pkg_probes}'
         printf '262144 com.nodelike.sikemux.mobile.dev\n'
         printf '104820 com.swishx.app\n'
         ;;
@@ -2893,8 +2946,16 @@ case "$1" in
 esac
 "#,
             mode = mode.display(),
+            pkg_probes = pkg_probes.display(),
         );
         let (_sdk, android) = fake_sdk(&script);
+
+        std::fs::write(&mode, "healthy").unwrap();
+        assert_eq!(android.low_storage_warning("adb:pixel").await, None);
+        assert!(
+            !pkg_probes.exists(),
+            "healthy /data must not run package-size probe"
+        );
 
         std::fs::write(&mode, "low").unwrap();
         let warning = android
@@ -2902,7 +2963,10 @@ esac
             .await
             .expect("should warn when /data has <500 MB free");
         assert!(
-            warning.contains("149 MB free") && warning.contains("98% used"),
+            warning.contains("149 MB free")
+                && warning.contains("98% used")
+                && warning.contains("com.nodelike.sikemux.mobile.dev (256 MB)")
+                && warning.contains("com.swishx.app (102 MB)"),
             "{warning}"
         );
 

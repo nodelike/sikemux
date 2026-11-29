@@ -159,9 +159,28 @@ struct SavedAttachment {
     screen: Option<(f64, f64)>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DetachReason {
+    IdleLease,
+    TurnEnded,
+    Asleep,
+    StoppedByPerson,
+    Explicit,
+}
+
+#[derive(Clone, Debug)]
+struct Detached {
+    name: String,
+    udid: String,
+    reason: DetachReason,
+    idle_mins: Option<u64>,
+}
+
 #[derive(Default)]
 struct Shared {
     attachments: HashMap<String, Attachment>,
+    /// Why each agent's last simulator attachment was dropped involuntarily, until it reattaches or leaves.
+    detached: HashMap<String, Detached>,
     /// The device the person picked on each agent's desk.
     desk: HashMap<String, String>,
     /// The device each project last used.
@@ -300,6 +319,13 @@ impl SimulatorManager {
     #[cfg(all(test, unix))]
     pub(crate) fn set_test_machine(&self, machine: load::Machine, external_ui: bool) {
         *self.test_machine.locked() = Some((machine, external_ui));
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn age_attachment(&self, agent_id: &str, by: Duration) {
+        if let Some(attachment) = self.shared.locked().attachments.get_mut(agent_id) {
+            attachment.used = Instant::now().checked_sub(by).unwrap_or(attachment.used);
+        }
     }
 
     /// The helper's own requests, as a window's device view sends them.
@@ -481,12 +507,29 @@ impl SimulatorManager {
         self.shared.locked().booted.clone()
     }
 
-    pub(crate) fn held_by_others(&self, agent_id: &str) -> HashMap<String, Claim> {
-        self.expire_leases(agent_id);
+    pub(crate) fn is_expired_lease(&self, claim: &Claim, requester: &str) -> bool {
+        if claim.pid != std::process::id() || claim.agent_id == requester {
+            return false;
+        }
+        self.shared
+            .locked()
+            .attachments
+            .get(&claim.agent_id)
+            .is_some_and(|attachment| lapsed(attachment.used, LEASE))
+    }
+
+    pub(crate) fn all_held_by_others(&self, agent_id: &str) -> HashMap<String, Claim> {
         self.claims
             .all()
             .into_iter()
             .filter(|(_, claim)| !self.is_mine(claim, agent_id))
+            .collect()
+    }
+
+    pub(crate) fn held_by_others(&self, agent_id: &str) -> HashMap<String, Claim> {
+        self.all_held_by_others(agent_id)
+            .into_iter()
+            .filter(|(_, claim)| !self.is_expired_lease(claim, agent_id))
             .collect()
     }
 
@@ -497,11 +540,19 @@ impl SimulatorManager {
         project: &str,
         device: &Device,
     ) -> Result<(), String> {
-        self.claims
-            .claim(&device.udid, agent_id, project)
-            .map_err(|holder| tools::in_use(device, &holder))?;
+        if let Err(holder) = self.claims.claim(&device.udid, agent_id, project) {
+            if self.is_expired_lease(&holder, agent_id) {
+                self.release_for(&holder.agent_id, DetachReason::IdleLease);
+                self.claims
+                    .claim(&device.udid, agent_id, project)
+                    .map_err(|holder| tools::in_use(device, &holder))?;
+            } else {
+                return Err(tools::in_use(device, &holder));
+            }
+        }
         let previous = {
             let mut shared = self.shared.locked();
+            shared.detached.remove(agent_id);
             shared
                 .projects
                 .insert(project.to_owned(), device.udid.clone());
@@ -532,13 +583,64 @@ impl SimulatorManager {
         }
     }
 
-    /// Lets go of the agent's device, and tells the desk.
-    pub(crate) fn release(&self, agent_id: &str) -> Option<Device> {
-        let attachment = self.shared.locked().attachments.remove(agent_id)?;
+    /// Lets go of the agent's device, recording `reason` when dropped involuntarily, and tells the desk.
+    pub(crate) fn release_for(&self, agent_id: &str, reason: DetachReason) -> Option<Device> {
+        let attachment = {
+            let mut shared = self.shared.locked();
+            let attachment = shared.attachments.remove(agent_id)?;
+            if reason == DetachReason::Explicit {
+                shared.detached.remove(agent_id);
+            } else {
+                let idle_mins = (reason == DetachReason::IdleLease)
+                    .then(|| (attachment.used.elapsed().as_secs() / 60).max(LEASE.as_secs() / 60));
+                shared.detached.insert(
+                    agent_id.to_owned(),
+                    Detached {
+                        name: attachment.device.name.clone(),
+                        udid: attachment.device.udid.clone(),
+                        reason,
+                        idle_mins,
+                    },
+                );
+            }
+            attachment
+        };
         self.claims.release(&attachment.device.udid, agent_id);
         self.emit(tools::DETACHED_EVENT, json!({ "agentId": agent_id }));
         self.let_go(attachment.device.clone());
         Some(attachment.device)
+    }
+
+    /// Lets go of the agent's device, and tells the desk.
+    pub(crate) fn release(&self, agent_id: &str) -> Option<Device> {
+        self.release_for(agent_id, DetachReason::Explicit)
+    }
+
+    /// Why this agent's previous simulator was involuntarily detached, if any.
+    pub(crate) fn detach_reason_error(&self, agent_id: &str) -> Option<String> {
+        let detached = self.shared.locked().detached.get(agent_id)?.clone();
+        let device = format!("{} ({})", detached.name, detached.udid);
+        match detached.reason {
+            DetachReason::IdleLease => Some(format!(
+                "{device} was detached after {} min idle (reclaimed by another agent); call sim attach to reattach",
+                detached.idle_mins.unwrap_or(LEASE.as_secs() / 60)
+            )),
+            DetachReason::TurnEnded => Some(format!(
+                "{device} was detached when your previous turn ended; call sim attach to reattach"
+            )),
+            DetachReason::Asleep => Some(format!(
+                "{device} was detached while this chat was asleep; call sim attach to reattach"
+            )),
+            DetachReason::StoppedByPerson => Some(format!(
+                "{device} was stopped by the person; call sim attach to reattach"
+            )),
+            DetachReason::Explicit => None,
+        }
+    }
+
+    pub(crate) fn no_attachment_error(&self, agent_id: &str) -> String {
+        self.detach_reason_error(agent_id)
+            .unwrap_or_else(|| "no simulator is attached; call sim attach first".into())
     }
 
     /// The agent's turn ended, so the device it attached is free for another agent. It keeps
@@ -546,7 +648,14 @@ impl SimulatorManager {
     pub fn end_turn(&self, agent_id: &str) {
         self.cancel(agent_id);
         self.leave_line(agent_id);
-        self.release(agent_id);
+        self.release_for(agent_id, DetachReason::TurnEnded);
+    }
+
+    /// The agent went to sleep, so the device it attached is free for another agent.
+    pub fn sleep_agent(&self, agent_id: &str) {
+        self.cancel(agent_id);
+        self.leave_line(agent_id);
+        self.release_for(agent_id, DetachReason::Asleep);
     }
 
     /// The agent is gone: it stopped, crashed or was closed.
@@ -554,6 +663,7 @@ impl SimulatorManager {
         self.cancel(agent_id);
         self.release(agent_id);
         let mut shared = self.shared.locked();
+        shared.detached.remove(agent_id);
         shared.desk.remove(agent_id);
         shared.offered.remove(agent_id);
         shared.line.leave(agent_id);
@@ -986,7 +1096,7 @@ impl SimulatorManager {
     pub fn stop(&self, agent_id: &str) {
         self.cancel(agent_id);
         self.leave_line(agent_id);
-        let Some(device) = self.release(agent_id) else {
+        let Some(device) = self.release_for(agent_id, DetachReason::StoppedByPerson) else {
             return;
         };
         let Some(manager) = self.me.upgrade().filter(|_| self.helper.is_none()) else {
@@ -1016,7 +1126,7 @@ impl SimulatorManager {
             .map(|(agent_id, _)| agent_id.clone())
             .collect();
         for agent_id in expired {
-            self.release(&agent_id);
+            self.release_for(&agent_id, DetachReason::IdleLease);
         }
     }
 
