@@ -1151,12 +1151,13 @@ async fn a_push_that_deploys_offers_to_always_allow_deploys_at_its_place() {
     }
 }
 
-/// On 2026-11-29 one push to a project's own main was held nine times, a new call each try.
-/// Each named another project's Vercel place, which the push never touched, and offered to
-/// stop asking at that place: a deploy on Vercel names no project, so each of them asks.
+/// On 2026-11-29 one commit's push to its project's own main waited on seven calls in a row,
+/// a new one each try. Each named one other project's Vercel place, which the push never
+/// touched, and offered to stop asking there: a deploy on Vercel names no project, so every
+/// project's Vercel place asks about it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_push_other_projects_ask_about_waits_on_one_call_naming_them_all() {
-    let (ours, site, blog) = (repo(), repo(), repo());
+    let (ours, site, blog, docs) = (repo(), repo(), repo(), repo());
     let (cwd, project) = work_of(&ours);
     let named = |dir: &tempfile::TempDir, name: &str| {
         let work = dir.path().join("work");
@@ -1171,18 +1172,33 @@ async fn a_push_other_projects_ask_about_waits_on_one_call_naming_them_all() {
     for (dir, name) in [(&site, "site"), (&blog, "blog")] {
         core.workspaces().project_for(&named(dir, name)).unwrap();
     }
-    let push = || Ship {
+    let first = core.workspaces().project_paths().remove(0);
+    change(&core, &first.to_string_lossy(), |kept| {
+        kept.places.push(vercel_place());
+        Ok(())
+    })
+    .unwrap();
+    let push = |what: &str| Ship {
         kind: ShipKind::Push,
-        what: "git push origin HEAD:main".to_owned(),
+        what: what.to_owned(),
         target: None,
     };
+    let main = || push("git push origin HEAD:main");
     let offers = |call: &PersonCall| -> Vec<String> {
         (call.options.iter())
             .map(|option| option.id.clone())
             .collect()
     };
+    let new_call = |before: &[PersonCall]| {
+        (open_calls(&core).into_iter())
+            .find(|call| !before.iter().any(|known| known.id == call.id))
+            .unwrap()
+    };
+    let refused = |said: Result<Option<Deploy>, String>| {
+        said.err().is_some_and(|said| said.starts_with("Not yet"))
+    };
 
-    assert!(run(&core, push(), &cwd).is_err());
+    assert!(run(&core, main(), &cwd).is_err());
     let own = open_calls(&core).remove(0);
     assert!(own.question.contains("shop on Vercel"), "{}", own.question);
     assert!(!own.question.contains("site on Vercel"), "{}", own.question);
@@ -1192,15 +1208,17 @@ async fn a_push_other_projects_ask_about_waits_on_one_call_naming_them_all() {
     );
     answer(&core, &own.id, ship::ALWAYS).await;
 
-    assert!(run(&core, push(), &cwd).is_err());
+    assert!(run(&core, main(), &cwd).is_err());
     let asked = open_calls(&core);
     assert_eq!(asked.len(), 1);
     let question = &asked[0].question;
-    assert!(question.contains("site on Vercel"), "{question}");
-    assert!(question.contains("blog on Vercel"), "{question}");
+    for place in ["site on Vercel", "acme.dev on Vercel", "blog on Vercel"] {
+        assert!(question.contains(place), "{place} is not in: {question}");
+    }
     assert!(!question.contains("shop on Vercel"), "{question}");
     assert_eq!(offers(&asked[0]), ["allow", "refuse"]);
     answer(&core, &asked[0].id, "allow").await;
+    core.ship().turn_started("agent");
 
     let tree = ours.path().join("tree");
     git(
@@ -1215,28 +1233,100 @@ async fn a_push_other_projects_ask_about_waits_on_one_call_naming_them_all() {
     );
     let ran = run(&core, deploy("vercel --prod"), &cwd);
     assert!(ran.is_err(), "the yes ran another command");
-    let ran = run(&core, push(), &tree);
+    let ran = run(&core, main(), &tree);
     assert!(ran.is_err(), "the yes ran the push from another folder");
-    assert!(run(&core, push(), &cwd).is_ok_and(|deploy| deploy.is_some()));
+    let went = run(&core, main(), &cwd).unwrap().unwrap();
+    ship::ended(core.clone(), went, None).await;
+    let retried = run(&core, main(), &cwd);
+    assert!(retried.is_ok_and(|deploy| deploy.is_some()));
     for other in core.workspaces().project_paths() {
         let (places, _) = current(&core, &other.to_string_lossy());
         let untouched =
             |place: &Place| place.shown.level == Level::Mine && place.shown.said_by.is_none();
         assert!(places.iter().all(untouched), "{}", other.display());
     }
+    core.ship().turn_ended("agent");
+    assert!(
+        run(&core, main(), &cwd).is_err(),
+        "the yes outlived its turn"
+    );
 
-    let before: Vec<String> = (open_calls(&core).into_iter())
-        .map(|call| call.id)
-        .collect();
-    assert!(run(&core, push(), &cwd).is_err(), "the yes ran it twice");
-    let again = (open_calls(&core).into_iter())
-        .find(|call| !before.contains(&call.id))
+    let before = open_calls(&core);
+    core.workspaces()
+        .project_for(&named(&docs, "docs"))
         .unwrap();
-    assert_eq!(offers(&again), ["allow", "refuse"]);
-    answer(&core, &again.id, "refuse").await;
-    let said = run(&core, push(), &cwd).err().unwrap_or_default();
+    assert!(run(&core, main(), &cwd).is_err());
+    let wider = new_call(&before);
+    assert!(
+        wider.question.contains("docs on Vercel"),
+        "{}",
+        wider.question
+    );
+    answer(&core, &wider.id, "refuse").await;
+    let said = run(&core, main(), &cwd).err().unwrap_or_default();
     assert!(said.starts_with("Not yet"), "{said}");
-    assert!(said.contains("site on Vercel or blog on Vercel"), "{said}");
+    for place in ["site on Vercel", "blog on Vercel", "docs on Vercel"] {
+        assert!(said.contains(place), "{place} is not in: {said}");
+    }
+    let respelled = run(&core, push("git push origin work:main"), &cwd);
+    assert!(refused(respelled), "a no ended with another spelling");
+    assert!(refused(run(&core, main(), &tree)), "a no ended elsewhere");
+}
+
+/// The call for a tag that two other projects' release places asked about named one of them,
+/// though its yes let the tag go past both.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tag_other_projects_ask_about_names_each_of_their_places() {
+    let dir = repo();
+    let (cwd, _) = work_of(&dir);
+    let releasing = |root: &Path| {
+        std::fs::create_dir_all(root.join(".github/workflows")).unwrap();
+        std::fs::write(root.join(".github/workflows/release.yml"), TAG_RELEASES).unwrap();
+    };
+    releasing(dir.path());
+    let found = found::in_files(dir.path());
+    let core = core_at(None, "/tmp/sikemux-gate-own-tags", found);
+    let others = tempfile::tempdir().unwrap();
+    for name in ["site", "blog"] {
+        let root = others.path().join(name);
+        releasing(&root);
+        core.workspaces().project_for(&root).unwrap();
+    }
+    let tag = |name: &str| Ship {
+        kind: ShipKind::Publish,
+        what: format!("git push origin {name}"),
+        target: Some(Target::Tag { name: name.into() }),
+    };
+    let offers = |call: &PersonCall| -> Vec<String> {
+        (call.options.iter())
+            .map(|option| option.id.clone())
+            .collect()
+    };
+
+    assert!(run(&core, tag("v0.6.2-nightly.1"), &cwd).is_err());
+    let own = open_calls(&core).remove(0);
+    assert!(!own.question.contains(" in site"), "{}", own.question);
+    answer(&core, &own.id, ship::FROM_NOW_ON).await;
+
+    assert!(run(&core, tag("v0.6.2-nightly.2"), &cwd).is_err());
+    let asked = open_calls(&core);
+    assert_eq!(asked.len(), 1);
+    let question = &asked[0].question;
+    assert!(
+        question.starts_with("Publish v0.6.2-nightly.2 to "),
+        "{question}"
+    );
+    for place in [
+        "Nightly releases on GitHub in site",
+        "Nightly releases on GitHub in blog",
+    ] {
+        assert!(question.contains(place), "{place} is not in: {question}");
+    }
+    assert_eq!(offers(&asked[0]), ["allow", "refuse"]);
+    answer(&core, &asked[0].id, "allow").await;
+    let went = run(&core, tag("v0.6.2-nightly.2"), &cwd);
+    assert!(went.is_ok_and(|deploy| deploy.is_some()));
+    assert!(run(&core, tag("v0.6.2-nightly.2"), &cwd).is_err());
 }
 
 /// On a list nobody had confirmed no ask offered "always allow deploys there", and nothing in
