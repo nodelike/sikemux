@@ -330,6 +330,16 @@ pub fn always_tell(core: &Core, project: &str, id: &str, from: Option<String>) -
     set && stored.is_ok()
 }
 
+/// Whether a routine deploy to the place `id` through `repository` still waits for the person's
+/// yes in `project`, as it does at a place the project no longer has.
+pub fn still_asks(core: &Core, project: &str, id: &str, repository: Option<&str>) -> bool {
+    let (places, confirmed) = current(core, project);
+    (places.iter().find(|place| place.shown.id == id)).is_none_or(|place| {
+        let ordinary = !place.recognise.iter().any(judge::releases);
+        place.shown.production && place.level_for(confirmed, repository, ordinary) == Level::Mine
+    })
+}
+
 /// A production call the gate raised was answered: the place counts it.
 pub fn call_answered(core: &Core, call: &PersonCall) {
     let (Some(place), Some(answer)) = (&call.place, &call.answer) else {

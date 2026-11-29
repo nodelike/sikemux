@@ -5,13 +5,14 @@ use sikemux_calls::questions::AnswerParams;
 use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
 use sikemux_view::calls::{
-    AnswerCallParams, CallAnswer, CallClient, CallKind, CallResult, PersonCall, DO_NOT_DOING,
+    AnswerCallParams, CallAnswer, CallClient, CallKind, CallResult, CallState, PersonCall,
+    DO_NOT_DOING,
 };
 
 use super::log::Entry;
 use super::{
-    attached, client_of, kept, key_of, open, outcome, AfterStart, Source, ACCOUNT_REFUSED, GONE,
-    NOT_A_CLIENT, ORG_WAITING,
+    attached, client_of, ended_unused, kept, key_of, open, outcome, AfterStart, Source,
+    ACCOUNT_REFUSED, GONE, NOT_A_CLIENT, ORG_WAITING,
 };
 use crate::server::access::Peer;
 use crate::server::edits::workflows;
@@ -284,26 +285,32 @@ pub const HOLD_REFUSE: &str = "refuse";
 /// longer count is taken back; and each other answer reaches its askers if it had not. A stopped
 /// agent hears when it starts again.
 pub(super) async fn after_restart(core: &Arc<Core>, left: AfterStart) {
-    let lost = {
+    let (lost, unstored) = {
         let core = core.clone();
-        let taken_back = move || {
-            (left.gated.into_iter())
+        let (gated, levelled) = (left.gated, left.levelled);
+        let closed = move || {
+            let lost: Vec<String> = (gated.into_iter())
                 .filter(|id| {
                     !crate::server::ship::yes_counts(&core, id) && take_back_lost(&core, id)
                 })
-                .collect::<Vec<String>>()
+                .collect();
+            let unstored: Vec<String> = (levelled.into_iter())
+                .filter(|id| still_asks(&core, id) && close_unused(&core, id))
+                .collect();
+            (lost, unstored)
         };
-        tokio::task::spawn_blocking(taken_back)
+        tokio::task::spawn_blocking(closed)
             .await
             .unwrap_or_default()
     };
+    let unused: Vec<String> = left.unused.into_iter().chain(unstored).collect();
     let said = [
         (
             left.lapsed,
             "Sikemux restarted before the person's yes to \"{}\" was used, so it lapsed. Try it again when you need it; that asks them again.",
         ),
         (
-            left.unused,
+            unused,
             "Sikemux restarted, so the person's yes to \"{}\" no longer stands. Sikemux doesn't know whether what it allowed ran before the restart, so check before you run it again.",
         ),
         (
@@ -331,6 +338,35 @@ pub(super) async fn after_restart(core: &Arc<Core>, left: AfterStart) {
         redeliver(core, &id).await;
     }
     core.person_calls().changed(core);
+}
+
+/// Whether the place of the gate's call `id` still waits for the person's yes, so the level its
+/// yes was to set there is not kept. Reads the project's files, so it blocks.
+fn still_asks(core: &Core, id: &str) -> bool {
+    call_any(core, id).is_some_and(|call| {
+        call.place.as_ref().is_none_or(|place| {
+            let repository = place.repository.as_deref();
+            crate::server::places::still_asks(core, &call.project, &place.id, repository)
+        })
+    })
+}
+
+/// Closes the gate's call `id` as one whose yes a restart ended unused, unless it has come to
+/// something meanwhile.
+fn close_unused(core: &Core, id: &str) -> bool {
+    let mut book = core.person_calls().book.locked();
+    let waits = kept(&book, id)
+        .is_some_and(|kept| kept.call.state == CallState::Answered && kept.call.outcome.is_none());
+    if waits {
+        core.person_calls().write(
+            &mut book,
+            Entry::Came {
+                id: id.to_owned(),
+                outcome: ended_unused(),
+            },
+        );
+    }
+    waits
 }
 
 /// Closes the gate's call `id`, unless the person answered it meanwhile.
