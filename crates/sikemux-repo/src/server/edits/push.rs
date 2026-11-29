@@ -596,7 +596,10 @@ fn push_once(
     }
     let shown = |commits: &[&Unpushed]| -> Vec<String> {
         (commits.iter())
-            .map(|commit| format!("{} {}", short(&commit.id), commit.subject))
+            .map(|commit| match commit.by.as_str() {
+                NO_AGENT => format!("{} {}", short(&commit.id), commit.subject),
+                by => format!("{} {} (by {by})", short(&commit.id), commit.subject),
+            })
             .collect()
     };
     let held_ids: Vec<String> = (unpushed.iter())
@@ -982,6 +985,8 @@ const LANDED: &str = "land: the land queue, once the remote took it";
 
 const WITHOUT_THEIRS: &str = "without other agents' unpushed commits";
 
+const NO_AGENT: &str = "no agent";
+
 pub fn line(text: String) -> String {
     text.trim().to_owned()
 }
@@ -1026,7 +1031,7 @@ fn unpushed(
                 id: id.to_owned(),
                 mine,
                 by: if by.is_empty() {
-                    "no agent".to_owned()
+                    NO_AGENT.to_owned()
                 } else {
                     by
                 },
