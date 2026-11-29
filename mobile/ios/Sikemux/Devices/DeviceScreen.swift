@@ -155,6 +155,8 @@ private struct DeviceContent: View {
                             case .terminals: Terminals(view: view, scope: scope)
                             case .calls:
                                 CallsTab(core: core, view: view, scope: scope)
+                            case .artifacts:
+                                ArtifactsTab(core: core, view: view, scope: scope)
                             default:
                                 DeviceAgents(
                                     core: core, view: view, scope: scope, provider: provider,
@@ -166,6 +168,11 @@ private struct DeviceContent: View {
                         .padding(.horizontal, 16)
                     }
                     .padding(.bottom, bottomGap + 24)
+                }
+                .refreshable {
+                    if tab == .artifacts {
+                        await HostArtifacts.of(core).refresh()
+                    }
                 }
                 .coordinateSpace(.named("list"))
                 .onGeometryChange(for: CGFloat.self) {
@@ -249,7 +256,7 @@ private struct DeviceContent: View {
     @ViewBuilder
     private func navActions(_ view: DeviceView, device: PairedDevice?, status: HostStatus) -> some View {
         let scope = view.project(id: device?.project)
-        if status.online && !searching {
+        if status.online && !searching && tab != .artifacts {
             IconButton(icon: Icons.search, label: "Search chats") {
                 Haptics.tap()
                 searching = true
@@ -440,6 +447,7 @@ private struct HostTabs: View {
             segment(.agents, String(localized: "Agents"), Icons.agent, palette.accent)
             segment(.terminals, String(localized: "Terminals"), Icons.terminal, palette.warn)
             segment(.calls, CallWords.calls, Icons.message, palette.warn, count: calling)
+            segment(.artifacts, ArtifactWords.artifacts, Icons.presentation, palette.live)
         }
         .padding(3)
         .background {
@@ -461,22 +469,24 @@ private struct HostTabs: View {
         return Button {
             onSwitch(which)
         } label: {
-            HStack(spacing: 6) {
-                IconView(icon: icon, size: 15).foregroundStyle(tint)
+            HStack(spacing: 4) {
+                IconView(icon: icon, size: 13.5).foregroundStyle(tint)
                 Text(label)
-                    .font(Theme.ui(14, .semibold))
+                    .font(Theme.ui(12.5, .semibold))
                     .tracking(-0.15)
                     .foregroundStyle(on ? palette.ink : palette.secondary)
                     .lineLimit(1)
+                    .minimumScaleFactor(0.85)
                 if count > 0 {
                     Text("\(count)")
-                        .font(Theme.ui(11, .semibold))
+                        .font(Theme.ui(10.5, .semibold))
                         .foregroundStyle(palette.ground)
-                        .padding(.horizontal, 5)
-                        .frame(minWidth: 16, minHeight: 16)
+                        .padding(.horizontal, 4.5)
+                        .frame(minWidth: 15, minHeight: 15)
                         .background(Capsule().fill(palette.ink))
                 }
             }
+            .padding(.horizontal, 4)
             .frame(maxWidth: .infinity, minHeight: 34)
             .background(
                 RoundedRectangle(cornerRadius: 9, style: .continuous).fill(on ? palette.active : .clear)

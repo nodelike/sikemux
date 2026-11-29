@@ -5,13 +5,14 @@ import Observation
 /// `/device/<core>?tab=terminals`, `/device/<core>/chat/<agent>`, `/device/<core>/new?project=…`.
 enum Route: Hashable {
     enum DeviceTab: String {
-        case agents, terminals, recent, calls
+        case agents, terminals, recent, calls, artifacts
     }
 
     case device(core: String, tab: DeviceTab? = nil)
     case chat(core: String, agent: String)
     /// Every call waiting on the person, scrolled to call `call`.
     case call(core: String, call: String)
+    case artifact(core: String, id: String, title: String? = nil)
     case newChat(core: String, project: String? = nil, launcher: String? = nil)
     case pairing(core: String)
     case hostSignIn
@@ -36,6 +37,8 @@ enum Route: Hashable {
                 self = .chat(core: core, agent: words[3])
             case "call" where words.count > 3:
                 self = .call(core: core, call: words[3])
+            case "artifact" where words.count > 3, "page" where words.count > 3:
+                self = .artifact(core: core, id: words[3])
             case "new": self = .newChat(core: core, project: query["project"], launcher: query["launcher"])
             case "pairing": self = .pairing(core: core)
             default: return nil
@@ -54,7 +57,9 @@ enum Route: Hashable {
     /// The screens a link to this one opens over, so back goes where it would have.
     var under: [Route] {
         switch self {
-        case .chat(let core, _), .call(let core, _), .newChat(let core, _, _), .pairing(let core): [.device(core: core)]
+        case .chat(let core, _), .call(let core, _), .artifact(let core, _, _), .newChat(let core, _, _),
+            .pairing(let core):
+            [.device(core: core)]
         default: []
         }
     }

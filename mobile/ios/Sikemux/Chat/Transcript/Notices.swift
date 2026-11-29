@@ -253,12 +253,19 @@ struct ResourceChip: View {
     }
 }
 
-/// Pages the agent showed, or the worker it names, one row each in a shared frame. The phone has no web view to draw
-/// them in, so a row names the page and where it is.
+/// Pages the agent showed, or the worker it names, one row each in a shared frame. Tapping opens the artifact viewer
+/// when the host is available.
 struct PageCard: View {
     @Environment(\.palette) private var palette
+    @Environment(\.hostCore) private var hostCore
+    var core: String?
     let pages: [PageRef]
     var by: String?
+
+    private var targetCore: String? {
+        let resolved = core ?? hostCore
+        return resolved.isEmpty ? nil : resolved
+    }
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 10)
@@ -268,26 +275,48 @@ struct PageCard: View {
                 row(page)
             }
         }
+        .clipShape(shape)
         .background(shape.fill(palette.raised))
         .overlay(shape.strokeBorder(palette.border, lineWidth: 1))
         .padding(.vertical, 6)
     }
 
+    @ViewBuilder
     private func row(_ page: PageRef) -> some View {
         let place = by.map { String(localized: "@\($0)'s artifact") } ?? String(localized: "In Artifacts")
-        return HStack(spacing: 10) {
+        let rowBody = HStack(spacing: 10) {
             IconView(icon: Icons.presentation, size: 14).foregroundStyle(palette.inkDim)
             VStack(alignment: .leading, spacing: 2) {
                 Text(page.title).font(Theme.ui(14, .medium)).foregroundStyle(palette.ink).lineLimit(2)
                     .truncationMode(.tail).fixedSize(horizontal: false, vertical: true)
                 Text(place).font(Theme.ui(12)).foregroundStyle(palette.inkFaint).lineLimit(1)
             }
+            Spacer(minLength: 4)
+            if targetCore != nil {
+                IconView(icon: Icons.chevron, size: 12).foregroundStyle(palette.rest)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.vertical, 8)
         .padding(.horizontal, 10)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Artifact \(page.title), \(place)")
+        .contentShape(Rectangle())
+
+        if let targetCore {
+            Button {
+                Haptics.tap()
+                Router.shared.push(.artifact(core: targetCore, id: page.id, title: page.title))
+            } label: {
+                rowBody
+            }
+            .buttonStyle(ActiveFill(radius: 0))
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Artifact \(page.title), \(place)")
+            .accessibilityAddTraits(.isButton)
+        } else {
+            rowBody
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("Artifact \(page.title), \(place)")
+        }
     }
 }
 

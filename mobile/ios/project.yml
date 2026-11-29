@@ -106,6 +106,7 @@ targets:
       - target: SikemuxShare
       - target: SikemuxWidgets
       - sdk: SystemConfiguration.framework
+      - sdk: WebKit.framework
       - package: Sentry
         product: Sentry
     info:

@@ -48,7 +48,7 @@ struct CallBody: View {
                     .padding(.top, 14)
             }
             if let page = call.page {
-                PageCard(pages: ([page] + (call.morePages ?? [])).map { PageRef(id: $0.id, title: $0.title) })
+                PageCard(core: core, pages: ([page] + (call.morePages ?? [])).map { PageRef(id: $0.id, title: $0.title) })
                     .padding(.top, 6)
             }
             pictures
