@@ -156,12 +156,6 @@ export const schema = {
           type: "array",
           items: { $ref: "#/$defs/OrgId" },
         },
-        giftEnds: {
-          description:
-            "For a person holding the plan as a gift, with nothing paid: when it ends.",
-          type: "string",
-          format: "date-time",
-        },
       },
       required: ["plan", "features", "boxes"],
       additionalProperties: false,
@@ -287,9 +281,9 @@ export const schema = {
     },
     BillingPayer: {
       description:
-        "Who a product may be bought by: a person, an org, or either.",
+        "Who a product may be bought by: an org, or either a person or an org.",
       type: "string",
-      enum: ["person", "org", "either"],
+      enum: ["org", "either"],
     },
     BillingPlan: {
       description:
@@ -342,7 +336,7 @@ export const schema = {
     BillingProductId: {
       description: "What can be bought: a plan, or one of the Shed's boxes.",
       type: "string",
-      enum: ["pro", "team", "shed", "shed_always_on", "shed_large"],
+      enum: ["team", "shed", "shed_always_on", "shed_large"],
     },
     BillingProductKind: {
       description:
@@ -351,10 +345,9 @@ export const schema = {
       enum: ["plan", "shed"],
     },
     BillingUnit: {
-      description:
-        "What the quantity counts: the one account, a seat in an org, or a box.",
+      description: "What the quantity counts: a seat in an org, or a box.",
       type: "string",
-      enum: ["account", "seat", "box"],
+      enum: ["seat", "box"],
     },
     Challenge: {
       description: "A one-time value a device signs to prove it holds its key.",
@@ -1161,11 +1154,6 @@ export const schema = {
           type: "string",
           format: "date-time",
         },
-        partlyRefunded: {
-          description:
-            "What the provider paid back of a payment it did not refund in full, such as the unused days of a Pro paused for a seat.",
-          $ref: "#/$defs/Money",
-        },
         refundableUntil: {
           description:
             "Only on a plan's first payment, while the plan may still be refunded.",
@@ -1182,7 +1170,7 @@ export const schema = {
     },
     InvoiceLine: {
       description:
-        "One product a payment was for, and how many accounts, seats or boxes of it the subscription held after it.",
+        "One product a payment was for, and how many seats or boxes of it the subscription held after it.",
       type: "object",
       properties: {
         product: { $ref: "#/$defs/BillingProductId" },
@@ -3230,8 +3218,7 @@ export const schema = {
       additionalProperties: false,
     },
     PlanFeature: {
-      description:
-        "Something a paid plan includes. Free's are everyone's and are not listed.",
+      description: "Something a plan includes.",
       type: "string",
       enum: [
         "sync",
@@ -3252,7 +3239,7 @@ export const schema = {
       description:
         "A plan. Free is having no paid plan; Team is held through a seat in an org whose Team plan is paid.",
       type: "string",
-      enum: ["free", "pro", "team"],
+      enum: ["free", "team"],
     },
     PlanPayer: {
       description:
@@ -3433,27 +3420,6 @@ export const schema = {
       type: "string",
       pattern: "^[A-Za-z0-9_-]+$",
       maxLength: 6000000,
-    },
-    SeatPause: {
-      description:
-        "A person's own Pro, paused at the provider while a seat in an org includes Pro, so it is never paid twice. Its status stays active: the paid time it had left is kept and counts as Pro once no seat does.",
-      type: "object",
-      properties: {
-        orgs: {
-          description:
-            "The names of the orgs whose seat includes Pro now. Empty once the last seat ended and the kept time is running.",
-          type: "array",
-          items: { type: "string" },
-        },
-        resumesAt: {
-          description:
-            "Once no seat includes Pro: when the kept time runs out and the provider bills a new period.",
-          type: "string",
-          format: "date-time",
-        },
-      },
-      required: ["orgs"],
-      additionalProperties: false,
     },
     ShareAnswer: {
       description: "Host only: the sealed answer to one viewer's question.",
@@ -4305,7 +4271,6 @@ export const schema = {
             "What the refund returns, or returns once paid: every payment on the plan in its first refundDays.",
           $ref: "#/$defs/Money",
         },
-        seatPause: { $ref: "#/$defs/SeatPause" },
       },
       required: [
         "id",

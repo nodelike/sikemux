@@ -1,0 +1,5 @@
+{
+  "id": "free",
+  "name": "Free",
+  "features": ["sync", "move_work", "history_search", "own_triggers"]
+}

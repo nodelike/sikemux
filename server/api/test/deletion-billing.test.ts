@@ -16,7 +16,6 @@ import { purgeAccounts } from "../src/account/purge.ts";
 import { applyProviderEvents } from "../src/billing/apply.ts";
 import { sweepDeletedBilling } from "../src/billing/deleted.ts";
 import type { ProviderRequest } from "../src/billing/provider.ts";
-import { settleSeatPause } from "../src/billing/seat-pause.ts";
 import { StandInProvider } from "../src/billing/stand-in.ts";
 import type { Database } from "../src/db.ts";
 import { RateLimiter } from "../src/limits.ts";
@@ -218,12 +217,12 @@ async function dueForPurge(userId: string) {
 }
 
 describe("deleting an account", () => {
-  it("sets the person's own plan to end at the period's end", async () => {
-    await buy(MEMBER, "pro");
+  it("sets the person's own box to end at the period's end", async () => {
+    await buy(MEMBER, "shed");
     expect((await deleteAccount(MEMBER)).status).toBe(202);
     expect(await subscriptions()).toEqual([
       {
-        product: "pro",
+        product: "shed",
         status: "active",
         cancel_at_period_end: true,
         payer: MEMBER,
@@ -231,8 +230,8 @@ describe("deleting an account", () => {
     ]);
   });
 
-  it("ends a plan paid for on a checkout page left open while the account was deleted", async () => {
-    const pay = await checkout(MEMBER, "pro");
+  it("ends a box paid for on a checkout page left open while the account was deleted", async () => {
+    const pay = await checkout(MEMBER, "shed");
     expect((await deleteAccount(MEMBER)).status).toBe(202);
     expect((await pay()).status).toBe(303);
     expect((await subscriptions())[0]?.cancel_at_period_end).toBe(false);
@@ -241,9 +240,9 @@ describe("deleting an account", () => {
     expect((await subscriptions())[0]?.cancel_at_period_end).toBe(true);
   });
 
-  it("ends a box paid for late when the account's plan was already set to end", async () => {
-    await buy(MEMBER, "pro");
-    const pay = await checkout(MEMBER, "shed");
+  it("ends a second box paid for late when the account's first box was already set to end", async () => {
+    await buy(MEMBER, "shed");
+    const pay = await checkout(MEMBER, "shed_large");
     expect((await deleteAccount(MEMBER)).status).toBe(202);
     expect((await pay()).status).toBe(303);
 
@@ -254,13 +253,13 @@ describe("deleting an account", () => {
         row.cancel_at_period_end,
       ]),
     ).toEqual([
-      ["pro", true],
       ["shed", true],
+      ["shed_large", true],
     ]);
   });
 
-  it("cancels a lapsed plan at once, and refunds a retry of its payment that the cancel came too late for", async () => {
-    await buy(MEMBER, "pro");
+  it("cancels a lapsed subscription at once, and refunds a retry of its payment that the cancel came too late for", async () => {
+    await buy(MEMBER, "shed");
     const { rows } = await database.pool.query<{ id: string }>(
       "select provider_subscription_id as id from subscriptions",
     );
@@ -268,9 +267,9 @@ describe("deleting an account", () => {
     const failedAt = new Date(Date.now() + 60_000);
     const payment = {
       providerSubscriptionId,
-      lines: [{ product: "pro" as const, quantity: 1 }],
+      lines: [{ product: "shed" as const, quantity: 1 }],
       reason: "renewal" as const,
-      total: { amount: 800, currency: "usd" as const },
+      total: { amount: 1900, currency: "usd" as const },
     };
     await applyProviderEvents(
       database.db,
@@ -447,7 +446,7 @@ describe("deleting an account", () => {
   });
 
   it("tries the provider again later, backing off, while it cannot be reached", async () => {
-    await buy(MEMBER, "pro");
+    await buy(MEMBER, "shed");
     provider.refuseCancels = true;
     expect((await deleteAccount(MEMBER)).status).toBe(202);
     const retry = async () =>
@@ -548,14 +547,14 @@ describe("an account deleted while it joins an org", () => {
 });
 
 describe("restoring a deleted account", () => {
-  it("lets the person take back the cancel of a Pro no seat paused, renewing when its period ends", async () => {
-    await buy(MEMBER, "pro");
+  it("lets the person take back the cancel of their subscription, renewing when its period ends", async () => {
+    await buy(MEMBER, "shed");
     const before = await body(
       await as(MEMBER, "/v1/billing"),
       "BillingOverview",
     );
     const paidUntil = before.subscriptions.find(
-      (subscription) => subscription.product === "pro",
+      (subscription) => subscription.product === "shed",
     )?.currentPeriodEnd;
     expect((await deleteAccount(MEMBER)).status).toBe(202);
     expect(
@@ -566,51 +565,27 @@ describe("restoring a deleted account", () => {
       await as(MEMBER, "/v1/billing"),
       "BillingOverview",
     );
-    const pro = held.find((subscription) => subscription.product === "pro");
-    expect(pro?.cancelAtPeriodEnd).toBe(true);
+    const box = held.find((subscription) => subscription.product === "shed");
+    expect(box?.cancelAtPeriodEnd).toBe(true);
     const resumed = await as(
       MEMBER,
-      `/v1/billing/subscriptions/${pro?.id}/resume`,
+      `/v1/billing/subscriptions/${box?.id}/resume`,
       { method: "POST" },
     );
     expect(resumed.status).toBe(200);
     const taken = await body(resumed, "Subscription");
     expect(taken.cancelAtPeriodEnd).toBe(false);
-    expect(taken.seatPause).toBeUndefined();
     expect(
       Math.abs(
         Date.parse(taken.currentPeriodEnd) - Date.parse(paidUntil ?? ""),
       ),
     ).toBeLessThan(60_000);
   });
-
-  it("gives the person back the Pro their seat had paused, without their orgs", async () => {
-    await buy(MEMBER, "pro");
-    const orgId = await createOrg(3);
-    await addMember(orgId, MEMBER, "user");
-    expect((await deleteAccount(MEMBER)).status).toBe(202);
-    expect(
-      (await as(MEMBER, "/v1/account/restore", { method: "POST" })).status,
-    ).toBe(200);
-
-    const { subscriptions: held } = await body(
-      await as(MEMBER, "/v1/billing"),
-      "BillingOverview",
-    );
-    const pro = held.find((subscription) => subscription.product === "pro");
-    expect(pro).toMatchObject({
-      status: "active",
-      cancelAtPeriodEnd: false,
-      seatPause: { orgs: [] },
-    });
-    expect(pro?.seatPause?.resumesAt).toBeDefined();
-    expect(await members(orgId)).toEqual([{ user_id: OWNER, role: "owner" }]);
-  });
 });
 
 describe("purging a deleted account", () => {
   it("waits for the provider to end what is still running, then erases it with the org it was alone in", async () => {
-    await buy(OWNER, "pro");
+    await buy(OWNER, "shed");
     const orgId = await createOrg(3);
     expect((await deleteAccount(OWNER)).status).toBe(202);
     await dueForPurge(OWNER);
@@ -650,7 +625,7 @@ describe("purging a deleted account", () => {
 
 describe("the provider's events", () => {
   async function erasedSubscription() {
-    await buy(MEMBER, "pro");
+    await buy(MEMBER, "shed");
     const { subscriptions: held } = await body(
       await as(MEMBER, "/v1/billing"),
       "BillingOverview",
@@ -707,8 +682,13 @@ describe("the provider's events", () => {
   });
 
   it("ends and refunds a second plan that a checkout race let through", async () => {
-    const first = await checkout(MEMBER, "pro");
-    const second = await checkout(MEMBER, "pro");
+    const orgRes = await as(OWNER, "/v1/orgs", {
+      method: "POST",
+      json: { name: "Acme" },
+    });
+    const { id: orgId } = await body(orgRes, "Org");
+    const first = await checkout(OWNER, "team", { quantity: 1, orgId });
+    const second = await checkout(OWNER, "team", { quantity: 1, orgId });
     expect((await first()).status).toBe(303);
     expect((await second()).status).toBe(303);
 

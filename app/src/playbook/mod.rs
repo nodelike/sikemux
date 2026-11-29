@@ -656,7 +656,7 @@ pub fn pane(
         Page::Rules => rules::page(playbook, folder, &this, cx),
         Page::Places => places::page(settings, playbook, folder, &this, cx),
         Page::Landing => landing::page(playbook, folder, &this, cx),
-        Page::Automation => automation::page(bench, settings, playbook, folder, &this, cx),
+        Page::Automation => automation::page(settings, playbook, folder, &this, cx),
         Page::General => vec![general(bench, settings, folder, &this, cx)],
         Page::Processes => tasks(bench, settings, folder, &this, cx),
         Page::Setup => setup::page(settings, folder, &this, cx),

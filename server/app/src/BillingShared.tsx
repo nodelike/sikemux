@@ -16,7 +16,6 @@ import type {
   Invoice,
   PlanFeature,
   ScheduledChange,
-  SeatPause,
   Subscription,
   SubscriptionChange,
 } from "@sikemux/protocol";
@@ -180,14 +179,13 @@ export function canPay(overview: BillingOverview) {
   return overview.payer !== "another_owner" && overview.payer !== "departed";
 }
 
-/** Whether the payer can change it now: not while it is refunding, cancelled, paused, or holding a change. */
+/** Whether the payer can change it now: not while it is refunding, cancelled, or holding a change. */
 export function mayChange(sub: Subscription, pays: boolean, canBuy: boolean) {
   return (
     pays &&
     canBuy &&
     !sub.refundRequestedAt &&
     !sub.cancelAtPeriodEnd &&
-    !sub.seatPause &&
     !heldChange(sub)
   );
 }
@@ -231,19 +229,6 @@ export function cardName(card: NonNullable<BillingOverview["card"]>): string {
 
 export function cardExpiry(card: NonNullable<BillingOverview["card"]>): string {
   return `${String(card.expMonth).padStart(2, "0")}/${String(card.expYear).slice(-2)}`;
-}
-
-/** What a Pro paused for a seat runs on, in one line. */
-export function pausedLine(pause: SeatPause) {
-  const orgs = [...pause.orgs];
-  const last = orgs.pop();
-  if (last)
-    return orgs.length
-      ? `Paused while your seats in ${orgs.join(", ")} and ${last} include Pro.`
-      : `Paused while your seat in ${last} includes Pro.`;
-  return pause.resumesAt
-    ? `Pro until ${formatDay(pause.resumesAt, "long")} from days you'd already paid. Billing resumes then.`
-    : "Paused, keeping the days you'd already paid.";
 }
 
 export function BillNotLoaded({
@@ -663,9 +648,7 @@ export function InvoiceTable({
       >
         {invoices.map((invoice) => {
           const what = invoiceWhat(invoice, catalog);
-          const status = invoice.partlyRefunded
-            ? `${money(invoice.partlyRefunded)} refunded`
-            : STATUS_WORDS[invoice.status];
+          const status = STATUS_WORDS[invoice.status];
           const bad =
             invoice.status === "failed" || invoice.status === "disputed";
           const amount = money(invoice.total);
@@ -725,7 +708,6 @@ export function CancelPlanConfirm({
   const client = useClient();
   const action = useAction();
   const ends = formatDay(sub.currentPeriodEnd, "long");
-  const pause = sub.seatPause;
   const resume = async () => {
     await (await client("keep your plan")).resumeSubscription(sub.id);
     reload();
@@ -745,21 +727,14 @@ export function CancelPlanConfirm({
             await (await client("cancel your plan")).cancelSubscription(sub.id);
             onClose();
             reload();
-            if (pause)
-              show(
-                `${name} cancelled. The days you'd already paid are refunded.`,
-              );
-            else show(`${name} cancelled. It runs until ${ends}.`, resume);
+            show(`${name} cancelled. It runs until ${ends}.`, resume);
           },
-          (error) =>
-            `${problemText(error)} ${pause ? "It stays paused." : "It still renews."}`,
+          (error) => `${problemText(error)} It still renews.`,
         )
       }
     >
       <p>
-        {pause
-          ? `${name} ends now, and the days you'd already paid are refunded. `
-          : `${name} runs until ${ends}, then stops renewing. `}
+        {`${name} runs until ${ends}, then stops renewing. `}
         {sub.product === "team"
           ? "Invites and org features freeze then; everyone keeps their own hosts and the org keeps its data."
           : "Your hosts and data stay as they are."}

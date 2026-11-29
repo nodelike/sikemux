@@ -140,9 +140,6 @@ pub struct Allowance {
     /// For a person: the orgs whose paid Team plan they hold a seat in.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seat_orgs: Option<Vec<OrgId>>,
-    /// For a person holding the plan as a gift, with nothing paid: when it ends.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub gift_ends: Option<String>,
 }
 
 /// The body of every response that is not a success.
@@ -223,11 +220,9 @@ pub struct BillingOverview {
     pub card: Option<PaymentCard>,
 }
 
-/// Who a product may be bought by: a person, an org, or either.
+/// Who a product may be bought by: an org, or either a person or an org.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BillingPayer {
-    #[serde(rename = "person")]
-    Person,
     #[serde(rename = "org")]
     Org,
     #[serde(rename = "either")]
@@ -272,8 +267,6 @@ pub struct BillingProduct {
 /// What can be bought: a plan, or one of the Shed's boxes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BillingProductId {
-    #[serde(rename = "pro")]
-    Pro,
     #[serde(rename = "team")]
     Team,
     #[serde(rename = "shed")]
@@ -299,11 +292,9 @@ pub enum BillingProductKind {
     Unknown,
 }
 
-/// What the quantity counts: the one account, a seat in an org, or a box.
+/// What the quantity counts: a seat in an org, or a box.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BillingUnit {
-    #[serde(rename = "account")]
-    Account,
     #[serde(rename = "seat")]
     Seat,
     #[serde(rename = "box")]
@@ -676,9 +667,6 @@ pub struct Invoice {
     /// A refund was asked of the provider, which has not made it yet.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refund_requested_at: Option<String>,
-    /// What the provider paid back of a payment it did not refund in full, such as the unused days of a Pro paused for a seat.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub partly_refunded: Option<Money>,
     /// Only on a plan's first payment, while the plan may still be refunded.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refundable_until: Option<String>,
@@ -686,7 +674,7 @@ pub struct Invoice {
 
 pub type InvoiceId = String;
 
-/// One product a payment was for, and how many accounts, seats or boxes of it the subscription held after it.
+/// One product a payment was for, and how many seats or boxes of it the subscription held after it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InvoiceLine {
@@ -1655,7 +1643,7 @@ pub struct PeerTicketRequest {
     pub host: DeviceKey,
 }
 
-/// Something a paid plan includes. Free's are everyone's and are not listed.
+/// Something a plan includes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PlanFeature {
     #[serde(rename = "sync")]
@@ -1692,8 +1680,6 @@ pub enum PlanFeature {
 pub enum PlanId {
     #[serde(rename = "free")]
     Free,
-    #[serde(rename = "pro")]
-    Pro,
     #[serde(rename = "team")]
     Team,
     /// A value added after this build, which it cannot act on.
@@ -1858,17 +1844,6 @@ pub struct ScheduledChange {
     pub product: BillingProductId,
     pub interval: BillingInterval,
     pub quantity: i64,
-}
-
-/// A person's own Pro, paused at the provider while a seat in an org includes Pro, so it is never paid twice. Its status stays active: the paid time it had left is kept and counts as Pro once no seat does.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SeatPause {
-    /// The names of the orgs whose seat includes Pro now. Empty once the last seat ended and the kept time is running.
-    pub orgs: Vec<String>,
-    /// Once no seat includes Pro: when the kept time runs out and the provider bills a new period.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub resumes_at: Option<String>,
 }
 
 /// A project a teammate shares with the org, and the host to ask for its record.
@@ -2196,8 +2171,6 @@ pub struct Subscription {
     /// What the refund returns, or returns once paid: every payment on the plan in its first refundDays.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refund_amount: Option<Money>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub seat_pause: Option<SeatPause>,
 }
 
 /// A new quantity, product or interval, now with the rest of the period charged or credited, or from the next renewal. Plans change only to another of the same kind: a Shed box to another Shed box.
@@ -2457,7 +2430,6 @@ pub(crate) fn round_trip(name: &str, json: &str) -> Option<super::RoundTrip> {
         "ReviewSignIn" => through::<ReviewSignIn>(json),
         "ReviewSignInRequest" => through::<ReviewSignInRequest>(json),
         "ScheduledChange" => through::<ScheduledChange>(json),
-        "SeatPause" => through::<SeatPause>(json),
         "SharedProject" => through::<SharedProject>(json),
         "ShareMember" => through::<ShareMember>(json),
         "ShareMove" => through::<ShareMove>(json),

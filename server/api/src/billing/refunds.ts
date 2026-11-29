@@ -6,13 +6,12 @@ import { ApiFailure } from "../http.ts";
 import { callLater, type ProviderCall } from "./calls.ts";
 import { REFUND_DAYS, product } from "./catalog.ts";
 import { heldSubscription } from "./provider.ts";
-import { checkSeatPauses } from "./seat-pause.ts";
 
 const DAY_MS = 24 * 60 * 60_000;
 
 type InvoiceRow = Selectable<Tables["invoices"]>;
 
-/** A plan a payer gets one refund for: Pro, Team, or the Shed's boxes. */
+/** A plan a payer gets one refund for: Team, or the Shed's boxes. */
 function familyOf(id: BillingProductId) {
   const sold = product(id);
   return sold.kind === "shed" ? "shed" : sold.id;
@@ -131,14 +130,6 @@ export async function planRefunds(
       (invoice) => invoice.reason === "first_payment",
     );
     if (!first) continue;
-    if (
-      invoices.some(
-        (invoice) =>
-          invoice.kept_refund !== null &&
-          !(invoice.kept_refund_refused_at && !invoice.kept_refunded_at),
-      )
-    )
-      continue;
     const until = new Date(first.at.getTime() + REFUND_DAYS * DAY_MS);
     const covered = invoices.filter(
       (invoice) =>
@@ -286,8 +277,7 @@ async function lockPayer(trx: Kysely<Tables>, customerId: string) {
 
 /**
  * Asks for a plan's refund: its payments are marked asked, and the provider is told to stop the
- * plan renewing and to refund each one. A Pro paused for a seat is left to its seat check, which
- * holds its paid time and drops any resume before it asks. When the refund is paid, the plan ends.
+ * plan renewing and to refund each one. When the refund is paid, the plan ends.
  */
 export async function askRefund(
   db: Kysely<Tables>,
@@ -327,10 +317,7 @@ export async function askRefund(
         "subscriptions.customer_id",
       )
       .selectAll("subscriptions")
-      .select([
-        "billing_customers.provider_customer_id",
-        "billing_customers.user_id",
-      ])
+      .select("billing_customers.provider_customer_id")
       .where("subscriptions.customer_id", "=", customerId)
       .where(
         "subscriptions.provider_subscription_id",
@@ -339,11 +326,6 @@ export async function askRefund(
       )
       .where("subscriptions.status", "<>", "ended")
       .execute();
-    const pausedForSeat = open.find((row) => row.paused_for_seat_at);
-    if (pausedForSeat?.user_id) {
-      await checkSeatPauses(trx, [pausedForSeat.user_id]);
-      return "asked";
-    }
     const calls: ProviderCall[] = [
       ...open
         .filter((row) => !row.cancel_at_period_end)
@@ -376,16 +358,7 @@ export async function refundPending(
     .where("customer_id", "=", customerId)
     .where("provider_subscription_id", "=", providerSubscriptionId)
     .where("status", "=", "paid")
-    .where((eb) =>
-      eb.or([
-        eb("refund_requested_at", "is not", null),
-        eb.and([
-          eb("kept_refund", "is not", null),
-          eb("kept_refunded_at", "is", null),
-          eb("kept_refund_refused_at", "is", null),
-        ]),
-      ]),
-    )
+    .where("refund_requested_at", "is not", null)
     .executeTakeFirst();
   return Boolean(pending);
 }

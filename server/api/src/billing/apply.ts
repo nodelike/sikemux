@@ -20,7 +20,6 @@ import {
   type ProviderSubscription,
 } from "./provider.ts";
 import { refundPending } from "./refunds.ts";
-import { checkSeatPauses } from "./seat-pause.ts";
 import { claimSettledBy } from "./seats.ts";
 
 /** An event about something erased, which is acknowledged and changes nothing. */
@@ -78,13 +77,8 @@ async function rowsOf(
       "subscriptions.provider_updated_at",
       "subscriptions.started_at",
       "subscriptions.ended_at",
-      "subscriptions.paused_for_seat_at",
-      "subscriptions.paid_left",
-      "subscriptions.resumes_at",
       "subscriptions.cancel_at_period_end",
       "subscriptions.cancel_asked_at",
-      "subscriptions.resume_asked_at",
-      "subscriptions.resume_asked_for",
       "billing_customers.provider_customer_id",
     ])
     .where("billing_customers.provider", "=", from.name)
@@ -231,22 +225,10 @@ async function changeItems(
   }));
   for (const { item, row } of pairs) {
     if (!row || (row.status === "ended" && !live.length)) continue;
-    const pausing =
-      (row.paused_for_seat_at !== null &&
-        row.paid_left === null &&
-        row.resumes_at === null) ||
-      cancelledWhilePausedForSeat(row);
-    const back = {
-      ...(row.status !== "active" && {
-        status: "active" as const,
-        ended_at: null,
-      }),
-      ...(!pausing && {
-        paused_for_seat_at: null,
-        paid_left: null,
-        resumes_at: null,
-      }),
-    };
+    const back =
+      row.status !== "active"
+        ? { status: "active" as const, ended_at: null }
+        : {};
     const updated = await trx
       .updateTable("subscriptions")
       .set({
@@ -326,37 +308,13 @@ function paidForNothing(
   return rows.every((row) => row.ended_at && row.ended_at <= at);
 }
 
-function cancelledWhilePausedForSeat(row: Row) {
-  return row.cancel_at_period_end && row.paused_for_seat_at !== null;
-}
-
-/** How long after the time we asked it to resume a plan the provider may still start its period. */
-const RESUME_SLACK_MS = 24 * 60 * 60 * 1000;
-
-/** Whether a period starting then is the one the provider starts on our resume of a plan paused for a seat. */
-function startsOnResume(row: Row, periodStart: Date) {
-  return (
-    row.resume_asked_at !== null &&
-    row.resume_asked_for !== null &&
-    row.resume_asked_at <= periodStart &&
-    periodStart.getTime() <= row.resume_asked_for.getTime() + RESUME_SLACK_MS
-  );
-}
-
 /**
  * A plan its person cancelled never renews, though the provider can still charge a renewal when it
- * lost the cancel or never took it. A renewal for a period begun after the cancel is refunded, as is
- * the charge of a resume we asked during a pause the person cancelled, whenever they cancelled.
+ * lost the cancel or never took it. A renewal for a period begun after the cancel is refunded.
  */
 function renewedAfterCancel(rows: readonly Row[], periodStart: Date) {
   return rows.some(
-    (row) =>
-      (row.cancel_asked_at !== null && row.cancel_asked_at < periodStart) ||
-      (cancelledWhilePausedForSeat(row) &&
-        row.resume_asked_at !== null &&
-        row.paused_for_seat_at !== null &&
-        row.resume_asked_at >= row.paused_for_seat_at &&
-        startsOnResume(row, periodStart)),
+    (row) => row.cancel_asked_at !== null && row.cancel_asked_at < periodStart,
   );
 }
 
@@ -611,14 +569,6 @@ async function apply(
         .where("provider_payment_id", "=", event.providerPaymentId)
         .forUpdate()
         .executeTakeFirst();
-      const reason = (await chargedOnResume(
-        trx,
-        rows,
-        event,
-        event.periodStart ?? at,
-      ))
-        ? "renewal"
-        : event.reason;
       await trx
         .insertInto("invoices")
         .values({
@@ -626,7 +576,7 @@ async function apply(
           provider_subscription_id: event.providerSubscriptionId,
           provider_payment_id: event.providerPaymentId,
           lines: JSON.stringify(event.lines),
-          reason,
+          reason: event.reason,
           amount: event.total.amount,
           currency: event.total.currency,
           status: paid ? "paid" : "failed",
@@ -673,7 +623,7 @@ async function apply(
       else if (
         paid &&
         fresh &&
-        reason === "renewal" &&
+        event.reason === "renewal" &&
         renewedAfterCancel(rows, event.periodStart ?? at)
       ) {
         await callLater(trx, provider, [
@@ -718,25 +668,6 @@ async function apply(
           .executeTakeFirst();
         if (!recorded) return { customerId };
       }
-      const keptPending =
-        invoice.kept_refund !== null && invoice.kept_refunded_at === null;
-      if (event.type === "payment.refund_refused" && keptPending) {
-        if (invoice.kept_refund_refused_at)
-          return {
-            customerId,
-            refused: { payment: event.providerPaymentId, invoice: invoice.id },
-          };
-        await trx
-          .updateTable("invoices")
-          .set({ kept_refund_refused_at: at })
-          .where("id", "=", invoice.id)
-          .execute();
-        await keptRefundsAnswered(trx, from, customerId, subscriptionId, at);
-        return {
-          customerId,
-          refused: { payment: event.providerPaymentId, invoice: invoice.id },
-        };
-      }
       if (event.type === "payment.refund_refused") {
         await trx
           .updateTable("invoices")
@@ -749,22 +680,6 @@ async function apply(
           customerId,
           refused: { payment: event.providerPaymentId, invoice: invoice.id },
         };
-      }
-      if (keptPending && !event.chargeback) {
-        const whole = event.returned.amount >= Number(invoice.amount);
-        await trx
-          .updateTable("invoices")
-          .set({
-            kept_refunded_at: at,
-            ...(whole && { status: "refunded" as const, refunded_at: at }),
-          })
-          .where("id", "=", invoice.id)
-          .execute();
-        if (invoice.kept_refund_refused_at)
-          await endPlanNow(trx, from, customerId, subscriptionId, at);
-        else
-          await keptRefundsAnswered(trx, from, customerId, subscriptionId, at);
-        return { customerId };
       }
       if (event.chargeback) {
         await trx
@@ -783,65 +698,14 @@ async function apply(
           .where("id", "=", invoice.id)
           .execute();
       if (
-        (await keptTimeRefunded(trx, customerId, subscriptionId)) ||
-        (whole &&
-          invoice.refund_requested_at &&
-          (await refundGiven(trx, customerId, subscriptionId)))
+        whole &&
+        invoice.refund_requested_at &&
+        (await refundGiven(trx, customerId, subscriptionId))
       )
         await endPlanNow(trx, from, customerId, subscriptionId, at);
       return { customerId };
     }
   }
-}
-
-/**
- * Once the provider has answered every refund of a paused plan's kept time, ends the plan if it paid
- * them all. Otherwise the person keeps the time whose refund was refused: the kept time is cut by
- * the share of it paid back, by amount, and the plan runs the rest.
- */
-async function keptRefundsAnswered(
-  trx: Transaction<Tables>,
-  from: From,
-  customerId: string,
-  providerSubscriptionId: string,
-  at: Date,
-) {
-  const kept = await trx
-    .selectFrom("invoices")
-    .select(["kept_refund", "kept_refunded_at", "kept_refund_refused_at"])
-    .where("customer_id", "=", customerId)
-    .where("provider_subscription_id", "=", providerSubscriptionId)
-    .where("kept_refund", "is not", null)
-    .execute();
-  if (
-    kept.some(
-      (invoice) =>
-        invoice.kept_refunded_at === null &&
-        invoice.kept_refund_refused_at === null,
-    )
-  )
-    return;
-  let total = 0;
-  let paidBack = 0;
-  for (const invoice of kept) {
-    const amount = Number(invoice.kept_refund);
-    total += amount;
-    if (invoice.kept_refunded_at) paidBack += amount;
-  }
-  if (paidBack >= total) {
-    await endPlanNow(trx, from, customerId, providerSubscriptionId, at);
-    return;
-  }
-  if (paidBack === 0) return;
-  await trx
-    .updateTable("subscriptions")
-    .set({
-      paid_left: sql<string>`paid_left * ${(total - paidBack) / total}::float8`,
-    })
-    .where("customer_id", "=", customerId)
-    .where("provider_subscription_id", "=", providerSubscriptionId)
-    .where("paid_left", "is not", null)
-    .execute();
 }
 
 /** Whether a refund asked for on a plan has been paid in full, its first payment included. */
@@ -1030,7 +894,6 @@ async function applyOnce(
           ...(org ? [{ userId, type: "orgs.changed" as const }] : []),
         ]),
       );
-      await checkSeatPauses(trx, people);
       if (result.refused)
         log.error(
           {

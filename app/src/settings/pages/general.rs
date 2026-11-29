@@ -50,7 +50,7 @@ pub(in crate::settings) const ENTRIES: &[Entry] = &[
     section(
         General,
         "Sync settings and skills across your hosts",
-        "sync pro settings skills themes shortcuts hosts machines follow",
+        "sync settings skills themes shortcuts hosts machines follow",
     ),
 ];
 
@@ -443,7 +443,7 @@ pub fn render(
         ),
         rows::section(
             n!("Session transfer"),
-            bench.pro_free(),
+            None,
             Some(t!("Send the project in front to another host, with its chats and tabs.").into()),
             lit("Session transfer"),
             transfer(bench, &fields.transfer, this, cx),
@@ -451,22 +451,10 @@ pub fn render(
         ),
         rows::card(
             lit("Sync settings and skills across your hosts"),
-            rows::row_parts(
-                None,
-                div()
-                    .flex()
-                    .items_baseline()
-                    .gap(SPACE_2)
-                    .child(t!("Sync settings and skills across your hosts"))
-                    .children(bench.pro_free().map(|pro| {
-                        div()
-                            .text_size(crate::theme::ui_text(TEXT_XS))
-                            .text_color(Tokens::get(cx).text_tertiary)
-                            .child(pro)
-                    })),
-                Some(rows::about_line(
-                    t!("Your shortcuts, chat and agent choices, skills and saved themes follow you to every linked host. Each host keeps the theme it shows.").into(),
-                    Tokens::get(cx).text_tertiary,
+            rows::row(
+                t!("Sync settings and skills across your hosts"),
+                Some(t!(
+                    "Your shortcuts, chat and agent choices, skills and saved themes follow you to every linked host. Each host keeps the theme it shows."
                 )),
                 rows::switch(
                     "sync-across-hosts",

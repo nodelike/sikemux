@@ -501,7 +501,6 @@ struct PendingHost: Codable, Hashable, Sendable {
 /// A plan. Free is having no paid plan; Team is held through a seat in an org whose Team plan is paid.
 enum PlanId: String, Codable, Hashable, Sendable {
     case free = "free"
-    case pro = "pro"
     case team = "team"
     /// A value added after this build, which it cannot act on.
     case unknown

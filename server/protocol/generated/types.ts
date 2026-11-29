@@ -103,8 +103,6 @@ export interface Allowance {
   boxes: ShedBoxes[];
   /** For a person: the orgs whose paid Team plan they hold a seat in. */
   seatOrgs?: OrgId[];
-  /** For a person holding the plan as a gift, with nothing paid: when it ends. */
-  giftEnds?: string;
 }
 
 /** The body of every response that is not a success. */
@@ -173,13 +171,9 @@ export interface BillingOverview {
   card?: PaymentCard;
 }
 
-/** Who a product may be bought by: a person, an org, or either. */
-export type BillingPayer = "person" | "org" | "either";
-export const billingPayerValues: readonly BillingPayer[] = [
-  "person",
-  "org",
-  "either",
-];
+/** Who a product may be bought by: an org, or either a person or an org. */
+export type BillingPayer = "org" | "either";
+export const billingPayerValues: readonly BillingPayer[] = ["org", "either"];
 
 /** A plan and everything it includes, the plans it includes counted in. */
 export interface BillingPlan {
@@ -208,9 +202,8 @@ export interface BillingProduct {
 
 /** What can be bought: a plan, or one of the Shed's boxes. */
 export type BillingProductId =
-  "pro" | "team" | "shed" | "shed_always_on" | "shed_large";
+  "team" | "shed" | "shed_always_on" | "shed_large";
 export const billingProductIdValues: readonly BillingProductId[] = [
-  "pro",
   "team",
   "shed",
   "shed_always_on",
@@ -224,13 +217,9 @@ export const billingProductKindValues: readonly BillingProductKind[] = [
   "shed",
 ];
 
-/** What the quantity counts: the one account, a seat in an org, or a box. */
-export type BillingUnit = "account" | "seat" | "box";
-export const billingUnitValues: readonly BillingUnit[] = [
-  "account",
-  "seat",
-  "box",
-];
+/** What the quantity counts: a seat in an org, or a box. */
+export type BillingUnit = "seat" | "box";
+export const billingUnitValues: readonly BillingUnit[] = ["seat", "box"];
 
 /** A one-time value a device signs to prove it holds its key. */
 export interface Challenge {
@@ -679,15 +668,13 @@ export interface Invoice {
   at: string;
   /** A refund was asked of the provider, which has not made it yet. */
   refundRequestedAt?: string;
-  /** What the provider paid back of a payment it did not refund in full, such as the unused days of a Pro paused for a seat. */
-  partlyRefunded?: Money;
   /** Only on a plan's first payment, while the plan may still be refunded. */
   refundableUntil?: string;
 }
 
 export type InvoiceId = string;
 
-/** One product a payment was for, and how many accounts, seats or boxes of it the subscription held after it. */
+/** One product a payment was for, and how many seats or boxes of it the subscription held after it. */
 export interface InvoiceLine {
   product: BillingProductId;
   quantity: number;
@@ -1723,7 +1710,7 @@ export interface PendingHost {
   removedAt?: string;
 }
 
-/** Something a paid plan includes. Free's are everyone's and are not listed. */
+/** Something a plan includes. */
 export type PlanFeature =
   | "sync"
   | "move_work"
@@ -1753,8 +1740,8 @@ export const planFeatureValues: readonly PlanFeature[] = [
 ];
 
 /** A plan. Free is having no paid plan; Team is held through a seat in an org whose Team plan is paid. */
-export type PlanId = "free" | "pro" | "team";
-export const planIdValues: readonly PlanId[] = ["free", "pro", "team"];
+export type PlanId = "free" | "team";
+export const planIdValues: readonly PlanId[] = ["free", "team"];
 
 /** you: the person asking pays, and may change seats, resume, see the card and open the payment page. another_owner: another of the org's owners pays, and only they may. departed: whoever paid no longer owns the org, so its plans end at the period's end and can be bought again once ended. */
 export type PlanPayer = "you" | "another_owner" | "departed";
@@ -1879,14 +1866,6 @@ export interface ScheduledChange {
 
 /** What the host sealed for the share's viewers: a 12-byte nonce, then AES-256-GCM ciphertext and tag, in unpadded base64url. The key lives only in the share's link, so the server cannot read it. */
 export type Sealed = string;
-
-/** A person's own Pro, paused at the provider while a seat in an org includes Pro, so it is never paid twice. Its status stays active: the paid time it had left is kept and counts as Pro once no seat does. */
-export interface SeatPause {
-  /** The names of the orgs whose seat includes Pro now. Empty once the last seat ended and the kept time is running. */
-  orgs: string[];
-  /** Once no seat includes Pro: when the kept time runs out and the provider bills a new period. */
-  resumesAt?: string;
-}
 
 /** Host only: the sealed answer to one viewer's question. */
 export interface ShareAnswer {
@@ -2358,7 +2337,6 @@ export interface Subscription {
   refundRequestedAt?: string;
   /** What the refund returns, or returns once paid: every payment on the plan in its first refundDays. */
   refundAmount?: Money;
-  seatPause?: SeatPause;
 }
 
 /** A new quantity, product or interval, now with the rest of the period charged or credited, or from the next renewal. Plans change only to another of the same kind: a Shed box to another Shed box. */
@@ -2805,7 +2783,6 @@ export interface Definitions {
   RevokeReason: RevokeReason;
   ScheduledChange: ScheduledChange;
   Sealed: Sealed;
-  SeatPause: SeatPause;
   ShareAnswer: ShareAnswer;
   ShareAnswered: ShareAnswered;
   ShareAsk: ShareAsk;

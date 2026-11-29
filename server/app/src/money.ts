@@ -83,7 +83,6 @@ export const PER: Record<BillingInterval, string> = {
 };
 
 export const UNIT_WORD: Record<BillingProduct["unit"], string> = {
-  account: "",
   seat: "a seat",
   box: "a box",
 };

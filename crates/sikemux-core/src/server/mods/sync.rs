@@ -38,8 +38,7 @@ use super::super::triggers::{mod_written, ModWritten};
 use super::super::vault::{open_bound, random_key, seal_bound, Key};
 use super::super::{Core, CoreError, CoreResult};
 use super::data::Document;
-use crate::accounts::allows;
-use crate::accounts::protocol::{AccountEvent, AccountEventType, PlanFeature};
+use crate::accounts::protocol::{AccountEvent, AccountEventType};
 use crate::accounts::vault::{
     ModDocument, ModDocumentPut, ModsPulled, ModsPurged, ModsPush, ModsPushed,
 };
@@ -278,8 +277,7 @@ pub(super) async fn run(core: Weak<Core>) {
 }
 
 async fn round(core: &Arc<Core>) -> CoreResult<Next> {
-    let plan = core.account().shown();
-    if core.remote().signed_in_api().is_none() || !allows(plan.as_ref(), PlanFeature::Sync) {
+    if core.remote().signed_in_api().is_none() {
         return Ok(Next::Idle);
     }
     let Some((account, generation, key)) = core.vault().key() else {

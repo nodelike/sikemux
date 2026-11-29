@@ -233,7 +233,6 @@ pub async fn show(core: &Core) {
                 picture_hash,
                 staff,
                 flags: flags::resolve(staff, &core.remote().flags_off()),
-                pro_given: allowance.as_ref().is_some_and(allowance::pro_given),
                 features: allowance
                     .map(|allowance| allowance.features.into_iter().map(feature_name).collect()),
                 orgs: orgs.unwrap_or_default(),
@@ -246,7 +245,6 @@ pub async fn show(core: &Core) {
             staff: false,
             flags: Vec::new(),
             features: None,
-            pro_given: false,
             orgs: Vec::new(),
         }),
     };

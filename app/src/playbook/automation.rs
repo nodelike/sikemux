@@ -32,7 +32,6 @@ pub(super) const WEEKDAYS: [&str; 7] = [
 ];
 
 pub(super) fn page(
-    bench: &Workbench,
     settings: &super::PlaybookTab,
     playbook: Option<&Playbook>,
     folder: &str,
@@ -65,14 +64,14 @@ pub(super) fn page(
     let section = rows::section_with(
         t!("Automation"),
         (count > 0).then(|| SharedString::from(count.to_string())),
-        Some(new_trigger::entry(bench, folder, this, cx)),
+        Some(new_trigger::entry(folder, this)),
         Some(t!("What runs with nobody asking.").into()),
         false,
         div().children(lines),
         cx,
     );
-    let form = (settings.new_trigger.as_ref())
-        .map(|form| new_trigger::sheet(bench, form, folder, this, cx));
+    let form =
+        (settings.new_trigger.as_ref()).map(|form| new_trigger::sheet(form, folder, this, cx));
     vec![div()
         .relative()
         .when(form.is_some(), |page| page.min_h(px(600.)))

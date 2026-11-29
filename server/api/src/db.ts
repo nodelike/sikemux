@@ -594,15 +594,7 @@ export interface Tables {
     provider_updated_at: Date;
     seats_cut_to: Generated<number | null>;
     seats_cut_at: Generated<Date | null>;
-    paused_for_seat_at: Generated<Date | null>;
-    seat_pause_asked_for: Generated<Date | null>;
     cancel_asked_at: Generated<Date | null>;
-    kept_without_refund_at: Generated<Date | null>;
-    resume_asked_at: Generated<Date | null>;
-    resume_asked_for: Generated<Date | null>;
-    /** An interval, only ever reckoned with in SQL. */
-    paid_left: Generated<string | null>;
-    resumes_at: Generated<Date | null>;
   };
   invoice_refunds: {
     provider_refund_id: string;
@@ -623,14 +615,6 @@ export interface Tables {
     at: Date;
     refund_requested_at: Date | null;
     refunded_at: Date | null;
-    kept_refund: ColumnType<
-      string | null,
-      number | null | undefined,
-      number | null
-    >;
-    kept_refunded_at: Generated<Date | null>;
-    kept_refund_refused_at: Generated<Date | null>;
-    kept_refund_check_at: Generated<Date | null>;
   };
   billing_events: {
     provider: string;
@@ -643,12 +627,6 @@ export interface Tables {
     provider_id: string;
     created_at: CreatedAt;
   };
-  plan_gifts: {
-    user_id: string;
-    plan: "pro";
-    given_at: CreatedAt;
-    ends_at: Date;
-  };
   billing_held_sales: {
     provider: string;
     provider_subscription_id: string;
@@ -658,20 +636,13 @@ export interface Tables {
   billing_calls: {
     id: Generated<string>;
     provider: string;
-    action:
-      | "cancel_now"
-      | "cancel_at_period_end"
-      | "keep_cancel"
-      | "refund"
-      | "settle_seat_pause";
+    action: "cancel_now" | "cancel_at_period_end" | "keep_cancel" | "refund";
     subscription: ColumnType<
       Record<string, unknown> | null,
       string | null,
       never
     >;
     provider_payment_id: string | null;
-    user_id: string | null;
-    refund_amount: ColumnType<string | null, number | null, never>;
     attempts: ColumnType<number, never, number>;
     retry_at: ColumnType<Date, never, Date>;
     created_at: CreatedAt;

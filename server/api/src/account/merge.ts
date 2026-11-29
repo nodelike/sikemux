@@ -3,7 +3,6 @@ import { sql, type Kysely, type Transaction } from "kysely";
 
 import { audit } from "../audit.ts";
 import { PLAN_PRODUCTS } from "../billing/catalog.ts";
-import { checkSeatPauses } from "../billing/seat-pause.ts";
 import type { Tables } from "../db.ts";
 import { appendEvent, appendEvents } from "../events/log.ts";
 import { membersOf, orgsChanged, seatsChanged } from "../orgs/shared.ts";
@@ -221,7 +220,6 @@ export async function mergeAccount(
         : []),
     ];
     if (targetEvents.length) await appendEvents(trx, targetEvents);
-    if (billingChanged) await checkSeatPauses(trx, [targetUserId]);
 
     await trx
       .updateTable("users")
@@ -619,33 +617,6 @@ async function mergeBilling(
     .set({ opened_by: targetUserId })
     .where("opened_by", "=", sourceUserId)
     .execute();
-
-  await trx
-    .updateTable("billing_calls")
-    .set({ user_id: targetUserId })
-    .where("user_id", "=", sourceUserId)
-    .execute();
-
-  const sourceGift = await trx
-    .selectFrom("plan_gifts")
-    .selectAll()
-    .where("user_id", "=", sourceUserId)
-    .executeTakeFirst();
-  if (sourceGift) {
-    await sql`
-      insert into plan_gifts (user_id, plan, given_at, ends_at)
-      values (${targetUserId}, ${sourceGift.plan}, ${sourceGift.given_at}, ${sourceGift.ends_at})
-      on conflict (user_id) do update
-        set given_at = least(plan_gifts.given_at, excluded.given_at),
-            ends_at = greatest(plan_gifts.ends_at, excluded.ends_at)`.execute(
-      trx,
-    );
-    await trx
-      .deleteFrom("plan_gifts")
-      .where("user_id", "=", sourceUserId)
-      .execute();
-    billingChanged = true;
-  }
 
   const customers = await trx
     .selectFrom("billing_customers")

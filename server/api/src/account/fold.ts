@@ -65,7 +65,6 @@ export async function holdings(
       union all select 'a purchase' where exists (select 1 from billing_customers where user_id = ${userId} or paid_by = ${userId})
         or exists (select 1 from billing_checkouts where opened_by = ${userId})
         or exists (select 1 from billing_people where user_id = ${userId})
-        or exists (select 1 from plan_gifts where user_id = ${userId})
       union all select 'an org project share' where exists (
         select 1 from org_shares join org_users on org_users.id = org_shares.member_id
         where org_users.user_id = ${userId})

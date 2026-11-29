@@ -4,9 +4,8 @@ import { audit } from "../audit.ts";
 import type { Tables } from "../db.ts";
 import type { Logger } from "../log.ts";
 import { retryLater } from "../retry.ts";
-import { callLater, makeDueCalls } from "./calls.ts";
+import { makeDueCalls } from "./calls.ts";
 import { heldSubscription, type BillingProvider } from "./provider.ts";
-import { askKeptRefunds, checkSeatPauses } from "./seat-pause.ts";
 
 const BATCH = 20;
 
@@ -61,11 +60,9 @@ export async function holdsOpenSubscriptions(
 /**
  * Ends a deleted account's subscriptions with the provider: at the period's end while it can be
  * restored, at once when it is due to be erased or the plan has lapsed, so the provider's retry of
- * a failed payment charges nobody, or is paused, whose kept paid time is refunded. While it can be
- * restored, a Pro paused for a seat only has its clock stopped, by the person's own seat check so
- * the two never cross. A cancel at once the provider took ends the row here too, so
- * the erase never waits on an event that was lost. A failure is recorded for the sweeper to retry,
- * and alerts once it keeps failing.
+ * a failed payment charges nobody, or is paused. A cancel at once the provider took ends the row
+ * here too, so the erase never waits on an event that was lost. A failure is recorded for the
+ * sweeper to retry, and alerts once it keeps failing.
  */
 export async function endDeletedBilling(
   db: Kysely<Tables>,
@@ -98,60 +95,12 @@ export async function endDeletedBilling(
     return void (await settle({ billing_attempts: 0, billing_retry_at: null }));
 
   const due = user.purge_after <= new Date();
-  let pausing = false;
   try {
     for (const row of rows) {
       if (provider?.name !== row.provider)
         throw new Error(`no ${row.provider} payment provider is set up`);
-      const stillPausing =
-        row.paused_for_seat_at !== null &&
-        row.paid_left === null &&
-        row.resumes_at === null;
-      if (row.paused_for_seat_at && (!due || stillPausing)) {
-        await db.transaction().execute((trx) => checkSeatPauses(trx, [userId]));
-        pausing ||= due;
-        continue;
-      }
       const when = due || row.status !== "active" ? "now" : "period_end";
       if (when === "period_end" && row.cancel_at_period_end) continue;
-      const awaitingPayment =
-        row.paused_for_seat_at !== null &&
-        (await db.transaction().execute(async (trx) => {
-          const asked = await askKeptRefunds(
-            trx,
-            row.id,
-            provider.eventRetrySpanMs,
-            log,
-          );
-          if (asked === "awaiting_payment") return true;
-          const kept = await trx
-            .selectFrom("invoices")
-            .select(["provider_payment_id", "kept_refund"])
-            .where("customer_id", "=", row.customer_id)
-            .where(
-              "provider_subscription_id",
-              "=",
-              row.provider_subscription_id,
-            )
-            .where("kept_refund", "is not", null)
-            .where("kept_refunded_at", "is", null)
-            .where("kept_refund_refused_at", "is", null)
-            .execute();
-          await callLater(
-            trx,
-            provider.name,
-            kept.map((invoice) => ({
-              action: "refund",
-              providerPaymentId: invoice.provider_payment_id,
-              amount: Number(invoice.kept_refund),
-            })),
-          );
-          return false;
-        }));
-      if (awaitingPayment) {
-        pausing = true;
-        continue;
-      }
       await provider.cancel(
         heldSubscription(row, row.provider_customer_id),
         when,
@@ -186,24 +135,10 @@ export async function endDeletedBilling(
     });
     return;
   }
-  if (pausing) {
-    const attempts = user.billing_attempts + 1;
-    await settle({
-      billing_attempts: attempts,
-      billing_retry_at: retryLater(
-        log,
-        {
-          service: "The payment provider",
-          what: "pause a deleted account's Pro before refunding its kept time",
-        },
-        { error: new Error("the Pro is still being paused"), userId, attempts },
-      ),
-    });
-  } else
-    await settle({
-      billing_attempts: 0,
-      billing_retry_at: due ? null : user.purge_after,
-    });
+  await settle({
+    billing_attempts: 0,
+    billing_retry_at: due ? null : user.purge_after,
+  });
   if (provider) await makeDueCalls(db, provider, log);
 }
 

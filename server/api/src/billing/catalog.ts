@@ -73,16 +73,15 @@ export const PRODUCTS: readonly BillingProduct[] = [
   },
 ];
 
-const PRO_FEATURES: readonly PlanFeature[] = [
+const FREE_FEATURES: readonly PlanFeature[] = [
   "sync",
   "move_work",
   "history_search",
   "own_triggers",
 ];
 
-/** Team includes everything in Pro, for a seat holder on their own hosts too. */
 const TEAM_FEATURES: readonly PlanFeature[] = [
-  ...PRO_FEATURES,
+  ...FREE_FEATURES,
   "org_hosts",
   "org_shared_setup",
   "org_model_keys",
@@ -98,8 +97,7 @@ export const PLAN_PRODUCTS: readonly BillingProductId[] = PRODUCTS.filter(
 ).map((sold) => sold.id);
 
 export const PLANS: readonly BillingPlan[] = [
-  { id: "free", name: "Free", features: [] },
-  { id: "pro", name: "Pro", features: [...PRO_FEATURES] },
+  { id: "free", name: "Free", features: [...FREE_FEATURES] },
   { id: "team", name: "Team", features: [...TEAM_FEATURES] },
 ];
 

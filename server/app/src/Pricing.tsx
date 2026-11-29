@@ -153,7 +153,14 @@ function Plans({ catalog }: { catalog: BillingCatalog }) {
           const { before, added } = featuresAdded(catalog, plan.id);
           const lines: CardLine[] =
             plan.id === "free"
-              ? FREE.map(([text, state]) => ({ key: text, text, state }))
+              ? [
+                  ...FREE.map(([text, state]) => ({ key: text, text, state })),
+                  ...plan.features.map((feature) => ({
+                    key: feature,
+                    text: FEATURE_WORDS[feature],
+                    state: BUILT[feature],
+                  })),
+                ]
               : [
                   ...added.map((feature) => ({
                     key: feature,

@@ -24,10 +24,8 @@ import type {
   ChangeOutcome,
   ChangePreview,
   CheckoutRequest,
-  HeldAs,
   HeldSubscription,
   Paid,
-  PauseOutcome,
   ProviderEvent,
   ProviderItem,
   ProviderRequest,
@@ -118,10 +116,6 @@ function moneyOf(totals: PreviewTotals): Money {
   };
 }
 
-interface PaddleTransactionDetail {
-  details: { line_items: { id: string; totals: { total: string } }[] };
-}
-
 interface PaddleAdjustment {
   id: string;
   action: string;
@@ -146,16 +140,9 @@ const LOCKED_FOR_RENEWAL = new Set([
   "subscription_locked_renewal",
   "subscription_next_billed_at_too_soon",
 ]);
-/** Paddle takes no pause or cancel in the half hour before a renewal. */
-const RENEWAL_LOCK_MS = 30 * 60_000;
-/** A resume due this soon is made at once, as Paddle refuses a date that has passed when it arrives. */
-const RESUME_AT_ONCE_WITHIN_MS = 60_000;
 
 const FULL_REFUND_REASON =
   "A first payment refunded on request within the refund window.";
-/** Names the one refund of the paid time a paused plan still had, so it is never made twice. */
-const UNUSED_REFUND_REASON =
-  "Pro cancelled while paused for a seat: the paid time it still had.";
 const ALREADY_REFUNDED = new Set([
   "adjustment_pending_refund_request",
   "adjustment_transaction_item_has_already_been_fully_adjusted",
@@ -346,13 +333,6 @@ interface Read {
  * calls, so it stops a little earlier, before the second call could land inside the lock.
  */
 const INTERVAL_CHANGE_STOPS_MS = 35 * 60_000;
-
-function heldAs(status: PaddleSubscription["status"]): HeldAs {
-  if (status === "canceled") return "ended";
-  if (status === "past_due") return "lapsed";
-  if (status === "paused") return "paused";
-  return "active";
-}
 
 function renewsShortly() {
   return new ApiFailure(
@@ -794,150 +774,13 @@ export class PaddleProvider implements BillingProvider {
     });
   }
 
-  async pause(held: HeldSubscription, asked: boolean): Promise<PauseOutcome> {
-    const sub = await this.subscription(held.providerSubscriptionId);
-    if (sub.status === "paused") {
-      if (!asked) return { refused: "paused_elsewhere" };
-      return {
-        paidUntil: new Date(
-          owedOf(sub, new Date(this.now())) ??
-            sub.current_billing_period?.ends_at ??
-            held.currentPeriodEnd,
-        ),
-        pausedAt: new Date(sub.paused_at ?? this.now()),
-        wasCancelling: false,
-      };
-    }
-    if (sub.status !== "active") return { refused: "not_active" };
-    const now = this.now();
-    const lockedUntil = (of: PaddleSubscription) => {
-      const renewsAt =
-        of.next_billed_at ??
-        (of.scheduled_change?.action === "cancel"
-          ? of.scheduled_change.effective_at
-          : null);
-      const renews = renewsAt ? Date.parse(renewsAt) : null;
-      return renews && renews > now && renews - now < RENEWAL_LOCK_MS
-        ? new Date(renews + RENEWAL_LOCK_MS)
-        : null;
-    };
-    const locked = lockedUntil(sub);
-    if (locked) return { askAgainAt: locked };
-    const scheduled = sub.scheduled_change;
-    const cancelling = scheduled?.action === "cancel";
-    if (scheduled?.action === "pause") return { refused: "paused_elsewhere" };
-    if (cancelling && !held.cancelAtPeriodEnd) return { cancelScheduled: true };
-    const paidUntil = new Date(owedOf(sub, new Date(now)) ?? periodEndOf(sub));
-    if (cancelling)
-      try {
-        await this.api.request("PATCH", `/subscriptions/${sub.id}`, {
-          scheduled_change: null,
-        });
-      } catch (err) {
-        if (
-          err instanceof PaddleError &&
-          err.code &&
-          LOCKED_FOR_RENEWAL.has(err.code)
-        )
-          return { askAgainAt: new Date(now + RENEWAL_LOCK_MS) };
-        throw err;
-      }
+  async refund(providerPaymentId: string) {
     try {
-      const paused = await this.api.request<PaddleSubscription>(
-        "POST",
-        `/subscriptions/${sub.id}/pause`,
-        { effective_from: "immediately" },
-      );
-      return {
-        paidUntil,
-        pausedAt: new Date(paused.paused_at ?? now),
-        wasCancelling: held.cancelAtPeriodEnd,
-      };
-    } catch (err) {
-      if (cancelling) await this.cancel(held, "period_end");
-      if (
-        err instanceof PaddleError &&
-        err.code &&
-        LOCKED_FOR_RENEWAL.has(err.code)
-      )
-        return { askAgainAt: new Date(now + RENEWAL_LOCK_MS) };
-      throw err;
-    }
-  }
-
-  async resumeOn(held: HeldSubscription, at: Date): Promise<HeldAs> {
-    const sub = await this.subscription(held.providerSubscriptionId);
-    if (sub.status !== "paused") return heldAs(sub.status);
-    const now = this.now();
-    const scheduled = sub.scheduled_change;
-    if (
-      at.getTime() > now + RESUME_AT_ONCE_WITHIN_MS &&
-      scheduled?.action === "resume" &&
-      Math.abs(Date.parse(scheduled.effective_at) - at.getTime()) < 1000
-    )
-      return "paused";
-    await this.alter("POST", `/subscriptions/${sub.id}/resume`, {
-      effective_from:
-        at.getTime() <= now + RESUME_AT_ONCE_WITHIN_MS
-          ? "immediately"
-          : at.toISOString(),
-      on_resume: "start_new_billing_period",
-    });
-    return "paused";
-  }
-
-  async keepPaused(held: HeldSubscription): Promise<HeldAs> {
-    const sub = await this.subscription(held.providerSubscriptionId);
-    if (sub.status !== "paused") return heldAs(sub.status);
-    if (sub.scheduled_change?.action === "resume")
-      await this.alter("PATCH", `/subscriptions/${sub.id}`, {
-        scheduled_change: null,
-      });
-    return "paused";
-  }
-
-  async refund(providerPaymentId: string, amount?: number) {
-    try {
-      if (amount === undefined) {
-        await this.api.request("POST", "/adjustments", {
-          action: "refund",
-          type: "full",
-          transaction_id: providerPaymentId,
-          reason: FULL_REFUND_REASON,
-        });
-        return;
-      }
-      const earlier = await this.api.list<{ reason: string; status: string }>(
-        `/adjustments?transaction_id=${providerPaymentId}&action=refund`,
-      );
-      if (
-        earlier.some(
-          (each) =>
-            each.reason === UNUSED_REFUND_REASON && each.status !== "rejected",
-        )
-      )
-        return;
-      const txn = await this.api.request<PaddleTransactionDetail>(
-        "GET",
-        `/transactions/${providerPaymentId}`,
-      );
-      const [line] = txn.details.line_items;
-      if (!line)
-        throw new Error(
-          `Paddle's transaction ${providerPaymentId} has no line.`,
-        );
       await this.api.request("POST", "/adjustments", {
         action: "refund",
-        type: "partial",
+        type: "full",
         transaction_id: providerPaymentId,
-        reason: UNUSED_REFUND_REASON,
-        items: [
-          {
-            item_id: line.id,
-            type: "partial",
-            amount: String(Math.min(amount, Number(line.totals.total))),
-          },
-        ],
+        reason: FULL_REFUND_REASON,
       });
     } catch (err) {
       if (

@@ -23,10 +23,8 @@ const WALK: Delivery[] = JSON.parse(
 );
 
 const SECRET = "pdl_ntfset_test_secret";
-const INES = "00000000-0000-4000-8000-00000000a1e5";
 const TOMAS = "00000000-0000-4000-8000-0000000070a5";
 const PRIYA = "00000000-0000-4000-8000-00000000b71a";
-const INES_PLAN = "sub_01m7h6pkekbvd0k65gd38d1ayq";
 const TOMAS_PLAN = "sub_01m7h6sr15kpcxsgs30ffgh74q";
 
 let database: Database;
@@ -66,7 +64,7 @@ beforeEach(async () => {
 async function customers() {
   await database.db
     .insertInto("users")
-    .values([{ id: "user_ines" }, { id: "user_tomas" }, { id: "user_priya" }])
+    .values([{ id: "user_tomas" }, { id: "user_priya" }])
     .execute();
   await database.db.updateTable("users").set({ staff: true }).execute();
   const org = await database.db
@@ -86,7 +84,6 @@ async function customers() {
   await database.db
     .insertInto("billing_customers")
     .values([
-      { id: INES, user_id: "user_ines", provider: PADDLE_SANDBOX },
       { id: TOMAS, org_id: org.id, provider: PADDLE_SANDBOX },
       { id: PRIYA, user_id: "user_priya", provider: PADDLE_SANDBOX },
     ])
@@ -96,7 +93,7 @@ async function customers() {
     customer_id: string,
     opened_by: string,
     ctm: string,
-    product: "pro" | "team" | "shed",
+    product: "team" | "shed",
     quantity: number,
   ) => ({
     provider: PADDLE_SANDBOX,
@@ -111,14 +108,6 @@ async function customers() {
   await database.db
     .insertInto("billing_checkouts")
     .values([
-      opened(
-        "txn_01m7h6nmtb8zbrts58cf5ee3f0",
-        INES,
-        "user_ines",
-        "ctm_01m7h6p2r8435vda5jk1j2j1jc",
-        "pro",
-        1,
-      ),
       opened(
         "txn_01m7h6s2e6se9w0p6659savtzx",
         TOMAS,
@@ -193,36 +182,6 @@ async function invoices(customerId: string) {
 }
 
 describe("Paddle's sandbox events", () => {
-  it("keep a Pro plan bought monthly, moved to yearly, cancelled, resumed, then refunded to end at the period's close", async () => {
-    await deliver(of(INES_PLAN));
-    expect(await plans(INES)).toEqual([
-      {
-        product: "pro",
-        interval: "year",
-        quantity: 1,
-        status: "active",
-        cancel_at_period_end: true,
-        next_quantity: null,
-      },
-    ]);
-    expect(await invoices(INES)).toEqual([
-      {
-        reason: "first_payment",
-        amount: "800",
-        currency: "usd",
-        status: "refunded",
-        lines: [{ product: "pro", quantity: 1 }],
-      },
-      {
-        reason: "change",
-        amount: "7200",
-        currency: "usd",
-        status: "paid",
-        lines: [{ product: "pro", quantity: 1 }],
-      },
-    ]);
-  });
-
   it("keep a Team plan's seats through a rise, a cut now and a cut held to renewal", async () => {
     await deliver(of(TOMAS_PLAN));
     expect(await plans(TOMAS)).toEqual([
@@ -264,23 +223,23 @@ describe("Paddle's sandbox events", () => {
   });
 
   it("apply each event once when Paddle sends it again", async () => {
-    await deliver([...of(INES_PLAN), ...of(INES_PLAN)]);
-    expect(await invoices(INES)).toHaveLength(2);
+    await deliver([...of(TOMAS_PLAN), ...of(TOMAS_PLAN)]);
+    expect(await invoices(TOMAS)).toHaveLength(2);
   });
 
   it("refund a checkout opened outside ours rather than start a plan", async () => {
     const first = only(
-      of(INES_PLAN).find(
+      of(TOMAS_PLAN).find(
         (delivery) => delivery.event_type === "transaction.completed",
       ),
     );
     const outside = { ...first.data, id: "txn_opened_outside", origin: "web" };
     await deliver([{ ...first, data: outside }]);
-    expect(await plans(INES)).toEqual([]);
+    expect(await plans(TOMAS)).toEqual([]);
     expect(calls).toEqual([
       expect.objectContaining({
         method: "POST",
-        path: `/subscriptions/${INES_PLAN}/cancel`,
+        path: `/subscriptions/${TOMAS_PLAN}/cancel`,
       }),
       {
         method: "POST",
@@ -294,25 +253,41 @@ describe("Paddle's sandbox events", () => {
   });
 
   it("clear a plan's refund request when Paddle rejects the refund", async () => {
-    const walk = of(INES_PLAN);
-    const approved = only(walk.at(-1));
-    await deliver(walk.slice(0, -1));
+    const walk = of(TOMAS_PLAN);
+    await deliver(walk);
+    const firstTxn = only(
+      walk.find((delivery) => delivery.event_type === "transaction.completed"),
+    );
     await database.db
       .updateTable("invoices")
       .set({ refund_requested_at: new Date() })
-      .where("customer_id", "=", INES)
+      .where("customer_id", "=", TOMAS)
       .execute();
     await deliver([
-      { ...approved, data: { ...approved.data, status: "rejected" } },
+      {
+        event_id: "evt_adj_rejected",
+        event_type: "adjustment.updated",
+        occurred_at: new Date(
+          Date.parse(only(walk.at(-1)).occurred_at) + 60_000,
+        ).toISOString(),
+        data: {
+          id: "adj_rejected",
+          action: "refund",
+          status: "rejected",
+          transaction_id: firstTxn.data.id,
+          currency_code: "USD",
+          totals: { total: "8000" },
+        },
+      },
     ]);
-    expect((await invoices(INES)).map(({ status }) => status)).toEqual([
+    expect((await invoices(TOMAS)).map(({ status }) => status)).toEqual([
       "paid",
       "paid",
     ]);
     const requested = await database.db
       .selectFrom("invoices")
       .select("refund_requested_at")
-      .where("customer_id", "=", INES)
+      .where("customer_id", "=", TOMAS)
       .execute();
     expect(requested.every((row) => row.refund_requested_at === null)).toBe(
       true,
@@ -320,7 +295,7 @@ describe("Paddle's sandbox events", () => {
   });
 
   it("ignore a delivery signed with another secret", async () => {
-    const first = only(of(INES_PLAN)[0]);
+    const first = only(of(TOMAS_PLAN)[0]);
     now = Date.parse(first.occurred_at);
     expect(
       await provider.readEvents(signed(first, "pdl_ntfset_other")),

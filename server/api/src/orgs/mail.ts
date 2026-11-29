@@ -131,12 +131,12 @@ export function buildInviteEmail(invite: InviteEmail): {
     : `You're invited to ${safeOrg} on Sikemux`;
 
   const introText = safeInviter
-    ? `${safeInviter} invited you to join ${safeOrg}. Accept to take one of its seats and get Pro on your own hosts while you hold it.`
-    : `You've been invited to join ${safeOrg}. Accept to take one of its seats and get Pro on your own hosts while you hold it.`;
+    ? `${safeInviter} invited you to join ${safeOrg}. Accept to take one of its seats.`
+    : `You've been invited to join ${safeOrg}. Accept to take one of its seats.`;
 
   const introHtml = safeInviter
-    ? `<strong style="font-weight:600;color:#0a0a0f;">${escapeHtml(safeInviter)}</strong> invited you to join <strong style="font-weight:600;color:#0a0a0f;">${escapeHtml(safeOrg)}</strong>. Accept to take one of its seats and get Pro on your own hosts while you hold it.`
-    : `You've been invited to join <strong style="font-weight:600;color:#0a0a0f;">${escapeHtml(safeOrg)}</strong>. Accept to take one of its seats and get Pro on your own hosts while you hold it.`;
+    ? `<strong style="font-weight:600;color:#0a0a0f;">${escapeHtml(safeInviter)}</strong> invited you to join <strong style="font-weight:600;color:#0a0a0f;">${escapeHtml(safeOrg)}</strong>. Accept to take one of its seats.`
+    : `You've been invited to join <strong style="font-weight:600;color:#0a0a0f;">${escapeHtml(safeOrg)}</strong>. Accept to take one of its seats.`;
 
   const escapedLink = escapeHtml(invite.link);
   const escapedRole = escapeHtml(roleLabel);

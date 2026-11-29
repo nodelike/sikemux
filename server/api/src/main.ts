@@ -24,7 +24,6 @@ import { purgePages } from "./pages/store.ts";
 import { purgeStash } from "./stash/purge.ts";
 import { purgeVaultUses } from "./vault/purge.ts";
 import { purgeModRemovals } from "./mods/purge.ts";
-import { endPlanGifts, givePro } from "./billing/gifts.ts";
 import {
   setTeamAudience,
   setTeamVaults,
@@ -120,7 +119,6 @@ const COMMANDS: Record<string, () => void | Promise<void>> = {
       await purgeHookDeliveries(database.db, log);
       await purgeVaultUses(database.db, log);
       await purgeModRemovals(database.db, log);
-      await endPlanGifts(database.db, log);
     });
   },
   "give-pro"() {

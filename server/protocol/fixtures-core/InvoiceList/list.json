@@ -4,13 +4,13 @@
       "id": "7c2e1d3f-9a4b-4c8d-8e2f-3b4c5d6e7f80",
       "lines": [
         {
-          "product": "pro",
+          "product": "team",
           "quantity": 1
         }
       ],
       "reason": "first_payment",
       "total": {
-        "amount": 800,
+        "amount": 2000,
         "currency": "usd"
       },
       "status": "paid",
@@ -37,13 +37,13 @@
       "id": "9e4a3f5b-1c6d-4e0f-a041-5d6e7f809102",
       "lines": [
         {
-          "product": "pro",
+          "product": "shed",
           "quantity": 1
         }
       ],
       "reason": "first_payment",
       "total": {
-        "amount": 800,
+        "amount": 1900,
         "currency": "usd"
       },
       "status": "paid",

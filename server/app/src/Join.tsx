@@ -89,7 +89,7 @@ export function JoinPage({
     return (
       <Gate
         title={`You're in ${joined.name}`}
-        lede={`You hold one of its seats as ${ROLE_WORDS[joined.role]}, so you have Pro on your own hosts while you hold it.`}
+        lede={`You hold one of its seats as ${ROLE_WORDS[joined.role]}.`}
         mark={joinedMark}
         scene={orgScene(joined.id)}
         tone="worked"
@@ -146,7 +146,7 @@ export function JoinPage({
   return (
     <Gate
       title={orgName ? `Join ${orgName}` : "Join an org"}
-      lede="Someone there sent you this invite. You take one of its seats, and get Pro on your own hosts while you hold it."
+      lede="Someone there sent you this invite. You take one of its seats."
       mark={brandMark}
       scene={orgName ? "blue" : "sign"}
       tone={action.problem ? "failed" : action.busy ? "waiting" : undefined}

@@ -1,12 +1,10 @@
-import type { PlanFeature } from "@sikemux/protocol";
 import type { MiddlewareHandler } from "hono";
 import type { Kysely } from "kysely";
 
 import { isStaff } from "../account/staff.ts";
 import type { AuthEnv } from "../auth.ts";
 import type { Tables } from "../db.ts";
-import { ApiFailure, notFound } from "../http.ts";
-import { allowance } from "./allowance.ts";
+import { notFound } from "../http.ts";
 
 /**
  * After requireIdentity: lets through only staff accounts until plans go live. Everyone else

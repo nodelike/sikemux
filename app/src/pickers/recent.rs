@@ -20,7 +20,6 @@ use crate::workbench::Workbench;
 use sikemux_agents::sessions::recent::RecentCursor;
 use sikemux_calls::call;
 use sikemux_calls::workspace::RecentChatsParams;
-use sikemux_corekit::accounts::protocol::PlanFeature;
 
 /// The rail's filter of recent chats: its field, and what is typed there in lower case.
 pub struct Filter {
@@ -129,7 +128,7 @@ impl Workbench {
             let page = target.request_typed::<call::RecentChats>(full).await.ok();
             let _ = this.update(cx, |bench, cx| {
                 bench.take_page(&project, &query, page, true, cx);
-                if !same && !query.is_empty() && bench.may_search_hosts() {
+                if !same && !query.is_empty() {
                     let hosts = bench.other_copies();
                     bench.search_hosts(hosts, cx);
                 }

@@ -120,11 +120,6 @@
     {
       "id": "free",
       "name": "Free",
-      "features": []
-    },
-    {
-      "id": "pro",
-      "name": "Pro",
       "features": ["sync", "move_work", "history_search", "own_triggers"]
     },
     {

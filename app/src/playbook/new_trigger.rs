@@ -9,7 +9,6 @@ use gpui_kit::{
 };
 use sikemux_calls::call;
 use sikemux_calls::triggers::{AddTriggerParams, TriggerOn, TriggerWakes};
-use sikemux_corekit::accounts::{allows, protocol::PlanFeature};
 use sikemux_view::chat::TriggerWhen;
 
 use super::automation::{sentence, WEEKDAYS};
@@ -59,45 +58,15 @@ pub(super) struct NewTrigger {
     _typing: Vec<Subscription>,
 }
 
-/// The heading's way in: New trigger, or on a plan without it, PRO and the way to one.
-pub(super) fn entry(
-    bench: &Workbench,
-    folder: &str,
-    this: &Entity<Workbench>,
-    cx: &mut Context<Workbench>,
-) -> AnyElement {
-    let t = Tokens::get(cx).clone();
+/// The heading's way in: New trigger.
+pub(super) fn entry(folder: &str, this: &Entity<Workbench>) -> AnyElement {
     let this = this.clone();
-    let account = bench.this_view().and_then(|view| view.account.as_deref());
-    if !allows(account, PlanFeature::OwnTriggers) {
-        return Button::new("playbook-new-trigger", t!("New trigger"), Variant::Outline)
-            .icon(Icon::Plus)
-            .trail(ui::pro_mark(cx))
-            .on_click(move |_, window, cx| {
-                this.update(cx, |bench, cx| {
-                    bench.open_settings(crate::settings::Page::Account, window, cx)
-                })
-            })
-            .into_any_element();
-    }
     let folder = folder.to_owned();
-    div()
-        .flex()
-        .items_center()
-        .gap(SPACE_3)
-        .children(bench.pro_free().map(|words| {
-            div()
-                .text_size(crate::theme::ui_text(TEXT_2XS))
-                .text_color(t.text_tertiary)
-                .child(words)
-        }))
-        .child(
-            Button::new("playbook-new-trigger", t!("New trigger"), Variant::Outline)
-                .icon(Icon::Plus)
-                .on_click(move |_, window, cx| {
-                    this.update(cx, |bench, cx| toggle(bench, &folder, window, cx))
-                }),
-        )
+    Button::new("playbook-new-trigger", t!("New trigger"), Variant::Outline)
+        .icon(Icon::Plus)
+        .on_click(move |_, window, cx| {
+            this.update(cx, |bench, cx| toggle(bench, &folder, window, cx))
+        })
         .into_any_element()
 }
 
@@ -266,7 +235,6 @@ fn sends_of(form: &NewTrigger, cx: &gpui_kit::App) -> String {
 
 /// The form, floating under the heading's button over the list.
 pub(super) fn sheet(
-    bench: &Workbench,
     form: &NewTrigger,
     folder: &str,
     this: &Entity<Workbench>,
@@ -290,13 +258,7 @@ pub(super) fn sheet(
         .pb(SPACE_2)
         .child(
             ui::text(t!("New trigger"), TEXT_SM, FontWeight::SEMIBOLD).text_color(t.text_primary),
-        )
-        .children(bench.pro_free().map(|words| {
-            div()
-                .text_size(crate::theme::ui_text(TEXT_2XS))
-                .text_color(t.text_tertiary)
-                .child(words)
-        }));
+        );
     let foot = div()
         .flex()
         .items_center()

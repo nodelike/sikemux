@@ -976,20 +976,8 @@ fn other_hosts_line(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<An
                 .into_any_element(),
         );
     }
-    if !bench.may_search_hosts() {
-        let upgrade = div()
-            .id("search-hosts-pro")
-            .hover(|upgrade| upgrade.text_color(t.text_secondary))
-            .child(t!("Pro searches every host's chats ›"))
-            .clicks(cx.listener(|bench, _, window, cx| {
-                bench.open_settings(crate::settings::Page::Account, window, cx)
-            }));
-        return Some(line.child(upgrade).into_any_element());
-    }
     if older.unanswered.is_empty() {
-        return bench
-            .pro_free()
-            .map(|free| line.child(free).into_any_element());
+        return None;
     }
     let names: Vec<SharedString> = (older.unanswered.iter())
         .map(|key| bench.host_name(key))
@@ -2314,7 +2302,7 @@ mod tests {
     fn worker(name: &str, project: &str) -> RemoteAgent {
         serde_json::from_value(serde_json::json!({
             "agentId": format!("agent-{name}"), "name": name, "cli": "claude",
-            "title": format!("Pro theme sync proof on {name}"), "status": "working",
+            "title": format!("Theme sync proof on {name}"), "status": "working",
             "group": "working", "label": "Working", "unread": false, "subagents": 0, "tasks": 0,
             "busy": true, "failed": false, "background": false, "activeAt": null,
             "project": project, "lead": "agent-rui",

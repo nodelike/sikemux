@@ -497,7 +497,7 @@ export function PeoplePage({
         >
           {soleOwner
             ? "Make someone else an owner first."
-            : "Your hosts and account stay yours. You give up your seat and the Pro it gives you."}
+            : "Your hosts and account stay yours. You give up your seat."}
         </Ending>
       ) : null}
 
@@ -778,8 +778,8 @@ function MemberRow({
           }
         >
           <p>
-            {name} leaves {org.name} and loses the Pro their seat gave them.
-            Their own hosts stay theirs.
+            {name} leaves {org.name} and gives up their seat. Their own hosts
+            stay theirs.
           </p>
         </Confirm>
       ) : null}
@@ -1282,7 +1282,7 @@ function LeaveConfirm({
       <p>
         {org.role === "owner"
           ? "You give up its seat at once. If you pay for its Team plan, the plan ends at the close of this period."
-          : "You give up its seat, and the Pro it gives you, at once."}
+          : "You give up your seat at once."}
       </p>
     </Confirm>
   );

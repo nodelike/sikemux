@@ -5,7 +5,7 @@
 use std::path::Path;
 
 use super::kept;
-use crate::accounts::protocol::{Allowance, PlanFeature, PlanId};
+use crate::accounts::protocol::Allowance;
 use crate::server::Core;
 
 const FILE: &str = "allowance.json";

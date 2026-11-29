@@ -12,7 +12,6 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use sikemux_agents::sessions::said::FoundLine;
 use sikemux_calls::workspace::{RecentChats, RecentChatsParams};
-use sikemux_corekit::accounts::{allows, protocol::PlanFeature};
 use sikemux_view::device::{FoundChat, RecentInfo};
 use tokio::task::JoinSet;
 
@@ -50,9 +49,6 @@ pub(crate) async fn elsewhere(
     asked: &RecentChatsParams,
     query: &str,
 ) -> RecentChats {
-    if !allows(core.account().shown().as_ref(), PlanFeature::HistorySearch) {
-        return RecentChats::default();
-    }
     let identity = match &asked.project {
         None => None,
         Some(project) => {

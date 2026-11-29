@@ -21,12 +21,6 @@ import {
 } from "../src/billing/paddle-api.ts";
 import type { Database } from "../src/db.ts";
 import { RateLimiter } from "../src/limits.ts";
-import {
-  cancelTurnHasWaiter,
-  makeDueCalls,
-  withCancelTurn,
-} from "../src/billing/calls.ts";
-import { settleSeatPause } from "../src/billing/seat-pause.ts";
 import { seatLimit } from "../src/billing/seats.ts";
 import { caller, emptyTables, migratedDatabase } from "./accounts.ts";
 import { FakeClerk } from "./clerk.ts";
@@ -587,8 +581,8 @@ async function overview(userId: string, orgId?: string) {
   );
 }
 
-async function createOrg() {
-  const response = await as(OWNER, "/v1/orgs", {
+async function createOrg(userId = OWNER) {
+  const response = await as(userId, "/v1/orgs", {
     method: "POST",
     json: { name: "Acme" },
   });
@@ -624,23 +618,6 @@ function renewed(sub: PaddleSub, paidEnd: Date) {
   };
   sub.next_billed_at = ends;
   return structuredClone(sub);
-}
-
-/** Paddle resumes a paused subscription, by default on the date it was asked to: a new period starts, and is charged. */
-function resumedByPaddle(sub: PaddleSub, on?: Date) {
-  const at = on ?? new Date(sub.scheduled_change?.effective_at ?? 0);
-  if (!on) ahead = at.getTime() - Date.now() + MINUTE_MS;
-  const ends = new Date(at.getTime() + 30 * DAY_MS).toISOString();
-  sub.status = "active";
-  delete sub.paused_at;
-  sub.scheduled_change = null;
-  sub.current_billing_period = { starts_at: at.toISOString(), ends_at: ends };
-  sub.next_billed_at = ends;
-  return {
-    at,
-    charge: { ...paddleTxn(sub), origin: paddle.resumeOrigin },
-    resumed: structuredClone(sub),
-  };
 }
 
 const justAfter = (paidEnd: Date) => new Date(paidEnd.getTime() + 1000);
@@ -697,11 +674,6 @@ function chargeback(transactionId: string, total: number) {
     currency_code: "USD",
     totals: { total: String(total) },
   };
-}
-
-async function invoices(userId: string) {
-  return (await body(await as(userId, "/v1/billing/invoices"), "InvoiceList"))
-    .invoices;
 }
 
 async function paidBy(orgId: string) {
@@ -831,9 +803,9 @@ describe("a change at renewal asked while our period is behind Paddle's", () => 
 
 describe("the webhook", () => {
   it("F11a: an item the setup did not make leaves the rest of the subscription heard", async () => {
-    const { sub } = await pay(OWNER, "pro");
+    const { sub } = await pay(OWNER, "shed");
     const byHand: PaddlePrice = {
-      ...paddle.price("pro"),
+      ...paddle.price("shed"),
       id: "pri_made_in_the_dashboard",
       billing_cycle: null,
       custom_data: null,
@@ -874,13 +846,13 @@ describe("the webhook", () => {
 
   it("R4: a subscription made by hand in Paddle is acknowledged when it misses a payment or ends", async () => {
     const byHand: PaddlePrice = {
-      ...paddle.price("pro"),
+      ...paddle.price("shed"),
       id: "pri_made_in_the_dashboard",
       billing_cycle: null,
       custom_data: null,
     };
     const sub: PaddleSub = {
-      ...paddleSub("ctm_ofsomeoneelse", "pro", 1),
+      ...paddleSub("ctm_ofsomeoneelse", "shed", 1),
       items: [{ status: "active", quantity: 1, price: byHand }],
     };
     expect({
@@ -901,14 +873,19 @@ describe("the webhook", () => {
 
 describe("a chargeback", () => {
   it("F6: ends the plan now, here and with Paddle, and the invoice reads disputed", async () => {
-    const { txn } = await pay(OWNER, "pro");
+    const { orgId, txn } = await team(1);
     const answer = await deliver(
       "adjustment.created",
-      chargeback(txn.id, 800),
+      chargeback(txn.id, 2000),
       ago(20),
     );
-    const [invoice] = await invoices(OWNER);
-    const after = await overview(OWNER);
+    const [invoice] = (
+      await body(
+        await as(OWNER, `/v1/billing/invoices?org=${orgId}`),
+        "InvoiceList",
+      )
+    ).invoices;
+    const after = await overview(OWNER, orgId);
     expect({
       answer,
       invoice: invoice?.status,
@@ -932,7 +909,7 @@ describe("a cured lapse", () => {
   });
 
   async function lapsed() {
-    const { sub } = await pay(OWNER, "pro");
+    const { sub } = await pay(OWNER, "shed");
     expect(
       await deliver(
         "subscription.past_due",
@@ -1030,8 +1007,8 @@ describe("who pays for an org", () => {
 
 describe("who a Paddle customer is", () => {
   it("F4: each person's checkout is for their own Paddle customer, and the portal is theirs", async () => {
-    await pay(OTHER, "pro", { last4: "4242" });
-    const mine = await pay(OWNER, "pro", { last4: "1111" });
+    await pay(OTHER, "shed", { last4: "4242" });
+    const mine = await pay(OWNER, "shed", { last4: "1111" });
     const { rows } = await database.pool.query(
       "select count(distinct id)::int as people from billing_customers where provider_customer_id = $1",
       [ctmOf(OTHER)],
@@ -1055,9 +1032,11 @@ describe("who a Paddle customer is", () => {
 });
 
 describe("a checkout changed after the API opened it", () => {
-  it("F10a: a Pro checkout paid as Shed boxes is held as nothing", async () => {
+  it("F10a: a Team checkout paid as Shed boxes is held as nothing", async () => {
+    await database.pool.query("update team_audience set audience = 'everyone'");
+    const orgId = await createOrg(NOT_STAFF);
     const refused = await openCheckout(NOT_STAFF, "shed");
-    const { txn } = await openCheckout(NOT_STAFF, "pro");
+    const { txn } = await openCheckout(NOT_STAFF, "team", 1, orgId);
     const sub = paddleSub(ctmOf(NOT_STAFF), "shed", 20);
     paddle.subscriptions.set(sub.id, sub);
     const answer = await deliver(
@@ -1065,7 +1044,7 @@ describe("a checkout changed after the API opened it", () => {
       paddleTxn(sub, { id: txn }),
       ago(5),
     );
-    const held = (await overview(NOT_STAFF)).subscriptions
+    const held = (await overview(NOT_STAFF, orgId)).subscriptions
       .filter((each) => each.status === "active")
       .map((each) => `${each.product} x${each.quantity}`);
     expect({ refused: refused.status, answer, held }).toEqual({
@@ -1076,9 +1055,9 @@ describe("a checkout changed after the API opened it", () => {
   });
 
   it("F10b: a checkout paid under another Paddle customer is ended and refunded, and moves nobody", async () => {
-    await pay(OTHER, "pro");
-    const { txn } = await openCheckout(OWNER, "pro");
-    const sub = paddleSub("ctm_ofattacker", "pro", 1);
+    await pay(OTHER, "shed");
+    const { txn } = await openCheckout(OWNER, "shed");
+    const sub = paddleSub("ctm_ofattacker", "shed", 1);
     paddle.subscriptions.set(sub.id, sub);
     expect(
       await deliver(
@@ -1104,7 +1083,7 @@ describe("a checkout changed after the API opened it", () => {
 
 describe("a change of interval at renewal", () => {
   it("R7: month to year and back leave Paddle's next bill on the paid month's end", async () => {
-    const { sub } = await pay(OWNER, "pro");
+    const { sub } = await pay(OWNER, "shed");
     const paidEnd = sub.current_billing_period.ends_at;
     const [held] = (await overview(OWNER)).subscriptions;
 
@@ -1137,7 +1116,7 @@ describe("a change of interval at renewal", () => {
 
 describe("a change of interval asked just before renewal", () => {
   it("S7: month to year 30 minutes before the paid end is refused, and Paddle still bills on it", async () => {
-    const { sub } = await pay(OWNER, "pro", {
+    const { sub } = await pay(OWNER, "shed", {
       ends: new Date(Date.now() + 30.05 * MINUTE_MS).toISOString(),
     });
     const paidEnd = sub.next_billed_at;
@@ -1166,31 +1145,35 @@ describe("a change of interval asked just before renewal", () => {
 
 describe("an address that passes from one account to another", () => {
   it("R3a: the second account gets a Paddle customer of its own, and a portal of its own", async () => {
-    await pay(OWNER, "pro");
+    await database.pool.query("update team_audience set audience = 'everyone'");
+    await pay(OWNER, "shed");
     clerk.addressOf.set(OWNER, "user_owner_moved");
     clerk.addressOf.set(NOT_STAFF, OWNER);
-    const second = await openCheckout(NOT_STAFF, "pro");
-    const sub = paddleSub(String(second.sent?.customer_id), "pro", 1);
+    const orgId = await createOrg(NOT_STAFF);
+    const second = await openCheckout(NOT_STAFF, "team", 1, orgId);
+    const sub = paddleSub(String(second.sent?.customer_id), "team", 1);
     paddle.subscriptions.set(sub.id, sub);
     const answer = await deliver(
       "transaction.completed",
       paddleTxn(sub, { id: second.txn }),
       ago(5),
     );
-    const portalOf = async (userId: string) =>
+    const portalOf = async (userId: string, org?: string) =>
       (
-        (await (await as(userId, "/v1/billing/portal")).json()) as {
+        (await (
+          await as(userId, `/v1/billing/portal${org ? `?org=${org}` : ""}`)
+        ).json()) as {
           url?: string;
         }
       ).url?.split("signed_in_as=")[1];
     const { rows } = await database.pool.query(
-      "select count(distinct provider_customer_id)::int as customers from billing_customers where user_id in ($1, $2)",
-      [OWNER, NOT_STAFF],
+      "select count(distinct provider_customer_id)::int as customers from billing_customers where user_id = $1 or org_id = $2",
+      [OWNER, orgId],
     );
     expect({
       answer,
       paddleCustomers: (rows[0] as { customers: number }).customers,
-      portals: [await portalOf(OWNER), await portalOf(NOT_STAFF)],
+      portals: [await portalOf(OWNER), await portalOf(NOT_STAFF, orgId)],
     }).toEqual({
       answer: 204,
       paddleCustomers: 2,
@@ -1199,17 +1182,19 @@ describe("an address that passes from one account to another", () => {
   });
 
   it("R3a: while the account that holds the address has none verified, the checkout is refused", async () => {
-    await pay(OWNER, "pro");
+    await database.pool.query("update team_audience set audience = 'everyone'");
+    await pay(OWNER, "shed");
     clerk.addressOf.set(OWNER, null);
     clerk.addressOf.set(NOT_STAFF, OWNER);
-    expect((await openCheckout(NOT_STAFF, "pro")).status).toBe(409);
+    const orgId = await createOrg(NOT_STAFF);
+    expect((await openCheckout(NOT_STAFF, "team", 1, orgId)).status).toBe(409);
   });
 
-  it("R3b: after their address changes and they buy again, the payment page of the first plan still opens", async () => {
-    await pay(OWNER, "pro");
+  it("R3b: after their address changes and they buy again, the payment page of the first subscription still opens", async () => {
+    await pay(OWNER, "shed");
     const before = await as(OWNER, "/v1/billing/portal");
     clerk.addressOf.set(OWNER, "user_owner_moved");
-    const box = await pay(OWNER, "shed");
+    const box = await pay(OWNER, "shed_large");
     const after = await as(OWNER, "/v1/billing/portal");
     expect({
       portal: [before.status, after.status],
@@ -1223,9 +1208,9 @@ describe("4. a Paddle customer keeps an address its person gave up", () => {
     [...paddle.customerOf].find(([, id]) => id === customerId)?.[0];
 
   it("N4: the next checkout leaves the customer on the old address", async () => {
-    await pay(OWNER, "pro");
+    await pay(OWNER, "shed");
     clerk.addressOf.set(OWNER, "user_owner_moved");
-    const box = await openCheckout(OWNER, "shed");
+    const box = await openCheckout(OWNER, "shed_large");
 
     expect({ status: box.status, address: addressOf(ctmOf(OWNER)) }).toEqual({
       status: 200,
@@ -1234,18 +1219,20 @@ describe("4. a Paddle customer keeps an address its person gave up", () => {
   });
 
   it("N5: two addresses handed on in a row shut the third person out of checkout for good", async () => {
-    await pay(OTHER, "pro");
+    await database.pool.query("update team_audience set audience = 'everyone'");
+    await pay(OTHER, "shed");
     clerk.addressOf.set(OTHER, "user_b_moved");
-    await pay(OWNER, "pro");
+    await pay(OWNER, "shed");
     clerk.addressOf.set(OWNER, OTHER);
     clerk.addressOf.set(NOT_STAFF, OWNER);
+    const orgId = await createOrg(NOT_STAFF);
 
-    const first = await openCheckout(NOT_STAFF, "pro");
+    const first = await openCheckout(NOT_STAFF, "team", 1, orgId);
     const others = [
       await openCheckout(OTHER, "shed"),
       await openCheckout(OWNER, "shed"),
     ].map((each) => each.status);
-    const again = await openCheckout(NOT_STAFF, "pro");
+    const again = await openCheckout(NOT_STAFF, "team", 1, orgId);
 
     expect({ first: first.status, others, again: again.status }).toEqual({
       first: 200,
@@ -1267,8 +1254,8 @@ describe("a sandbox purchase once the live key is in", () => {
     await endSandboxPlans(database.db, log);
   };
 
-  it("D22a: a refund taken in the sandbox leaves the first live Pro plan refundable", async () => {
-    await pay(OWNER, "pro");
+  it("D22a: a refund taken in the sandbox leaves the first live Shed box refundable", async () => {
+    await pay(OWNER, "shed");
     const [sandbox] = await invoices(OWNER);
     const asked = await as(
       OWNER,
@@ -1276,7 +1263,7 @@ describe("a sandbox purchase once the live key is in", () => {
       { method: "POST" },
     );
     await toLiveKey();
-    await pay(OWNER, "pro");
+    await pay(OWNER, "shed");
     const [plan] = (await overview(OWNER)).subscriptions;
 
     expect({
@@ -1286,7 +1273,7 @@ describe("a sandbox purchase once the live key is in", () => {
   });
 
   it("D22b: a sandbox payment is listed but never refundable, and asking queues nothing", async () => {
-    await pay(OWNER, "pro");
+    await pay(OWNER, "shed");
     await toLiveKey();
     const [listed] = await invoices(OWNER);
     const asked = await as(OWNER, `/v1/billing/invoices/${listed?.id}/refund`, {
@@ -1397,24 +1384,38 @@ describe("custom data the buyer set on the checkout page", () => {
     });
   });
 
-  it("R1b: Pro paid by someone not staff, Shed boxes named as held: Pro is what they hold", async () => {
-    const sub = await payWithCustomData(NOT_STAFF, "pro", {
-      held: {
-        product: "shed_large",
-        quantity: 20,
-        interval: "month",
-        until: FAR,
+  it("R1b: Team paid by someone not staff, Shed boxes named as held: Team is what they hold", async () => {
+    await database.pool.query("update team_audience set audience = 'everyone'");
+    const orgId = await createOrg(NOT_STAFF);
+    const sub = await payWithCustomData(
+      NOT_STAFF,
+      "team",
+      {
+        held: {
+          product: "shed_large",
+          quantity: 20,
+          interval: "month",
+          until: FAR,
+        },
       },
-    });
+      orgId,
+    );
     const answer = await deliver("subscription.updated", sub, ago(30));
-    const held = (await overview(NOT_STAFF)).subscriptions.map(
+    const held = (await overview(NOT_STAFF, orgId)).subscriptions.map(
       (each) => `${each.product} x${each.quantity}`,
     );
-    expect({ answer, held }).toEqual({ answer: 204, held: ["pro x1"] });
+    expect({ answer, held }).toEqual({ answer: 204, held: ["team x1"] });
   });
 
   it("R1c: a bill date named on the checkout page leaves Paddle's next bill where it was", async () => {
-    const sub = await payWithCustomData(NOT_STAFF, "pro", { bill_on: FAR });
+    await database.pool.query("update team_audience set audience = 'everyone'");
+    const orgId = await createOrg(NOT_STAFF);
+    const sub = await payWithCustomData(
+      NOT_STAFF,
+      "team",
+      { bill_on: FAR },
+      orgId,
+    );
     const paidEnd = sub.current_billing_period.ends_at;
 
     const created = await deliver("subscription.created", sub, ago(59));
@@ -1423,7 +1424,7 @@ describe("custom data the buyer set on the checkout page", () => {
       .map((each) => each.body?.next_billed_at);
     const updated = await deliver("subscription.updated", sub, ago(30));
 
-    const [held] = (await overview(NOT_STAFF)).subscriptions;
+    const [held] = (await overview(NOT_STAFF, orgId)).subscriptions;
     expect({
       answers: [created, updated],
       billDatesAsked,
@@ -1578,7 +1579,7 @@ describe("2. a failed renewal paid late drops the change held for it", () => {
 
 describe("3. changes of one plan wait for each other holding a database connection each", () => {
   it("N3: twenty changes sent together leave no connection for anyone else", async () => {
-    await pay(OWNER, "pro");
+    await pay(OWNER, "shed");
     const [plan] = (await overview(OWNER)).subscriptions;
     paddle.slowMs = 4_000;
     const changes = Array.from({ length: 20 }, () =>
@@ -1674,7 +1675,7 @@ describe("2. the cut the route records is never set right by what Paddle reports
 
 describe("a sale made with our own key that we have no record of", () => {
   it("D: leaves the subscription and the money alone, and refuses its event for Paddle to send again", async () => {
-    const sub = paddleSub(ctmOf(OWNER), "pro", 1);
+    const sub = paddleSub(ctmOf(OWNER), "shed", 1);
     paddle.subscriptions.set(sub.id, sub);
     const txn = paddleTxn(sub);
 
@@ -1782,7 +1783,7 @@ describe("the claim, sixth read", () => {
 describe("a sale paid on a checkout the API has no record of, sixth read", () => {
   it("H1: refuses every later event of it too, with an error each time", async () => {
     const errors = vi.spyOn(log, "error");
-    const sub = paddleSub(ctmOf(OWNER), "pro", 1);
+    const sub = paddleSub(ctmOf(OWNER), "shed", 1);
     paddle.subscriptions.set(sub.id, sub);
     const first = await deliver("transaction.completed", paddleTxn(sub));
     const errorsAtFirst = errors.mock.calls.length;
@@ -1816,655 +1817,4 @@ describe("a sale paid on a checkout the API has no record of, sixth read", () =>
       renewalPastRetries: 503,
     });
   });
-});
-
-/** Holds the first Paddle request that matches until released, and fails it if asked to. */
-function holdNext(matches: (method: string, path: string) => boolean) {
-  const request = paddle.request.bind(paddle);
-  let reached = () => {};
-  let release: (fail: boolean) => void = () => {};
-  const atGate = new Promise<void>((resolve) => (reached = resolve));
-  const gate = new Promise<boolean>((resolve) => (release = resolve));
-  let held = false;
-  paddle.request = async (method, path, body) => {
-    if (!held && matches(method, path)) {
-      held = true;
-      reached();
-      if (await gate)
-        throw new PaddleError(500, "internal_error", "Paddle failed");
-    }
-    return request(method, path, body);
-  };
-  return { atGate, release };
-}
-
-/** Holds a plan's cancel turn, as a take-back or a re-cancel does, until released. */
-function holdCancelTurn(providerSubscriptionId: string) {
-  let taken = () => {};
-  let release = () => {};
-  const held = new Promise<void>((resolve) => (taken = resolve));
-  const done = withCancelTurn(providerSubscriptionId, async () => {
-    taken();
-    await new Promise<void>((resolve) => (release = resolve));
-  });
-  return { held, release: () => (release(), done) };
-}
-
-/** Resolves once someone waits for a cancel turn another holds. */
-async function waitingForTurn() {
-  for (;;) {
-    if (cancelTurnHasWaiter()) return;
-    await new Promise((resolve) => setTimeout(resolve, 10));
-  }
-}
-
-async function proCancel() {
-  const { rows } = await database.pool.query<{
-    cancel_at_period_end: boolean;
-    cancel_asked_at: Date | null;
-  }>(
-    "select cancel_at_period_end, cancel_asked_at from subscriptions where product = 'pro'",
-  );
-  return rows[0];
-}
-
-describe("a seat pausing a Pro its person set to cancel", () => {
-  const provider = () =>
-    new PaddleProvider({
-      api: paddle as unknown as PaddleApi,
-      apiOrigin: "https://api.sikemux.com",
-      log,
-      now: () => Date.now() + ahead,
-    });
-
-  function cancelling(endsInMinutes: number) {
-    const ends = new Date(Date.now() + endsInMinutes * MINUTE_MS).toISOString();
-    const sub = paddleSub(ctmOf(OWNER), "pro", 1, ends);
-    sub.scheduled_change = { action: "cancel", effective_at: ends };
-    sub.next_billed_at = null;
-    paddle.subscriptions.set(sub.id, sub);
-    const held = {
-      providerSubscriptionId: sub.id,
-      providerCustomerId: sub.customer_id,
-      product: "pro" as const,
-      interval: "month" as const,
-      quantity: 1,
-      currentPeriodEnd: new Date(ends),
-      cancelAtPeriodEnd: true,
-    };
-    return { sub, held };
-  }
-
-  it("A1: a cancel due within half an hour is left alone and the pause asked again after it", async () => {
-    const { sub, held } = cancelling(20);
-    const outcome = await provider().pause(held, false);
-    expect(outcome).toHaveProperty("askAgainAt");
-    expect(sub.scheduled_change?.action).toBe("cancel");
-    expect(sub.status).toBe("active");
-  });
-
-  it("A2: a pause that fails after the cancel was taken off puts the cancel back", async () => {
-    const { sub, held } = cancelling(10 * 24 * 60);
-    paddle.failPauses = true;
-    await expect(provider().pause(held, false)).rejects.toThrow();
-    expect(sub.scheduled_change?.action).toBe("cancel");
-    expect(sub.next_billed_at).toBeNull();
-  });
-
-  it("A3: a pause and its re-cancel both failing, then a retry inside the lock, asks again without a cancel Paddle would refuse", async () => {
-    const { sub, held } = cancelling(10 * 24 * 60);
-    paddle.failPauses = true;
-    paddle.failCancels = true;
-    await expect(provider().pause(held, false)).rejects.toThrow();
-    expect(sub.scheduled_change).toBeNull();
-
-    paddle.failPauses = false;
-    paddle.failCancels = false;
-    ahead =
-      Date.parse(sub.current_billing_period.ends_at) -
-      Date.now() -
-      20 * MINUTE_MS;
-    const cancelsBefore = paddle.calls.filter((each) =>
-      each.path.endsWith("/cancel"),
-    ).length;
-    const outcome = await provider().pause(held, false);
-    expect(outcome).toHaveProperty("askAgainAt");
-    expect(
-      paddle.calls.filter((each) => each.path.endsWith("/cancel")).length,
-    ).toBe(cancelsBefore);
-    expect(sub.status).toBe("active");
-  });
-
-  it.each([
-    [true, "keeps the cancel and renews nothing"],
-    [
-      false,
-      "loses the cancel, and the renewal Paddle charges is refunded and the plan ended",
-    ],
-  ])(
-    "A4: a pause Paddle reaches inside the lock, taking off a scheduled change locked: %s, %s",
-    async (locked) => {
-      paddle.locksScheduledChangeRemoval = locked;
-      const paidEnd = new Date(Date.now() + 20 * MINUTE_MS);
-      const { sub } = await pay(OWNER, "pro", { ends: paidEnd.toISOString() });
-      sub.scheduled_change = {
-        action: "cancel",
-        effective_at: paidEnd.toISOString(),
-      };
-      sub.next_billed_at = null;
-      await database.pool.query(
-        "update subscriptions set cancel_at_period_end = true, cancel_asked_at = now(), paused_for_seat_at = now() where provider_subscription_id = $1",
-        [sub.id],
-      );
-      const behind = new PaddleProvider({
-        api: paddle as unknown as PaddleApi,
-        apiOrigin: "https://api.sikemux.com",
-        log,
-        now: () => Date.now() + ahead - 15 * MINUTE_MS,
-      });
-      const held = {
-        providerSubscriptionId: sub.id,
-        providerCustomerId: sub.customer_id,
-        product: "pro" as const,
-        interval: "month" as const,
-        quantity: 1,
-        currentPeriodEnd: paidEnd,
-        cancelAtPeriodEnd: true,
-      };
-      const paused = await behind.pause(held, false).catch(() => "failed");
-
-      if (locked) {
-        expect(paused).toHaveProperty("askAgainAt");
-        expect(sub.scheduled_change?.action).toBe("cancel");
-        return;
-      }
-      expect(paused).toBe("failed");
-      expect(sub.scheduled_change).toBeNull();
-      const renewal = renewed(sub, paidEnd);
-      expect(
-        await deliver(
-          "transaction.completed",
-          { ...paddleTxn(renewal), origin: "subscription_recurring" },
-          justAfter(paidEnd),
-        ),
-      ).toBe(204);
-      const [plan] = (await overview(OWNER)).subscriptions;
-      expect({
-        refunded: paddle.calls.filter(
-          (each) =>
-            each.method === "POST" &&
-            each.path === "/adjustments" &&
-            (each.body as { type?: string } | undefined)?.type === "full",
-        ).length,
-        endedAtPaddle: paddle.calls.some(
-          (each) =>
-            each.path === `/subscriptions/${sub.id}/cancel` &&
-            (each.body as { effective_from?: string } | undefined)
-              ?.effective_from === "immediately",
-        ),
-        status: plan?.status,
-      }).toEqual({ refunded: 1, endedAtPaddle: true, status: "ended" });
-    },
-  );
-
-  it("B: a renewal declined, the pause refused, then paid on retry is refunded in full and the cancel stands", async () => {
-    const paidEnd = new Date(Date.now() + 10 * DAY_MS);
-    const { sub } = await pay(OWNER, "pro", { ends: paidEnd.toISOString() });
-    const [pro] = (await overview(OWNER)).subscriptions;
-    const cancelled = await as(
-      OWNER,
-      `/v1/billing/subscriptions/${pro?.id}/cancel`,
-      { method: "POST" },
-    );
-    expect(cancelled.status).toBe(200);
-    expect(sub.scheduled_change?.action).toBe("cancel");
-
-    paddle.failPauses = true;
-    paddle.failCancels = true;
-    await team(1);
-    await settleSeatPause(database.db, provider(), OWNER, log).catch(
-      () => null,
-    );
-    expect(sub.scheduled_change).toBeNull();
-
-    const renewal = renewed(sub, paidEnd);
-    sub.status = "past_due";
-    expect(
-      await deliver(
-        "transaction.payment_failed",
-        { ...paddleTxn(renewal), origin: "subscription_recurring" },
-        justAfter(paidEnd),
-      ),
-    ).toBe(204);
-    expect(
-      await deliver(
-        "subscription.past_due",
-        { ...renewal, status: "past_due" },
-        justAfter(paidEnd),
-      ),
-    ).toBe(204);
-
-    paddle.failPauses = false;
-    expect(
-      await settleSeatPause(database.db, provider(), OWNER, log),
-    ).toBeNull();
-
-    sub.status = "active";
-    const paidAt = clockNow();
-    expect(
-      await deliver(
-        "transaction.completed",
-        { ...paddleTxn(renewal), origin: "subscription_recurring" },
-        paidAt,
-      ),
-    ).toBe(204);
-    expect(
-      await deliver(
-        "subscription.updated",
-        { ...renewal, status: "active", scheduled_change: null },
-        new Date(paidAt.getTime() + 1000),
-      ),
-    ).toBe(204);
-
-    const [plan] = (await overview(OWNER)).subscriptions;
-    expect({
-      refunded: paddle.calls.filter(
-        (each) =>
-          each.method === "POST" &&
-          each.path === "/adjustments" &&
-          (each.body as { type?: string } | undefined)?.type === "full",
-      ).length,
-      status: plan?.status,
-      cancelAtPeriodEnd: plan?.cancelAtPeriodEnd,
-    }).toEqual({ refunded: 1, status: "ended", cancelAtPeriodEnd: true });
-  });
-
-  it("N1: a re-cancel that failed once, then a take-back, sends no cancel when it comes due, and the plan renews", async () => {
-    const paidEnd = new Date(Date.now() + 10 * DAY_MS);
-    const { sub } = await pay(OWNER, "pro", { ends: paidEnd.toISOString() });
-    const [pro] = (await overview(OWNER)).subscriptions;
-    expect(
-      (
-        await as(OWNER, `/v1/billing/subscriptions/${pro?.id}/cancel`, {
-          method: "POST",
-        })
-      ).status,
-    ).toBe(200);
-
-    paddle.failCancels = true;
-    sub.scheduled_change = null;
-    sub.next_billed_at = paidEnd.toISOString();
-    expect(await deliver("subscription.updated", structuredClone(sub))).toBe(
-      204,
-    );
-    const queued = await database.pool.query<{ attempts: number }>(
-      "select attempts from billing_calls where action = 'keep_cancel'",
-    );
-    expect(queued.rows).toEqual([{ attempts: 1 }]);
-
-    paddle.failCancels = false;
-    expect(
-      (
-        await as(OWNER, `/v1/billing/subscriptions/${pro?.id}/resume`, {
-          method: "POST",
-        })
-      ).status,
-    ).toBe(200);
-    const cancelsBefore = paddle.calls.filter((each) =>
-      each.path.endsWith("/cancel"),
-    ).length;
-    await database.pool.query(
-      "update billing_calls set retry_at = now() - interval '1 second'",
-    );
-    await makeDueCalls(database.db, provider(), log);
-    expect({
-      cancels: paddle.calls.filter((each) => each.path.endsWith("/cancel"))
-        .length,
-      left: (await database.pool.query("select id from billing_calls")).rows
-        .length,
-      scheduled: sub.scheduled_change,
-    }).toEqual({ cancels: cancelsBefore, left: 0, scheduled: null });
-
-    const renewal = renewed(sub, paidEnd);
-    expect(
-      await deliver(
-        "transaction.completed",
-        { ...paddleTxn(renewal), origin: "subscription_recurring" },
-        justAfter(paidEnd),
-      ),
-    ).toBe(204);
-    expect(
-      await deliver(
-        "subscription.updated",
-        renewal,
-        new Date(justAfter(paidEnd).getTime() + 1000),
-      ),
-    ).toBe(204);
-    const [plan] = (await overview(OWNER)).subscriptions;
-    expect({
-      refunded: paddle.calls.filter(
-        (each) => each.method === "POST" && each.path === "/adjustments",
-      ).length,
-      status: plan?.status,
-      cancelAtPeriodEnd: plan?.cancelAtPeriodEnd,
-      currentPeriodEnd: plan?.currentPeriodEnd,
-    }).toEqual({
-      refunded: 0,
-      status: "active",
-      cancelAtPeriodEnd: false,
-      currentPeriodEnd: renewal.current_billing_period.ends_at,
-    });
-  });
-
-  /** A Pro cancelled at its period's end, whose pause for a seat failed once and waits to be asked again. */
-  async function cancelledAndPausing() {
-    const paidEnd = new Date(Date.now() + 10 * DAY_MS);
-    const { sub } = await pay(OWNER, "pro", { ends: paidEnd.toISOString() });
-    const [pro] = (await overview(OWNER)).subscriptions;
-    expect(
-      (
-        await as(OWNER, `/v1/billing/subscriptions/${pro?.id}/cancel`, {
-          method: "POST",
-        })
-      ).status,
-    ).toBe(200);
-    paddle.failPauses = true;
-    await team(1);
-    paddle.failPauses = false;
-    expect(sub.scheduled_change?.action).toBe("cancel");
-    return { sub, id: pro?.id };
-  }
-
-  it("N13a: a pause failing at Paddle while a take-back waits for the turn leaves no cancel", async () => {
-    const paidEnd = new Date(Date.now() + 10 * DAY_MS);
-    const { sub } = await pay(OWNER, "pro", { ends: paidEnd.toISOString() });
-    const [pro] = (await overview(OWNER)).subscriptions;
-    expect(
-      (
-        await as(OWNER, `/v1/billing/subscriptions/${pro?.id}/cancel`, {
-          method: "POST",
-        })
-      ).status,
-    ).toBe(200);
-    const pause = holdNext(
-      (method, path) => method === "POST" && path.endsWith("/pause"),
-    );
-    const joining = team(1);
-    await pause.atGate;
-    const takingBack = as(
-      OWNER,
-      `/v1/billing/subscriptions/${pro?.id}/resume`,
-      {
-        method: "POST",
-      },
-    );
-    await waitingForTurn();
-    pause.release(true);
-    await joining;
-    expect((await takingBack).status).toBe(200);
-
-    expect({
-      cancelAtPaddle: sub.scheduled_change?.action === "cancel",
-      cancel: await proCancel(),
-    }).toEqual({
-      cancelAtPaddle: false,
-      cancel: { cancel_at_period_end: false, cancel_asked_at: null },
-    });
-  });
-
-  it("N13b: while another holds the cancel turn, a settle asks nothing of Paddle and tries again in 30 s", async () => {
-    const { sub } = await pay(OWNER, "pro");
-    const turn = holdCancelTurn(sub.id);
-    await turn.held;
-    await team(1);
-    const asked = paddle.calls.length;
-    const again = await settleSeatPause(database.db, provider(), OWNER, log);
-    const waits = (again?.getTime() ?? 0) - Date.now();
-    await turn.release();
-
-    expect({
-      asked: paddle.calls.length - asked,
-      status: sub.status,
-      waitsAboutHalfAMinute: waits > 25_000 && waits <= 30_000,
-    }).toEqual({ asked: 0, status: "active", waitsAboutHalfAMinute: true });
-  });
-
-  it("N14: a settle while a take-back's call to Paddle is out adopts no cancel, and the plan pauses with none", async () => {
-    const { sub, id } = await cancelledAndPausing();
-    const takeBack = holdNext(
-      (method, path) =>
-        method === "PATCH" && path === `/subscriptions/${sub.id}`,
-    );
-    const takingBack = as(OWNER, `/v1/billing/subscriptions/${id}/resume`, {
-      method: "POST",
-    });
-    await takeBack.atGate;
-    const asked = paddle.calls.length;
-    const during = await settleSeatPause(database.db, provider(), OWNER, log);
-    expect(paddle.calls.length).toBe(asked);
-    expect(during).not.toBeNull();
-    takeBack.release(false);
-    expect((await takingBack).status).toBe(200);
-    await settleSeatPause(database.db, provider(), OWNER, log);
-
-    expect({
-      status: sub.status,
-      cancelAtPaddle: sub.scheduled_change?.action === "cancel",
-      cancel: await proCancel(),
-    }).toEqual({
-      status: "paused",
-      cancelAtPaddle: false,
-      cancel: { cancel_at_period_end: false, cancel_asked_at: null },
-    });
-  });
-});
-
-describe("the charge Paddle takes when it resumes a Pro paused for a seat", () => {
-  const provider = () =>
-    new PaddleProvider({
-      api: paddle as unknown as PaddleApi,
-      apiOrigin: "https://api.sikemux.com",
-      log,
-      now: () => Date.now() + ahead,
-    });
-
-  /** A Pro paid 40 days ago, paused for a seat, then set to resume when the seat went. */
-  async function resumeAsked() {
-    const paidEnd = new Date(Date.now() + 10 * DAY_MS);
-    const { sub } = await pay(OWNER, "pro", {
-      ends: paidEnd.toISOString(),
-      at: ago(40 * 24 * 60),
-    });
-    await team(1);
-    await settleSeatPause(database.db, provider(), OWNER, log);
-    expect(sub.status).toBe("paused");
-    await database.pool.query(
-      "update subscriptions set status = 'ended', ended_at = now() where product = 'team'",
-    );
-    await settleSeatPause(database.db, provider(), OWNER, log);
-    expect(sub.scheduled_change?.action).toBe("resume");
-    const [pro] = (await overview(OWNER)).subscriptions;
-    return { sub, id: pro?.id };
-  }
-
-  async function resumeRecord() {
-    const { rows } = await database.pool.query<{
-      resume_asked_at: Date | null;
-      resume_asked_for: Date | null;
-    }>(
-      "select resume_asked_at, resume_asked_for from subscriptions where product = 'pro'",
-    );
-    return rows[0];
-  }
-
-  const fullRefunds = () =>
-    paddle.calls.filter(
-      (each) =>
-        each.method === "POST" &&
-        each.path === "/adjustments" &&
-        (each.body as { type?: string } | undefined)?.type === "full",
-    );
-
-  it.each(["subscription_recurring", "subscription_update"] as const)(
-    "N6a, labelled %s: a cancel in the kept days, with Paddle resuming before the resume is taken off, refunds the charge and ends the plan",
-    async (origin) => {
-      paddle.resumeOrigin = origin;
-      const { sub } = await resumeAsked();
-      await database.pool.query(
-        "update subscriptions set paused_for_seat_at = now() - interval '4 minutes', seat_pause_asked_for = now() - interval '4 minutes', resume_asked_at = now() - interval '3 minutes', cancel_at_period_end = true, cancel_asked_at = now() - interval '2 minutes' where product = 'pro'",
-      );
-      const { at, charge } = resumedByPaddle(sub, ago(1));
-      expect(
-        await settleSeatPause(database.db, provider(), OWNER, log),
-      ).toBeNull();
-      expect(await deliver("transaction.completed", charge, at)).toBe(204);
-
-      const [plan] = (await overview(OWNER)).subscriptions;
-      expect({
-        refunded: fullRefunds().map(
-          (each) => (each.body as { transaction_id?: string }).transaction_id,
-        ),
-        status: plan?.status,
-      }).toEqual({ refunded: [charge.id], status: "ended" });
-    },
-  );
-
-  it.each([
-    ["subscription_recurring", "after the cancel"],
-    ["subscription_update", "after the cancel"],
-    [
-      "subscription_recurring",
-      "before the cancel, while Paddle still answers paused",
-    ],
-    [
-      "subscription_update",
-      "before the cancel, while Paddle still answers paused",
-    ],
-  ] as const)(
-    "N10, labelled %s, heard %s: a cancel tapped after the resume charge, before Paddle reports the plan running, refunds that charge in full and ends the plan",
-    async (origin, heard) => {
-      paddle.resumeOrigin = origin;
-      const { sub, id } = await resumeAsked();
-      await database.pool.query(
-        "update subscriptions set paused_for_seat_at = now() - interval '4 minutes', seat_pause_asked_for = now() - interval '4 minutes', resume_asked_at = now() - interval '3 minutes' where product = 'pro'",
-      );
-      const { at, charge } = resumedByPaddle(sub, ago(1));
-      const chargeHeardFirst = heard.startsWith("before");
-      if (chargeHeardFirst) {
-        sub.status = "paused";
-        expect(await deliver("transaction.completed", charge, at)).toBe(204);
-        sub.status = "active";
-      }
-      expect(
-        (
-          await as(OWNER, `/v1/billing/subscriptions/${id}/cancel`, {
-            method: "POST",
-          })
-        ).status,
-      ).toBe(200);
-      if (!chargeHeardFirst)
-        expect(await deliver("transaction.completed", charge, at)).toBe(204);
-      await database.pool.query(
-        "update billing_calls set retry_at = now() - interval '1 second'",
-      );
-      await makeDueCalls(database.db, provider(), log);
-
-      const [plan] = (await overview(OWNER)).subscriptions;
-      expect({
-        refunded: fullRefunds().map(
-          (each) => (each.body as { transaction_id?: string }).transaction_id,
-        ),
-        status: plan?.status,
-      }).toEqual({ refunded: [charge.id], status: "ended" });
-    },
-  );
-
-  it("N12: a change whose period starts more than a day after the resume we asked for stays a change", async () => {
-    const { sub } = await resumeAsked();
-    const { at } = resumedByPaddle(sub);
-    const renewal = renewed(sub, new Date(at.getTime() + 30 * DAY_MS));
-    const changed = { ...paddleTxn(renewal), origin: "subscription_update" };
-    expect(await deliver("transaction.completed", changed, clockNow())).toBe(
-      204,
-    );
-
-    const { rows } = await database.pool.query<{ reason: string }>(
-      "select reason from invoices where provider_payment_id = $1",
-      [changed.id],
-    );
-    expect(rows).toEqual([{ reason: "change" }]);
-  });
-
-  it("N12: a resume asked during an earlier pause is cleared once the plan is found running", async () => {
-    paddle.resumeOrigin = "subscription_update";
-    const { sub } = await resumeAsked();
-    await database.pool.query(
-      "update subscriptions set resume_asked_at = now() - interval '3 minutes', paused_for_seat_at = now() - interval '2 minutes', seat_pause_asked_for = now() - interval '2 minutes' where product = 'pro'",
-    );
-    resumedByPaddle(sub, ago(1));
-    expect(
-      await settleSeatPause(database.db, provider(), OWNER, log),
-    ).toBeNull();
-    expect(await resumeRecord()).toEqual({
-      resume_asked_at: null,
-      resume_asked_for: null,
-    });
-  });
-
-  it("N12: a resume taken back when a seat comes again clears what we asked", async () => {
-    const { sub } = await resumeAsked();
-    expect(await resumeRecord()).not.toEqual({
-      resume_asked_at: null,
-      resume_asked_for: null,
-    });
-    await database.pool.query(
-      "update subscriptions set status = 'active', ended_at = null where product = 'team'",
-    );
-    await settleSeatPause(database.db, provider(), OWNER, log);
-    expect({ status: sub.status, scheduled: sub.scheduled_change }).toEqual({
-      status: "paused",
-      scheduled: null,
-    });
-    expect(await resumeRecord()).toEqual({
-      resume_asked_at: null,
-      resume_asked_for: null,
-    });
-  });
-
-  it.each(["subscription_recurring", "subscription_update"] as const)(
-    "N6b, labelled %s: seat, seat gone, seat again, then a cancel refunds kept time of the resumed period's charge alone",
-    async (origin) => {
-      paddle.resumeOrigin = origin;
-      const { sub, id } = await resumeAsked();
-      const { at, charge, resumed } = resumedByPaddle(sub);
-      expect(await deliver("transaction.completed", charge, at)).toBe(204);
-      expect(
-        await deliver(
-          "subscription.updated",
-          resumed,
-          new Date(at.getTime() + 1000),
-        ),
-      ).toBe(204);
-
-      await database.pool.query(
-        "update subscriptions set status = 'active', ended_at = null where product = 'team'",
-      );
-      await settleSeatPause(database.db, provider(), OWNER, log);
-      expect(sub.status).toBe("paused");
-      expect(
-        (
-          await as(OWNER, `/v1/billing/subscriptions/${id}/cancel`, {
-            method: "POST",
-          })
-        ).status,
-      ).toBe(200);
-
-      const { rows } = await database.pool.query<{
-        provider_payment_id: string;
-      }>(
-        "select provider_payment_id from invoices where kept_refund is not null",
-      );
-      expect(rows.map((row) => row.provider_payment_id)).toEqual([charge.id]);
-    },
-  );
 });

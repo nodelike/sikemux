@@ -387,7 +387,7 @@ function OrgBill({
             <p>
               {ended
                 ? `${org.name} is frozen. Its people, groups and rules are kept, and come back the moment you renew.`
-                : "Seats give your people Pro on their own hosts, and the org its rules, groups and audit log."}
+                : "Seats give your org shared rules, model keys, groups, domains and an audit log."}
             </p>
             <div className="bill-buy">
               <Stepper
