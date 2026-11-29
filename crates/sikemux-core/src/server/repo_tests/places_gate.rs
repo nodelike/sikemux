@@ -1608,10 +1608,8 @@ async fn a_retry_that_started_after_an_end_may_have_run() {
     );
 }
 
-/// On 2026-11-29 an agent's deploy was asked about by another project that keeps the same kind
-/// of place. The person chose always allow there, and the deploy ran with the agent's own
-/// project telling of it. A restart an hour later closed that call as not shipped and told the
-/// agent nothing ran and to try again.
+/// On 2026-11-29 a restart told an agent nothing ran on an always allow that another project's
+/// place had asked for, an hour after the deploy shipped with its own project telling of it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_restart_leaves_alone_a_yes_that_set_another_projects_place_to_tell() {
     let (ours, theirs) = (repo(), repo());
@@ -1653,6 +1651,30 @@ async fn a_restart_leaves_alone_a_yes_that_set_another_projects_place_to_tell() 
 
     let kept = after_a_restart(data.path(), &call.id).await;
     assert_eq!(kept.outcome.map(|outcome| outcome.result), None);
+
+    let again = Core::new(Default::default(), Some(data.path())).unwrap();
+    change(&again, &other, |kept| {
+        kept.places = vec![vercel_place()];
+        Ok(())
+    })
+    .unwrap();
+    drop(again);
+    let again = Core::new(Default::default(), Some(data.path())).unwrap();
+    for finishing in again.person_calls().start(&again) {
+        finishing.await.unwrap();
+    }
+    let closed = crate::server::person_calls::shown(&again)
+        .into_iter()
+        .find(|shown| shown.id == call.id)
+        .and_then(|shown| shown.outcome)
+        .map(|outcome| (outcome.result, outcome.why));
+    let unused = (CallResult::NotShipped, Some(CallWhy::Restarted));
+    assert_eq!(closed, Some(unused));
+    let newest = again.person_calls().latest_outcome("agent");
+    assert_eq!(
+        newest.map(|outcome| outcome.result),
+        Some(CallResult::Shipped)
+    );
 }
 
 /// Harmless metadata writes on the project's own repository pass, while unread or sensitive
