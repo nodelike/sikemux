@@ -243,7 +243,8 @@ pub struct CallOutcome {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum CallWhy {
-    /// Sikemux restarted after the person said yes and before it ran, so the yes lapsed.
+    /// Sikemux restarted after the person said yes and before it saw what that lets run start,
+    /// so the yes lapsed.
     Restarted,
     /// The agent that asked no longer needed it.
     TakenBack,

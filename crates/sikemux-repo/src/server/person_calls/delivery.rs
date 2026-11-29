@@ -278,10 +278,11 @@ fn said(call: &PersonCall, typed: Option<String>) -> Option<String> {
 pub const HOLD_ALLOW: &str = "allow";
 pub const HOLD_REFUSE: &str = "refuse";
 
-/// Finishes what a restart cut short. The agents waiting on a yes hear whether what it let run
-/// never started, or started and may have run; an agent whose action was held hears to run it
-/// again; a gate's call whose yes would no longer count is taken back; and each other answer
-/// reaches its askers if it had not. A stopped agent hears when it starts again.
+/// Finishes what a restart cut short. The agents waiting on a yes hear whether it was never
+/// used, no longer stands with nothing seen of what it let them run, or started what may have
+/// run; an agent whose action was held hears to run it again; a gate's call whose yes would no
+/// longer count is taken back; and each other answer reaches its askers if it had not. A stopped
+/// agent hears when it starts again.
 pub(super) async fn after_restart(core: &Arc<Core>, left: AfterStart) {
     let lost = {
         let core = core.clone();
@@ -299,7 +300,11 @@ pub(super) async fn after_restart(core: &Arc<Core>, left: AfterStart) {
     let said = [
         (
             left.lapsed,
-            "Sikemux restarted before your action ran, so the person's yes to \"{}\" lapsed. Nothing ran. Try it again when you need it; that asks them again.",
+            "Sikemux restarted before the person's yes to \"{}\" was used, so it lapsed. Try it again when you need it; that asks them again.",
+        ),
+        (
+            left.unused,
+            "Sikemux restarted, so the person's yes to \"{}\" no longer stands. Sikemux doesn't know whether what it allowed ran before the restart, so check before you run it again.",
         ),
         (
             left.interrupted,
