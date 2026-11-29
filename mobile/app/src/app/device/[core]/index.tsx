@@ -1,5 +1,5 @@
 import { useCallback, useRef, useState } from 'react';
-import { Animated, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Animated, Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { router, useLocalSearchParams } from 'expo-router';
 import MaskedView from '@react-native-masked-view/masked-view';
 import Svg, { Defs, LinearGradient, Rect, Stop } from 'react-native-svg';
@@ -30,6 +30,7 @@ import { Agents, type Tab } from '@/devices/DeviceAgents';
 import { Terminals } from '@/devices/DeviceTerminals';
 import { ChatSearch } from '@/devices/ChatSearch';
 import { NeedsYouChip, NeedsYouMarks, useNeedsYou } from '@/devices/NeedsYou';
+import { PagesTab } from '@/pages/PagesTab';
 
 /** What runs in a project, as its row in the project sheet shows it. */
 function ProjectTail({ snapshot, project }: { snapshot: Snapshot; project: ProjectInfo }) {
@@ -194,10 +195,11 @@ function UnderBar({ height, open, bottom }: { height: number; open: Animated.Ani
   );
 }
 
-const TABS: { tab: Tab; label: string; icon: 'IconAgent' | 'IconTerminal' | 'IconMessage'; tint: keyof Palette }[] = [
+const TABS: { tab: Tab; label: string; icon: 'IconAgent' | 'IconTerminal' | 'IconMessage' | 'IconPresentation'; tint: keyof Palette }[] = [
   { tab: 'agents', label: 'Agents', icon: 'IconAgent', tint: 'accent' },
   { tab: 'terminals', label: 'Terminals', icon: 'IconTerminal', tint: 'warn' },
   { tab: 'calls', label: CALLS, icon: 'IconMessage', tint: 'warn' },
+  { tab: 'pages', label: 'Artifacts', icon: 'IconPresentation', tint: 'live' },
 ];
 
 /** Agents, Terminals and Calls as one segmented control, each with its icon in its own colour. */
@@ -217,7 +219,7 @@ function HostTabs({ tab, calling, onSwitch }: { tab: Tab; calling: number; onSwi
             accessibilityRole="tab"
             accessibilityLabel={t(item.label)}
             accessibilityState={{ selected: on }}>
-            <Icon name={item.icon} size={15} color={colors[item.tint] as string} />
+            <Icon name={item.icon} size={14} color={colors[item.tint] as string} />
             <Text style={[styles.tabText, on && { color: colors.ink }]} numberOfLines={1}>
               {t(item.label)}
             </Text>
@@ -268,12 +270,14 @@ export default function Device() {
   const live = useLive(core);
   const status = useHostStatus(core);
   const scrollPause = useScrollPause();
-  const [tab, setTab] = useState<Tab>(linkedTab === 'terminals' || linkedTab === 'calls' ? linkedTab : 'agents');
+  const [tab, setTab] = useState<Tab>(linkedTab === 'terminals' || linkedTab === 'calls' || linkedTab === 'pages' ? linkedTab : 'agents');
   const [followedLink, setFollowedLink] = useState(linkedTab);
   if (linkedTab !== followedLink) {
     setFollowedLink(linkedTab);
-    if (linkedTab === 'agents' || linkedTab === 'terminals' || linkedTab === 'calls') setTab(linkedTab);
+    if (linkedTab === 'agents' || linkedTab === 'terminals' || linkedTab === 'calls' || linkedTab === 'pages') setTab(linkedTab);
   }
+  const [pagesRefresh, setPagesRefresh] = useState(0);
+  const [pagesRefreshing, setPagesRefreshing] = useState(false);
   const behind = status.outdated;
   const away = live.status === 'closed' || !!status.problem;
   const unreachable =
@@ -429,6 +433,19 @@ export default function Device() {
                 showsVerticalScrollIndicator={false}
                 onScroll={Animated.event([{ nativeEvent: { contentOffset: { y: scrolled } } }], { useNativeDriver: true })}
                 scrollEventThrottle={16}
+                keyboardShouldPersistTaps="handled"
+                keyboardDismissMode="on-drag"
+                refreshControl={
+                  tab === 'pages' ? (
+                    <RefreshControl
+                      refreshing={pagesRefreshing}
+                      onRefresh={() => setPagesRefresh((count) => count + 1)}
+                      tintColor={colors.accent}
+                      colors={[colors.accent]}
+                      progressBackgroundColor={colors.raised}
+                    />
+                  ) : undefined
+                }
                 style={status.online ? undefined : styles.stale}
                 accessibilityHint={status.online ? undefined : t('Out of date until the host answers again')}
                 contentContainerStyle={{ paddingBottom: bottom + 24 }}>
@@ -458,8 +475,16 @@ export default function Device() {
                         </NeedsYouMarks>
                       ) : tab === 'terminals' ? (
                         <Terminals snapshot={snapshot} scope={scope} />
-                      ) : (
+                      ) : tab === 'calls' ? (
                         <CallsTab core={core} snapshot={snapshot} scope={scope} />
+                      ) : (
+                        <PagesTab
+                          core={core}
+                          snapshot={snapshot}
+                          scope={scope}
+                          refreshSignal={pagesRefresh}
+                          onRefreshingChange={setPagesRefreshing}
+                        />
                       )
                     ) : null}
                   </View>
@@ -551,9 +576,18 @@ const makeStyles = (colors: Palette) => {
       borderColor: colors.border,
       backgroundColor: translucent(colors.raised, 0.86),
     },
-    tab: { flex: 1, minHeight: 34, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, borderRadius: 9 },
+    tab: {
+      flex: 1,
+      minHeight: 34,
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'center',
+      gap: 4,
+      paddingHorizontal: 4,
+      borderRadius: 9,
+    },
     tabOn: { backgroundColor: colors.active },
-    tabText: { fontFamily: fonts.uiSemibold, fontSize: 14, letterSpacing: -0.15, color: colors.secondary },
+    tabText: { flexShrink: 1, fontFamily: fonts.uiSemibold, fontSize: 12.5, letterSpacing: -0.15, color: colors.secondary },
     count: {
       minWidth: 16,
       minHeight: 16,

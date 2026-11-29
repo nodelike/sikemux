@@ -1,4 +1,6 @@
+import { useContext } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { router } from 'expo-router';
 
 import type {
   AccountMove,
@@ -11,10 +13,12 @@ import type {
 } from '@shared/wire.generated';
 import { useT, type Translate } from '@/i18n';
 import { agentLabel, useAgentBrand, useMakerBrand } from '@shared/agents/catalog';
+import { haptics } from '@/ui/haptics';
 import { AgentIcon, Icon, MakerIcon } from '@/ui/Icon';
 import { fonts, type Palette, useColors, useStyles } from '@/ui/theme';
 import { useFold } from './folds';
 import { GoalLine } from './GoalLine';
+import { HostContext } from './hostFiles';
 import { SignInNotice } from './SignInNotice';
 import { ClosedCardLine, DecidedLineRow, OverruledLine, RuleLine, WeekLine } from './ChiefLines';
 
@@ -195,34 +199,58 @@ export function SmartPick({ move, provider }: { move: AccountMove; provider: str
 
 export type PageRef = NonNullable<Extract<ChatPart, { kind: 'tool' }>['page']>;
 
-/**
- * Pages the agent showed, or the worker it names, one row each in a shared frame. The phone has no web view to draw them
- * in, so a row names the page and where it is.
- */
-export function PageCard({ pages, by }: { pages: Pick<PageRef, 'id' | 'title'>[]; by?: string }) {
+export function PageCard({ pages, by, core }: { pages: Pick<PageRef, 'id' | 'title'>[]; by?: string; core?: string }) {
   const colors = useColors();
   const styles = useStyles(makeStyles);
   const t = useT();
+  const host = useContext(HostContext);
+  const target = core ?? host;
   const place = by ? t("@{name}'s artifact", { name: by }) : t('In Artifacts');
+  const open = (page: Pick<PageRef, 'id' | 'title'>) => {
+    if (!target || !page.id) return;
+    haptics.tap();
+    router.push({ pathname: '/device/[core]/page/[id]', params: { core: target, id: page.id, title: page.title } });
+  };
   return (
     <View style={styles.pages}>
-      {pages.map((page, at) => (
-        <View
-          key={at}
-          style={[styles.page, at > 0 && styles.pageDivided]}
-          accessible
-          accessibilityLabel={t('Artifact {title}, {place}', { title: page.title, place })}>
-          <Icon name="IconPresentation" size={14} color={colors.inkDim} />
-          <View style={styles.pageWords}>
-            <Text style={styles.pageTitle} numberOfLines={2} ellipsizeMode="tail">
-              {page.title}
-            </Text>
-            <Text style={styles.pageWhere} numberOfLines={1}>
-              {place}
-            </Text>
-          </View>
-        </View>
-      ))}
+      {pages.map((page, at) => {
+        const tappable = Boolean(target && page.id);
+        const content = (
+          <>
+            <Icon name="IconPresentation" size={14} color={colors.inkDim} />
+            <View style={styles.pageWords}>
+              <Text style={styles.pageTitle} numberOfLines={2} ellipsizeMode="tail">
+                {page.title}
+              </Text>
+              <Text style={styles.pageWhere} numberOfLines={1}>
+                {place}
+              </Text>
+            </View>
+            {tappable ? <Icon name="IconChevron" size={13} color={colors.tertiary} /> : null}
+          </>
+        );
+        if (!tappable) {
+          return (
+            <View
+              key={page.id || at}
+              style={[styles.page, at > 0 && styles.pageDivided]}
+              accessible
+              accessibilityLabel={t('Artifact {title}, {place}', { title: page.title, place })}>
+              {content}
+            </View>
+          );
+        }
+        return (
+          <Pressable
+            key={page.id || at}
+            onPress={() => open(page)}
+            style={({ pressed }) => [styles.page, at > 0 && styles.pageDivided, pressed && { backgroundColor: colors.active }]}
+            accessibilityRole="button"
+            accessibilityLabel={t('Open artifact {title}, {place}', { title: page.title, place })}>
+            {content}
+          </Pressable>
+        );
+      })}
     </View>
   );
 }
@@ -236,6 +264,7 @@ const makeStyles = (colors: Palette) => {
       borderWidth: 1,
       borderColor: colors.border,
       backgroundColor: colors.raised,
+      overflow: 'hidden',
     },
     page: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingVertical: 8, paddingHorizontal: 10 },
     pageDivided: { borderTopWidth: 1, borderTopColor: colors.border },

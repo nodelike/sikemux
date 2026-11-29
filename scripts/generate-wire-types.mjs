@@ -419,7 +419,9 @@ function clientCandidates(name) {
   const contract = all.filter(
     (item) => item.file.startsWith(WIRE) || item.file.startsWith(VIEW),
   );
-  return contract.length ? contract : all;
+  if (contract.length) return contract;
+  const calls = all.filter((item) => item.file.startsWith(CALLS));
+  return calls.length ? calls : all;
 }
 
 function byClientName(name) {

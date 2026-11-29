@@ -21,7 +21,7 @@ import { ChiefRow } from '@/calls/ChiefRow';
 import { useColors, useStyles } from '@/ui/theme';
 import { listed, Recent } from '@/devices/DeviceRecent';
 
-export type Tab = 'agents' | 'terminals' | 'calls';
+export type Tab = 'agents' | 'terminals' | 'calls' | 'pages';
 
 /** An agent the list draws: one here, or a worker an agent here started on a linked host. */
 type Item = {

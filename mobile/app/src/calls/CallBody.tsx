@@ -145,7 +145,7 @@ export const CallBody = memo(function CallBody({
           }}
         />
       ) : null}
-      {call.page ? <PageCard pages={[call.page, ...(call.morePages ?? [])]} /> : null}
+      {call.page ? <PageCard core={core} pages={[call.page, ...(call.morePages ?? [])]} /> : null}
       {pictured ? <Strip call={call} chosen={chosen} onChoose={(option) => choose(store, call, option)} /> : <Evidence call={call} />}
       <Why call={call} />
       {call.kind === 'look' ? null : (
