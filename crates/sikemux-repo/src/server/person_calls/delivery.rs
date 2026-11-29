@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -5,8 +6,8 @@ use sikemux_calls::questions::AnswerParams;
 use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
 use sikemux_view::calls::{
-    AnswerCallParams, CallAnswer, CallClient, CallKind, CallResult, CallState, PersonCall,
-    DO_NOT_DOING,
+    AnswerCallParams, CallAnswer, CallClient, CallKind, CallOutcome, CallResult, CallState,
+    PersonCall, DO_NOT_DOING,
 };
 
 use super::log::Entry;
@@ -18,7 +19,7 @@ use crate::server::access::Peer;
 use crate::server::edits::workflows;
 use crate::server::remote_state::RemoteParts;
 use crate::server::repo_state::RepoParts;
-use crate::server::{ship, Core, CoreResult};
+use crate::server::{places, ship, Core, CoreResult};
 
 /// Whether a production place may open on this answer. The gates by place decide it.
 pub(super) fn may_pass(
@@ -294,10 +295,7 @@ pub(super) async fn after_restart(core: &Arc<Core>, left: AfterStart) {
                     !crate::server::ship::yes_counts(&core, id) && take_back_lost(&core, id)
                 })
                 .collect();
-            let unstored: Vec<String> = (levelled.into_iter())
-                .filter(|id| still_asks(&core, id) && close_unused(&core, id))
-                .collect();
-            (lost, unstored)
+            (lost, settle_levelled(&core, levelled))
         };
         tokio::task::spawn_blocking(closed)
             .await
@@ -340,31 +338,47 @@ pub(super) async fn after_restart(core: &Arc<Core>, left: AfterStart) {
     core.person_calls().changed(core);
 }
 
-/// Whether the place of the gate's call `id` still waits for the person's yes, so the level its
-/// yes was to set there is not kept. Reads the project's files, so it blocks.
-fn still_asks(core: &Core, id: &str) -> bool {
-    call_any(core, id).is_some_and(|call| {
-        call.place.as_ref().is_none_or(|place| {
+/// Settles the gate's calls whose yes was also to set how their place asks, and gives back
+/// those whose place never took that level, for their askers to hear the yes is gone. The rest
+/// count as heard when the person answered, so no later restart looks again. Reads each
+/// project's files, so it blocks.
+fn settle_levelled(core: &Core, ids: Vec<String>) -> Vec<String> {
+    let mut read = HashMap::new();
+    let unset = |id: &String| {
+        let Some(call) = call_any(core, id) else {
+            return false;
+        };
+        let (kept, confirmed) = &*read
+            .entry(call.project.clone())
+            .or_insert_with(|| places::current(core, &call.project));
+        let answered = call.answer.as_ref().map_or(0, |answer| answer.at);
+        let not_taken = call.place.as_ref().is_none_or(|place| {
             let repository = place.repository.as_deref();
-            crate::server::places::still_asks(core, &call.project, &place.id, repository)
-        })
-    })
+            places::level_not_taken(kept, *confirmed, &place.id, repository, answered)
+        });
+        let came = match not_taken {
+            true => ended_unused(),
+            false => CallOutcome {
+                at: answered,
+                ..outcome(CallResult::Heard)
+            },
+        };
+        settle_answered(core, id, came) && not_taken
+    };
+    ids.into_iter().filter(unset).collect()
 }
 
-/// Closes the gate's call `id` as one whose yes a restart ended unused, unless it has come to
-/// something meanwhile.
-fn close_unused(core: &Core, id: &str) -> bool {
+/// Says what came of the answered call `id`, unless something has come of it meanwhile.
+fn settle_answered(core: &Core, id: &str, outcome: CallOutcome) -> bool {
     let mut book = core.person_calls().book.locked();
     let waits = kept(&book, id)
         .is_some_and(|kept| kept.call.state == CallState::Answered && kept.call.outcome.is_none());
     if waits {
-        core.person_calls().write(
-            &mut book,
-            Entry::Came {
-                id: id.to_owned(),
-                outcome: ended_unused(),
-            },
-        );
+        let came = Entry::Came {
+            id: id.to_owned(),
+            outcome,
+        };
+        core.person_calls().write(&mut book, came);
     }
     waits
 }

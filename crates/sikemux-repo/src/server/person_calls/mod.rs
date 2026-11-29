@@ -103,8 +103,8 @@ pub(super) struct AfterStart {
     /// A gate's calls whose yes no run was matched to, though what it allowed may have run:
     /// their askers hear it no longer stands.
     pub(super) unused: Vec<String>,
-    /// A gate's calls whose yes was also to set how their place asks. Those whose place still
-    /// asks are closed and told as the `unused` are; the rest are left as they are.
+    /// A gate's calls whose yes was also to set how their place asks. Those whose place never
+    /// took that level are closed and told as the `unused` are; the rest are settled as heard.
     pub(super) levelled: Vec<String>,
     /// Calls whose yes had started what it lets run, unseen to its end: their askers hear it may
     /// have run.

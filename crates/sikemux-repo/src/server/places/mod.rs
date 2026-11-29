@@ -330,13 +330,22 @@ pub fn always_tell(core: &Core, project: &str, id: &str, from: Option<String>) -
     set && stored.is_ok()
 }
 
-/// Whether a routine deploy to the place `id` through `repository` still waits for the person's
-/// yes in `project`, as it does at a place the project no longer has.
-pub fn still_asks(core: &Core, project: &str, id: &str, repository: Option<&str>) -> bool {
-    let (places, confirmed) = current(core, project);
+/// Whether the level a yes given at `answered` was to set on the place `id` never took: a
+/// routine deploy there through `repository` still waits for the person's yes, and they have
+/// said nothing of the place since. So it is for a place gone from `places`.
+pub fn level_not_taken(
+    places: &[Place],
+    confirmed: bool,
+    id: &str,
+    repository: Option<&str>,
+    answered: u64,
+) -> bool {
     (places.iter().find(|place| place.shown.id == id)).is_none_or(|place| {
+        let said_since = (place.shown.said_by.as_ref()).is_some_and(|said| said.at >= answered);
         let ordinary = !place.recognise.iter().any(judge::releases);
-        place.shown.production && place.level_for(confirmed, repository, ordinary) == Level::Mine
+        let asks = place.shown.production
+            && place.level_for(confirmed, repository, ordinary) == Level::Mine;
+        asks && !said_since
     })
 }
 
