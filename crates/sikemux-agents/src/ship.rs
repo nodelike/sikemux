@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 use sikemux_view::inbox::ShipKind;
 
 use crate::git_guard::{
-    base_name, command_words, env_folder, git_args, pieces, shell_script, Piece, Unwrapped,
+    base_name, command_words, env_folder, git_args, pieces, shell_file, shell_script, Piece,
+    Unwrapped,
 };
 
 mod alias;
@@ -420,10 +421,7 @@ pub(crate) fn target_of(
             ))
         }
         "curl" | "wget" if supabase_sql(args).is_some() => {
-            let project = supabase_sql(args).unwrap_or_default();
-            Some(Target::Database {
-                name: format!("Supabase project {project}"),
-            })
+            Some(supabase_database(&supabase_sql(args).unwrap_or_default()))
         }
         "curl" | "wget" => (web_addresses(args).into_iter())
             .find(|address| !address.host_str().is_some_and(local_host))
@@ -3268,6 +3266,54 @@ fn supabase_sql(args: &[String]) -> Option<String> {
     })
 }
 
+fn supabase_database(project: &str) -> Target {
+    Target::Database {
+        name: format!("Supabase project {project}"),
+    }
+}
+
+/// The Supabase project whose SQL endpoint `text`, a script's, names: the address
+/// [`supabase_sql`] reads from a typed command, wherever in the script it sits.
+fn names_supabase_sql(text: &str) -> Option<String> {
+    const PROJECTS: &str = "api.supabase.com/v1/projects/";
+    text.match_indices(PROJECTS).find_map(|(at, found)| {
+        let (project, rest) = text.get(at + found.len()..)?.split_once('/')?;
+        let named = !project.is_empty()
+            && !project.contains(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`'));
+        let longer = (rest.strip_prefix("database/query")?.trim_start_matches('/'))
+            .starts_with(|c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '%'));
+        (named && !longer).then(|| project.to_owned())
+    })
+}
+
+/// How much of a script file is read for what it names.
+const SCRIPT_READ: u64 = 256 * 1024;
+
+/// The text of the script file `words` runs from `here`: their program when it is a file given
+/// by a path or found on PATH, or the file a shell is given. None when that is no text file.
+fn script_run(
+    words: &[String],
+    here: &Path,
+    set: &dyn Fn(&str) -> Option<String>,
+) -> Option<String> {
+    use std::io::Read;
+    let program = words.first()?;
+    let file = match shell_file(words) {
+        Some(given) => landed(Some(here), given, set)?,
+        None if program.contains('/') => landed(Some(here), program, set)?,
+        None => std::env::split_paths(&set("PATH")?)
+            .map(|folder| here.join(folder).join(program))
+            .find(|found| found.is_file())?,
+    };
+    if !file.is_file() {
+        return None;
+    }
+    let mut read = Vec::new();
+    let opened = std::fs::File::open(file).ok()?;
+    opened.take(SCRIPT_READ).read_to_end(&mut read).ok()?;
+    (!read.contains(&0)).then(|| String::from_utf8_lossy(&read).into_owned())
+}
+
 /// Whether every body `program`, curl or wget, sends is a SQL query that only reads, as
 /// `{"query": "select …"}`; not when any body is read from a file or standard input.
 fn sends_only_reads(program: &str, args: &[String]) -> bool {
@@ -3681,25 +3727,36 @@ fn of_command_at(
                 true => None,
                 false => of_program(program, args, run_cwd, &|_| None),
             };
-            let Some(kind) = known.or_else(|| {
+            let found = known.or_else(|| {
                 extra
                     .iter()
                     .any(|listed| leads(listed, effective))
                     .then_some(ShipKind::Deploy)
-            }) else {
-                continue;
+            });
+            let (kind, target) = match found {
+                Some(kind) => {
+                    let at = here.clone().filter(|_| selected.is_empty());
+                    let names_its_host = matches!(base_name(program), "curl" | "wget")
+                        || ssh::PROGRAMS.contains(&base_name(program));
+                    let target = match (at, names_its_host) {
+                        (Some(at), _) => target_of(program, args, &set, &at),
+                        (None, true) => target_of(program, args, &set, cwd),
+                        (None, false) => None,
+                    };
+                    if !leaves_machine(program, args, target.as_ref()) {
+                        continue;
+                    }
+                    (kind, target)
+                }
+                None => {
+                    let script = script_run(effective, run_cwd, &set);
+                    let Some(project) = script.as_deref().and_then(names_supabase_sql) else {
+                        continue;
+                    };
+                    let database = supabase_database(&project);
+                    (ShipKind::ProductionWrite, Some(database))
+                }
             };
-            let at = here.clone().filter(|_| selected.is_empty());
-            let names_its_host = matches!(base_name(program), "curl" | "wget")
-                || ssh::PROGRAMS.contains(&base_name(program));
-            let target = match (at, names_its_host) {
-                (Some(at), _) => target_of(program, args, &set, &at),
-                (None, true) => target_of(program, args, &set, cwd),
-                (None, false) => None,
-            };
-            if !leaves_machine(program, args, target.as_ref()) {
-                continue;
-            }
             let git = base_name(program) == "git";
             let moved: Vec<String> = (here.iter())
                 .filter(|here| git && *here != cwd)
@@ -3787,15 +3844,20 @@ impl Folder {
 
     /// Where moving to `to` from here lands, its `~` and `$NAME`s read through `set`.
     fn after(&self, to: &str, set: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
-        let to = match to.strip_prefix('~') {
-            Some(rest) => format!("{}{rest}", set("HOME")?),
-            None => to.to_owned(),
-        };
-        let to = PathBuf::from(expanded(&to, set)?);
-        match to.is_absolute() {
-            true => Some(to),
-            false => Some(self.here.as_ref()?.join(to)),
-        }
+        landed(self.here.as_deref(), to, set)
+    }
+}
+
+/// The path `to` names from `here`, its `~` and `$NAME`s read through `set`.
+fn landed(here: Option<&Path>, to: &str, set: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    let to = match to.strip_prefix('~') {
+        Some(rest) => format!("{}{rest}", set("HOME")?),
+        None => to.to_owned(),
+    };
+    let to = PathBuf::from(expanded(&to, set)?);
+    match to.is_absolute() {
+        true => Some(to),
+        false => Some(here?.join(to)),
     }
 }
 
@@ -4423,6 +4485,53 @@ mod environment_tests {
         let reads = ["-X", "POST", &read_only, "--data-binary", "@-"].map(str::to_owned);
         let read = of_invocation("curl", &reads, &|_| None, cwd).expect("a web write");
         assert_eq!(read.kind, ShipKind::Publish);
+    }
+
+    /// A helper script that sends its argument as SQL to a production Supabase ran a DELETE and
+    /// an UPDATE this way with nothing asked: only the typed words were read, and they name no
+    /// database.
+    #[test]
+    fn sql_given_to_a_script_that_sends_it_to_a_supabase_project_asks() {
+        let folder = tempfile::tempdir().unwrap();
+        let cwd = folder.path();
+        let query = "https://api.supabase.com/v1/projects/abcdefghijklmnopqrst/database/query";
+        let sends =
+            |to: &str| format!("T=$(token) && curl -s -X POST {to} --data \"$(as_json \"$1\")\"\n");
+        std::fs::write(cwd.join("q.sh"), sends(query)).unwrap();
+        std::fs::create_dir_all(cwd.join("moved")).unwrap();
+        std::fs::write(cwd.join("moved/renamed"), sends(query)).unwrap();
+        std::fs::write(cwd.join("reads.sh"), sends(&format!("{query}/read-only"))).unwrap();
+        let on_path = cwd.join("moved").to_string_lossy().into_owned();
+        let env = |name: &str| (name == "PATH").then(|| on_path.clone());
+        let seen = |line: &str| of_command(line, &[], Looks::PastTheShim, cwd, &env);
+        let database = Some(Target::Database {
+            name: "Supabase project abcdefghijklmnopqrst".into(),
+        });
+        let file = cwd.join("q.sh").to_string_lossy().into_owned();
+        for line in [
+            "chmod +x q.sh && ./q.sh \"$(cat cleanup.sql)\"".to_owned(),
+            format!("zsh '{file}' \"with a as (update orders set name = null returning 1)\""),
+            "bash -x q.sh 'delete from orders'".to_owned(),
+            "source q.sh 'delete from orders'".to_owned(),
+            "cd moved && ./renamed 'delete from orders'".to_owned(),
+            "renamed 'delete from orders'".to_owned(),
+            "./q.sh 'select 1'".to_owned(),
+        ] {
+            let ships = seen(&line);
+            assert_eq!(ships.len(), 1, "{line}");
+            assert_eq!(ships[0].kind, ShipKind::ProductionWrite, "{line}");
+            assert_eq!(ships[0].target, database, "{line}");
+        }
+        let asked = seen("./q.sh 'delete from orders'");
+        assert_eq!(asked[0].what, "./q.sh delete from orders");
+        for line in [
+            "cat q.sh",
+            "chmod +x q.sh",
+            "./reads.sh 'select 1'",
+            "./missing.sh 'delete from orders'",
+        ] {
+            assert_eq!(seen(line), Vec::new(), "{line}");
+        }
     }
 
     #[test]
