@@ -13,7 +13,7 @@ import { Icon } from '@/ui/Icon';
 import { useMinute } from '@/ui/motion';
 import { Sheet } from '@/ui/Sheet';
 import { fonts, type Palette, useColors, useStyles } from '@/ui/theme';
-import { notifyPagesChanged, sharePage, stopPageShare, type PageShare } from './api';
+import { notifyPagesChanged, optimisticStopPageShare, sharePage, type PageShare } from './api';
 
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
@@ -39,6 +39,7 @@ export function PageShareSheet({
   visible,
   onClose,
   onShareChange,
+  onError,
 }: {
   core: string;
   connection: ConnectionLike | undefined;
@@ -49,6 +50,7 @@ export function PageShareSheet({
   visible: boolean;
   onClose: () => void;
   onShareChange: (share: PageShare | undefined) => void;
+  onError?: (message: string) => void;
 }) {
   const colors = useColors();
   const styles = useStyles(makeStyles);
@@ -127,19 +129,19 @@ export function PageShareSheet({
 
   const stop = async () => {
     if (!connection || !canAct || busy) return;
-    setActivity('stopping');
+    const previousShare = share;
     setError(undefined);
+    haptics.success();
+    onShareChange(undefined);
+    onClose();
     try {
-      await stopPageShare(connection, { id: pageId });
-      onShareChange(undefined);
-      notifyPagesChanged(core);
-      haptics.success();
-      onClose();
+      await optimisticStopPageShare(core, connection, pageId);
     } catch (err) {
+      onShareChange(previousShare);
       haptics.failure();
-      setError(problemOf(err));
-    } finally {
-      setActivity(undefined);
+      const message = problemOf(err);
+      setError(message);
+      onError?.(message);
     }
   };
 

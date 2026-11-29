@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, Pressable, StyleSheet, Text, View } from 'react-native';
+import { useCallback, useEffect, useState } from 'react';
+import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { useLocalSearchParams } from 'expo-router';
 
 import { problem as problemOf } from '@/core/problem';
@@ -8,7 +8,15 @@ import { connectionOf, retry, useDevices, useLive } from '@/devices/hub';
 import { useT } from '@/i18n';
 import { ArtifactWebView } from '@/pages/ArtifactWebView';
 import { PageShareSheet } from '@/pages/PageShareSheet';
-import { cachedPage, keepPage, notifyPagesChanged, readPage, rememberPage, type ListedPage, type PageShare } from '@/pages/api';
+import {
+  cachedPage,
+  optimisticKeepPage,
+  recordPageShare,
+  recordPageUpdate,
+  useArtifactHtml,
+  type ListedPage,
+  type PageShare,
+} from '@/pages/api';
 import { keepLabel } from '@/pages/life';
 import { Button } from '@/ui/controls';
 import { haptics } from '@/ui/haptics';
@@ -36,16 +44,13 @@ export default function ArtifactScreen() {
   const minute = useMinute();
   const bottom = useBottomGap();
 
-  const [meta, setMeta] = useState<ListedPage | undefined>(() => cachedPage(core, id));
+  const [initialMeta] = useState<ListedPage | undefined>(() => cachedPage(core, id));
+  const [overrideMeta, setOverrideMeta] = useState<ListedPage | undefined>();
   const [fallbackShare, setFallbackShare] = useState<PageShare>();
-  const [html, setHtml] = useState<string>();
   const [paintedHtml, setPaintedHtml] = useState<string>();
-  const [error, setError] = useState<string>();
   const [reloadTick, setReloadTick] = useState(0);
-  const [keeping, setKeeping] = useState(false);
   const [sharingOpen, setSharingOpen] = useState(false);
   const [toast, setToast] = useState<string>();
-  const requestId = useRef(0);
 
   const showToast = useCallback((message: string) => {
     setToast(message);
@@ -57,35 +62,21 @@ export default function ArtifactScreen() {
     return () => clearTimeout(timer);
   }, [toast]);
 
-  const fetchArtifact = useCallback(
-    (metaOnly = false) => {
-      if (!connection) return;
-      const token = (requestId.current += 1);
-      readPage(connection, { id, standalone: true, skipPicture: true })
-        .then((result) => {
-          if (requestId.current !== token) return;
-          if (result.page) {
-            rememberPage(core, result.page);
-            setMeta(result.page);
-          }
-          if (!metaOnly) {
-            setHtml(result.html ?? '');
-            setError(undefined);
-          }
-        })
-        .catch((err: unknown) => {
-          if (requestId.current !== token) return;
-          if (!metaOnly) setError(problemOf(err));
-        });
-    },
-    [connection, core, id],
-  );
+  const {
+    data: doc,
+    error,
+    revalidate,
+  } = useArtifactHtml(core, id, connection, {
+    expectedVersions: (overrideMeta ?? initialMeta)?.versions,
+    reloadTick,
+  });
 
   useEffect(() => {
-    if (!connection) return;
-    fetchArtifact(false);
-  }, [connection, fetchArtifact, reloadTick]);
+    if (doc?.page) recordPageUpdate(core, doc.page);
+  }, [core, doc?.page]);
 
+  const meta = overrideMeta ?? doc?.page ?? initialMeta;
+  const html = doc?.html;
   const painted = html !== undefined && paintedHtml === html;
 
   const title = meta?.title ?? initialTitle ?? t('Artifact');
@@ -94,7 +85,6 @@ export default function ArtifactScreen() {
   const now = minute * 60_000;
 
   const toggleKeep = async () => {
-    if (keeping) return;
     if (watchOnly) {
       haptics.warning();
       showToast(t('This phone can only watch this host.'));
@@ -111,38 +101,32 @@ export default function ArtifactScreen() {
       return;
     }
     const nextKeep = !kept;
+    const previousOverride = overrideMeta;
     haptics.select();
-    setKeeping(true);
+    if (meta) {
+      setOverrideMeta(nextKeep ? { ...meta, life: 'kept', at: undefined } : { ...meta, life: 'goes' });
+    }
+    showToast(nextKeep ? t('Kept') : t('Let go'));
     try {
-      await keepPage(connection, { id, keep: nextKeep });
-      if (meta) {
-        const updated: ListedPage = nextKeep ? { ...meta, life: 'kept', at: undefined } : { ...meta, life: 'goes' };
-        rememberPage(core, updated);
-        setMeta(updated);
-      }
-      notifyPagesChanged(core);
-      showToast(nextKeep ? t('Kept') : t('Let go'));
-      if (!nextKeep) fetchArtifact(true);
+      await optimisticKeepPage(core, connection, id, nextKeep);
+      if (!nextKeep) void revalidate(true);
     } catch (err) {
+      setOverrideMeta(previousOverride);
       haptics.failure();
       showToast(problemOf(err));
-    } finally {
-      setKeeping(false);
     }
   };
 
   const handleShareChange = (nextShare: PageShare | undefined) => {
     setFallbackShare(nextShare);
-    setMeta((previous) => {
-      if (!previous) return previous;
-      const updated: ListedPage = {
-        ...previous,
-        life: nextShare ? 'kept' : previous.life,
+    recordPageShare(core, id, nextShare);
+    if (meta) {
+      setOverrideMeta({
+        ...meta,
+        life: nextShare ? 'kept' : meta.life,
         shared: nextShare,
-      };
-      rememberPage(core, updated);
-      return updated;
-    });
+      });
+    }
   };
 
   const offline = live.status === 'closed' && html === undefined;
@@ -157,15 +141,11 @@ export default function ArtifactScreen() {
             {meta ? (
               <Pressable
                 onPress={() => void toggleKeep()}
-                disabled={keeping}
                 hitSlop={6}
                 style={({ pressed }) => [styles.action, shared && styles.actionMuted, pressed && { backgroundColor: colors.active }]}
                 accessibilityRole="button"
-                accessibilityLabel={keepLabel(meta, now, t)}
-                accessibilityState={{ busy: keeping }}>
-                {keeping ? (
-                  <ActivityIndicator size="small" color={colors.accent} />
-                ) : kept ? (
+                accessibilityLabel={keepLabel(meta, now, t)}>
+                {kept ? (
                   <Icon name="IconPin" size={18} color={colors.accent} filled />
                 ) : (
                   <Icon name="IconTimer" size={18} color={colors.secondary} />
@@ -199,13 +179,12 @@ export default function ArtifactScreen() {
               style={styles.retry}
             />
           </Prompt>
-        ) : error ? (
+        ) : error && html === undefined ? (
           <Prompt icon="IconWarning" title={t("Couldn't load artifact")} detail={error} fill>
             <Button
               title={t('Try again')}
               onPress={() => {
                 haptics.tap();
-                setError(undefined);
                 setReloadTick((tick) => tick + 1);
               }}
               style={styles.retry}
@@ -242,6 +221,7 @@ export default function ArtifactScreen() {
         visible={sharingOpen}
         onClose={() => setSharingOpen(false)}
         onShareChange={handleShareChange}
+        onError={showToast}
       />
     </Screen>
   );

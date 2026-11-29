@@ -1,10 +1,9 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 import { router, useIsFocused } from 'expo-router';
 
 import { formatAge } from '@shared/lib/format';
 import type { ProjectInfo } from '@shared/wire.generated';
-import { problem as problemOf } from '@/core/problem';
 import type { Snapshot } from '@/core/protocol';
 import { Working } from '@/devices/AgentMarks';
 import { connectionOf, useLive } from '@/devices/hub';
@@ -16,7 +15,7 @@ import { Row, Rows, SectionLabel } from '@/ui/list';
 import { useMinute } from '@/ui/motion';
 import { EmptyState } from '@/ui/prompt';
 import { fonts, keyboardFor, type Palette, translucent, useColors, useStyles, useType } from '@/ui/theme';
-import { listPages, rememberPages, usePagesRevision, type ListedPage } from './api';
+import { usePagesList, usePagesRevision, type ListedPage } from './api';
 import { expiryShort, projectNameOf } from './life';
 
 const SEARCH_REST_MS = 150;
@@ -26,6 +25,56 @@ function agentHandle(agent: string | undefined): string | undefined {
   if (!trimmed) return undefined;
   return trimmed.startsWith('@') ? trimmed.slice(1) : trimmed;
 }
+
+const ArtifactRow = memo(function ArtifactRow({
+  page,
+  place,
+  now,
+  onOpen,
+}: {
+  page: ListedPage;
+  place?: string;
+  now: number;
+  onOpen: (page: ListedPage) => void;
+}) {
+  const colors = useColors();
+  const styles = useStyles(makeStyles);
+  const t = useT();
+  const left = expiryShort(page, now, t);
+  const kept = page.life === 'kept' || !!page.shared;
+  const handleOpen = useCallback(() => onOpen(page), [onOpen, page]);
+
+  return (
+    <Row
+      mark={<Icon name="IconPresentation" size={16} color={page.shared ? colors.accent : colors.tertiary} />}
+      title={page.title}
+      place={place}
+      detail={formatAge(page.shownAt, now, t)}
+      name={agentHandle(page.agent)}
+      end={
+        <View style={styles.rowEnd}>
+          {page.shared ? (
+            <View style={styles.sharedBadge} accessible accessibilityLabel={t('Shared')}>
+              <Icon name="IconLink" size={10} color={colors.accent} />
+              <Text style={styles.sharedText}>{t('Shared')}</Text>
+            </View>
+          ) : null}
+          {kept ? (
+            <View accessible accessibilityLabel={t('Kept')}>
+              <Icon name="IconPin" size={13} color={colors.accent} filled />
+            </View>
+          ) : (
+            <View style={styles.timer} accessible accessibilityLabel={left ? t('Goes in {left}', { left }) : t('Expiring')}>
+              <Icon name="IconTimer" size={12} color={colors.tertiary} />
+              {left ? <Text style={styles.timerText}>{left}</Text> : null}
+            </View>
+          )}
+        </View>
+      }
+      onPress={handleOpen}
+    />
+  );
+});
 
 export function PagesTab({
   core,
@@ -53,11 +102,6 @@ export function PagesTab({
   const [query, setQuery] = useState('');
   const [debouncedWords, setDebouncedWords] = useState('');
   const [searchFocused, setSearchFocused] = useState(false);
-  const [pages, setPages] = useState<ListedPage[]>();
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string>();
-  const [retryTick, setRetryTick] = useState(0);
-  const requestId = useRef(0);
   const lastRefreshSignal = useRef(refreshSignal);
   const trimmedQuery = query.trim();
   const words = trimmedQuery ? debouncedWords : '';
@@ -68,43 +112,24 @@ export function PagesTab({
     return () => clearTimeout(timer);
   }, [trimmedQuery]);
 
-  const load = useCallback(
-    (pulling: boolean) => {
-      if (!connection) return;
-      const token = (requestId.current += 1);
-      if (pulling) onRefreshingChange?.(true);
-      else setLoading(true);
-      setError(undefined);
-      const params = {
-        ...(scope ? { project: scope.path } : {}),
-        ...(words ? { words } : {}),
-      };
-      listPages(connection, params)
-        .then((listed) => {
-          if (requestId.current !== token) return;
-          rememberPages(core, listed);
-          setPages(listed);
-          setError(undefined);
-        })
-        .catch((err: unknown) => {
-          if (requestId.current !== token) return;
-          setError(problemOf(err));
-        })
-        .finally(() => {
-          if (requestId.current !== token) return;
-          setLoading(false);
-          onRefreshingChange?.(false);
-        });
-    },
-    [connection, core, onRefreshingChange, scope, words],
-  );
+  const {
+    data: pages,
+    error,
+    loading,
+    revalidate,
+  } = usePagesList(core, connection, {
+    project: scope?.path,
+    words,
+    enabled: focused,
+    refreshSignal: revision,
+  });
 
   useEffect(() => {
-    if (!focused || !connection) return;
-    const pulling = refreshSignal !== lastRefreshSignal.current;
+    if (refreshSignal === lastRefreshSignal.current) return;
     lastRefreshSignal.current = refreshSignal;
-    load(pulling);
-  }, [focused, connection, load, revision, refreshSignal, retryTick]);
+    onRefreshingChange?.(true);
+    void revalidate(true).finally(() => onRefreshingChange?.(false));
+  }, [refreshSignal, revalidate, onRefreshingChange]);
 
   const now = minute * 60_000;
   const sections = useMemo(() => {
@@ -124,50 +149,16 @@ export function PagesTab({
     ].filter((section) => section.items.length > 0);
   }, [pages, t]);
 
-  const openPage = (page: ListedPage) => {
-    haptics.tap();
-    router.push({
-      pathname: '/device/[core]/page/[id]',
-      params: { core, id: page.id, title: page.title },
-    });
-  };
-
-  const renderRow = (page: ListedPage) => {
-    const place = scope ? undefined : projectNameOf(snapshot, page.project);
-    const left = expiryShort(page, now, t);
-    const kept = page.life === 'kept' || !!page.shared;
-    return (
-      <Row
-        key={page.id}
-        mark={<Icon name="IconPresentation" size={16} color={page.shared ? colors.accent : colors.tertiary} />}
-        title={page.title}
-        place={place}
-        detail={formatAge(page.shownAt, now, t)}
-        name={agentHandle(page.agent)}
-        end={
-          <View style={styles.rowEnd}>
-            {page.shared ? (
-              <View style={styles.sharedBadge} accessible accessibilityLabel={t('Shared')}>
-                <Icon name="IconLink" size={10} color={colors.accent} />
-                <Text style={styles.sharedText}>{t('Shared')}</Text>
-              </View>
-            ) : null}
-            {kept ? (
-              <View accessible accessibilityLabel={t('Kept')}>
-                <Icon name="IconPin" size={13} color={colors.accent} filled />
-              </View>
-            ) : (
-              <View style={styles.timer} accessible accessibilityLabel={left ? t('Goes in {left}', { left }) : t('Expiring')}>
-                <Icon name="IconTimer" size={12} color={colors.tertiary} />
-                {left ? <Text style={styles.timerText}>{left}</Text> : null}
-              </View>
-            )}
-          </View>
-        }
-        onPress={() => openPage(page)}
-      />
-    );
-  };
+  const openPage = useCallback(
+    (page: ListedPage) => {
+      haptics.tap();
+      router.push({
+        pathname: '/device/[core]/page/[id]',
+        params: { core, id: page.id, title: page.title },
+      });
+    },
+    [core],
+  );
 
   return (
     <View style={styles.wrap}>
@@ -203,7 +194,7 @@ export function PagesTab({
         <View style={styles.state}>
           <EmptyState icon="IconWarning" text={error} />
           <View style={styles.retry}>
-            <Chip title={t('Try again')} onPress={() => setRetryTick((tick) => tick + 1)} />
+            <Chip title={t('Try again')} onPress={() => void revalidate(true)} />
           </View>
         </View>
       ) : pages === undefined && (loading || !connection) ? (
@@ -224,7 +215,17 @@ export function PagesTab({
           {sections.map((section) => (
             <View key={section.key}>
               <SectionLabel count={section.items.length}>{section.label}</SectionLabel>
-              <Rows>{section.items.map(renderRow)}</Rows>
+              <Rows>
+                {section.items.map((page) => (
+                  <ArtifactRow
+                    key={page.id}
+                    page={page}
+                    place={scope ? undefined : projectNameOf(snapshot, page.project)}
+                    now={now}
+                    onOpen={openPage}
+                  />
+                ))}
+              </Rows>
             </View>
           ))}
         </>
