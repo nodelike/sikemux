@@ -3879,10 +3879,16 @@ fn of_command_at(
                 true => None,
                 false => of_program(program, args, run_cwd, &|_| None),
             };
+            // A listed command may itself start with a wrapper, as `timeout 900 ./deploy.sh`.
             let found = known.or_else(|| {
                 extra
                     .iter()
-                    .any(|listed| leads(listed, effective))
+                    .any(|listed| {
+                        leads(listed, effective)
+                            || (0..prefix_len).any(|at| {
+                                all.get(at..).is_some_and(|written| leads(listed, written))
+                            })
+                    })
                     .then_some(ShipKind::Deploy)
             });
             let (kind, target) = match found {
