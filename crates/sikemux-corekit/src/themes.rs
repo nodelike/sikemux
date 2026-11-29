@@ -341,6 +341,68 @@ pub fn by_name(palette: &Palette) -> std::collections::BTreeMap<String, String> 
     named
 }
 
+/// The palette's colours and style as the `:root` CSS rule pages style against.
+pub fn page_theme_rule(palette: &Palette) -> String {
+    let t = &palette.tokens;
+    let term = &palette.theme.terminal;
+    let ui_font = if palette.theme.style.ui_font.is_empty() {
+        "Figtree"
+    } else {
+        &palette.theme.style.ui_font
+    };
+    let mono_font = if palette.theme.style.mono_font.is_empty() {
+        "JetBrains Mono"
+    } else {
+        &palette.theme.style.mono_font
+    };
+    let variables = std::collections::BTreeMap::from([
+        ("--background".to_owned(), t.ground.clone()),
+        ("--foreground".to_owned(), t.ink.clone()),
+        ("--muted-foreground".to_owned(), t.secondary.clone()),
+        ("--faint-foreground".to_owned(), t.tertiary.clone()),
+        ("--card".to_owned(), t.raised.clone()),
+        ("--border".to_owned(), t.border.clone()),
+        ("--accent".to_owned(), t.accent.clone()),
+        ("--accent-foreground".to_owned(), t.on_accent.clone()),
+        ("--accent-surface".to_owned(), t.selected.clone()),
+        ("--destructive".to_owned(), t.danger.clone()),
+        ("--success".to_owned(), term.green.clone()),
+        ("--warning".to_owned(), term.yellow.clone()),
+        ("--info".to_owned(), term.blue.clone()),
+        (
+            "--code-background".to_owned(),
+            palette.theme.editor.bg.clone(),
+        ),
+        (
+            "--code-foreground".to_owned(),
+            palette.theme.editor.fg.clone(),
+        ),
+        ("--chart-1".to_owned(), t.accent.clone()),
+        ("--chart-2".to_owned(), term.blue.clone()),
+        ("--chart-3".to_owned(), term.green.clone()),
+        ("--chart-4".to_owned(), term.yellow.clone()),
+        ("--chart-5".to_owned(), term.magenta.clone()),
+        ("--chart-6".to_owned(), term.cyan.clone()),
+        (
+            "--radius".to_owned(),
+            format!("{}px", 8. * palette.style.corners),
+        ),
+        (
+            "--border-width".to_owned(),
+            format!("{}px", palette.style.border),
+        ),
+        (
+            "--font-sans".to_owned(),
+            format!("\"{ui_font}\", system-ui"),
+        ),
+        (
+            "--font-mono".to_owned(),
+            format!("\"{mono_font}\", ui-monospace"),
+        ),
+    ]);
+    sikemux_base::pages::theme_rule(palette.theme.dark, &variables)
+}
+
 /// The palette a theme draws with, saved or not, as a theme editor previews it.
 pub fn palette_of(theme: Theme, contrast: Contrast) -> Palette {
     let tokens = tokens(&theme, contrast);

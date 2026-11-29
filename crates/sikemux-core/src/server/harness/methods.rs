@@ -63,6 +63,7 @@ const METHODS: &[Method] = &[
     acting("board."),
     acting("memory."),
     acting("mod."),
+    acting("page.share"),
     on_desk("vault.fill", "fill from Vault"),
     acting("vault."),
     plumbing(acting(COMMIT_FOOTER_METHOD)),

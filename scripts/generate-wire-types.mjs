@@ -561,8 +561,34 @@ function renameAll(name, rule, where) {
 function flattened(type, where) {
   if (type.kind !== "named") fail(`${where} flattens what is not a struct`);
   const inner = parse(byClientName(type.name));
-  if (inner.kind !== "struct") fail(`${where} flattens what is not a struct`);
-  return inner.fields;
+  if (inner.kind === "struct") return inner.fields;
+  if (inner.kind === "tagged") {
+    const values = inner.variants.filter((v) => !v.other).map((v) => v.name);
+    const byName = new Map();
+    for (const variant of inner.variants) {
+      for (const f of variant.fields ?? []) {
+        const entry = byName.get(f.name);
+        if (!entry) byName.set(f.name, { field: f, count: 1 });
+        else entry.count += 1;
+      }
+    }
+    const allCount = inner.variants.filter((v) => !v.other).length;
+    return [
+      {
+        name: inner.tag,
+        rust: inner.tag,
+        docs: inner.docs,
+        type: { kind: "literals", values },
+        mayBeAbsent: false,
+        defaulted: false,
+      },
+      ...[...byName.values()].map(({ field, count }) => ({
+        ...field,
+        mayBeAbsent: field.mayBeAbsent || count < allCount,
+      })),
+    ];
+  }
+  fail(`${where} flattens what is not a struct`);
 }
 
 /** The fields of the struct a tagged enum's variant holds, which serde puts beside the tag. */
@@ -814,6 +840,8 @@ function typescript(roots, preamble) {
     switch (type.kind) {
       case "string":
         return "string";
+      case "literals":
+        return type.values.map((v) => JSON.stringify(v)).join(" | ");
       case "bool":
         return "boolean";
       case "int":
@@ -936,6 +964,7 @@ const swiftCase = (name) => renameAll(name.replaceAll("-", "_"), "camelCase");
 function swiftType(type) {
   switch (type.kind) {
     case "string":
+    case "literals":
       return "String";
     case "bool":
       return "Bool";

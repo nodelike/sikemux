@@ -752,6 +752,7 @@ async fn dispatch(
         }
         "page.show" => show_page(core, request).await,
         "page.list" => list_pages(core, &request).await,
+        "page.share" => share_page_tool(core, &request).await,
         "theme.read" => super::themes::tools::read(core, &request),
         "theme.set" => super::themes::tools::set(core, request).await,
         "ui.open" => ui_open(core, request).await,

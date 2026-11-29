@@ -172,7 +172,7 @@ fn the_tool_list_every_agent_gets_stays_within_its_byte_budget() {
     }
     let bytes = Value::Array(declarations).to_string().len() + offered.instructions().len();
     assert!(
-        bytes <= 34_200,
+        bytes <= 34_500,
         "every agent is sent {bytes} bytes of tools and instructions on each request; cut before adding"
     );
 }

@@ -327,9 +327,20 @@ Pages are throwaway: a call's page goes a day after the call settles, any
 other a week after it was last shown, unless the person keeps it in the
 project's Artifacts. Pass `keep: true` for one they will come back to,
 such as a spec, report or dashboard. Showing the same title again makes a new
-version. `page_list` finds the latest version of each by words in its title,
-and `page_show` with its `id` opens it again: do that rather than rebuilding a
-page the person asks for again.
+version. `page_list` finds the latest version of each by words in its title
+(including any live `shared` link), and `page_show` with its `id` opens it
+again: do that rather than rebuilding a page the person asks for again.
+
+`page_share` creates or updates a sealed `/p/<id>#<key>` link for a page (by
+its `id`) so it can be viewed away from the host. The artifact is sealed on
+the host with the key after `#` (our server cannot read its contents), kept
+while shared, and updated automatically when a new version is shown; its title
+and the sharer's name (never an email address) go unsealed for link previews.
+Default visibility is `anyone: false` (signed-in Sikemux accounts only) and
+`expiresIn: "7d"` (`"1h"`, `"24h"`, `"7d"`, or `"30d"`). Pass `anyone: true`
+only when the person wants anyone with the link to view without signing in.
+Calling `page_share` on a page already shared returns the same link (keeping
+its expiry and visibility unless `anyone` is passed); `stop: true` ends it.
 
 Layout: the page fills its tab and scrolls itself, so let it reflow to the
 tab's width.

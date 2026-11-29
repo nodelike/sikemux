@@ -34,6 +34,8 @@ const MAX_IMAGE_BYTES: u64 = 10 * MIB;
 const MAX_PAGE_BYTES: usize = 15 * MIB as usize;
 /// Plaintext HTML budget that fits inside the accounts server's 25 MiB sealed base64url limit.
 pub const MAX_SHARED_HTML_BYTES: usize = 19_600_000;
+/// Self-contained HTML budget for remote device rendering (safe under the 16 MiB wire frame limit).
+pub const MAX_STANDALONE_HTML_BYTES: usize = 10 * MIB as usize;
 const MAX_TITLE_CHARS: usize = 120;
 /// Enough of a page to hold its `<title>`, unless a big inlined font or picture comes first.
 const HEAD_BYTES: u64 = 64 * 1024;
@@ -836,18 +838,37 @@ fn safe_under(root: &Path, reference: &str) -> Option<PathBuf> {
     (found.starts_with(&base) && found.is_file()).then_some(found)
 }
 
+struct InlineLimit {
+    action: &'static str,
+    limit: &'static str,
+    embedded_error: &'static str,
+}
+
+const SHARE_LIMIT: InlineLimit = InlineLimit {
+    action: "share",
+    limit: "25 MiB",
+    embedded_error: "cannot be shared through a link",
+};
+
+const STANDALONE_LIMIT: InlineLimit = InlineLimit {
+    action: "view",
+    limit: "10 MiB",
+    embedded_error: "cannot be viewed on this device",
+};
+
 fn data_url_for(
     path: &Path,
     label: &str,
     total: &mut usize,
     old_len: usize,
     max_bytes: usize,
+    limit: &InlineLimit,
     cache: &mut HashMap<PathBuf, String>,
 ) -> Result<String, String> {
     let url = if let Some(cached) = cache.get(path) {
         let next = total.saturating_sub(old_len).saturating_add(cached.len());
         if next > max_bytes {
-            return Err(too_large_media(label, path));
+            return Err(too_large_media(label, path, limit));
         }
         *total = next;
         cached.clone()
@@ -862,10 +883,10 @@ fn data_url_for(
             .saturating_add(((len as usize).saturating_add(2) / 3).saturating_mul(4));
         let next = total.saturating_sub(old_len).saturating_add(encoded_len);
         if next > max_bytes {
-            return Err(too_large_media(label, path));
+            return Err(too_large_media(label, path, limit));
         }
         let bytes = std::fs::read(path)
-            .map_err(|error| format!("Could not read {label} to share: {error}"))?;
+            .map_err(|error| format!("Could not read {label} to {}: {error}", limit.action))?;
         use base64::Engine;
         let encoded = format!(
             "data:{mime};base64,{}",
@@ -873,7 +894,7 @@ fn data_url_for(
         );
         let next = total.saturating_sub(old_len).saturating_add(encoded.len());
         if next > max_bytes {
-            return Err(too_large_media(label, path));
+            return Err(too_large_media(label, path, limit));
         }
         *total = next;
         cache.insert(path.to_owned(), encoded.clone());
@@ -882,23 +903,50 @@ fn data_url_for(
     Ok(url)
 }
 
-fn too_large_media(label: &str, path: &Path) -> String {
+fn too_large_media(label: &str, path: &Path, limit: &InlineLimit) -> String {
     let mb = std::fs::metadata(path)
         .ok()
         .map(|meta| meta.len() as f64 / MIB as f64);
     match mb {
         Some(mb) if mb >= 0.1 => format!(
-            "This artifact's media ({label}, {mb:.1} MiB) is too large to share; shared artifacts are limited to 25 MiB."
+            "This artifact's media ({label}, {mb:.1} MiB) is too large to {}; artifacts are limited to {}.",
+            limit.action, limit.limit
         ),
-        _ => "This artifact is too large to share with its media (limit is 25 MiB).".into(),
+        _ => format!(
+            "This artifact is too large to {} with its media (limit is {}).",
+            limit.action, limit.limit
+        ),
     }
 }
 
 /// Self-contains a kept page for sharing: inlines small media from `{id}/` and scripts, styles or
 /// media beside the page within `max_bytes`, and refuses rather than sending a broken copy.
 pub fn for_share(dir: &Path, id: &str, html: &str, max_bytes: usize) -> Result<String, String> {
+    self_contain(dir, id, html, max_bytes, &SHARE_LIMIT)
+}
+
+/// Self-contains a kept page for a remote device's WebView within `max_bytes`.
+pub fn for_standalone(
+    dir: &Path,
+    id: &str,
+    html: &str,
+    max_bytes: usize,
+) -> Result<String, String> {
+    self_contain(dir, id, html, max_bytes, &STANDALONE_LIMIT)
+}
+
+fn self_contain(
+    dir: &Path,
+    id: &str,
+    html: &str,
+    max_bytes: usize,
+    limit: &InlineLimit,
+) -> Result<String, String> {
     if html.len() > max_bytes {
-        return Err("This artifact is too large to share (limit is 25 MiB).".into());
+        return Err(format!(
+            "This artifact is too large to {} (limit is {}).",
+            limit.action, limit.limit
+        ));
     }
     let mut total = html.len();
     let mut cache: HashMap<PathBuf, String> = HashMap::new();
@@ -929,6 +977,7 @@ pub fn for_share(dir: &Path, id: &str, html: &str, max_bytes: usize) -> Result<S
                 &mut total,
                 reference.len(),
                 max_bytes,
+                limit,
                 &mut cache,
             ) {
                 Ok(data) => format!("{open}{data}{close}"),
@@ -965,13 +1014,13 @@ pub fn for_share(dir: &Path, id: &str, html: &str, max_bytes: usize) -> Result<S
                 Err(_) => return found[0].to_owned(),
             };
             if total.saturating_sub(found[0].len()).saturating_add(len) > max_bytes {
-                failure = Some(too_large_media(src, &path));
+                failure = Some(too_large_media(src, &path, limit));
                 return found[0].to_owned();
             }
             let text = match std::fs::read_to_string(&path) {
                 Ok(text) => CLOSING_SCRIPT.replace_all(&text, r"<\/script").into_owned(),
                 Err(error) => {
-                    failure = Some(format!("Could not read {src} to share: {error}"));
+                    failure = Some(format!("Could not read {src} to {}: {error}", limit.action));
                     return found[0].to_owned();
                 }
             };
@@ -981,7 +1030,7 @@ pub fn for_share(dir: &Path, id: &str, html: &str, max_bytes: usize) -> Result<S
                 .saturating_sub(found[0].len())
                 .saturating_add(replaced.len());
             if next > max_bytes {
-                failure = Some(too_large_media(src, &path));
+                failure = Some(too_large_media(src, &path, limit));
                 return found[0].to_owned();
             }
             total = next;
@@ -1027,13 +1076,16 @@ pub fn for_share(dir: &Path, id: &str, html: &str, max_bytes: usize) -> Result<S
                 Err(_) => return found[0].to_owned(),
             };
             if total.saturating_sub(found[0].len()).saturating_add(len) > max_bytes {
-                failure = Some(too_large_media(&href, &path));
+                failure = Some(too_large_media(&href, &path, limit));
                 return found[0].to_owned();
             }
             let text = match std::fs::read_to_string(&path) {
                 Ok(text) => CLOSING_STYLE.replace_all(&text, r"<\/style").into_owned(),
                 Err(error) => {
-                    failure = Some(format!("Could not read {href} to share: {error}"));
+                    failure = Some(format!(
+                        "Could not read {href} to {}: {error}",
+                        limit.action
+                    ));
                     return found[0].to_owned();
                 }
             };
@@ -1042,7 +1094,7 @@ pub fn for_share(dir: &Path, id: &str, html: &str, max_bytes: usize) -> Result<S
                 .saturating_sub(found[0].len())
                 .saturating_add(replaced.len());
             if next > max_bytes {
-                failure = Some(too_large_media(&href, &path));
+                failure = Some(too_large_media(&href, &path, limit));
                 return found[0].to_owned();
             }
             total = next;
@@ -1054,7 +1106,7 @@ pub fn for_share(dir: &Path, id: &str, html: &str, max_bytes: usize) -> Result<S
     }
 
     // 3. Inline remaining relative media/tracks/images beside the page; refuse embedded local files
-    // that a sandboxed shared link cannot load.
+    // that a sandboxed copy cannot load.
     let page = RESOURCE_TAG
         .replace_all(&page, |found: &regex::Captures| {
             if failure.is_some() {
@@ -1084,11 +1136,20 @@ pub fn for_share(dir: &Path, id: &str, html: &str, max_bytes: usize) -> Result<S
                 };
                 if unshareable {
                     failure = Some(format!(
-                        "This artifact loads local file {value}, which cannot be shared through a link."
+                        "This artifact loads local file {value}, which {}.",
+                        limit.embedded_error
                     ));
                     return attr[0].to_owned();
                 }
-                match data_url_for(&path, value, &mut total, value.len(), max_bytes, &mut cache) {
+                match data_url_for(
+                    &path,
+                    value,
+                    &mut total,
+                    value.len(),
+                    max_bytes,
+                    limit,
+                    &mut cache,
+                ) {
                     Ok(data) => format!("{}=\"{data}\"", &attr[1]),
                     Err(error) => {
                         failure = Some(error);
@@ -1103,7 +1164,10 @@ pub fn for_share(dir: &Path, id: &str, html: &str, max_bytes: usize) -> Result<S
         return Err(error);
     }
     if page.len() > max_bytes {
-        return Err("This artifact is too large to share (limit is 25 MiB).".into());
+        return Err(format!(
+            "This artifact is too large to {} (limit is {}).",
+            limit.action, limit.limit
+        ));
     }
     Ok(page)
 }

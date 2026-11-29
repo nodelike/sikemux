@@ -598,6 +598,17 @@ pub(super) const SPECS: &[(&str, Spec)] = &[
         },
     ),
     (
+        "page_share",
+        Spec {
+            verb: "share",
+            kind: "edit",
+            icon: "share",
+            target: &["page {id}"],
+            detail: &[],
+            plugin: None,
+        },
+    ),
+    (
         "events_wait",
         Spec {
             verb: "wait",

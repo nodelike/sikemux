@@ -129,6 +129,21 @@ for (const version of versions) {
     if (theirs.kind === "json" && way === "read") return;
     if (theirs.kind !== ours.kind)
       return report(where, `was ${theirs.kind}, is ${ours.kind}`);
+    if (theirs.kind === "literals" && ours.kind === "literals") {
+      const [from, to] =
+        way === "read"
+          ? [ours.values, theirs.values]
+          : [theirs.values, ours.values];
+      for (const value of from)
+        if (!to.includes(value))
+          report(
+            `${where}::${value}`,
+            way === "read"
+              ? "the phone does not know this value"
+              : "the core no longer takes it",
+          );
+      return;
+    }
     if (theirs.kind === "named")
       return declaration(theirs.name, ours.name, way, where);
     if (theirs.kind === "tuple") {

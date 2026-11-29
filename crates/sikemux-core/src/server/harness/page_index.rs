@@ -299,31 +299,34 @@ impl PageIndex {
                 .prepare(&sql)
                 .map_err(|error| error.to_string())?;
             let rows = statement
-                .query_map(rusqlite::params_from_iter(values), |row| {
-                    Ok(ListedPage {
-                        id: row.get(0)?,
-                        title: row.get(1)?,
-                        project: row.get(2)?,
-                        agent: row.get(3)?,
-                        shown_at: row.get::<_, i64>(4)? as u64,
-                        versions: row.get::<_, i64>(5)? as u64,
-                        life: life_of(row, 6)?,
-                        shared: match row.get::<_, Option<String>>(10)? {
-                            Some(link) => Some(PageShare {
-                                url: crate::server::share::page::url(
-                                    &link,
-                                    &row.get::<_, String>(11)?,
-                                ),
-                                anyone: row.get(12)?,
-                                expires_at: row.get::<_, i64>(13)? as u64,
-                                problem: row.get(14)?,
-                            }),
-                            None => None,
-                        },
-                    })
-                })
+                .query_map(rusqlite::params_from_iter(values), listed_row)
                 .map_err(|error| error.to_string())?;
             rows.collect::<rusqlite::Result<_>>()
+                .map_err(|error| error.to_string())
+        })
+    }
+
+    pub(crate) fn get(
+        &self,
+        id: &str,
+        open_calls: &HashSet<String>,
+    ) -> Result<Option<ListedPage>, String> {
+        self.with(|connection| {
+            settle(connection, open_calls).map_err(|error| error.to_string())?;
+            connection
+                .query_row(
+                    "SELECT p.id, p.title, p.project, p.name, p.at,
+                        (SELECT COUNT(*) FROM pages AS v WHERE v.agent = p.agent AND v.title = p.title),
+                        p.kept, p.call, p.settled, p.seen,
+                        s.id, s.key, s.anyone, s.expires, s.problem
+                     FROM pages AS p
+                     LEFT JOIN page_shares AS s
+                         ON (s.agent, s.title) = (p.agent, p.title) AND s.expires > ?2
+                     WHERE p.id = ?1",
+                    params![id, epoch_ms() as i64],
+                    listed_row,
+                )
+                .optional()
                 .map_err(|error| error.to_string())
         })
     }
@@ -774,6 +777,27 @@ fn share_of_with(connection: &Connection, id: &str) -> Result<Option<Link>, Stri
         )
         .optional()
         .map_err(|error| error.to_string())
+}
+
+fn listed_row(row: &rusqlite::Row) -> rusqlite::Result<ListedPage> {
+    Ok(ListedPage {
+        id: row.get(0)?,
+        title: row.get(1)?,
+        project: row.get(2)?,
+        agent: row.get(3)?,
+        shown_at: row.get::<_, i64>(4)? as u64,
+        versions: row.get::<_, i64>(5)? as u64,
+        life: life_of(row, 6)?,
+        shared: match row.get::<_, Option<String>>(10)? {
+            Some(link) => Some(PageShare {
+                url: crate::server::share::page::url(&link, &row.get::<_, String>(11)?),
+                anyone: row.get(12)?,
+                expires_at: row.get::<_, i64>(13)? as u64,
+                problem: row.get(14)?,
+            }),
+            None => None,
+        },
+    })
 }
 
 /// How long the page in `row` stays, from its `kept`, `call`, `settled` and `seen` columns,

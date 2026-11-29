@@ -210,7 +210,28 @@ pub(super) async fn show_page(
             page.id
         )
     };
-    Ok(json!({ "page": page, "note": format!("{note} {kept}") }))
+    let existing_share = {
+        let index = core.harness().page_index.clone();
+        let id = page.id.clone();
+        blocking(move || Ok(index.share_of(&id).ok().flatten()))
+            .await
+            .ok()
+            .flatten()
+            .map(|link| PageShare {
+                url: crate::server::share::page::url(&link.id, &link.key),
+                expires_at: link.expires,
+                anyone: link.anyone,
+                problem: None,
+            })
+    };
+    let mut answer = json!({ "page": page, "note": format!("{note} {kept}") });
+    if let (Some(shared), Some(object)) = (existing_share, answer.as_object_mut()) {
+        object.insert(
+            "shared".into(),
+            serde_json::to_value(shared).unwrap_or_default(),
+        );
+    }
+    Ok(answer)
 }
 
 /// The latest version of each page agents showed, newest first.
@@ -251,7 +272,66 @@ pub(super) async fn list_pages(core: &Core, request: &HarnessRequest) -> Result<
     }))
 }
 
-/// Every page agents showed in a project, for its library.
+/// Shares a kept page through a sealed link, or stops sharing it, for an agent's `page_share` tool.
+pub(super) async fn share_page_tool(
+    core: &Core,
+    request: &HarnessRequest,
+) -> Result<Value, String> {
+    let id = required_text(&request.params, "id")?.trim().to_owned();
+    if !crate::pages::is_page_id(&id) {
+        return Err("id must be a 32-character page id from page_show or page_list".into());
+    }
+    if request.params.get("stop").and_then(Value::as_bool) == Some(true) {
+        stop_page_share(core, PageParams::new(&id))
+            .await
+            .map_err(|error| error.to_string())?;
+        return Ok(json!({ "id": id, "stopped": true }));
+    }
+    let lifetime_ms = match request.params.get("expiresIn").and_then(Value::as_str) {
+        Some("1h") => HOUR_MS,
+        Some("24h") => 24 * HOUR_MS,
+        None | Some("7d") => 7 * 24 * HOUR_MS,
+        Some("30d") => SHARED_AT_MOST_MS,
+        Some(other) => {
+            return Err(format!(
+                "expiresIn must be one of 1h, 24h, 7d or 30d (got {other})"
+            ));
+        }
+    };
+    let anyone = match request.params.get("anyone").and_then(Value::as_bool) {
+        Some(anyone) => anyone,
+        None => {
+            let index = core.harness().page_index.clone();
+            let lookup = id.clone();
+            blocking(move || Ok(index.share_of(&lookup).ok().flatten()))
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|link| link.anyone)
+        }
+    };
+    let share = share_page(
+        core,
+        SharePageParams {
+            id: id.clone(),
+            lifetime_ms,
+            anyone,
+            told: true,
+            theme: String::new(),
+        },
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    Ok(json!({
+        "id": id,
+        "url": share.url,
+        "anyone": share.anyone,
+        "visibility": if share.anyone { "anyone" } else { "accounts" },
+        "expiresAt": share.expires_at,
+    }))
+}
+
+/// Every page agents showed in a project, or across all projects when `project` is empty.
 pub(crate) async fn library(core: &Core, params: PagesParams) -> CoreResult<Vec<ListedPage>> {
     let _ = pages_dir(core)?;
     let index = core.harness().page_index.clone();
@@ -259,12 +339,13 @@ pub(crate) async fn library(core: &Core, params: PagesParams) -> CoreResult<Vec<
         .take(8)
         .map(str::to_owned)
         .collect();
+    let project = (!params.project.trim().is_empty()).then_some(params.project);
     let open_calls = core.harness().questions.open_ids();
     blocking(move || {
         index
             .list(
                 &words,
-                Some(&params.project),
+                project.as_deref(),
                 &open_calls,
                 page_index::LIBRARY_HOLDS,
             )
@@ -288,11 +369,16 @@ pub(crate) async fn share_page(core: &Core, params: SharePageParams) -> CoreResu
     let (_, dir) = pages_dir(core)?;
     let index = core.harness().page_index.clone();
     let initial = read_shared(index.clone(), dir.clone(), params.id.clone()).await?;
+    let theme = if params.theme.trim().is_empty() {
+        sikemux_corekit::themes::page_theme_rule(&core.look().palette())
+    } else {
+        params.theme
+    };
     let (link, existing) = match initial.link {
         Some(link) => (
             page_index::Link {
                 anyone: params.anyone,
-                theme: params.theme,
+                theme,
                 told: link.told || params.told,
                 ..link
             },
@@ -307,7 +393,7 @@ pub(crate) async fn share_page(core: &Core, params: SharePageParams) -> CoreResu
                     key,
                     anyone: params.anyone,
                     expires: epoch_ms() + lifetime,
-                    theme: params.theme,
+                    theme,
                     told: params.told,
                 },
                 false,
@@ -718,9 +804,18 @@ pub(crate) async fn read_page(core: &Core, params: PageParams) -> CoreResult<Pag
     let data_dir = (core.config().data_dir.clone()).ok_or("this core keeps no pages")?;
     let dir = data_dir.join(crate::pages::FOLDER);
     let index = core.harness().page_index.clone();
+    let open_calls = core.harness().questions.open_ids();
     let id = params.id.clone();
-    let shown = blocking(move || Ok(index.shown_by(&id))).await?;
+    let (shown, page) = blocking(move || {
+        let shown = index.shown_by(&id);
+        let page = index.get(&id, &open_calls).ok().flatten();
+        Ok((shown, page))
+    })
+    .await?;
     let desk = desk_for(core, params.agent, shown);
+    let theme = params
+        .standalone
+        .then(|| sikemux_corekit::themes::page_theme_rule(&core.look().palette()));
     blocking(move || {
         use base64::Engine as _;
         let path = crate::pages::page_file(&dir, &params.id)
@@ -728,7 +823,25 @@ pub(crate) async fn read_page(core: &Core, params: PageParams) -> CoreResult<Pag
         let html = if params.skip_html {
             String::new()
         } else {
-            crate::pages::read_file_html(&path).map_err(|_| CoreError::from("that page is gone"))?
+            let raw = crate::pages::read_file_html(&path)
+                .map_err(|_| CoreError::from("that page is gone"))?;
+            if let Some(theme) = theme {
+                let inlined = crate::pages::for_standalone(
+                    &dir,
+                    &params.id,
+                    &raw,
+                    crate::pages::MAX_STANDALONE_HTML_BYTES,
+                )
+                .map_err(CoreError::from)?;
+                let themed = if inlined.contains("id=\"sikemux-theme\"") {
+                    inlined
+                } else {
+                    crate::pages::themed(&inlined, &theme, None)
+                };
+                crate::pages::network_closed(&themed, &[])
+            } else {
+                raw
+            }
         };
         let picture = if params.skip_picture {
             None
@@ -746,6 +859,7 @@ pub(crate) async fn read_page(core: &Core, params: PageParams) -> CoreResult<Pag
             media,
             written_in: crate::pages::written_in(&dir, &params.id),
             desk,
+            page,
         })
     })
     .await

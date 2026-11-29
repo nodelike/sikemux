@@ -1631,6 +1631,35 @@
       "required": []
     },
     {
+      "name": "page_share",
+      "row": {"verb": "share", "kind": "edit", "icon": "share", "target": ["page {id}"]},
+      "method": "page.share",
+      "description": "Share or unshare a page.",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "anyone": {
+          "type": "boolean"
+        },
+        "expiresIn": {
+          "enum": [
+            "1h",
+            "24h",
+            "7d",
+            "30d"
+          ]
+        },
+        "stop": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id"
+      ]
+    },
+    {
       "name": "events_wait",
       "row": {"verb": "wait", "kind": "think", "icon": "hourglass", "target": ["for {executionId}", "for {file}", "for pid {pid}", "for process or page events"], "detail": ["until {until}"]},
       "method": "events.wait",

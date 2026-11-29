@@ -57,6 +57,7 @@ pub const HARNESS_METHODS: &[&str] = &[
     "mod.write",
     "page.show",
     "page.list",
+    "page.share",
     "events.wait",
     "agent.list",
     "agent.send",

@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PageParams {
     pub id: String,
     /// The agent whose desk it would open on, such as the one whose ask links it; the one that
@@ -11,6 +12,9 @@ pub struct PageParams {
     pub skip_html: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub skip_picture: bool,
+    /// Return self-contained, themed, CSP-locked HTML bounded for a remote WebView.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub standalone: bool,
 }
 
 impl PageParams {
@@ -20,6 +24,7 @@ impl PageParams {
             agent: None,
             skip_html: false,
             skip_picture: false,
+            standalone: false,
         }
     }
 
@@ -32,9 +37,15 @@ impl PageParams {
         self.skip_picture = true;
         self
     }
+
+    pub fn standalone(mut self) -> Self {
+        self.standalone = true;
+        self
+    }
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PageHtml {
     #[serde(default)]
     pub html: String,
@@ -54,12 +65,17 @@ pub struct PageHtml {
     /// The open agent whose desk it opens on, or none when nobody it belongs with is open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desk: Option<String>,
+    /// Indexed metadata for the page, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<ListedPage>,
 }
 
-/// A project's pages, narrowed to those whose title holds every word in `words`.
+/// A project's pages, or all projects' when `project` is empty, narrowed to those whose title
+/// holds every word in `words`.
 #[derive(Deserialize, Serialize, Default)]
 pub struct PagesParams {
-    /// The project's folder.
+    /// The project's folder, or empty for all projects.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub project: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub words: String,
@@ -121,7 +137,8 @@ pub struct SharePageParams {
     /// The person was told that our server and chat apps can read the page's title and their name.
     #[serde(default)]
     pub told: bool,
-    /// The `:root` rule of the theme the page is read in.
+    /// The `:root` rule of the theme the page is read in, or empty for the host's current theme.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub theme: String,
 }
 
