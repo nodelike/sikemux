@@ -34,6 +34,20 @@ Each agent's page covers how to install it and sign in, how Sikemux runs it, and
 | Muse | `muse serve`, Muse's session protocol |
 | Pi | `pi --mode rpc`, Pi's own RPC mode |
 
+## Custom agents
+
+Any other agent that speaks the Agent Client Protocol can chat in Sikemux too. In **Settings → Agents**, **Add custom agent** asks for its **Name**, an **ID** (made from the name if you leave it empty), the **Command** that starts it, as a name on your `PATH` or a full path, its **Arguments** (`acp` if left empty) and its **Environment**, `KEY=VALUE` one per line. It then sits beside the built-in agents, marked **Custom**, with **Remove** in its row; a command that isn't on the host reads **Command not found**.
+
+The same list lives in `~/.config/sikemux/custom-agents.json`, under `agents`. Each entry has a `type` (its ID: up to 64 of `a-z`, `0-9`, `_` and `-`, not a built-in agent's) and a `command`, and may add `args`, `label`, `about`, `brand` (a `#rrggbb` colour), `env`, `probe` (the arguments that check it is installed, `--version` by default), `compact` (the command that compacts a chat), `asksBeforeTools`, and `modes` with the ACP session modes it uses for `normal` and `bypass`. Sikemux reads the file again within a second of a change. An entry it can't use is skipped and says why, and the others still load.
+
+```json
+{
+  "agents": [
+    { "type": "dima", "label": "DimCode", "command": "dima", "args": ["acp"], "env": { "DIMA_LOG": "warn" } }
+  ]
+}
+```
+
 ## In a terminal tab
 
 An agent run in a terminal tab says whether it is working, waiting on you or done by itself when it speaks the [Program Status Protocol](https://www.superlogical.com/rex/docs/build/program-status) (OSC 7501), and the rail, the island and your phone show what it says. Any other agent's state is read from its screen. To try it, run this in an agent's terminal tab, and it shows as waiting on you:

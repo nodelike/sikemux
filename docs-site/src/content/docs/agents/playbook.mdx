@@ -35,9 +35,9 @@ Each production place has a level, a word with a menu:
 
 Only your own tap changes a level, and only once the list is confirmed. A level you set says so under the place, with when and where, and **Undo** puts back the one before.
 
-Once you've confirmed the list with **Looks right**, an ask about a production change also offers **Change it, and always allow deploys there**. Agents then deploy to that place without asking, and you're told of each. It covers ordinary deploys only: a release, a tag, a forced push, a database write or any other change there still waits for your yes. A place you set this way shows its level on Places, even before the list is confirmed; set it back to **Mine** there to undo it. Setting the level on Places yourself covers every change.
+An ask about a production change, a plain push or merge that deploys included, also offers **Change it, and always allow deploys there**, whether or not you've confirmed the list. Agents then deploy to that place without asking, and you're told of each. It covers that one place and ordinary deploys only: a release, a tag, a forced push, a database write or any other change there still waits for your yes, and so does every other place on an unconfirmed list. A place you set this way shows its level on Places, even before the list is confirmed; set it back to **Mine** there to undo it. Setting the level on Places yourself covers every change.
 
-A change an agent makes to another project's production waits as that project's own Playbook says, not this one's.
+A change an agent makes to another project's production waits as that project's own Playbook says, not this one's. When other projects' places hold an action, one ask names every such place and offers only to run it or **Not now**; its yes changes no place's level. Where those places are on Vercel, the ask also says which Vercel project the folder says it is linked to.
 
 **Other places** are the ones that aren't production, such as staging, where agents deploy without asking.
 
