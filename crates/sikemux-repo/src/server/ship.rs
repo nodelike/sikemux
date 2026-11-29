@@ -425,6 +425,9 @@ struct Reads {
     /// The repository it changes when it is a push or merge through git with nothing else to it.
     plain: Option<String>,
     judged: Judged,
+    /// Every other project's place that asks about it, by name, where one of those decided
+    /// rather than the action's own project.
+    among: Vec<String>,
 }
 
 impl Reads {
@@ -433,10 +436,31 @@ impl Reads {
         // Pull requests, reruns, rewrites and non-deploy actions keep an exact once-only key so a
         // yes to an ordinary deploy never covers a destructive or unrelated action in the same turn.
         let ordinary_deploy = crate::ship::ordinary_deploy(&self.ship);
+        let place = self.judged.place.as_ref()?;
+        if !self.among.is_empty() {
+            // Another project's place can't say this is its own work, so its yes is for this
+            // exact action from this folder, once, and for the places it named.
+            let folder = self.cwd.to_string_lossy().into_owned();
+            let named = self.among.join("\n");
+            let parts = [
+                self.sends.clone(),
+                work::of(&self.cwd),
+                Some(folder),
+                Some(named),
+            ];
+            let sends = parts.into_iter().flatten().collect::<Vec<_>>().join("\n");
+            return Some(key_of(
+                place,
+                &self.ship,
+                None,
+                Some(sends.as_str()),
+                self.tool,
+            ));
+        }
         let work =
             (!self.merging && !self.rewrites && ordinary_deploy).then(|| work::of(&self.cwd));
         Some(key_of(
-            self.judged.place.as_ref()?,
+            place,
             &self.ship,
             work.flatten().as_deref(),
             self.sends.as_deref(),
@@ -749,7 +773,7 @@ fn read(
     }
     let name = core.names().name_or_id(agent_id);
     let rewrites = exact || merging.as_ref().is_some_and(push::Merging::rewrites);
-    let (project, judged) = places::judge_anywhere(
+    let (project, judged, among) = places::judge_anywhere(
         core,
         &project,
         &ship,
@@ -775,6 +799,7 @@ fn read(
         sends,
         plain,
         judged,
+        among,
     })))
 }
 
@@ -812,6 +837,7 @@ pub(super) fn check_call(
         rewrites,
         plain,
         judged,
+        among,
         ..
     } = *reads;
     let cwd = cwd.as_path();
@@ -874,14 +900,16 @@ pub(super) fn check_call(
                 starts_on_yes(core, agent_id, &yes.id, once, &ship.what)?;
                 return Ok(deploy(Some(yes.id), None));
             }
-            let routine = plain.filter(|_| places::judge::routine(&gated, &ship));
+            let own = among.is_empty();
+            let routine = plain.filter(|_| own && places::judge::routine(&gated, &ship));
             let asking = Asking {
-                always: may_stop_asking(core, &project, &gated, &ship, rewrites),
+                always: own && may_stop_asking(core, &project, &gated, &ship, rewrites),
                 place: &gated,
                 key,
                 once,
                 attempt,
                 routine,
+                among,
             };
             gate(core, agent_id, &project, ship, cwd, asking, judged.why)
         }
