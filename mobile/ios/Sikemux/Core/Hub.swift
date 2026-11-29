@@ -40,6 +40,9 @@ final class HostLive {
     fileprivate(set) var quietReconnect = false
     /// Everything the phone shows of the host, as it last sent it; kept after the connection ends.
     fileprivate(set) var view: DeviceView?
+    /// Latest real view received from the host before optimistic overlays.
+    @ObservationIgnored fileprivate var rawView: DeviceView?
+    @ObservationIgnored fileprivate var overlays: [ViewOverlay] = []
     /// The agents the host can run, which every screen names and draws agents from.
     fileprivate(set) var catalog: [CatalogAgent] = []
     fileprivate(set) var host: HostInfo?
@@ -75,6 +78,17 @@ final class HostLive {
     }
 }
 
+struct ViewOverlay {
+    let id: Int
+    let transform: (DeviceView) -> DeviceView
+    var settled: Bool = false
+}
+
+struct HostOverlayHandle {
+    let settle: @MainActor () -> Void
+    let rollback: @MainActor () -> Void
+}
+
 /// The paired hosts and a live connection to each one a screen is watching. The core pushes its `DeviceView`
 /// whenever it changes; nothing here polls.
 @MainActor @Observable
@@ -108,6 +122,7 @@ final class Hub {
     private(set) var problem: String?
 
     private var hosts: [String: HostLive] = [:]
+    private var nextOverlayId = 0
     /// Hosts left for good; a screen still open on one must not reconnect to it.
     private var forgotten: Set<String> = []
     private var away = false
@@ -164,8 +179,48 @@ final class Hub {
     }
 
     func update(_ core: String, _ edit: @Sendable (inout PairedDevice) -> Void) async {
+        devices = devices.map { device in
+            guard device.core == core else { return device }
+            var changed = device
+            edit(&changed)
+            return changed
+        }
         await PairedStore.shared.update(core, edit)
         await reloadDevices()
+    }
+
+    private func projectView(_ found: HostLive) -> DeviceView? {
+        guard var current = found.rawView else { return nil }
+        for overlay in found.overlays { current = overlay.transform(current) }
+        return current
+    }
+
+    /// Applies an optimistic transform to a host's view immediately; settles on next real view or rolls back on failure.
+    func applyOverlay(core: String, transform: @escaping (DeviceView) -> DeviceView) -> HostOverlayHandle {
+        let found = live(core)
+        nextOverlayId += 1
+        let id = nextOverlayId
+        found.overlays.append(ViewOverlay(id: id, transform: transform))
+        if let projected = projectView(found), projected != found.view {
+            found.view = projected
+        }
+        var done = false
+        return HostOverlayHandle(
+            settle: { [weak found] in
+                guard !done, let found else { return }
+                done = true
+                if let index = found.overlays.firstIndex(where: { $0.id == id }) {
+                    found.overlays[index].settled = true
+                }
+            },
+            rollback: { [weak self, weak found] in
+                guard !done, let self, let found else { return }
+                done = true
+                found.overlays.removeAll { $0.id == id }
+                let next = self.projectView(found)
+                if next != found.view { found.view = next }
+            }
+        )
     }
 
     // MARK: Live hosts
@@ -182,9 +237,10 @@ final class Hub {
             Task { [weak self, weak made] in
                 let loaded = await KeptView.shared.loadAsync(core)
                 guard let self, let made, !self.forgotten.contains(core), self.hosts[core] === made,
-                    made.view == nil, let loaded
+                    made.rawView == nil, made.view == nil, let loaded
                 else { return }
-                made.view = loaded
+                made.rawView = loaded
+                made.view = self.projectView(made)
             }
         }
         return made
@@ -293,6 +349,7 @@ final class Hub {
         }
         hosts[core] = nil
         KeptView.shared.forget(core)
+        HostArtifacts.forget(core)
         ChatSession.forgetHost(core)
         Keys().remove(host: core)
         Cards.dismiss(host: core)
@@ -374,6 +431,7 @@ final class Hub {
             Task { try? await connection.setForeground(foreground: false) }
         }
         readCatalog(found, connection)
+        HostArtifacts.of(found.core).prefetch()
         Task { await readHost(found, connection) }
     }
 
@@ -428,8 +486,15 @@ final class Hub {
         found.awaitingView = false
         ShareExtension.changed()
         Glances.changed()
-        if found.view != view {
-            found.view = view
+        let rawChanged = found.rawView != view
+        let hadSettled = found.overlays.contains { $0.settled }
+        if hadSettled { found.overlays.removeAll { $0.settled } }
+        found.rawView = view
+        let projected = projectView(found)
+        if projected != found.view {
+            found.view = projected
+        }
+        if rawChanged {
             KeptView.shared.save(found.core, view: view)
         }
     }
@@ -472,7 +537,10 @@ final class Hub {
             }
         if blocked == .unpaired {
             KeptView.shared.forget(found.core)
+            HostArtifacts.forget(found.core)
             ChatSession.forgetHost(found.core)
+            found.rawView = nil
+            found.overlays.removeAll()
             found.view = nil
         }
         found.failure = reason

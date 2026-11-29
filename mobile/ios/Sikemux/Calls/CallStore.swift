@@ -112,25 +112,43 @@ final class HostCalls {
         }
     }
 
-    /// Answers a call with what its card holds, once per tap: the card stays sending until the call leaves it. The
-    /// first answer anywhere wins.
+    /// Answers a call optimistically: marks it answered locally so the screen pops and badges update on tap,
+    /// rolling back with the error if the host refuses. The first answer anywhere wins.
     func answer(_ call: PersonCall, _ params: AnswerCallParams, report: @escaping (String) -> Void) {
         let draft = draft(call)
         guard !draft.sending, let connection = Hub.shared.live(core).connection else { return }
         draft.sending = true
         failed[call.id] = nil
+        let overlay = Hub.shared.applyOverlay(core: core) { view in
+            var next = view
+            guard var calls = next.calls,
+                let index = calls.firstIndex(where: { $0.id == call.id && $0.state == .open })
+            else { return view }
+            calls[index].state = .answered
+            next.calls = calls
+            if let projectIndex = next.workspace.projects.firstIndex(where: {
+                $0.path == call.project && ($0.calls ?? 0) > 0
+            }) {
+                next.workspace.projects[projectIndex].calls = (next.workspace.projects[projectIndex].calls ?? 1) - 1
+            }
+            return next
+        }
         Task {
             do {
                 _ = try await connection.call(PhoneCall.AnswerCall.self, params)
+                overlay.settle()
                 Haptics.success()
                 if call.secret == true {
                     draft.typed = ""
                     drafts[call.id] = nil
                 }
             } catch {
+                overlay.rollback()
                 draft.sending = false
                 Haptics.failure()
-                report(problem(error))
+                let message = problem(error)
+                answerFailed(call.id, message)
+                report(message)
             }
         }
     }

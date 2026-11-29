@@ -17,7 +17,7 @@ enum ArtifactLife: Equatable, Sendable {
     var isKept: Bool { self == .kept }
 }
 
-struct ArtifactItem: Identifiable, Equatable, Sendable, Decodable {
+struct ArtifactItem: Identifiable, Equatable, Sendable, Codable {
     let id: String
     let title: String
     let project: String?
@@ -69,6 +69,26 @@ struct ArtifactItem: Identifiable, Equatable, Sendable, Decodable {
             life = shared != nil ? .kept : .withCall
         }
     }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(title, forKey: .title)
+        try container.encodeIfPresent(project, forKey: .project)
+        try container.encodeIfPresent(agent, forKey: .agent)
+        try container.encode(shownAt, forKey: .shownAt)
+        try container.encode(versions, forKey: .versions)
+        try container.encodeIfPresent(shared, forKey: .shared)
+        switch life {
+        case .kept:
+            try container.encode("kept", forKey: .life)
+        case .withCall:
+            try container.encode("withCall", forKey: .life)
+        case .goes(let at):
+            try container.encode("goes", forKey: .life)
+            try container.encode(at, forKey: .at)
+        }
+    }
 }
 
 struct ArtifactDocument: Decodable, Sendable {
@@ -78,6 +98,12 @@ struct ArtifactDocument: Decodable, Sendable {
     let media: String?
     let writtenIn: String?
     let desk: String?
+    let page: ArtifactItem?
+}
+
+struct CachedArtifactHtml: Codable, Equatable, Sendable {
+    let html: String
+    let versions: Int?
     let page: ArtifactItem?
 }
 
@@ -155,15 +181,106 @@ enum ArtifactAPI {
     }
 }
 
+private enum ArtifactDiskCache {
+    private static let maxBytes = 1_500_000
+    private static let queue = DispatchQueue(label: "sikemux.artifact-cache", qos: .utility)
+    private static let folder = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("artifacts")
+
+    private static func safe(_ raw: String) -> String {
+        raw.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? raw
+    }
+
+    private static func hash(_ text: String) -> String {
+        var h: UInt32 = 5381
+        for byte in text.utf8 { h = ((h &* 33) ^ UInt32(byte)) }
+        return String(h, radix: 16)
+    }
+
+    private static func listFile(core: String, scope: String) -> URL {
+        folder.appendingPathComponent("list-\(safe(core))-\(hash(scope)).json")
+    }
+
+    private static func htmlFile(core: String, id: String) -> URL {
+        folder.appendingPathComponent("html-\(safe(core))-\(hash(id)).json")
+    }
+
+    static func loadList(core: String, scope: String) async -> [ArtifactItem]? {
+        let file = listFile(core: core, scope: scope)
+        return await withCheckedContinuation { done in
+            queue.async {
+                guard let data = try? Data(contentsOf: file),
+                    let items = try? JSONDecoder().decode([ArtifactItem].self, from: data)
+                else {
+                    done.resume(returning: nil)
+                    return
+                }
+                done.resume(returning: items)
+            }
+        }
+    }
+
+    static func saveList(core: String, scope: String, items: [ArtifactItem]) {
+        let file = listFile(core: core, scope: scope)
+        queue.async {
+            guard let data = try? JSONEncoder().encode(items), data.count <= maxBytes else { return }
+            try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try? data.write(to: file, options: .atomic)
+        }
+    }
+
+    static func loadHtml(core: String, id: String) async -> CachedArtifactHtml? {
+        let file = htmlFile(core: core, id: id)
+        return await withCheckedContinuation { done in
+            queue.async {
+                guard let data = try? Data(contentsOf: file),
+                    let doc = try? JSONDecoder().decode(CachedArtifactHtml.self, from: data)
+                else {
+                    done.resume(returning: nil)
+                    return
+                }
+                done.resume(returning: doc)
+            }
+        }
+    }
+
+    static func saveHtml(core: String, id: String, doc: CachedArtifactHtml) {
+        let file = htmlFile(core: core, id: id)
+        queue.async {
+            guard let data = try? JSONEncoder().encode(doc), data.count <= maxBytes else { return }
+            try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try? data.write(to: file, options: .atomic)
+        }
+    }
+
+    static func forget(core: String) {
+        let token = safe(core)
+        queue.async {
+            guard let files = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+            else { return }
+            for file in files where file.lastPathComponent.contains("-\(token)-") {
+                try? FileManager.default.removeItem(at: file)
+            }
+        }
+    }
+}
+
 @MainActor @Observable
 final class HostArtifacts {
     private static var kept: [String: HostArtifacts] = [:]
+    private static let staleWindow: TimeInterval = 15
+    private static let maxMemoryHtml = 24
 
     static func of(_ core: String) -> HostArtifacts {
         if let found = kept[core] { return found }
         let made = HostArtifacts(core: core)
         kept[core] = made
         return made
+    }
+
+    static func forget(_ core: String) {
+        kept.removeValue(forKey: core)
+        ArtifactDiskCache.forget(core: core)
     }
 
     let core: String
@@ -173,16 +290,61 @@ final class HostArtifacts {
     private(set) var hasLoaded = false
     private(set) var problem: String?
 
+    @ObservationIgnored private var itemsByScope: [String: [ArtifactItem]] = [:]
+    @ObservationIgnored private var updatedByScope: [String: Date] = [:]
+    @ObservationIgnored private var hydratedScopes: Set<String> = []
+    @ObservationIgnored private var htmlCache: [String: CachedArtifactHtml] = [:]
+    @ObservationIgnored private var htmlOrder: [String] = []
     @ObservationIgnored private var loadSeq = 0
     @ObservationIgnored private var lastProject: String?
     @ObservationIgnored private var lastWords = ""
 
     private init(core: String) {
         self.core = core
+        Task { [weak self] in
+            await self?.hydrateScope("")
+        }
+    }
+
+    private func hydrateScope(_ scopeKey: String) async {
+        guard !hydratedScopes.contains(scopeKey) else { return }
+        hydratedScopes.insert(scopeKey)
+        guard let cached = await ArtifactDiskCache.loadList(core: core, scope: scopeKey) else { return }
+        if itemsByScope[scopeKey] == nil {
+            itemsByScope[scopeKey] = cached
+            for entry in cached where byId[entry.id] == nil { byId[entry.id] = entry }
+            if (lastProject ?? "") == scopeKey && items.isEmpty {
+                items = cached
+                hasLoaded = true
+            }
+        }
     }
 
     func item(_ id: String) -> ArtifactItem? {
         byId[id] ?? items.first { $0.id == id }
+    }
+
+    func cachedHtml(_ id: String) -> CachedArtifactHtml? {
+        htmlCache[id]
+    }
+
+    func hydrateHtml(_ id: String) async -> CachedArtifactHtml? {
+        if let hit = htmlCache[id] { return hit }
+        guard let loaded = await ArtifactDiskCache.loadHtml(core: core, id: id) else { return nil }
+        storeHtml(id: id, doc: loaded, writeDisk: false)
+        return loaded
+    }
+
+    func storeHtml(id: String, doc: CachedArtifactHtml, writeDisk: Bool = true) {
+        htmlCache[id] = doc
+        if let idx = htmlOrder.firstIndex(of: id) { htmlOrder.remove(at: idx) }
+        htmlOrder.append(id)
+        while htmlOrder.count > Self.maxMemoryHtml {
+            let evicted = htmlOrder.removeFirst()
+            htmlCache.removeValue(forKey: evicted)
+        }
+        if let page = doc.page { record(page) }
+        if writeDisk { ArtifactDiskCache.saveHtml(core: core, id: id, doc: doc) }
     }
 
     func record(_ item: ArtifactItem) {
@@ -190,23 +352,60 @@ final class HostArtifacts {
         if let index = items.firstIndex(where: { $0.id == item.id }) {
             items[index] = item
         }
+        for (scope, list) in itemsByScope {
+            if let index = list.firstIndex(where: { $0.id == item.id }) {
+                var next = list
+                next[index] = item
+                itemsByScope[scope] = next
+                ArtifactDiskCache.saveList(core: core, scope: scope, items: next)
+            }
+        }
+        if let doc = htmlCache[item.id] {
+            let updated = CachedArtifactHtml(html: doc.html, versions: item.versions, page: item)
+            htmlCache[item.id] = updated
+        }
     }
 
-    func load(project: String?, words: String, silent: Bool = false) async {
+    func prefetch() {
+        Task { await load(project: nil, words: "", silent: true) }
+    }
+
+    func load(project: String?, words: String, silent: Bool = false, force: Bool = false) async {
+        let scopeKey = project ?? ""
         lastProject = project
         lastWords = words
+
+        if words.isEmpty {
+            await hydrateScope(scopeKey)
+            if let cached = itemsByScope[scopeKey] {
+                items = cached
+                hasLoaded = true
+                if !force, let updatedAt = updatedByScope[scopeKey],
+                    Date().timeIntervalSince(updatedAt) < Self.staleWindow
+                {
+                    loading = false
+                    return
+                }
+            }
+        }
+
         guard let connection = Hub.shared.live(core).connection else {
             if !hasLoaded { loading = false }
             return
         }
         loadSeq += 1
         let seq = loadSeq
-        if !silent { loading = true }
+        if !silent && !hasLoaded && items.isEmpty { loading = true }
         do {
             let fetched = try await ArtifactAPI.list(connection, project: project, words: words)
             guard !Task.isCancelled, seq == loadSeq else { return }
             items = fetched
             for entry in fetched { byId[entry.id] = entry }
+            if words.isEmpty {
+                itemsByScope[scopeKey] = fetched
+                updatedByScope[scopeKey] = Date()
+                ArtifactDiskCache.saveList(core: core, scope: scopeKey, items: fetched)
+            }
             hasLoaded = true
             problem = nil
             loading = false
@@ -218,17 +417,24 @@ final class HostArtifacts {
     }
 
     func refresh() async {
-        await load(project: lastProject, words: lastWords, silent: hasLoaded)
+        await load(project: lastProject, words: lastWords, silent: hasLoaded, force: true)
     }
 
     func keep(_ id: String, keep: Bool) async throws {
         guard let connection = Hub.shared.live(core).connection else { throw ChatProblem.notConnected }
-        try await ArtifactAPI.keep(connection, id: id, keep: keep)
-        if var existing = item(id), keep {
-            existing.life = .kept
-            record(existing)
+        let previous = item(id)
+        if var optimistic = previous {
+            optimistic.life = keep ? .kept : .withCall
+            record(optimistic)
         }
-        await refresh()
+        do {
+            try await ArtifactAPI.keep(connection, id: id, keep: keep)
+            updatedByScope.removeAll()
+            Task { await refresh() }
+        } catch {
+            if let previous { record(previous) }
+            throw error
+        }
     }
 
     func share(_ id: String, lifetimeMs: Int, anyone: Bool) async throws -> ArtifactShare {
@@ -239,18 +445,26 @@ final class HostArtifacts {
             existing.shared = shared
             record(existing)
         }
+        updatedByScope.removeAll()
         Task { await refresh() }
         return shared
     }
 
     func stopShare(_ id: String) async throws {
         guard let connection = Hub.shared.live(core).connection else { throw ChatProblem.notConnected }
-        try await ArtifactAPI.stopShare(connection, id: id)
-        if var existing = item(id) {
-            existing.shared = nil
-            record(existing)
+        let previous = item(id)
+        if var optimistic = previous {
+            optimistic.shared = nil
+            record(optimistic)
         }
-        Task { await refresh() }
+        do {
+            try await ArtifactAPI.stopShare(connection, id: id)
+            updatedByScope.removeAll()
+            Task { await refresh() }
+        } catch {
+            if let previous { record(previous) }
+            throw error
+        }
     }
 }
 

@@ -250,20 +250,16 @@ struct ArtifactShareSheet: View {
 
     private func stopSharing() {
         guard !busy, canAct else { return }
-        Haptics.tap()
-        errorText = nil
-        statusNote = nil
-        activity = .stopping
+        let previousShare = share
+        Haptics.success()
+        onShared(nil)
+        onClose()
         Task {
-            defer { activity = nil }
             do {
                 try await HostArtifacts.of(core).stopShare(id)
-                Haptics.success()
-                onShared(nil)
-                onClose()
             } catch {
+                onShared(previousShare)
                 Haptics.failure()
-                errorText = problem(error)
             }
         }
     }

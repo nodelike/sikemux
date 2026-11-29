@@ -20,10 +20,9 @@ private struct ArtifactViewer: View {
 
     @State private var html: String?
     @State private var item: ArtifactItem?
-    @State private var fetching = true
+    @State private var fetching = false
     @State private var webFinished = false
     @State private var loadProblem: String?
-    @State private var keeping = false
     @State private var sharing = false
     @State private var toast = Offer<String>()
     @State private var failure: Failure?
@@ -107,27 +106,30 @@ private struct ArtifactViewer: View {
         .failureAlert($failure)
         .task(id: "\(id)|\(live.isOpen)") {
             if item == nil { item = store.item(id) }
-            if html == nil { await fetch() }
+            if html == nil, let cached = store.cachedHtml(id) ?? (await store.hydrateHtml(id)) {
+                html = cached.html
+                if item == nil, let page = cached.page { item = page }
+                let expected = currentItem?.versions
+                if expected == nil || cached.versions == nil || cached.versions == expected {
+                    fetching = false
+                    return
+                }
+            }
+            await fetch(silent: html != nil)
         }
     }
 
     @ViewBuilder
     private var headerActions: some View {
         Button(action: toggleKeep) {
-            Group {
-                if keeping {
-                    Working()
-                } else {
-                    IconView(icon: kept ? ArtifactIcons.pinFilled : Icons.timer, size: 17)
-                        .foregroundStyle(kept ? palette.accent : palette.tertiary)
-                        .opacity(isShared ? 0.65 : 1)
-                }
-            }
-            .frame(width: 40, height: 44)
-            .contentShape(Circle())
+            IconView(icon: kept ? ArtifactIcons.pinFilled : Icons.timer, size: 17)
+                .foregroundStyle(kept ? palette.accent : palette.tertiary)
+                .opacity(isShared ? 0.65 : 1)
+                .frame(width: 40, height: 44)
+                .contentShape(Circle())
         }
         .buttonStyle(PressFade())
-        .disabled(keeping || !canAct)
+        .disabled(!canAct)
         .opacity(canAct ? 1 : 0.4)
         .accessibilityLabel(ArtifactWords.keepAccessibility(currentItem))
 
@@ -157,17 +159,17 @@ private struct ArtifactViewer: View {
         .background(palette.ground)
     }
 
-    private func fetch() async {
+    private func fetch(silent: Bool = false) async {
         guard let connection = live.connection else {
             if case .closed(let reason, _) = live.status {
                 fetching = false
-                loadProblem = reason
-            } else {
+                if html == nil { loadProblem = reason }
+            } else if !silent {
                 fetching = true
             }
             return
         }
-        fetching = true
+        if !silent { fetching = true }
         loadProblem = nil
         do {
             let document = try await ArtifactAPI.read(connection, id: id)
@@ -176,6 +178,11 @@ private struct ArtifactViewer: View {
                 item = page
                 store.record(page)
             }
+            store.storeHtml(
+                id: id,
+                doc: CachedArtifactHtml(
+                    html: document.html, versions: document.page?.versions ?? currentItem?.versions, page: document.page
+                ))
             if html != document.html {
                 webFinished = false
                 html = document.html
@@ -186,33 +193,31 @@ private struct ArtifactViewer: View {
         } catch {
             guard !Task.isCancelled else { return }
             fetching = false
-            loadProblem = problem(error)
+            if html == nil { loadProblem = problem(error) }
         }
     }
 
     private func toggleKeep() {
-        guard !keeping, canAct else { return }
+        guard canAct else { return }
         if isShared {
             Haptics.warning()
             toast.offer(ArtifactWords.keptWhileShared)
             return
         }
         let targetKeep = !kept
-        keeping = true
+        let previous = currentItem
         Haptics.select()
+        if var optimistic = previous {
+            optimistic.life = targetKeep ? .kept : .withCall
+            item = optimistic
+        }
+        toast.offer(targetKeep ? String(localized: "Kept") : String(localized: "Will expire"))
         Task {
-            defer { keeping = false }
             do {
                 try await store.keep(id, keep: targetKeep)
-                if let refreshed = store.item(id) {
-                    item = refreshed
-                } else if var meta = item {
-                    meta.life = targetKeep ? .kept : .withCall
-                    item = meta
-                }
-                Haptics.success()
-                toast.offer(targetKeep ? String(localized: "Kept") : String(localized: "Will expire"))
+                if let refreshed = store.item(id) { item = refreshed }
             } catch {
+                item = previous
                 Haptics.failure()
                 failure = Failure(
                     targetKeep ? String(localized: "Could not keep artifact") : String(localized: "Could not let go"),
