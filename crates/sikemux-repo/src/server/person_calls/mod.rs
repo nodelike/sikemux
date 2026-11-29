@@ -103,6 +103,9 @@ pub(super) struct AfterStart {
     /// A gate's calls whose yes no run was matched to, though what it allowed may have run:
     /// their askers hear it no longer stands.
     pub(super) unused: Vec<String>,
+    /// A gate's calls whose yes was also to set how their place asks. Those whose place still
+    /// asks are closed and told as the `unused` are; the rest are left as they are.
+    pub(super) levelled: Vec<String>,
     /// Calls whose yes had started what it lets run, unseen to its end: their askers hear it may
     /// have run.
     pub(super) interrupted: Vec<String>,
@@ -254,6 +257,14 @@ pub(super) fn outcome(result: CallResult) -> CallOutcome {
         roll_back: false,
         why: None,
         at: epoch_ms(),
+    }
+}
+
+/// What comes of a yes that a restart ended with nothing seen to run on it.
+pub(super) fn ended_unused() -> CallOutcome {
+    CallOutcome {
+        why: Some(CallWhy::Restarted),
+        ..outcome(CallResult::NotShipped)
     }
 }
 
@@ -547,14 +558,15 @@ impl PersonCalls {
                 continue;
             }
             let told = match (kept.gated(), picked.is_some_and(sets_level)) {
-                // The level it set outlasts the restart, so nothing lapsed to tell of.
-                (true, true) => continue,
+                (true, true) => {
+                    after_start.levelled.push(id);
+                    continue;
+                }
                 (true, false) => &mut after_start.unused,
                 (false, _) => &mut after_start.lapsed,
             };
             told.push(id.clone());
-            let mut outcome = outcome(CallResult::NotShipped);
-            outcome.why = Some(CallWhy::Restarted);
+            let outcome = ended_unused();
             closing.push(Entry::Came { id, outcome });
         }
         for entry in closing {
@@ -1289,6 +1301,7 @@ impl super::part::Part for PersonCalls {
         let left = std::mem::take(&mut *self.after_start.locked());
         let nothing = left.lapsed.is_empty()
             && left.unused.is_empty()
+            && left.levelled.is_empty()
             && left.interrupted.is_empty()
             && left.dropped.is_empty()
             && left.gated.is_empty()
