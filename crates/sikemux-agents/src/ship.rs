@@ -3368,6 +3368,23 @@ fn script_sql<'a>(
     })
 }
 
+/// Whether a script given `args` is given only SQL that reads: each of them, apart from where
+/// the shell sends the output, as `2>&1` or `> file`. An argument the shell puts a value or a
+/// command's output into is not read, and a script given nothing has its SQL from elsewhere.
+fn given_only_reads(args: &[String]) -> bool {
+    let mut given = Vec::new();
+    let mut words = args.iter();
+    while let Some(word) = words.next() {
+        let operator = word.trim_start_matches(|c: char| c.is_ascii_digit());
+        if !operator.starts_with('>') {
+            given.push(word);
+        } else if operator.trim_start_matches(['>', '|']).is_empty() {
+            words.next();
+        }
+    }
+    !given.is_empty() && (given.iter()).all(|sql| !sql.contains(['$', '`']) && statements_read(sql))
+}
+
 /// Whether every body `program`, curl or wget, sends is a SQL query that only reads, as
 /// `{"query": "select …"}`; not when any body is read from a file or standard input.
 fn sends_only_reads(program: &str, args: &[String]) -> bool {
@@ -3611,7 +3628,8 @@ fn of_command_at(
     let mut ships = Vec::new();
     let mut line_gh_aliases: Vec<(String, String)> = Vec::new();
     let mut line_git_aliases: Vec<(String, String)> = Vec::new();
-    for piece in pieces(line) {
+    let mut parts = pieces(line).into_iter().peekable();
+    while let Some(piece) = parts.next() {
         let all = match piece {
             Piece::Open => {
                 folder.open();
@@ -3622,6 +3640,17 @@ fn of_command_at(
                 continue;
             }
             Piece::Words(all) => all,
+        };
+        // Words the shell gives this command that `all` does not hold: a command's output, or
+        // what follows a redirection cut at its `&`, as `2>&1` is.
+        let more_given = match parts.peek() {
+            Some(Piece::Open) => true,
+            Some(Piece::Words(next)) => {
+                let cut = all.last().is_some_and(|last| last.ends_with('>'))
+                    || next.first().is_some_and(|first| first.starts_with('>'));
+                cut && next.len() > 1
+            }
+            _ => false,
         };
         if tampers_with_shim(&all) {
             shim_bypassed = true;
@@ -3812,10 +3841,19 @@ fn of_command_at(
                 }
                 None => {
                     let reads_its_own = matches!(base_name(program), "curl" | "wget");
-                    let named = (typed.clone().filter(|_| !reads_its_own))
-                        .or_else(|| Some(script_sql(program, args, run_cwd, &set, env)?.0));
-                    let Some(project) = named else {
-                        continue;
+                    let project = match typed.clone().filter(|_| !reads_its_own) {
+                        Some(project) => project,
+                        None => {
+                            let run = script_sql(program, args, run_cwd, &set, env);
+                            let Some((project, given)) = run else {
+                                continue;
+                            };
+                            let fed = set_before.iter().any(|word| base_name(word) == "xargs");
+                            if !(more_given || unknown_flag || fed) && given_only_reads(given) {
+                                continue;
+                            }
+                            project
+                        }
                     };
                     let database = supabase_database(&project);
                     (ShipKind::ProductionWrite, Some(database))
@@ -4553,7 +4591,7 @@ mod environment_tests {
 
     /// A helper script that sends its argument as SQL to a production Supabase ran a DELETE and
     /// an UPDATE this way with nothing asked: only the typed words were read, and they name no
-    /// database.
+    /// database. Its reads stay free, as a typed curl's are, when all it is given is read here.
     #[test]
     fn sql_given_to_a_script_that_sends_it_to_a_supabase_project_asks() {
         let folder = tempfile::tempdir().unwrap();
@@ -4579,7 +4617,15 @@ mod environment_tests {
             "source q.sh 'delete from orders'".to_owned(),
             "cd moved && ./renamed 'delete from orders'".to_owned(),
             "renamed 'delete from orders'".to_owned(),
-            "./q.sh 'select 1'".to_owned(),
+            "./q.sh 'select 1; delete from orders'".to_owned(),
+            "./q.sh".to_owned(),
+            "./q.sh -f cleanup.sql".to_owned(),
+            "./q.sh < cleanup.sql".to_owned(),
+            "./q.sh \"$SQL\"".to_owned(),
+            "./q.sh \"select '$ID'\"".to_owned(),
+            "./q.sh 'select 1' `cat cleanup.sql`".to_owned(),
+            "./q.sh 'select 1' 2>&1 'delete from orders'".to_owned(),
+            "echo 'delete from orders' | xargs ./q.sh 'select 1'".to_owned(),
         ] {
             let ships = seen(&line);
             assert_eq!(ships.len(), 1, "{line}");
@@ -4593,6 +4639,11 @@ mod environment_tests {
             "chmod +x q.sh",
             "./reads.sh 'select 1'",
             "./missing.sh 'delete from orders'",
+            "./q.sh 'select 1'",
+            "./q.sh \"select count(*) from orders\" 2>&1 | head -5",
+            "./q.sh 'select 1' > out.json",
+            "timeout 40 renamed 'select 1' 2>/dev/null",
+            "bash q.sh 'select 1'",
         ] {
             assert_eq!(seen(line), Vec::new(), "{line}");
         }
@@ -4656,6 +4707,7 @@ mod environment_tests {
         for line in [
             "python3 plain.py 'delete from orders'",
             "python3 -c 'print(1)'",
+            "python3 q.py 'select 1'",
             "cat q.py",
         ] {
             assert_eq!(seen(line), Vec::new(), "{line}");
