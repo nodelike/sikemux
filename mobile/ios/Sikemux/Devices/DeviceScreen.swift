@@ -136,10 +136,6 @@ struct DeviceBody: View {
         if let link, link != .recent { tab = link }
     }
 
-    private var titleShown: Double {
-        Double(min(1, max(0, (scrolled - (headHeight - 48)) / 36)))
-    }
-
     @ViewBuilder
     private func unreachable(_ status: HostStatus, _ device: PairedDevice?) -> some View {
         let words: (String, String?) =
