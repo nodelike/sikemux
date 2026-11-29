@@ -184,7 +184,12 @@ impl TwoRepos {
 
     /// `agent` commits `line` at the end of `file` in api's worktree, and the file's path.
     fn adds(&self, agent: &str, file: &str, line: &str) -> String {
-        let api = self.folder.join("api.worktrees/feat-api");
+        self.adds_in("api.worktrees/feat-api", agent, file, line)
+    }
+
+    /// [`Self::adds`] in the checkout at `checkout`.
+    fn adds_in(&self, checkout: &str, agent: &str, file: &str, line: &str) -> String {
+        let api = self.folder.join(checkout);
         let path = api.join(file);
         let was = std::fs::read_to_string(&path).unwrap_or_default();
         std::fs::write(&path, format!("{was}{line}\n")).unwrap();
@@ -317,6 +322,22 @@ async fn a_push_stuck_on_commits_no_lead_shares_names_the_person() {
     let refused = repos.pushes("agent", &file).await.unwrap_err();
     assert!(refused.contains("the person"), "{refused}");
     assert!(!refused.contains("(lead)"), "{refused}");
+}
+
+/// A worker's push from the project's own checkout sent another agent's unchecked commits there
+/// with its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_from_the_projects_checkout_refuses_other_agents_commits() {
+    let repos = TwoRepos::new().await;
+    let was = repos.git("api.git", &["rev-parse", "main"]);
+    repos.adds_in("api", "stray", "theirs.txt", "theirs");
+    let file = repos.adds_in("api", "agent", "mine.txt", "mine");
+
+    let refused = repos.pushes("agent", &file).await.unwrap_err();
+    assert!(refused.contains("Nothing was pushed"), "{refused}");
+    assert!(refused.contains("Add theirs (stray)"), "{refused}");
+    assert!(!refused.contains("Add mine"), "{refused}");
+    assert_eq!(repos.git("api.git", &["rev-parse", "main"]), was);
 }
 
 /// A push asked for while another agent's ran from the same checkout was answered with that
