@@ -765,12 +765,9 @@ export class ChatSession {
       woke = true;
       return connection.wakeChat(agentId).then(() => connection.attachChat(agentId, feed.mark));
     };
-    // A chat the host says is up is taken up at once; one asleep, or gone since the host said so, is started first.
-    const attaching = this.hostUp
-      ? connection
-          .attachChat(agentId, feed.mark)
-          .then((attachment) => (ChatAttachment.Missing.instanceOf(attachment) ? wakeAndAttach() : attachment))
-      : wakeAndAttach();
+    const attaching = connection
+      .attachChat(agentId, feed.mark)
+      .then((attachment) => (ChatAttachment.Missing.instanceOf(attachment) ? wakeAndAttach() : attachment));
     attaching
       .then((attachment) => {
         if (run !== this.run) return;

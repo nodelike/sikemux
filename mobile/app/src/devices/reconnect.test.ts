@@ -153,20 +153,20 @@ describe('background reconnect on real identity and hub', () => {
     expect(hub.liveOf('healthy').status).toBe('open');
 
     // Network switch while healthy is live and asleep is retrying must NOT close the shared endpoint.
-    // Even if healthy's 2s probe is slow, live view activity arriving during the probe keeps it open.
+    // Even if healthy's probe is slow, live view activity arriving during the probe keeps it open.
     healthyConn.host.mockImplementationOnce(() => new Promise(() => {}));
     NetInfo.emit('cellular');
     await vi.advanceTimersByTimeAsync(800);
     healthyDial.listener.events([CoreEvent.View.new({ viewJson: JSON.stringify(VIEW) })] as never);
-    await vi.advanceTimersByTimeAsync(1500);
+    await vi.advanceTimersByTimeAsync(4500);
     expect(native.endpoints[0].closed).toBe(false);
     expect(healthyConn.closed).toBe(false);
     expect(hub.liveOf('healthy').status).toBe('open');
 
-    // Background -> network gone -> stay away past AWAY_MS (10s) -> network returns -> foreground.
+    // Background -> network gone -> stay away past AWAY_MS (120s) -> network returns -> foreground.
     AppState.emit('background');
     NetInfo.emit('none');
-    await vi.advanceTimersByTimeAsync(15_000);
+    await vi.advanceTimersByTimeAsync(125_000);
     expect(healthyConn.closed).toBe(true);
     expect(native.endpoints[0].closed).toBe(true);
 

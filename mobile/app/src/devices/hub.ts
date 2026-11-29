@@ -40,9 +40,11 @@ const REACH_GRACE_MS = 15_000;
 /** A host that does not answer the unpair in this time is forgotten on the phone anyway. */
 const UNPAIR_WAIT_MS = 3000;
 /** Glancing at another app keeps the connections; staying away longer lets them go. */
-const AWAY_MS = 10_000;
+const AWAY_MS = 120_000;
 /** Back in front or after a network change, a connection that cannot answer in this time is replaced. */
-const PROBE_MS = 2000;
+const PROBE_MS = 5000;
+/** Brief silent reconnects stay invisible in the UI until this grace window passes. */
+const RECONNECT_UI_GRACE_MS = 1800;
 /** A try that has not ended by now is given up and tried again; sits above the core's 6+15s redial. */
 const ATTEMPT_MS = 25_000;
 
@@ -58,6 +60,9 @@ type Entry = {
   tryingSince?: number;
   /** True while a liveness probe is in flight on this host's open connection. */
   probing?: boolean;
+  /** True during the initial silent reconnect grace window before showing UI banners/dimming. */
+  quiet: boolean;
+  quietTimer?: ReturnType<typeof setTimeout>;
   /** Why the last try failed, until one succeeds or the connection is let go on purpose. */
   failure?: string;
   /** The connection being made or held; a listener of any other is ignored. */
@@ -140,6 +145,7 @@ function entry(core: string): Entry {
       live: isForgotten ? FORGOTTEN : CONNECTING,
       watchers: 0,
       attempt: 0,
+      quiet: !isForgotten,
       chats: new Set(),
     };
     if (!isForgotten) {
@@ -154,8 +160,31 @@ function entry(core: string): Entry {
   return found;
 }
 
+function syncQuiet(core: string, found: Entry) {
+  if (found.live.status === 'connecting' && !found.live.problem) {
+    const elapsed = found.tryingSince === undefined ? 0 : Date.now() - found.tryingSince;
+    const remaining = RECONNECT_UI_GRACE_MS - elapsed;
+    if (remaining > 0) {
+      found.quiet = true;
+      if (!found.quietTimer) {
+        found.quietTimer = setTimeout(() => {
+          found.quietTimer = undefined;
+          if (!found.quiet) return;
+          found.quiet = false;
+          if (entries.get(core) === found) hostChanged(core);
+        }, remaining);
+      }
+      return;
+    }
+  }
+  clearTimeout(found.quietTimer);
+  found.quietTimer = undefined;
+  found.quiet = false;
+}
+
 function set(core: string, found: Entry, live: Live) {
   found.live = live;
+  syncQuiet(core, found);
   if (entries.get(core) === found) hostChanged(core);
 }
 
@@ -197,6 +226,8 @@ function stopTimers(found: Entry) {
   clearTimeout(found.retrying);
   clearTimeout(found.lingering);
   clearTimeout(found.catalogRetry);
+  clearTimeout(found.quietTimer);
+  found.quietTimer = undefined;
 }
 
 function scheduleRetry(core: string, found: Entry) {
@@ -517,6 +548,7 @@ function check(core: string, found: Entry, connection: ConnectionLike, wait = PR
     reconnect(core, found, translate('The network changed.'));
     return;
   }
+  if (found.probing) return;
   found.probing = true;
   const startedAt = Date.now();
   const abort = new AbortController();
@@ -576,6 +608,17 @@ export function useDevices(): { devices: PairedDevice[]; loaded: boolean; proble
 
 export function liveOf(core: string): Live {
   return entries.get(core)?.live ?? (forgotten.has(core) ? FORGOTTEN : CONNECTING);
+}
+
+/** True during a brief silent reconnect before the UI should surface reconnecting banners or dimming. */
+export function isQuietReconnect(core: string): boolean {
+  const found = entries.get(core);
+  if (!found) return !forgotten.has(core);
+  return found.quiet;
+}
+
+export function useQuietReconnect(core: string): boolean {
+  return useHost(core, () => isQuietReconnect(core));
 }
 
 function useHost<T>(core: string, read: () => T): T {

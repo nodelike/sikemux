@@ -55,6 +55,8 @@ final class Feed {
         self.store = store
     }
 
+    var hasKeptFile: Bool { store.exists }
+
     /// Draws the chat as this phone last kept it; the first attach asks only for what came after.
     func restore() async -> Bool {
         guard let kept = await store.load(), mark == nil else { return false }

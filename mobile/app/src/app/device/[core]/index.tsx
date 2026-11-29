@@ -6,8 +6,8 @@ import Svg, { Defs, LinearGradient, Rect, Stop } from 'react-native-svg';
 
 import type { ProjectInfo } from '@shared/wire.generated';
 import type { Snapshot } from '@/core/protocol';
-import { reloadDevices, retry, useDevices, useHostStatus, useLive } from '@/devices/hub';
-import { deviceKind, deviceName, type PairedDevice, updateDevice } from '@/devices/paired';
+import { reloadDevices, retry, useDevices, useHostStatus, useLive, useQuietReconnect } from '@/devices/hub';
+import { channelLabel, deviceKind, deviceName, type PairedDevice, updateDevice } from '@/devices/paired';
 import { noteOpenProject } from '@/stash/chats';
 import { CallsTab } from '@/calls/CallsTab';
 import { openCalls } from '@/calls/hostCalls';
@@ -269,6 +269,8 @@ export default function Device() {
   const device = devices.find((known) => known.core === core);
   const live = useLive(core);
   const status = useHostStatus(core);
+  const quietReconnect = useQuietReconnect(core);
+  const showOnline = status.online || (status.stale && quietReconnect);
   const scrollPause = useScrollPause();
   const [tab, setTab] = useState<Tab>(linkedTab === 'terminals' || linkedTab === 'calls' || linkedTab === 'pages' ? linkedTab : 'agents');
   const [followedLink, setFollowedLink] = useState(linkedTab);
@@ -287,6 +289,10 @@ export default function Device() {
         ? { title: t('Update this app'), body: t('This host runs a newer Sikemux.') }
         : { title: t("Can't reach this host"), body: t('It may be asleep, offline, or have remote access turned off.') };
   const snapshot = live.snapshot;
+  const shownFacts =
+    showOnline && !status.online && snapshot
+      ? [channelLabel(device?.channel), summary(snapshot, t)].filter(Boolean).join(' · ')
+      : status.facts;
   const [picking, setPicking] = useState(false);
   const [options, setOptions] = useState(false);
   const [searching, setSearching] = useState(false);
@@ -347,7 +353,7 @@ export default function Device() {
         title={
           <HostTitle
             name={hostName}
-            online={status.online}
+            online={showOnline}
             project={snapshot ? projectLabel : undefined}
             shown={titleShown}
             onPick={pickable ? () => setPicking(true) : undefined}
@@ -446,14 +452,14 @@ export default function Device() {
                     />
                   ) : undefined
                 }
-                style={status.online ? undefined : styles.stale}
-                accessibilityHint={status.online ? undefined : t('Out of date until the host answers again')}
+                style={showOnline ? undefined : styles.stale}
+                accessibilityHint={showOnline ? undefined : t('Out of date until the host answers again')}
                 contentContainerStyle={{ paddingBottom: bottom + 24 }}>
                 <View ref={content} collapsable={false}>
                   <View onLayout={(event) => setHeadHeight(event.nativeEvent.layout.height)}>
                     <ProjectHead
                       title={projectLabel}
-                      line={status.facts}
+                      line={shownFacts}
                       provider={filtering && provider !== 'all' ? provider : undefined}
                       onPick={pickable ? () => setPicking(true) : undefined}
                     />

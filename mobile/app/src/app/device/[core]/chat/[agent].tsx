@@ -45,7 +45,7 @@ import { crumbsOf, useCrew } from '@/devices/Crew';
 import { useChat } from '@/chat/useChat';
 import { useHostCall } from '@/core/hostCalls';
 import { useT } from '@/i18n';
-import { retry as reconnect, useDevices, useLive } from '@/devices/hub';
+import { retry as reconnect, useDevices, useLive, useQuietReconnect } from '@/devices/hub';
 import { dismissCardsFor } from '@/notify/cards';
 import { deviceName } from '@/devices/paired';
 import { agentLabel } from '@shared/agents/catalog';
@@ -70,6 +70,8 @@ function ChatScreen({ core, agentId }: { core: string; agentId: string }) {
   const type = useType();
   const t = useT();
   const live = useLive(core);
+  const quietReconnect = useQuietReconnect(core);
+  const showOffline = live.status !== 'open' && !quietReconnect;
   const { devices } = useDevices();
   const device = devices.find((paired) => paired.core === core);
   const access = device?.access ?? 'full';
@@ -262,13 +264,7 @@ function ChatScreen({ core, agentId }: { core: string; agentId: string }) {
   ) : chat.attached === 'attaching' ? (
     <View style={styles.attaching} accessibilityLiveRegion="polite">
       <Working />
-      <Text style={type.meta}>
-        {live.status === 'connecting'
-          ? t('Reaching {host}…', { host: hostName })
-          : info?.state === 'asleep'
-            ? t('Waking the chat…')
-            : t('Opening the chat…')}
-      </Text>
+      <Text style={type.meta}>{live.status === 'connecting' ? t('Reaching {host}…', { host: hostName }) : t('Opening the chat…')}</Text>
     </View>
   ) : null;
 
@@ -452,7 +448,7 @@ function ChatScreen({ core, agentId }: { core: string; agentId: string }) {
         <KeyboardStickyView offset={{ opened: homeBar }}>
           {chat.attached === 'live' ? (
             <HostContext value={core}>
-              {live.status !== 'open' ? <Reconnecting live={live} hostName={hostName} onTry={() => reconnect(core)} /> : null}
+              {showOffline ? <Reconnecting live={live} hostName={hostName} onTry={() => reconnect(core)} /> : null}
               {chat.notice ? <Notice text={chat.notice} onDismiss={session.dismissNotice} /> : null}
               {find ? (
                 <FindBar find={find} onClose={closeFind} />
@@ -477,7 +473,7 @@ function ChatScreen({ core, agentId }: { core: string; agentId: string }) {
                     state,
                     {
                       resuming: false,
-                      disconnected: live.status !== 'open',
+                      disconnected: showOffline,
                       commands: state.commands.length > 0,
                       steers,
                       to: composerTo,
@@ -487,7 +483,7 @@ function ChatScreen({ core, agentId }: { core: string; agentId: string }) {
                   permissionMode={chat.permissionMode ?? ''}
                   modeLocked={state.running || chat.permissions.length > 0 || state.connection !== 'ready' || live.status !== 'open'}
                   watchOnly={watchOnly}
-                  offline={live.status !== 'open'}
+                  offline={showOffline}
                   hostName={hostName}
                   onSent={scroll.toEnd}
                   attachments={chat.attachments}

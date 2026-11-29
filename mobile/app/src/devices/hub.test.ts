@@ -178,7 +178,9 @@ describe('the hub', () => {
     expect(connection.setForeground).toHaveBeenLastCalledWith(true);
 
     AppState.emit('background');
-    await vi.advanceTimersByTimeAsync(11_000);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(connection.closed).toBe(false);
+    await vi.advanceTimersByTimeAsync(91_000);
     expect(connection.closed).toBe(true);
     expect(identity.goOffline).toHaveBeenCalled();
     AppState.emit('active');
@@ -287,7 +289,7 @@ describe('the hub', () => {
     const connection = await opened();
     connection.host.mockImplementationOnce(() => new Promise(() => {}));
     NetInfo.emit('cellular');
-    await vi.advanceTimersByTimeAsync(2_000);
+    await vi.advanceTimersByTimeAsync(5_000);
     expect(connection.closed).toBe(true);
     expect(identity.refreshDevice).toHaveBeenCalled();
     expect(connects()).toBe(2);
@@ -313,7 +315,7 @@ describe('the hub', () => {
     AppState.emit('background');
     await vi.advanceTimersByTimeAsync(2_000);
     AppState.emit('active');
-    await vi.advanceTimersByTimeAsync(2_000);
+    await vi.advanceTimersByTimeAsync(5_000);
     expect(connection.closed).toBe(true);
     expect(identity.refreshDevice).toHaveBeenCalled();
     expect(connects()).toBe(2);

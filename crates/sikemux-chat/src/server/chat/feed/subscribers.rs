@@ -218,8 +218,7 @@ impl Feed {
     }
 
     pub fn flush_later(self: &Arc<Self>, inner: &mut Inner) {
-        if inner.subscribers.is_empty() {
-            self.let_go(inner);
+        if inner.subscribers.is_empty() && inner.fold.is_none() {
             return;
         }
         if inner.flush_scheduled {
@@ -241,16 +240,17 @@ impl Feed {
         });
     }
 
-    /// Lets go of the fold of a chat nobody watches. It is built again from the
-    /// chat's events when a client comes.
+    /// Keeps the fold warm briefly when nobody watches; once the warm cap or idle TTL expires it
+    /// is dropped and built again from the chat's events when a client comes.
     pub fn let_go(&self, inner: &mut Inner) {
         if inner.subscribers.is_empty() && !inner.holding {
-            inner.fold = None;
+            self.keep_warm(inner);
         }
     }
 
     pub fn subscribe(&self, client: &Arc<ClientConn>) {
         self.viewed();
+        self.clear_warm();
         let mut inner = self.inner.locked();
         self.fold(&mut inner);
         inner.subscribers.insert(
@@ -305,6 +305,7 @@ impl Feed {
         since: Option<ChatMark>,
     ) {
         self.viewed();
+        self.clear_warm();
         let mut inner = self.inner.locked();
         if inner.closed {
             client.answer::<ask::AcpAttach>(request_id, Ok(ChatAttachment::Missing));

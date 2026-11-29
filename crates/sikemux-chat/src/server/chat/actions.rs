@@ -69,7 +69,15 @@ pub async fn attach(
                     turned: false,
                     draft: core.drafts().chat_draft(agent_id),
                 };
-                feed.attach(client, request_id, standing, since);
+                let client = client.clone();
+                if tokio::task::spawn_blocking(move || {
+                    feed.attach(&client, request_id, standing, since);
+                })
+                .await
+                .is_err()
+                {
+                    missing();
+                }
                 return;
             }
             let in_terminal = core
@@ -102,15 +110,21 @@ pub async fn attach(
             return;
         }
     }
-    chat.feed.attach(
-        client,
-        request_id,
-        Standing {
-            turned: chat.turn.locked().turned,
-            draft: core.drafts().chat_draft(agent_id),
-        },
-        since,
-    );
+    let standing = Standing {
+        turned: chat.turn.locked().turned,
+        draft: core.drafts().chat_draft(agent_id),
+    };
+    let feed = chat.feed.clone();
+    let client_conn = client.clone();
+    if tokio::task::spawn_blocking(move || {
+        feed.attach(&client_conn, request_id, standing, since);
+    })
+    .await
+    .is_err()
+    {
+        missing();
+        return;
+    }
     chat.suggest_if_watched();
 }
 

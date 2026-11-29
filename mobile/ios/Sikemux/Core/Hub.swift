@@ -36,6 +36,8 @@ final class HostLive {
 
     let core: String
     fileprivate(set) var status: Status = .connecting(problem: nil)
+    /// True during a brief silent reconnect before the UI should surface reconnecting banners or dimming.
+    fileprivate(set) var quietReconnect = false
     /// Everything the phone shows of the host, as it last sent it; kept after the connection ends.
     fileprivate(set) var view: DeviceView?
     /// The agents the host can run, which every screen names and draws agents from.
@@ -57,6 +59,7 @@ final class HostLive {
     @ObservationIgnored fileprivate var current: ListenerBox?
     @ObservationIgnored fileprivate var retrying: Task<Void, Never>?
     @ObservationIgnored fileprivate var lingering: Task<Void, Never>?
+    @ObservationIgnored fileprivate var quietTimer: Task<Void, Never>?
     @ObservationIgnored fileprivate var chats: [UUID: @MainActor ([ChatDelivery]) -> Void] = [:]
     /// No view has come on this connection yet; its first may settle cards that arrived while the phone was away.
     @ObservationIgnored fileprivate var awaitingView = true
@@ -89,9 +92,11 @@ final class Hub {
     /// A host that does not answer the unpair in this time is forgotten on the phone anyway.
     private static let unpairWait: Duration = .seconds(3)
     /// Glancing at another app keeps the connections; staying away longer lets them go.
-    private static let awayAfter: TimeInterval = 10
+    private static let awayAfter: TimeInterval = 120
     /// Back in front or after a network change, a connection that cannot answer in this time is replaced.
-    private static let probeWait: Duration = .seconds(2)
+    private static let probeWait: Duration = .seconds(5)
+    /// Brief silent reconnects stay invisible in the UI until this grace window passes.
+    private static let reconnectUiGrace: TimeInterval = 1.8
     /// A try that has not ended by now is given up and tried again; sits above the core's 6+15s redial.
     private static let attemptWait: Duration = .seconds(25)
     private static let damagedProblem =
@@ -170,8 +175,9 @@ final class Hub {
         if let found = hosts[core] { return found }
         let made = HostLive(core: core)
         if forgotten.contains(core) {
-            made.status = .closed(problem: String(localized: "Forgotten."))
+            setStatus(made, .closed(problem: String(localized: "Forgotten.")))
         } else {
+            made.quietReconnect = true
             hosts[core] = made
             Task { [weak self, weak made] in
                 let loaded = await KeptView.shared.loadAsync(core)
@@ -182,6 +188,29 @@ final class Hub {
             }
         }
         return made
+    }
+
+    private func setStatus(_ found: HostLive, _ status: HostLive.Status) {
+        found.status = status
+        if case .connecting(let problem) = status, problem == nil {
+            let elapsed = found.tryingSince.map { Date().timeIntervalSince($0) } ?? 0
+            let remaining = Self.reconnectUiGrace - elapsed
+            if remaining > 0 {
+                found.quietReconnect = true
+                if found.quietTimer == nil {
+                    found.quietTimer = Task { [weak found] in
+                        try? await Task.sleep(for: .seconds(remaining))
+                        guard let found, !Task.isCancelled else { return }
+                        found.quietTimer = nil
+                        found.quietReconnect = false
+                    }
+                }
+                return
+            }
+        }
+        found.quietTimer?.cancel()
+        found.quietTimer = nil
+        found.quietReconnect = false
     }
 
     /// The hosts this phone holds a connection to now.
@@ -243,7 +272,7 @@ final class Hub {
         guard found.status != .open else { return }
         found.attempt = 0
         found.tryingSince = Date()
-        if found.watchers > 0 { open(core) } else { found.status = .connecting(problem: nil) }
+        if found.watchers > 0 { open(core) } else { setStatus(found, .connecting(problem: nil)) }
     }
 
     /// Leaves a host for good: tells it to unpair this phone while it can, then drops the connection and the host.
@@ -260,7 +289,7 @@ final class Hub {
         }
         if let found {
             release(found)
-            found.status = .closed(problem: String(localized: "Forgotten."))
+            setStatus(found, .closed(problem: String(localized: "Forgotten.")))
         }
         hosts[core] = nil
         KeptView.shared.forget(core)
@@ -293,7 +322,7 @@ final class Hub {
         else { return }
         found.retrying?.cancel()
         if found.tryingSince == nil { found.tryingSince = Date() }
-        found.status = .connecting(problem: inGrace(found) ? nil : found.failure)
+        setStatus(found, .connecting(problem: inGrace(found) ? nil : found.failure))
         let box = ListenerBox(core: found.core)
         found.current = box
         Task { [weak self] in
@@ -326,7 +355,7 @@ final class Hub {
             connection.close()
             if found.current === box {
                 found.current = nil
-                found.status = .closed(problem: String(localized: "Not in use."))
+                setStatus(found, .closed(problem: String(localized: "Not in use.")))
             }
             return
         }
@@ -336,7 +365,7 @@ final class Hub {
         found.tryingSince = nil
         found.failure = nil
         found.connection = connection
-        found.status = .open
+        setStatus(found, .open)
         found.awaitingView = true
         if found.view != nil { Glances.changed() }
         ChatSession.hostOpened(core: found.core, connection: connection)
@@ -410,6 +439,8 @@ final class Hub {
     private func release(_ found: HostLive) {
         found.retrying?.cancel()
         found.lingering?.cancel()
+        found.quietTimer?.cancel()
+        found.quietTimer = nil
         found.current = nil
         found.probing = false
         if let connection = found.connection {
@@ -442,7 +473,7 @@ final class Hub {
         }
         found.failure = reason
         let holding = blocked == nil && found.watchers > 0 && !away && !backgrounded && inGrace(found)
-        found.status = holding ? .connecting(problem: nil) : .closed(problem: reason, blocked: blocked)
+        setStatus(found, holding ? .connecting(problem: nil) : .closed(problem: reason, blocked: blocked))
         if !found.settled { scheduleRetry(found) }
     }
 
@@ -461,7 +492,7 @@ final class Hub {
         release(found)
         found.failure = nil
         found.tryingSince = nil
-        found.status = .closed(problem: reason)
+        setStatus(found, .closed(problem: reason))
     }
 
     /// Drops a connection that may be dead and makes a new one now, as on a fresh start.
@@ -572,6 +603,7 @@ final class Hub {
             reconnect(found, reason: String(localized: "The network changed."))
             return
         }
+        guard !found.probing else { return }
         found.probing = true
         let startedAt = Date()
         Task {

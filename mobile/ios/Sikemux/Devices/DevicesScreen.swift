@@ -106,7 +106,8 @@ private struct DeviceCard: View {
         let status = HostStatus(live, device: device)
         // A host being reached again keeps its card lit until a try fails, so cards don't flicker on every retry.
         let away = !status.online && !(status.connecting && status.problem == nil)
-        let view = status.online ? live.view : nil
+        let showOnline = status.online || (status.stale && live.quietReconnect)
+        let view = showOnline ? live.view : nil
         let working = view?.inbox.working ?? 0
         let background = (view?.inbox.rollup?.subagents ?? 0) + (view?.inbox.rollup?.tasks ?? 0)
         let busy = (view?.inbox.agents ?? []).filter { $0.turn?.state == .working || $0.background }
@@ -118,7 +119,7 @@ private struct DeviceCard: View {
         let state =
             offAccount
             ? String(localized: "Not on your account")
-            : view.map(HostStatus.summary) ?? (status.online ? String(localized: "Connecting…") : status.line)
+            : view.map(HostStatus.summary) ?? (showOnline ? String(localized: "Connecting…") : status.line)
         let meta = device.access == .watch ? String(localized: "Watch only · \(state)") : state
 
         Button {

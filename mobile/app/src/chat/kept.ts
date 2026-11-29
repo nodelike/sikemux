@@ -1,5 +1,4 @@
 import { Directory, File, Paths } from 'expo-file-system';
-import * as Updates from 'expo-updates';
 import type { ChatRows } from '@shared/chat/rows';
 
 import { writeWhole } from '@/devices/disk';
@@ -15,16 +14,36 @@ export type Kept = {
 
 export type ChatStore = { load: () => Kept | undefined; save: (kept: Kept) => void };
 
-type Stored = Kept & { build: string };
+/** Bumped only when the serialized `ChatRows` or `Kept` shape changes incompatibly. */
+const CACHE_SCHEMA_VERSION = 1;
+
+type Stored = Kept & { version: number };
 
 /** Past this many chats, the one written down longest ago is let go. */
 const MAX_CHATS = 40;
 /** A chat drawn bigger than this is opened from the host instead. */
 const MAX_BYTES = 2 * 1024 * 1024;
 
-// Another build of the app may draw a chat in a shape this one does not read.
-const build = `${Updates.runtimeVersion ?? ''}/${Updates.updateId ?? 'embedded'}`;
 const folder = new Directory(Paths.cache, 'chats');
+
+function isStored(value: unknown): value is Stored {
+  if (!value || typeof value !== 'object') return false;
+  const candidate = value as Partial<Stored>;
+  if (candidate.version !== CACHE_SCHEMA_VERSION) return false;
+  const mark = candidate.mark as Partial<Kept['mark']> | undefined;
+  if (!mark || typeof mark.feed !== 'string' || typeof mark.seq !== 'string' || !/^\d+$/.test(mark.seq)) return false;
+  const chat = candidate.chat as Partial<ChatRows> | undefined;
+  return (
+    !!chat &&
+    typeof chat === 'object' &&
+    Array.isArray(chat.messages) &&
+    Array.isArray(chat.permissions) &&
+    Array.isArray(chat.queued) &&
+    Array.isArray(chat.commands) &&
+    !!chat.capabilities &&
+    typeof chat.capabilities === 'object'
+  );
+}
 
 function evictOldest() {
   const files = folder.list().filter((entry): entry is File => entry instanceof File && entry.uri.endsWith('.json'));
@@ -39,8 +58,8 @@ export function keptChat(core: string, agentId: string): ChatStore {
     load: () => {
       try {
         if (!file.exists) return undefined;
-        const stored = JSON.parse(file.textSync()) as Stored;
-        return stored.build === build ? stored : undefined;
+        const stored: unknown = JSON.parse(file.textSync());
+        return isStored(stored) ? stored : undefined;
       } catch {
         return undefined;
       }
@@ -49,7 +68,7 @@ export function keptChat(core: string, agentId: string): ChatStore {
     save: (kept) =>
       setTimeout(() => {
         try {
-          const text = JSON.stringify({ ...kept, build } satisfies Stored);
+          const text = JSON.stringify({ ...kept, version: CACHE_SCHEMA_VERSION } satisfies Stored);
           if (text.length > MAX_BYTES) return;
           folder.create({ idempotent: true, intermediates: true });
           writeWhole(file, text);

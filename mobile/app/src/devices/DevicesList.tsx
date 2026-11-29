@@ -9,7 +9,7 @@ import { AccountSheet } from '@/account/AccountSheet';
 import { Avatar } from '@/account/Avatar';
 import { providerName } from '@/account/providers';
 import { retryHosts, useAccountHosts } from '@/account/session';
-import { reloadDevices, retry, useHostStatus, useLive } from '@/devices/hub';
+import { reloadDevices, retry, useHostStatus, useLive, useQuietReconnect } from '@/devices/hub';
 import { resumePendingOutboxes } from '@/chat/useChat';
 import { ASKING_AFTER_MS, retryJoin, useHostJoin } from '@/devices/hostJoins';
 import { channelLabel, deviceKind, deviceName, type PairedDevice } from '@/devices/paired';
@@ -33,9 +33,11 @@ function DeviceCard({ device, onAccount, offAccount }: { device: PairedDevice; o
   const showing = useIsFocused();
   const live = useLive(device.core, showing);
   const status = useHostStatus(device.core, showing);
+  const quietReconnect = useQuietReconnect(device.core);
   // A host being reached again keeps its card lit until a try fails, so cards don't flicker on every retry.
   const away = !status.online && !(status.connecting && !status.problem);
-  const snapshot = status.online ? live.snapshot : undefined;
+  const showOnline = status.online || (status.stale && quietReconnect);
+  const snapshot = showOnline ? live.snapshot : undefined;
   const working = snapshot?.inbox.working ?? 0;
   const rollup = snapshot?.inbox.rollup;
   const background = (rollup?.subagents ?? 0) + (rollup?.tasks ?? 0);
@@ -47,7 +49,7 @@ function DeviceCard({ device, onAccount, offAccount }: { device: PairedDevice; o
     .filter(Boolean)
     .join(' · ');
   const channel = channelLabel(device.channel);
-  const state = offAccount ? t('Not on your account') : snapshot ? summary(snapshot, t) : status.online ? t('Connecting…') : status.line;
+  const state = offAccount ? t('Not on your account') : snapshot ? summary(snapshot, t) : showOnline ? t('Connecting…') : status.line;
   const meta = device.access === 'watch' ? t('Watch only · {state}', { state }) : state;
   const agents = snapshot?.workspace.agents;
   const style = snapshot?.faceStyle;

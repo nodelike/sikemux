@@ -147,6 +147,10 @@ pub struct Feed {
     viewed: AtomicU64,
     /// When the agent last said anything, in epoch ms.
     heard: AtomicU64,
+    /// Whether `inner.fold` is kept warm without active subscribers.
+    warm_fold: AtomicBool,
+    /// When the last subscriber left while keeping `inner.fold` warm, in epoch ms.
+    detached_at: AtomicU64,
     /// Share viewers' messages wait for the person, read without the chat's lock.
     guests_waiting: AtomicBool,
     earlier: Mutex<Option<Earlier>>,
@@ -232,6 +236,11 @@ impl Feed {
         self.inner.locked().fold.is_none()
     }
 
+    #[cfg(any(test, feature = "testing"))]
+    pub fn drop_fold(&self) {
+        self.drop_warm_fold();
+    }
+
     /// With `history`, everything the chat says is also kept in a file there,
     /// for clients to page back through.
     pub fn new(
@@ -272,6 +281,8 @@ impl Feed {
             held: AtomicUsize::new(0),
             viewed: AtomicU64::new(epoch_ms()),
             heard: AtomicU64::new(epoch_ms()),
+            warm_fold: AtomicBool::new(false),
+            detached_at: AtomicU64::new(0),
             guests_waiting: AtomicBool::new(false),
             earlier: Mutex::new(None),
             stand: Mutex::default(),
@@ -354,6 +365,7 @@ impl Feed {
         inner.config_options = config_options;
         inner.status = None;
         inner.fold = None;
+        self.clear_warm();
         self.account(&inner);
     }
 
@@ -387,6 +399,8 @@ impl Feed {
             held: AtomicUsize::new(0),
             viewed: AtomicU64::new(epoch_ms()),
             heard: AtomicU64::new(epoch_ms()),
+            warm_fold: AtomicBool::new(false),
+            detached_at: AtomicU64::new(0),
             guests_waiting: AtomicBool::new(false),
             earlier: Mutex::new(None),
             stand: Mutex::default(),
@@ -436,6 +450,8 @@ impl Feed {
         let mut inner = self.inner.locked();
         self.flush_locked(&mut inner);
         inner.closed = true;
+        inner.fold = None;
+        self.clear_warm();
         let subscribers = inner
             .subscribers
             .drain()
@@ -649,7 +665,7 @@ impl Feed {
         if kind == ChatEventKind::SessionUpdate {
             self.flush_later(inner);
         } else {
-            if !inner.subscribers.is_empty() || inner.holding {
+            if !inner.subscribers.is_empty() || inner.holding || inner.fold.is_some() {
                 self.flush_locked(inner);
             }
             self.let_go(inner);
@@ -969,6 +985,7 @@ impl Feed {
         inner.closed = false;
         if inner.subscribers.is_empty() {
             inner.fold = None;
+            self.clear_warm();
         }
         let bytes = inner.replay.rest();
         self.account(&inner);

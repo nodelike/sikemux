@@ -117,6 +117,8 @@ final class ChatSession {
     private(set) var drawn = 0
 
     var attached = Attached.attaching
+    /// True while a kept cache file on disk is still decoding for the first paint, suppressing spinner flash.
+    private(set) var restoringCache = false
     /// Why the chat could not be opened, in the host's words.
     var problem: String?
     /// Something this phone asked for that did not happen, such as a stop or a setting.
@@ -184,8 +186,12 @@ final class ChatSession {
                 Self.pendingHolds.removeValue(forKey: key)?()
                 Self.pendingWatches.removeValue(forKey: key)?.cancel()
             })
+        restoringCache = feed.hasKeptFile
         restoring = Task { [weak self] in
-            guard let self, await feed.restore() else { return }
+            guard let self else { return }
+            let restored = await feed.restore()
+            restoringCache = false
+            guard restored else { return }
             attached = .live
             draft.takeIn()
             emit()
@@ -380,7 +386,6 @@ final class ChatSession {
                 }
             }
         }
-        let up = hostUp == true
         let restoring = restoring
         Task { [weak self] in
             await restoring?.value
@@ -389,17 +394,8 @@ final class ChatSession {
             let mark = current.feed.mark
             var woke = false
             do {
-                var attachment: ChatAttachment
-                // A chat the host says is up is taken up at once; one asleep, or gone since the host said so, is
-                // started first.
-                if up {
-                    attachment = try await connection.attachChat(agentId: agentId, since: mark)
-                    if case .missing = attachment {
-                        woke = true
-                        try await connection.wakeChat(agentId: agentId)
-                        attachment = try await connection.attachChat(agentId: agentId, since: mark)
-                    }
-                } else {
+                var attachment = try await connection.attachChat(agentId: agentId, since: mark)
+                if case .missing = attachment {
                     woke = true
                     try await connection.wakeChat(agentId: agentId)
                     attachment = try await connection.attachChat(agentId: agentId, since: mark)

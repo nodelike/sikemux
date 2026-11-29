@@ -254,6 +254,8 @@ async fn a_client_back_after_the_chat_moved_on_unwatched_gets_just_what_changed(
     said_turn(&feed, 0);
     let left_at = mark_of(&attached(&feed, &client, &mut frames, None));
     feed.unsubscribe(client.id);
+    assert!(!feed.unfolded(), "recent detach keeps the fold warm");
+    feed.drop_fold();
     assert!(feed.unfolded());
 
     said_turn(&feed, 1);

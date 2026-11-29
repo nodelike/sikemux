@@ -37,6 +37,7 @@ private struct DeviceContent: View {
         let live = hub.live(core)
         let device = hub.device(core)
         let status = HostStatus(live, device: device)
+        let showOnline = status.online || (status.stale && live.quietReconnect)
         let view = live.view
         let hostName = device?.displayName ?? String(localized: "Host")
         let away: Bool = {
@@ -48,7 +49,7 @@ private struct DeviceContent: View {
             Nav(
                 title: {
                     HostTitle(
-                        name: hostName, online: status.online,
+                        name: hostName, online: showOnline,
                         project: view.map { projectLabel($0, device: device) }, shown: titleShown,
                         onPick: view.flatMap { pickable($0, device: device) ? { picking = true } : nil })
                 },
@@ -129,13 +130,18 @@ private struct DeviceContent: View {
         let filtering = tab == .agents && providers.count > 1
         let pinned = headHeight > 0 && scrolled >= headHeight - barHeight - Self.fade
         let barTop = max(0, headHeight - scrolled)
+        let showOnline = status.online || (status.stale && live.quietReconnect)
+        let shownFacts =
+            showOnline && !status.online
+            ? [device?.channelLabel, HostStatus.summary(view)].compactMap { $0 }.joined(separator: " · ")
+            : status.facts
 
         ZStack(alignment: .top) {
             ScrollViewReader { reader in
                 ScrollView(showsIndicators: false) {
                     VStack(spacing: 0) {
                         ProjectHead(
-                            title: projectLabel(view, device: device), line: status.facts,
+                            title: projectLabel(view, device: device), line: shownFacts,
                             provider: filtering ? provider : nil,
                             onPick: pickable(view, device: device) ? { picking = true } : nil
                         )
@@ -186,8 +192,8 @@ private struct DeviceContent: View {
                     if next != unseen { unseen = next }
                 }
                 .pausesBackdrop()
-                .opacity(status.online ? 1 : 0.5)
-                .accessibilityHint(status.online ? "" : "Out of date until the host answers again")
+                .opacity(showOnline ? 1 : 0.5)
+                .accessibilityHint(showOnline ? "" : "Out of date until the host answers again")
                 .mask {
                     VStack(spacing: 0) {
                         if pinned {

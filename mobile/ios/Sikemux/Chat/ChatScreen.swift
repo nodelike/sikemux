@@ -309,14 +309,13 @@ private struct ChatPane: View {
                     ?? String(localized: "This chat is no longer running on the host."),
                 action: "Try again"
             ) { session.retry() }
-        } else if session.attached == .attaching {
+        } else if session.attached == .attaching && !session.restoringCache {
             HStack(spacing: 10) {
                 Working()
                 Text(
                     isConnecting
                         ? String(localized: "Reaching \(hostName)…")
-                        : info?.state == .asleep
-                            ? String(localized: "Waking the chat…") : String(localized: "Opening the chat…")
+                        : String(localized: "Opening the chat…")
                 )
                 .metaStyle(palette)
             }
@@ -335,6 +334,10 @@ private struct ChatPane: View {
         return false
     }
 
+    private var showOffline: Bool {
+        !live.isOpen && !live.quietReconnect
+    }
+
     private var closedProblem: String {
         if case .closed(let problem, _) = live.status { return problem }
         return ""
@@ -343,7 +346,7 @@ private struct ChatPane: View {
     @ViewBuilder private func bottom(_ rows: ChatRows) -> some View {
         if session.attached == .live {
             VStack(spacing: 0) {
-                if !live.isOpen {
+                if showOffline {
                     Reconnecting(closed: isClosed, problem: closedProblem, hostName: hostName) {
                         Hub.shared.retry(core)
                     }
@@ -369,7 +372,7 @@ private struct ChatPane: View {
             ? AnyView(LiveStrip(work: work, provider: provider) { showLive = true }) : nil
         return ChatBottomContext(
             core: core, agentId: agentId, provider: provider, hostName: hostName, watchOnly: watchOnly,
-            offline: !live.isOpen, steers: steerable(rows), strip: strip, onSent: { scroll.toEnd() },
+            offline: showOffline, steers: steerable(rows), strip: strip, onSent: { scroll.toEnd() },
             focus: focus, place: place(rows))
     }
 
