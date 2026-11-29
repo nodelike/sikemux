@@ -29,6 +29,8 @@ function keepItems<T>(previous: T[], next: T[], key: (item: T) => string | numbe
   return kept.length === previous.length && kept.every((item, index) => item === previous[index]) ? previous : kept;
 }
 
+const SPECIAL_KEYS = new Set(['sessions', 'chats', 'attentions', 'recent', 'inbox']);
+
 /**
  * A host sends its whole view whenever anything in it changes, several times a second while an agent works. Each
  * part of the new view that equals the last one's is the last one's own object, so a screen or row that shows only
@@ -37,16 +39,49 @@ function keepItems<T>(previous: T[], next: T[], key: (item: T) => string | numbe
 export function keepUnchanged(previous: Snapshot | undefined, next: Snapshot): Snapshot {
   if (!previous) return next;
   const before = previous as unknown as Record<string, unknown>;
-  const kept = Object.fromEntries(
-    Object.entries(next).map(([key, value]) => [key, same(before[key], value) ? before[key] : value]),
-  ) as unknown as Snapshot;
+  const after = next as unknown as Record<string, unknown>;
+  const result: Record<string, unknown> = {};
+  let changed = false;
+
+  for (const key of Object.keys(after)) {
+    if (SPECIAL_KEYS.has(key)) continue;
+    const prevVal = before[key];
+    const nextVal = after[key];
+    if (same(prevVal, nextVal)) {
+      result[key] = prevVal;
+    } else {
+      result[key] = nextVal;
+      changed = true;
+    }
+  }
+  for (const key of Object.keys(before)) {
+    if (!SPECIAL_KEYS.has(key) && !(key in after)) changed = true;
+  }
+
+  const sessions = keepItems(previous.sessions, next.sessions, (session) => session.id);
+  const chats = keepItems(previous.chats, next.chats, (chat) => chat.agentId);
+  const attentions = keepItems(previous.attentions, next.attentions, (attention) => attention.id);
+  const recent = keepItems(previous.recent, next.recent, (chat) => chat.id);
+  const inbox = keepInbox(previous.inbox, next.inbox);
+
+  if (
+    !changed &&
+    sessions === previous.sessions &&
+    chats === previous.chats &&
+    attentions === previous.attentions &&
+    recent === previous.recent &&
+    inbox === previous.inbox
+  ) {
+    return previous;
+  }
+
   return {
-    ...kept,
-    sessions: keepItems(previous.sessions, next.sessions, (session) => session.id),
-    chats: keepItems(previous.chats, next.chats, (chat) => chat.agentId),
-    attentions: keepItems(previous.attentions, next.attentions, (attention) => attention.id),
-    recent: keepItems(previous.recent, next.recent, (chat) => chat.id),
-    inbox: keepInbox(previous.inbox, next.inbox),
+    ...(result as unknown as Snapshot),
+    sessions,
+    chats,
+    attentions,
+    recent,
+    inbox,
   };
 }
 

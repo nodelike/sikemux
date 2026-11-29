@@ -124,6 +124,9 @@ export class ChatSession {
   private chosen: ReadonlyMap<string, string> = new Map();
   private answering: ReadonlySet<string> = new Set();
   private stopping: ReadonlySet<string> = new Set();
+  private hiddenQueued: ReadonlySet<string> = new Set();
+  private hiddenGuests: ReadonlySet<string> = new Set();
+  private handoffHidden = false;
   /** The mode this phone set, until the host says another. */
   private mode: string | null = null;
   /** Whether to summarise before the next message as this phone set it, until the host says. */
@@ -140,7 +143,16 @@ export class ChatSession {
   private run = 0;
   private stopRun: (() => void) | undefined;
   private snap: ChatSnapshot;
-  private viewOf: { over: ChatRows; chosen: ReadonlyMap<string, string>; view: ChatRows } | undefined;
+  private viewOf:
+    | {
+        over: ChatRows;
+        chosen: ReadonlyMap<string, string>;
+        hiddenQueued: ReadonlySet<string>;
+        hiddenGuests: ReadonlySet<string>;
+        handoffHidden: boolean;
+        view: ChatRows;
+      }
+    | undefined;
   private restoreTook: number | null = null;
 
   constructor(
@@ -348,9 +360,17 @@ export class ChatSession {
   steer = (ids: readonly string[]) => {
     ids = this.outbox.onHostQueue(ids);
     if (!ids.length) return;
+    const hide = new Set(this.hiddenQueued);
+    for (const id of ids) hide.add(id);
+    this.hiddenQueued = hide;
+    this.emit();
     void this.ask(
       (connection) => callHost(connection, 'steerQueued', { agentId: this.agentId, ids: [...ids] }),
       'Could not steer: {problem}',
+      undefined,
+      () => {
+        this.hiddenQueued = new Set([...this.hiddenQueued].filter((id) => !ids.includes(id)));
+      },
     );
   };
 
@@ -370,9 +390,15 @@ export class ChatSession {
 
   /** Sends the next message without the handoff waiting for it. */
   dropHandoff = () => {
+    this.handoffHidden = true;
+    this.emit();
     void this.ask(
       (connection) => callHost(connection, 'dropHandoff', { agentId: this.agentId }),
       'Could not leave the handoff out: {problem}',
+      undefined,
+      () => {
+        this.handoffHidden = false;
+      },
     );
   };
 
@@ -385,21 +411,42 @@ export class ChatSession {
 
   /** Sends a share viewer's waiting message to the agent as the person's own. */
   sendGuest = (id: string) => {
-    void this.ask((connection) => callHost(connection, 'sendGuestMessage', { agentId: this.agentId, id }), 'Could not send it: {problem}');
+    this.hiddenGuests = new Set([...this.hiddenGuests, id]);
+    this.emit();
+    void this.ask(
+      (connection) => callHost(connection, 'sendGuestMessage', { agentId: this.agentId, id }),
+      'Could not send it: {problem}',
+      undefined,
+      () => {
+        this.hiddenGuests = new Set([...this.hiddenGuests].filter((item) => item !== id));
+      },
+    );
   };
 
   dismissGuest = (id: string) => {
+    this.hiddenGuests = new Set([...this.hiddenGuests, id]);
+    this.emit();
     void this.ask(
       (connection) => callHost(connection, 'dismissGuestMessage', { agentId: this.agentId, id }),
       'Could not dismiss it: {problem}',
+      undefined,
+      () => {
+        this.hiddenGuests = new Set([...this.hiddenGuests].filter((item) => item !== id));
+      },
     );
   };
 
   dropQueued = (id: string) => {
     if (!this.outbox.onHostQueue([id]).length) return;
+    this.hiddenQueued = new Set([...this.hiddenQueued, id]);
+    this.emit();
     void this.ask(
       (connection) => callHost(connection, 'dropQueued', { agentId: this.agentId, ids: [id] }),
       'Could not take it back: {problem}',
+      undefined,
+      () => {
+        this.hiddenQueued = new Set([...this.hiddenQueued].filter((item) => item !== id));
+      },
     );
   };
 
@@ -660,16 +707,42 @@ export class ChatSession {
   private view(): ChatRows {
     const over = this.outbox.over(this.feed.chat);
     const chosen = this.chosen;
+    const hiddenQueued = this.hiddenQueued;
+    const hiddenGuests = this.hiddenGuests;
+    const handoffHidden = this.handoffHidden;
     const kept = this.viewOf;
-    if (kept?.over === over && kept.chosen === chosen) return kept.view;
+    if (
+      kept?.over === over &&
+      kept.chosen === chosen &&
+      kept.hiddenQueued === hiddenQueued &&
+      kept.hiddenGuests === hiddenGuests &&
+      kept.handoffHidden === handoffHidden
+    )
+      return kept.view;
     const picked = (picker: ChatRows['model']) => {
       const value = picker && chosen.get(picker.id);
       return picker && value !== undefined ? { ...picker, current: value } : picker;
     };
-    const view = chosen.size
-      ? { ...over, model: picked(over.model), effort: picked(over.effort), sessionMode: picked(over.sessionMode) }
+    const queued =
+      hiddenQueued.size && over.queued.some((item) => hiddenQueued.has(item.id))
+        ? over.queued.filter((item) => !hiddenQueued.has(item.id))
+        : over.queued;
+    const guests =
+      hiddenGuests.size && over.guests?.some((item) => hiddenGuests.has(item.id))
+        ? over.guests.filter((item) => !hiddenGuests.has(item.id))
+        : over.guests;
+    const handoff = handoffHidden ? undefined : over.handoff;
+    const changed = chosen.size > 0 || queued !== over.queued || guests !== over.guests || handoff !== over.handoff;
+    const view = changed
+      ? {
+          ...over,
+          ...(chosen.size ? { model: picked(over.model), effort: picked(over.effort), sessionMode: picked(over.sessionMode) } : {}),
+          queued,
+          guests,
+          handoff,
+        }
       : over;
-    this.viewOf = { over, chosen, view };
+    this.viewOf = { over, chosen, hiddenQueued, hiddenGuests, handoffHidden, view };
     return view;
   }
 
@@ -713,6 +786,17 @@ export class ChatSession {
     if (chat.permissionMode !== before.permissionMode) this.mode = null;
     if (chat.expiredCache !== before.expiredCache) this.summarise = null;
     if (chat.queued !== before.queued || chat.running !== before.running) this.outbox.dropTaken();
+    if (this.hiddenQueued.size && chat.queued !== before.queued) {
+      const present = new Set(chat.queued.map((item) => item.id));
+      const kept = new Set([...this.hiddenQueued].filter((id) => present.has(id)));
+      if (kept.size !== this.hiddenQueued.size) this.hiddenQueued = kept;
+    }
+    if (this.hiddenGuests.size && chat.guests !== before.guests) {
+      const present = new Set((chat.guests ?? []).map((item) => item.id));
+      const kept = new Set([...this.hiddenGuests].filter((id) => present.has(id)));
+      if (kept.size !== this.hiddenGuests.size) this.hiddenGuests = kept;
+    }
+    if (this.handoffHidden && chat.handoff !== before.handoff) this.handoffHidden = false;
     if (this.chosen.size && (chat.model !== before.model || chat.effort !== before.effort || chat.sessionMode !== before.sessionMode))
       this.chosen = new Map();
     this.outbox.settle(before.running && !chat.running);

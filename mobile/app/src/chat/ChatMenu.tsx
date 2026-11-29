@@ -56,7 +56,6 @@ export function ChatMenu({
   const styles = useStyles(makeStyles);
   const t = useT();
   const [confirming, setConfirming] = useState(false);
-  const [stopping, setStopping] = useState(false);
   const close = () => {
     setConfirming(false);
     onClose();
@@ -71,14 +70,11 @@ export function ChatMenu({
           </Text>
           <Button
             kind="danger"
-            title={stopping ? t('Stopping…') : t('Stop chat')}
-            disabled={stopping}
+            title={t('Stop chat')}
             onPress={() => {
-              setStopping(true);
-              void onStop().finally(() => {
-                setStopping(false);
-                close();
-              });
+              haptics.tap();
+              close();
+              void onStop();
             }}
           />
           <Button title={t('Cancel')} onPress={() => setConfirming(false)} />

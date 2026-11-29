@@ -5,7 +5,7 @@ import type { AnswerCallParams, PersonCall, ProjectInfo } from '@shared/wire.gen
 import type { Snapshot } from '@/core/protocol';
 import { callHost } from '@/core/hostCalls';
 import { problem } from '@/core/problem';
-import { liveOf } from '@/devices/hub';
+import { applyHostOverlay, liveOf } from '@/devices/hub';
 
 /** What the person has done on a call's card while it waits: the options chosen, the note or their words, What runs. */
 export type Draft = { chosen?: string[]; typed: string; runsOpen: boolean; sending: boolean };
@@ -126,8 +126,8 @@ export async function see(core: string, connection: () => ConnectionLike | undef
 }
 
 /**
- * Answers a call with what its card holds, once per tap: the card stays sending until the call leaves it. The first
- * answer anywhere wins.
+ * Answers a call optimistically: removes it from open asks immediately so the screen pops and badges update on tap,
+ * rolling back with the error if the host refuses. The first answer anywhere wins.
  */
 export async function answer(
   core: string,
@@ -140,15 +140,48 @@ export async function answer(
   if (draft.get().sending || !connection) return;
   edit(draft, { sending: true });
   change(core, (now) => ({ ...now, failed: withoutKey(now.failed, call.id) }));
+  const nowAt = Date.now();
+  const overlay = applyHostOverlay(core, (snapshot) => {
+    const calls = snapshot.calls;
+    if (!calls?.some((item) => item.id === call.id && item.state === 'open')) return snapshot;
+    const nextCalls = calls.map((item) =>
+      item.id === call.id
+        ? {
+            ...item,
+            state: 'answered' as const,
+            answer: {
+              at: nowAt,
+              by: { kind: 'device' as const, id: '' },
+              waitedMs: Math.max(0, nowAt - item.raisedAt),
+              ...(params.option ? { option: params.option } : {}),
+              ...(params.words ? { words: params.words } : {}),
+              ...(params.note ? { note: params.note } : {}),
+            },
+          }
+        : item,
+    );
+    const nextProjects = snapshot.workspace.projects.map((project) =>
+      project.path === call.project && (project.calls ?? 0) > 0 ? { ...project, calls: (project.calls ?? 1) - 1 } : project,
+    );
+    return {
+      ...snapshot,
+      calls: nextCalls,
+      workspace: { ...snapshot.workspace, projects: nextProjects },
+    };
+  });
   try {
     await callHost(connection, 'answerCall', params);
+    overlay.settle();
     if (call.secret) {
       edit(draft, { typed: '' });
       drafts.delete(call.id);
     }
   } catch (error) {
+    overlay.rollback();
     edit(draft, { sending: false });
-    report(problem(error));
+    const message = problem(error);
+    answerFailed(core, call.id, message);
+    report(message);
   }
 }
 

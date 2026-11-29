@@ -7,14 +7,15 @@ import type { AgentShown } from '@shared/wire.generated';
 import { MenuItem } from '@/chat/ChatMenu';
 import { callHost, useHostCall } from '@/core/hostCalls';
 import { problem } from '@/core/problem';
-import { useLive } from '@/devices/hub';
+import type { Snapshot } from '@/core/protocol';
+import { applyHostOverlay, useLive } from '@/devices/hub';
 import { useT } from '@/i18n';
 import { haptics } from '@/ui/haptics';
 import { Sheet } from '@/ui/Sheet';
 import { fonts, type Palette, useColors, useStyles } from '@/ui/theme';
 
 /** What was just snoozed or settled from this phone, with how to take it back. */
-type Note = { text: string; undo: () => void };
+type Note = { text: string; undo?: () => void; failed?: boolean };
 
 const NOTE_MS = 6000;
 const note = externalValue<Note | undefined>(undefined);
@@ -66,6 +67,21 @@ export function AwaySheet({
   );
 }
 
+function defaultSnoozeUntil(): number {
+  return Date.now() + 60 * 60_000;
+}
+
+function patchAgents(snapshot: Snapshot, ids: readonly string[], update: (agent: AgentShown) => AgentShown): Snapshot {
+  const idSet = new Set(ids);
+  let changed = false;
+  const agents = snapshot.inbox.agents.map((agent) => {
+    if (!idSet.has(agent.agentId)) return agent;
+    changed = true;
+    return update(agent);
+  });
+  return changed ? { ...snapshot, inbox: { ...snapshot.inbox, agents } } : snapshot;
+}
+
 function Choices({ core, shown, onClose, onDone }: { core: string; shown: AgentShown; onClose: () => void; onDone?: () => void }) {
   const styles = useStyles(makeStyles);
   const colors = useColors();
@@ -79,35 +95,52 @@ function Choices({ core, shown, onClose, onDone }: { core: string; shown: AgentS
   const snoozed = shown.snoozedUntil != null;
   const settled = shown.settledAt != null;
 
-  const act = (work: (connection: ConnectionLike) => Promise<unknown>, said?: Note) => {
+  const act = (work: (connection: ConnectionLike) => Promise<unknown>, optimistic: (agent: AgentShown) => AgentShown, said?: Note) => {
     if (!connection) {
       haptics.failure();
       setFailed(t('Not connected to the host.'));
       return;
     }
     haptics.tap();
+    const overlay = applyHostOverlay(core, (snapshot) => patchAgents(snapshot, ids, optimistic));
+    if (said) tell(said);
+    onClose();
+    onDone?.();
     work(connection).then(
-      () => {
-        if (said) tell(said);
-        onClose();
-        onDone?.();
-      },
+      () => overlay.settle(),
       (error: unknown) => {
+        overlay.rollback();
         haptics.failure();
-        setFailed(problem(error));
+        tell({ text: problem(error), failed: true });
       },
     );
   };
-  const snoozeUntil = (until: number | null, words?: string) =>
+  const snoozeUntil = (until: number | null, words?: string) => {
+    const optimisticUntil = until ?? (words ? defaultSnoozeUntil() : undefined);
     act(
       (connection) => snooze(connection, ids, until, words),
+      (agent) => ({ ...agent, snoozedUntil: optimisticUntil }),
       until || words
         ? {
             text: until ? t('Snoozed until {time}', { time: clock(until) }) : t('Snoozed'),
-            undo: () => connection && void snooze(connection, ids, null),
+            undo: () => {
+              if (!connection) return;
+              const undoOverlay = applyHostOverlay(core, (snapshot) =>
+                patchAgents(snapshot, ids, (agent) => ({ ...agent, snoozedUntil: undefined })),
+              );
+              void snooze(connection, ids, null).then(
+                () => undoOverlay.settle(),
+                (error: unknown) => {
+                  undoOverlay.rollback();
+                  haptics.failure();
+                  tell({ text: problem(error), failed: true });
+                },
+              );
+            },
           }
         : undefined,
     );
+  };
 
   return (
     <>
@@ -149,16 +182,42 @@ function Choices({ core, shown, onClose, onDone }: { core: string; shown: AgentS
       {failed ? <Text style={styles.failed}>{failed}</Text> : null}
       <View style={styles.items}>
         {settled ? (
-          <MenuItem icon="IconRestore" label={t('Restore')} onPress={() => act((connection) => settle(connection, ids, false))} />
+          <MenuItem
+            icon="IconRestore"
+            label={t('Restore')}
+            onPress={() =>
+              act(
+                (connection) => settle(connection, ids, false),
+                (agent) => ({ ...agent, settledAt: undefined }),
+              )
+            }
+          />
         ) : (
           <MenuItem
             icon="IconCheck"
             label={t('Settle')}
             onPress={() =>
-              act((connection) => settle(connection, ids, true), {
-                text: t('Settled'),
-                undo: () => connection && void settle(connection, ids, false),
-              })
+              act(
+                (connection) => settle(connection, ids, true),
+                (agent) => ({ ...agent, settledAt: Date.now() }),
+                {
+                  text: t('Settled'),
+                  undo: () => {
+                    if (!connection) return;
+                    const undoOverlay = applyHostOverlay(core, (snapshot) =>
+                      patchAgents(snapshot, ids, (agent) => ({ ...agent, settledAt: undefined })),
+                    );
+                    void settle(connection, ids, false).then(
+                      () => undoOverlay.settle(),
+                      (error: unknown) => {
+                        undoOverlay.rollback();
+                        haptics.failure();
+                        tell({ text: problem(error), failed: true });
+                      },
+                    );
+                  },
+                },
+              )
             }
           />
         )}
@@ -176,18 +235,20 @@ export function AwayNote() {
   if (!shown) return null;
   return (
     <View style={styles.note} accessibilityLiveRegion="polite">
-      <Text style={styles.noteText}>{shown.text}</Text>
-      <Pressable
-        onPress={() => {
-          haptics.tap();
-          shown.undo();
-          note.set(undefined);
-        }}
-        hitSlop={8}
-        style={({ pressed }) => [styles.undo, pressed && { backgroundColor: colors.active }]}
-        accessibilityRole="button">
-        <Text style={styles.undoText}>{t('Undo')}</Text>
-      </Pressable>
+      <Text style={[styles.noteText, shown.failed && { color: colors.danger }]}>{shown.text}</Text>
+      {shown.undo ? (
+        <Pressable
+          onPress={() => {
+            haptics.tap();
+            shown.undo?.();
+            note.set(undefined);
+          }}
+          hitSlop={8}
+          style={({ pressed }) => [styles.undo, pressed && { backgroundColor: colors.active }]}
+          accessibilityRole="button">
+          <Text style={styles.undoText}>{t('Undo')}</Text>
+        </Pressable>
+      ) : null}
     </View>
   );
 }

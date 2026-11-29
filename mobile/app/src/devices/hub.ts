@@ -14,6 +14,7 @@ import { onNetworkChange } from '@/network/connectivity';
 import { dismissHostCards, reconcileCards } from '@/notify/cards';
 import { shareKey, withdrawKey } from '@/notify/keys';
 import { forgetOutboxForHost } from '@/chat/outboxStore';
+import { forgetPagesForHost, prefetchPages } from '@/pages/api';
 import { flushKeptViews, forgetKeptView, loadKeptView, saveKeptView } from './keptView';
 import { forgetDevice, pairedDevices, pairedListDamaged, readAgain, updateDevice, type PairedDevice } from './paired';
 import { hostStatus, type HostStatus } from './status';
@@ -48,8 +49,17 @@ const RECONNECT_UI_GRACE_MS = 1800;
 /** A try that has not ended by now is given up and tried again; sits above the core's 6+15s redial. */
 const ATTEMPT_MS = 25_000;
 
+type SnapshotOverlay = {
+  id: number;
+  transform: (snapshot: Snapshot) => Snapshot;
+  settled: boolean;
+};
+
 type Entry = {
   live: Live;
+  /** The host's latest real snapshot before any optimistic overlays. */
+  rawSnapshot?: Snapshot;
+  overlays: SnapshotOverlay[];
   watchers: number;
   /** Failed tries in a row, which sets how long the next one waits. */
   attempt: number;
@@ -76,6 +86,58 @@ type Entry = {
 const CONNECTING: Live = { status: 'connecting' };
 const FORGOTTEN: Live = { status: 'closed', problem: 'Forgotten.' };
 const entries = new Map<string, Entry>();
+let nextOverlayId = 0;
+
+function projectSnapshot(found: Entry): Snapshot | undefined {
+  let snapshot = found.rawSnapshot;
+  if (!snapshot || !found.overlays.length) return snapshot;
+  for (const overlay of found.overlays) snapshot = overlay.transform(snapshot);
+  return snapshot;
+}
+
+/**
+ * Applies an optimistic transform to a host's snapshot immediately.
+ * Call `settle()` once the host RPC succeeds (kept until the next real `DeviceView` arrives)
+ * or `rollback()` if the RPC fails.
+ */
+export function applyHostOverlay(core: string, transform: (snapshot: Snapshot) => Snapshot): { settle: () => void; rollback: () => void } {
+  const found = entry(core);
+  const id = ++nextOverlayId;
+  const overlay: SnapshotOverlay = { id, transform, settled: false };
+  found.overlays = [...found.overlays, overlay];
+  const projected = projectSnapshot(found);
+  if (projected !== found.live.snapshot) {
+    set(core, found, { ...found.live, snapshot: projected });
+  }
+  let done = false;
+  return {
+    settle: () => {
+      if (done) return;
+      done = true;
+      overlay.settled = true;
+    },
+    rollback: () => {
+      if (done) return;
+      done = true;
+      const before = found.overlays.length;
+      found.overlays = found.overlays.filter((item) => item.id !== id);
+      if (found.overlays.length === before) return;
+      const next = projectSnapshot(found);
+      if (next !== found.live.snapshot) set(core, found, { ...found.live, snapshot: next });
+    },
+  };
+}
+
+/** Updates a paired device field immediately in memory and persists asynchronously. */
+export function updatePairedOptimistic(core: string, update: Partial<PairedDevice>): Promise<void> {
+  const current = paired.get();
+  const nextDevices = current.devices.map((device) => (device.core === core ? { ...device, ...update } : device));
+  paired.set({ ...current, devices: nextDevices });
+  return updateDevice(core, update).catch((error: unknown) => {
+    void reloadDevices();
+    throw error;
+  });
+}
 /** Hosts left for good; a screen still open on one must not reconnect to it. */
 const forgotten = new Set<string>();
 const hostListeners = new Map<string, Set<() => void>>();
@@ -143,6 +205,7 @@ function entry(core: string): Entry {
     const isForgotten = forgotten.has(core);
     found = {
       live: isForgotten ? FORGOTTEN : CONNECTING,
+      overlays: [],
       watchers: 0,
       attempt: 0,
       quiet: !isForgotten,
@@ -152,8 +215,9 @@ function entry(core: string): Entry {
       entries.set(core, found);
       const target = found;
       void loadKeptView(core).then((snapshot) => {
-        if (!snapshot || forgotten.has(core) || entries.get(core) !== target || target.live.snapshot) return;
-        set(core, target, { ...target.live, snapshot });
+        if (!snapshot || forgotten.has(core) || entries.get(core) !== target || target.rawSnapshot || target.live.snapshot) return;
+        target.rawSnapshot = snapshot;
+        set(core, target, { ...target.live, snapshot: projectSnapshot(target) });
       });
     }
   }
@@ -274,8 +338,11 @@ function drop(core: string, reason: string, error?: unknown) {
   const unpaired = MobileError.Unpaired.instanceOf(error);
   const outdatedBy = outdated(error);
   if (unpaired) {
+    found.rawSnapshot = undefined;
+    found.overlays = [];
     forgetKeptView(core);
     forgetOutboxForHost(core);
+    forgetPagesForHost(core);
     hostForgotten(core);
   }
   const snapshot = unpaired ? undefined : found.live.snapshot;
@@ -293,10 +360,17 @@ function listener(core: string, found: Entry, attempt: object): CoreListener {
   const current = () => found.current === attempt && entries.get(core) === found;
   let fresh = true;
   const take = (viewJson: string) => {
-    const view = keepUnchanged(found.live.snapshot, readView(viewJson));
+    const view = keepUnchanged(found.rawSnapshot, readView(viewJson));
+    const hadSettled = found.overlays.some((overlay) => overlay.settled);
+    if (hadSettled) found.overlays = found.overlays.filter((overlay) => !overlay.settled);
+    const sameRaw = view === found.rawSnapshot;
+    found.rawSnapshot = view;
+    const projected = projectSnapshot(found);
     // The host sends its view as soon as it lets the phone in, which can be before `connect` answers.
-    set(core, found, { ...found.live, snapshot: view });
-    saveKeptView(core, view);
+    if (!sameRaw || hadSettled || projected !== found.live.snapshot) {
+      set(core, found, { ...found.live, snapshot: projected });
+    }
+    if (!sameRaw || fresh) saveKeptView(core, view, viewJson);
     reconcileCards(core, view, fresh);
     fresh = false;
   };
@@ -377,6 +451,7 @@ async function connect(core: string, found: Entry) {
   if (AppState.currentState !== 'active') connection.setForeground(false).catch(() => {});
   shareKey(core, connection).then(() => withdrawIfForgotten(core));
   readCatalog(core, found, connection);
+  prefetchPages(core, connection);
   hostOf(connection)
     .then((host) => {
       const known = knownDevices().find((device) => device.core === core);
@@ -631,6 +706,42 @@ function useHost<T>(core: string, read: () => T): T {
   return useSyncExternalStore((listener) => subscribeHost(core, listener), read);
 }
 
+/** Shallow equality for plain objects or arrays returned by `useHostSlice`. */
+export function shallowEqual<T>(a: T, b: T): boolean {
+  if (Object.is(a, b)) return true;
+  if (typeof a !== 'object' || typeof b !== 'object' || a === null || b === null) return false;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) if (!Object.is(a[i], b[i])) return false;
+    return true;
+  }
+  const ka = Object.keys(a);
+  const kb = Object.keys(b);
+  if (ka.length !== kb.length) return false;
+  for (const key of ka) {
+    if (!Object.prototype.hasOwnProperty.call(b, key)) return false;
+    if (!Object.is((a as Record<string, unknown>)[key], (b as Record<string, unknown>)[key])) return false;
+  }
+  return true;
+}
+
+/**
+ * Subscribes to a narrow slice of one host's live state; unrelated `DeviceView` updates that leave the
+ * selected slice equal (by `eq`, default `Object.is`) trigger zero re-renders.
+ */
+export function useHostSlice<T>(core: string, selector: (live: Live) => T, eq: (a: T, b: T) => boolean = Object.is, watching = true): T {
+  useEffect(() => (watching ? watch(core) : undefined), [core, watching]);
+  const cached = useRef<{ has: boolean; value: T }>({ has: false, value: undefined as T });
+  const subscribe = useCallback((listener: () => void) => subscribeHost(core, listener), [core]);
+  const getSnapshot = useCallback(() => {
+    const next = selector(liveOf(core));
+    if (cached.current.has && eq(cached.current.value, next)) return cached.current.value;
+    cached.current = { has: true, value: next };
+    return next;
+  }, [core, selector, eq]);
+  return useSyncExternalStore(subscribe, getSnapshot);
+}
+
 /** The host's connection while it is open. */
 export function connectionOf(live: Live | undefined): ConnectionLike | undefined {
   return live?.status === 'open' ? live.connection : undefined;
@@ -714,9 +825,12 @@ export async function forget(core: string) {
   forgetAgentCatalog(core);
   forgetKeptView(core);
   forgetOutboxForHost(core);
+  forgetPagesForHost(core);
   hostForgotten(core);
   if (found) {
     release(core, found);
+    found.rawSnapshot = undefined;
+    found.overlays = [];
     found.live = FORGOTTEN;
   }
   entries.delete(core);
