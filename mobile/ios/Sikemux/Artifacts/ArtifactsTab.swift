@@ -227,7 +227,9 @@ private struct SharedBadge: View {
         .frame(height: 20)
         .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(palette.accentSoft))
         .overlay(
-            RoundedRectangle(cornerRadius: 5, style: .continuous).strokeBorder(palette.borderSelected, lineWidth: 1))
+            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                .strokeBorder(palette.borderSelected, lineWidth: 1)
+        )
         .accessibilityLabel("Shared")
     }
 }

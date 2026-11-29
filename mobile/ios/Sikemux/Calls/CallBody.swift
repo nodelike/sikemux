@@ -48,8 +48,8 @@ struct CallBody: View {
                     .padding(.top, 14)
             }
             if let page = call.page {
-                PageCard(core: core, pages: ([page] + (call.morePages ?? [])).map { PageRef(id: $0.id, title: $0.title) })
-                    .padding(.top, 6)
+                let pages = ([page] + (call.morePages ?? [])).map { PageRef(id: $0.id, title: $0.title) }
+                PageCard(core: core, pages: pages).padding(.top, 6)
             }
             pictures
             why

@@ -1408,6 +1408,7 @@ async function phoneSwift() {
   const typeOf = (type) => {
     switch (type.kind) {
       case "string":
+      case "literals":
         return "String";
       case "bool":
         return "Bool";
@@ -1433,6 +1434,8 @@ async function phoneSwift() {
         if (type.of.length !== 2)
           fail(`Swift reads pairs, not ${type.of.length}-tuples`);
         return `WirePair<${type.of.map(typeOf).join(", ")}>`;
+      default:
+        fail(`Swift cannot read ${type.kind}`);
     }
   };
 

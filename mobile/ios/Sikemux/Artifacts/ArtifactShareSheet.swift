@@ -169,7 +169,8 @@ struct ArtifactShareSheet: View {
                             .foregroundStyle(palette.ground)
                             .frame(maxWidth: .infinity, minHeight: 50)
                             .background(
-                                RoundedRectangle(cornerRadius: Radius.row, style: .continuous).fill(palette.ink))
+                                RoundedRectangle(cornerRadius: Radius.row, style: .continuous).fill(palette.ink)
+                            )
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(PressFade())

@@ -62,7 +62,9 @@ struct ArtifactWebView: UIViewRepresentable {
             onFail(error.localizedDescription)
         }
 
-        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        func webView(
+            _ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error
+        ) {
             guard (error as NSError).code != NSURLErrorCancelled else { return }
             onFail(error.localizedDescription)
         }
