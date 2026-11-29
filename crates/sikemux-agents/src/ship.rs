@@ -3401,6 +3401,21 @@ fn script_sql<'a>(
     })
 }
 
+/// `words` with a program kept in a variable, as `$S` after `S=./q.sh`, read through `set` and
+/// split as the shell splits it; no words when it cannot be read.
+fn with_program_read(words: &[String], set: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
+    let kept = (words.split_first()).filter(|(program, _)| program.contains('$'));
+    let Some((program, args)) = kept else {
+        return words.to_vec();
+    };
+    let said = expanded(program, set).unwrap_or_default();
+    let run = said.split_whitespace().map(str::to_owned);
+    match said.trim().is_empty() {
+        true => Vec::new(),
+        false => run.chain(args.iter().cloned()).collect(),
+    }
+}
+
 /// Whether a script given `args` is given only SQL that reads: each of them, apart from where
 /// the shell sends the output, as `2>&1` or `> file`. An argument the shell puts a value or a
 /// command's output into is not read, and a script given nothing has its SQL from elsewhere.
@@ -3877,8 +3892,11 @@ fn of_command_at(
                     let project = match typed.clone().filter(|_| !reads_its_own) {
                         Some(project) => project,
                         None => {
-                            let run = script_sql(program, args, run_cwd, &set, env);
-                            let Some((project, given)) = run else {
+                            let run = with_program_read(effective, &set);
+                            let script = (run.split_first()).and_then(|(program, args)| {
+                                script_sql(program, args, run_cwd, &set, env)
+                            });
+                            let Some((project, given)) = script else {
                                 continue;
                             };
                             let fed = set_before.iter().any(|word| base_name(word) == "xargs");
@@ -4650,6 +4668,7 @@ mod environment_tests {
             "source q.sh 'delete from orders'".to_owned(),
             "cd moved && ./renamed 'delete from orders'".to_owned(),
             "renamed 'delete from orders'".to_owned(),
+            "S=./q.sh; $S 'delete from orders'".to_owned(),
             "./q.sh 'select 1; delete from orders'".to_owned(),
             "./q.sh".to_owned(),
             "./q.sh -f cleanup.sql".to_owned(),
@@ -4732,6 +4751,7 @@ mod environment_tests {
             "bash -s 'delete from orders' < q.sh",
             "bash --rcfile rc q.sh 'delete from orders'",
             "bash helper 'delete from orders'",
+            "PY=python3; $PY q.py 'delete from orders'",
         ] {
             let ships = seen(line);
             assert_eq!(ships.len(), 1, "{line}");
