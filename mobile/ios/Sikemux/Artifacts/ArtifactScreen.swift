@@ -104,6 +104,11 @@ private struct ArtifactViewer: View {
                 onClose: { sharing = false })
         }
         .failureAlert($failure)
+        .task(id: html != nil && !webFinished) {
+            guard html != nil, !webFinished else { return }
+            try? await Task.sleep(for: .milliseconds(2500))
+            if !Task.isCancelled { webFinished = true }
+        }
         .task(id: "\(id)|\(live.isOpen)") {
             if item == nil { item = store.item(id) }
             if html == nil {
@@ -180,8 +185,20 @@ private struct ArtifactViewer: View {
         if !silent { fetching = true }
         loadProblem = nil
         do {
-            let document = try await ArtifactAPI.read(connection, id: id)
+            let outcome: Result<ArtifactDocument, Error>? = await raceTimeout(for: .seconds(25)) {
+                do {
+                    return .success(try await ArtifactAPI.read(connection, id: id))
+                } catch {
+                    return .failure(error)
+                }
+            }
             guard !Task.isCancelled else { return }
+            guard let outcome else {
+                fetching = false
+                if html == nil { loadProblem = String(localized: "Timed out loading artifact.") }
+                return
+            }
+            let document = try outcome.get()
             if let page = document.page {
                 item = page
                 store.record(page)
@@ -192,7 +209,7 @@ private struct ArtifactViewer: View {
                     html: document.html, versions: document.page?.versions ?? currentItem?.versions, page: document.page
                 ))
             if html != document.html {
-                webFinished = false
+                if !webFinished { webFinished = false }
                 html = document.html
             } else {
                 webFinished = true

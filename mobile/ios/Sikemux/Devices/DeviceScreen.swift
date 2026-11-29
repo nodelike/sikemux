@@ -187,118 +187,127 @@ struct DeviceBody: View {
             : status.facts
 
         ZStack(alignment: .top) {
-            ScrollViewReader { reader in
-                ScrollView(showsIndicators: false) {
-                    VStack(spacing: 0) {
-                        ProjectHead(
-                            title: Self.projectLabel(view, device: device), line: shownFacts,
-                            provider: filtering ? provider : nil,
-                            onPick: Self.pickable(view, device: device) ? { picking = true } : nil
-                        )
-                        .onGeometryChange(for: CGFloat.self) {
-                            $0.size.height
-                        } action: {
-                            headHeight = $0
-                        }
-                        .onGeometryChange(for: CGFloat.self) {
-                            $0.frame(in: .named("list")).minY
-                        } action: {
-                            scrolled = -$0
-                        }
-                        Color.clear.frame(height: barHeight)
-                        ZStack(alignment: .top) {
-                            if visitedTabs.contains(.agents) || tab == .agents {
-                                let isAgents = tab != .terminals && tab != .calls && tab != .artifacts
+            ZStack(alignment: .top) {
+                if visitedTabs.contains(.agents) || (tab != .terminals && tab != .calls && tab != .artifacts) {
+                    let isAgents = tab != .terminals && tab != .calls && tab != .artifacts
+                    ScrollViewReader { reader in
+                        ScrollView(showsIndicators: false) {
+                            VStack(spacing: 0) {
+                                ProjectHead(
+                                    title: Self.projectLabel(view, device: device), line: shownFacts,
+                                    provider: filtering ? provider : nil,
+                                    onPick: Self.pickable(view, device: device) ? { picking = true } : nil
+                                )
+                                .onGeometryChange(for: CGFloat.self) {
+                                    $0.size.height
+                                } action: {
+                                    headHeight = $0
+                                }
+                                .onGeometryChange(for: CGFloat.self) {
+                                    $0.frame(in: .named("list")).minY
+                                } action: {
+                                    if isAgents { scrolled = -$0 }
+                                }
+                                Color.clear.frame(height: barHeight)
                                 DeviceAgents(
                                     core: core, view: view, scope: scope, provider: provider,
                                     full: device?.access == .full,
                                     hostName: hostName, onTab: switchTo,
                                     onHold: device?.access == .full ? { held = $0 } : nil
                                 )
-                                .frame(height: isAgents ? nil : 0, alignment: .top)
-                                .clipped()
-                                .opacity(isAgents ? 1 : 0)
-                                .allowsHitTesting(isAgents)
-                                .accessibilityHidden(!isAgents)
+                                .padding(.horizontal, 16)
                             }
-                            if visitedTabs.contains(.terminals) || tab == .terminals {
-                                let isTerminals = tab == .terminals
-                                Terminals(view: view, scope: scope)
-                                    .frame(height: isTerminals ? nil : 0, alignment: .top)
-                                    .clipped()
-                                    .opacity(isTerminals ? 1 : 0)
-                                    .allowsHitTesting(isTerminals)
-                                    .accessibilityHidden(!isTerminals)
-                            }
-                            if visitedTabs.contains(.calls) || tab == .calls {
-                                let isCalls = tab == .calls
-                                CallsTab(core: core, view: view, scope: scope)
-                                    .frame(height: isCalls ? nil : 0, alignment: .top)
-                                    .clipped()
-                                    .opacity(isCalls ? 1 : 0)
-                                    .allowsHitTesting(isCalls)
-                                    .accessibilityHidden(!isCalls)
-                            }
-                            if visitedTabs.contains(.artifacts) || tab == .artifacts {
-                                let isArtifacts = tab == .artifacts
-                                ArtifactsTab(core: core, view: view, scope: scope, active: isArtifacts)
-                                    .frame(height: isArtifacts ? nil : 0, alignment: .top)
-                                    .clipped()
-                                    .opacity(isArtifacts ? 1 : 0)
-                                    .allowsHitTesting(isArtifacts)
-                                    .accessibilityHidden(!isArtifacts)
+                            .padding(.bottom, bottomGap + 24)
+                        }
+                        .coordinateSpace(.named("list"))
+                        .onGeometryChange(for: CGFloat.self) {
+                            $0.size.height
+                        } action: {
+                            listHeight = $0
+                        }
+                        .onPreferenceChange(NeedsYouRows.self) { rows in
+                            // From under the pinned tabs to above the home bar's fade.
+                            let next = Unseen(rows, top: barTop + barHeight, bottom: listHeight - bottomGap - 24)
+                            if next != unseen { unseen = next }
+                        }
+                        .pausesBackdrop()
+                        .opacity(showOnline ? 1 : 0.5)
+                        .accessibilityHint(showOnline ? "" : "Out of date until the host answers again")
+                        .mask {
+                            VStack(spacing: 0) {
+                                if pinned {
+                                    Color.clear.frame(height: barHeight)
+                                    LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom)
+                                        .frame(height: Self.fade)
+                                }
+                                Color.black
                             }
                         }
-                        .padding(.horizontal, 16)
-                    }
-                    .padding(.bottom, bottomGap + 24)
-                }
-                .refreshable {
-                    if tab == .artifacts {
-                        await HostArtifacts.of(core).refresh()
-                    }
-                }
-                .coordinateSpace(.named("list"))
-                .onGeometryChange(for: CGFloat.self) {
-                    $0.size.height
-                } action: {
-                    listHeight = $0
-                }
-                .onPreferenceChange(NeedsYouRows.self) { rows in
-                    // From under the pinned tabs to above the home bar's fade.
-                    let next = Unseen(rows, top: barTop + barHeight, bottom: listHeight - bottomGap - 24)
-                    if next != unseen { unseen = next }
-                }
-                .pausesBackdrop()
-                .opacity(showOnline ? 1 : 0.5)
-                .accessibilityHint(showOnline ? "" : "Out of date until the host answers again")
-                .mask {
-                    VStack(spacing: 0) {
-                        if pinned {
-                            Color.clear.frame(height: barHeight)
-                            LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom).frame(
-                                height: Self.fade)
+                        .overlay(alignment: .bottom) {
+                            if isAgents, let nearest = unseen.below.first {
+                                NeedsYouChip(count: unseen.below.count, up: false) {
+                                    Folded.shared.unfoldTeam(nearest)
+                                    withAnimation(.snappy) { reader.scrollTo(nearest, anchor: .center) }
+                                }
+                                .padding(.bottom, bottomGap + 8)
+                            }
                         }
-                        Color.black
-                    }
-                }
-                .overlay(alignment: .bottom) {
-                    if tab == .agents, let nearest = unseen.below.first {
-                        NeedsYouChip(count: unseen.below.count, up: false) {
-                            Folded.shared.unfoldTeam(nearest)
-                            withAnimation(.snappy) { reader.scrollTo(nearest, anchor: .center) }
+                        .overlay(alignment: .top) {
+                            if isAgents, let nearest = unseen.above.first {
+                                NeedsYouChip(count: unseen.above.count, up: true) {
+                                    Folded.shared.unfoldTeam(nearest)
+                                    withAnimation(.snappy) { reader.scrollTo(nearest, anchor: .center) }
+                                }
+                                .padding(.top, barTop + barHeight + 6)
+                            }
                         }
-                        .padding(.bottom, bottomGap + 8)
                     }
+                    .opacity(isAgents ? 1 : 0)
+                    .allowsHitTesting(isAgents)
+                    .accessibilityHidden(!isAgents)
+                    .zIndex(isAgents ? 1 : 0)
                 }
-                .overlay(alignment: .top) {
-                    if tab == .agents, let nearest = unseen.above.first {
-                        NeedsYouChip(count: unseen.above.count, up: true) {
-                            Folded.shared.unfoldTeam(nearest)
-                            withAnimation(.snappy) { reader.scrollTo(nearest, anchor: .center) }
-                        }
-                        .padding(.top, barTop + barHeight + 6)
+
+                if visitedTabs.contains(.terminals) || tab == .terminals {
+                    let isTerminals = tab == .terminals
+                    deviceTabScroll(
+                        view: view, device: device, shownFacts: shownFacts, showOnline: showOnline,
+                        pinned: pinned, active: isTerminals, isArtifacts: false
+                    ) {
+                        Terminals(view: view, scope: scope)
                     }
+                    .opacity(isTerminals ? 1 : 0)
+                    .allowsHitTesting(isTerminals)
+                    .accessibilityHidden(!isTerminals)
+                    .zIndex(isTerminals ? 1 : 0)
+                }
+
+                if visitedTabs.contains(.calls) || tab == .calls {
+                    let isCalls = tab == .calls
+                    deviceTabScroll(
+                        view: view, device: device, shownFacts: shownFacts, showOnline: showOnline,
+                        pinned: pinned, active: isCalls, isArtifacts: false
+                    ) {
+                        CallsTab(core: core, view: view, scope: scope)
+                    }
+                    .opacity(isCalls ? 1 : 0)
+                    .allowsHitTesting(isCalls)
+                    .accessibilityHidden(!isCalls)
+                    .zIndex(isCalls ? 1 : 0)
+                }
+
+                if visitedTabs.contains(.artifacts) || tab == .artifacts {
+                    let isArtifacts = tab == .artifacts
+                    deviceTabScroll(
+                        view: view, device: device, shownFacts: shownFacts, showOnline: showOnline,
+                        pinned: pinned, active: isArtifacts, isArtifacts: true
+                    ) {
+                        ArtifactsTab(core: core, view: view, scope: scope, active: isArtifacts)
+                    }
+                    .opacity(isArtifacts ? 1 : 0)
+                    .allowsHitTesting(isArtifacts)
+                    .accessibilityHidden(!isArtifacts)
+                    .zIndex(isArtifacts ? 1 : 0)
                 }
             }
 
@@ -323,6 +332,50 @@ struct DeviceBody: View {
                 tail: { ProjectTail(view: view, project: $0) },
                 providers: filtering ? ProviderFilter(offered: providers, chosen: provider) { filter = $0 } : nil,
                 onChoose: scopeTo)
+        }
+    }
+
+    @ViewBuilder
+    private func deviceTabScroll<Content: View>(
+        view: DeviceView, device: PairedDevice?, shownFacts: String, showOnline: Bool, pinned: Bool,
+        active: Bool, isArtifacts: Bool, @ViewBuilder body: () -> Content
+    ) -> some View {
+        ScrollView(showsIndicators: false) {
+            VStack(spacing: 0) {
+                ProjectHead(
+                    title: Self.projectLabel(view, device: device), line: shownFacts,
+                    provider: nil,
+                    onPick: Self.pickable(view, device: device) ? { picking = true } : nil
+                )
+                .onGeometryChange(for: CGFloat.self) {
+                    $0.frame(in: .named("tab-list")).minY
+                } action: {
+                    if active { scrolled = -$0 }
+                }
+                Color.clear.frame(height: barHeight)
+                body()
+                    .padding(.horizontal, 16)
+            }
+            .padding(.bottom, bottomGap + 24)
+        }
+        .coordinateSpace(.named("tab-list"))
+        .refreshable {
+            if isArtifacts {
+                await HostArtifacts.of(core).refresh()
+            }
+        }
+        .pausesBackdrop()
+        .opacity(showOnline ? 1 : 0.5)
+        .accessibilityHint(showOnline ? "" : "Out of date until the host answers again")
+        .mask {
+            VStack(spacing: 0) {
+                if pinned {
+                    Color.clear.frame(height: barHeight)
+                    LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom)
+                        .frame(height: Self.fade)
+                }
+                Color.black
+            }
         }
     }
 
