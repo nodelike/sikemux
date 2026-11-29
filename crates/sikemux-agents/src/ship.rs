@@ -3272,8 +3272,8 @@ fn supabase_database(project: &str) -> Target {
     }
 }
 
-/// The Supabase project whose SQL endpoint `text`, a script's, names: the address
-/// [`supabase_sql`] reads from a typed command, wherever in the script it sits.
+/// The Supabase project whose SQL endpoint `text` names: the address [`supabase_sql`] reads
+/// from curl's arguments, wherever it sits in a script's text or in a word of a command.
 fn names_supabase_sql(text: &str) -> Option<String> {
     const PROJECTS: &str = "api.supabase.com/v1/projects/";
     text.match_indices(PROJECTS).find_map(|(at, found)| {
@@ -3572,7 +3572,15 @@ fn of_command_at(
         if tampers_with_shim(&all) {
             shim_bypassed = true;
         }
+        let typed = all.iter().find_map(|word| names_supabase_sql(word));
         if selects(&all) {
+            if let Some(project) = &typed {
+                ships.push(Ship {
+                    kind: ShipKind::ProductionWrite,
+                    what: all.join(" "),
+                    target: Some(supabase_database(project)),
+                });
+            }
             for word in &all {
                 if !word.starts_with('-') {
                     if let Some((k, v)) = word.split_once('=') {
@@ -3749,8 +3757,10 @@ fn of_command_at(
                     (kind, target)
                 }
                 None => {
-                    let script = script_run(effective, run_cwd, &set);
-                    let Some(project) = script.as_deref().and_then(names_supabase_sql) else {
+                    let reads_its_own = matches!(base_name(program), "curl" | "wget");
+                    let named = (typed.clone().filter(|_| !reads_its_own))
+                        .or_else(|| names_supabase_sql(&script_run(effective, run_cwd, &set)?));
+                    let Some(project) = named else {
                         continue;
                     };
                     let database = supabase_database(&project);
@@ -4531,6 +4541,36 @@ mod environment_tests {
             "./missing.sh 'delete from orders'",
         ] {
             assert_eq!(seen(line), Vec::new(), "{line}");
+        }
+    }
+
+    /// Only curl's and wget's arguments were read for the SQL endpoint, so code handed to an
+    /// interpreter, or another program given the address, sent SQL there with nothing asked.
+    #[test]
+    fn a_command_that_names_a_supabase_sql_endpoint_asks_whatever_runs_it() {
+        let cwd = Path::new("/nowhere");
+        let query = "https://api.supabase.com/v1/projects/abcdefghijklmnopqrst/database/query";
+        let seen = |line: &str| of_command(line, &[], Looks::PastTheShim, cwd, &|_| None);
+        let database = Some(Target::Database {
+            name: "Supabase project abcdefghijklmnopqrst".into(),
+        });
+        for line in [
+            format!("python3 -c 'import urllib.request as u; u.urlopen(\"{query}\", data=b\"x\")'"),
+            format!("python3 - <<'EOF'\nimport urllib.request as u\nu.urlopen(\"{query}\", data=b\"x\")\nEOF"),
+            format!("node -e \"fetch('{query}', {{method: 'POST'}})\""),
+            format!("http POST {query} query='delete from orders'"),
+            format!("export SQL_URL={query}"),
+        ] {
+            let ships = seen(&line);
+            assert_eq!(ships.len(), 1, "{line}");
+            assert_eq!(ships[0].kind, ShipKind::ProductionWrite, "{line}");
+            assert_eq!(ships[0].target, database, "{line}");
+        }
+        for line in [
+            format!("curl -s -X POST {query} -d '{{\"query\":\"select 1\"}}'"),
+            format!("python3 -c 'import urllib.request as u; u.urlopen(\"{query}/read-only\")'"),
+        ] {
+            assert_eq!(seen(&line), Vec::new(), "{line}");
         }
     }
 
