@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { memo, useEffect, useMemo, useState } from 'react';
 import { Animated, Easing, StyleSheet, Text, View } from 'react-native';
 
 import Svg, { Circle } from 'react-native-svg';
@@ -11,46 +11,54 @@ import { Icon } from '@/ui/Icon';
 import { useAnimating } from '@/ui/motion';
 import { fonts, type Palette, useColors, useStyles } from '@/ui/theme';
 
-function useLoop(still: boolean, duration: number, delay = 0) {
-  const [value] = useState(() => new Animated.Value(0));
-  useEffect(() => {
-    if (still) {
-      value.setValue(0);
-      return;
-    }
-    // A delay inside a native-driven loop stops the loop after its first run, so the offset is waited once.
-    const loop = Animated.sequence([
-      Animated.delay(delay),
-      Animated.loop(Animated.timing(value, { toValue: 1, duration, easing: Easing.inOut(Easing.ease), useNativeDriver: true })),
-    ]);
-    loop.start();
-    return () => loop.stop();
-  }, [value, duration, delay, still]);
-  return value;
+const TWINKLE_PERIOD_MS = 1280;
+/** Staggered phase offsets (0..1) for the 3x3 working grid, driven by a single native animation loop. */
+const TWINKLE_PHASES = [0, 0.35, 0.68, 0.2, 0.52, 0.84, 0.42, 0.76, 0.12];
+
+function phaseCurve(phase: number): { inputRange: number[]; outputRange: number[] } {
+  const high = phase;
+  const low = (phase + 0.5) % 1;
+  const points = [0, high, low, 1].sort((a, b) => a - b);
+  const unique: number[] = [];
+  for (const p of points) {
+    if (!unique.length || p - unique[unique.length - 1] > 1e-4) unique.push(p);
+  }
+  const valueAt = (t: number) => 0.6 + 0.4 * Math.cos(2 * Math.PI * (t - phase));
+  return { inputRange: unique, outputRange: unique.map(valueAt) };
 }
 
-const TWINKLE = [1200, 1580, 900, 1400, 1050, 1300, 950, 1500, 1150];
+const TWINKLE_CURVES = TWINKLE_PHASES.map(phaseCurve);
 
-function TwinkleCell({ period, index, still }: { period: number; index: number; still: boolean }) {
-  const styles = useStyles(makeStyles);
-  const phase = useLoop(still, period, (index * 230) % period);
-  const opacity = phase.interpolate({ inputRange: [0, 0.5, 1], outputRange: [0.2, 1, 0.2] });
-  return <Animated.View style={[styles.cell, { opacity }]} />;
-}
-
-/** An agent at work: the rail's three-by-three twinkling squares. */
-export function Working() {
+/** An agent at work: the rail's three-by-three twinkling squares driven by one shared native loop. */
+export const Working = memo(function Working() {
   const styles = useStyles(makeStyles);
   const animating = useAnimating();
   const t = useT();
+  const [clock] = useState(() => new Animated.Value(0));
+
+  useEffect(() => {
+    if (!animating) {
+      clock.setValue(0);
+      return;
+    }
+    clock.setValue(0);
+    const loop = Animated.loop(
+      Animated.timing(clock, { toValue: 1, duration: TWINKLE_PERIOD_MS, easing: Easing.linear, useNativeDriver: true }),
+    );
+    loop.start();
+    return () => loop.stop();
+  }, [clock, animating]);
+
+  const opacities = useMemo(() => TWINKLE_CURVES.map((curve) => clock.interpolate(curve)), [clock]);
+
   return (
     <View style={styles.loader} accessible accessibilityLabel={t('Working')}>
-      {TWINKLE.map((period, index) => (
-        <TwinkleCell key={index} period={period} index={index} still={!animating} />
+      {opacities.map((opacity, index) => (
+        <Animated.View key={index} style={[styles.cell, { opacity }]} />
       ))}
     </View>
   );
-}
+});
 
 /** Rings a needs-you dot sends out when it appears, as the Mac rail's and the notch's do, before it goes still. */
 const PINGS = 2;

@@ -1,4 +1,4 @@
-import { memo, useEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useRef, useState } from 'react';
 import { Pressable, StyleSheet, Text } from 'react-native';
 import { router } from 'expo-router';
 
@@ -85,7 +85,7 @@ export function Recent({
   useEffect(() => {
     latestResume.current = resume;
   });
-  const onResume = (chat: RecentInfo) => void latestResume.current(chat);
+  const onResume = useCallback((chat: RecentInfo) => void latestResume.current(chat), []);
 
   if (!chats.length) return null;
   return (

@@ -18,7 +18,15 @@ export function capitalised(text: string): string {
 }
 
 /** Above the composer while the host is out of reach: the chat stays, and what is sent waits. */
-export function Reconnecting({ live, hostName, onTry }: { live: Live; hostName: string; onTry: () => void }) {
+export function Reconnecting({
+  live,
+  hostName,
+  onTry,
+}: {
+  live: { status: Live['status']; problem?: string };
+  hostName: string;
+  onTry: () => void;
+}) {
   const styles = useStyles(makeStyles);
   const t = useT();
   const closed = live.status === 'closed';
@@ -27,7 +35,7 @@ export function Reconnecting({ live, hostName, onTry }: { live: Live; hostName: 
       {closed ? null : <Working />}
       <Text style={styles.reconnectText} numberOfLines={2}>
         {closed
-          ? `${t("Can't reach {host}.", { host: hostName })} ${capitalised(live.problem)}`
+          ? `${t("Can't reach {host}.", { host: hostName })} ${capitalised(live.problem ?? '')}`
           : t('Reconnecting to {host}…', { host: hostName })}
       </Text>
       <Pressable

@@ -1,7 +1,7 @@
 import { useChatFind, useRevealFound } from '@/chat/useChatFind';
 import { takeFind } from '@/devices/pendingFind';
 import { useEditingRow } from '@/chat/useEditingRow';
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { type TextInput, Pressable, StyleSheet, Text, View } from 'react-native';
 import { router, useLocalSearchParams } from 'expo-router';
 import { FlashList, type FlashListRef } from '@shopify/flash-list';
@@ -41,11 +41,11 @@ import { Activity } from '@/chat/Activity';
 import { SmartPick } from '@/chat/Notices';
 import { Earlier, EarlierLost, Queued } from '@/chat/TranscriptEdges';
 import { ActsContext, AgentContext, ChiefContext, liveRunKey, ProviderContext, SubagentsContext } from '@/chat/transcriptContext';
-import { crumbsOf, useCrew } from '@/devices/Crew';
+import { namedAgent, useCrew } from '@/devices/Crew';
 import { useChat } from '@/chat/useChat';
 import { useHostCall } from '@/core/hostCalls';
 import { useT } from '@/i18n';
-import { retry as reconnect, useDevices, useLive, useQuietReconnect } from '@/devices/hub';
+import { applyHostOverlay, retry as reconnect, shallowEqual, useDevices, useHostSlice, useQuietReconnect } from '@/devices/hub';
 import { dismissCardsFor } from '@/notify/cards';
 import { deviceName } from '@/devices/paired';
 import { agentLabel } from '@shared/agents/catalog';
@@ -69,14 +69,36 @@ function ChatScreen({ core, agentId }: { core: string; agentId: string }) {
   const styles = useStyles(makeStyles);
   const type = useType();
   const t = useT();
-  const live = useLive(core);
+  const host = useHostSlice(
+    core,
+    (live) => {
+      const snapshot = live.snapshot;
+      const info = snapshot?.chats.find((chat) => chat.agentId === agentId);
+      const listed = snapshot?.inbox.agents.find((shown) => shown.agentId === agentId);
+      const saved = snapshot?.workspace.agents?.find((shown) => shown.id === agentId);
+      const projectId = listed?.project ?? saved?.project;
+      const project = projectId ? snapshot?.workspace.projects.find((known) => known.id === projectId) : undefined;
+      return {
+        status: live.status,
+        problem: live.status === 'closed' ? live.problem : undefined,
+        info,
+        listed,
+        saved,
+        projectId,
+        project,
+        launchers: snapshot?.workspace.launchers,
+        calls: snapshot?.calls,
+      };
+    },
+    shallowEqual,
+  );
   const quietReconnect = useQuietReconnect(core);
-  const showOffline = live.status !== 'open' && !quietReconnect;
+  const showOffline = host.status !== 'open' && !quietReconnect;
   const { devices } = useDevices();
   const device = devices.find((paired) => paired.core === core);
   const access = device?.access ?? 'full';
   const hostName = device ? deviceName(device, t) : t('the host');
-  const info = live.snapshot?.chats.find((chat) => chat.agentId === agentId);
+  const info = host.info;
   const provider = info?.provider ?? 'agent';
   const { session, chat, connection } = useChat(core, agentId);
   useEffect(() => () => forgetShown(agentId), [agentId]);
@@ -90,29 +112,36 @@ function ChatScreen({ core, agentId }: { core: string; agentId: string }) {
   useEffect(() => {
     messages.current = state.messages;
   }, [state.messages]);
-  const onTap = (message: ChatMessage) => {
+  const onTap = useCallback((message: ChatMessage) => {
     const owner = stripOwner(messages.current, message.id);
     setOpen((shown) => (shown === owner ? undefined : owner));
-  };
+  }, []);
   const [editing, setEditing] = useState<string>();
   // The list redraws its rows when a summary opens or closes, and only then, so it watches those folds alone.
   const openWork = useSyncExternalStore(session.folds.subscribe, () => session.folds.openUnder('work/') + session.folds.openUnder('team'));
-  const workOpen = (id: string) => session.folds.isOpen(`work/${id}`, false);
-  const toggleWork = (id: string) => session.folds.set(`work/${id}`, !workOpen(id));
+  const workOpen = useCallback((id: string) => session.folds.isOpen(`work/${id}`, false), [session]);
+  const toggleWork = useCallback((id: string) => session.folds.set(`work/${id}`, !session.folds.isOpen(`work/${id}`, false)), [session]);
   const { rows, runs } = useMemo(() => {
     const opened = new Set(openWork.split('\n'));
     const runs = runsOf(state.messages, (key) => opened.has(key));
     return { rows: shownRows(state.messages, (id) => opened.has(`work/${id}`), runs), runs };
   }, [state.messages, openWork]);
-  const toggleRun = (id: string) => {
-    scroll.hold();
-    session.folds.set(`team/${id}`, !session.folds.isOpen(`team/${id}`, false));
-    session.folds.set(`team-all/${id}`, false);
-  };
-  const showRunEarlier = (id: string) => {
-    scroll.hold();
-    session.folds.set(`team-all/${id}`, true);
-  };
+  const scrollHoldRef = useRef<() => void>(() => {});
+  const toggleRun = useCallback(
+    (id: string) => {
+      scrollHoldRef.current();
+      session.folds.set(`team/${id}`, !session.folds.isOpen(`team/${id}`, false));
+      session.folds.set(`team-all/${id}`, false);
+    },
+    [session],
+  );
+  const showRunEarlier = useCallback(
+    (id: string) => {
+      scrollHoldRef.current();
+      session.folds.set(`team-all/${id}`, true);
+    },
+    [session],
+  );
   const { find, finding, shown, shownIndex, openFind, closeFind } = useChatFind(session, rows, workOpen, () => setEditing(undefined));
   // A chat opened from a search of what was said opens its find on those words once it is attached.
   const foundWords = useRef<string>(undefined);
@@ -132,8 +161,11 @@ function ChatScreen({ core, agentId }: { core: string; agentId: string }) {
   useOnScreen(core, agentId, access === 'full', chat.attached === 'live', connection);
   const canEdit = !watchOnly && state.capabilities.editing && state.connection === 'ready' && !state.running && chat.attached === 'live';
   if (editing !== undefined && !canEdit) setEditing(undefined);
-  const editable = (message: ChatMessage) =>
-    canEdit && message.role === 'user' && message.promptId !== undefined && !message.context?.length && !chat.unsent.has(message.id);
+  const editable = useCallback(
+    (message: ChatMessage) =>
+      canEdit && message.role === 'user' && message.promptId !== undefined && !message.context?.length && !chat.unsent.has(message.id),
+    [canEdit, chat.unsent],
+  );
   const marks = useMemo(
     () => [chat.unsent, chat.sentFiles, liveId, open, openStrip, openWork, canEdit, editing],
     [chat.unsent, chat.sentFiles, liveId, open, openStrip, openWork, canEdit, editing],
@@ -161,8 +193,8 @@ function ChatScreen({ core, agentId }: { core: string; agentId: string }) {
   const [showLive, setShowLive] = useState(false);
   const [menu, setMenu] = useState(false);
   const [away, setAway] = useState(false);
-  const openLive = () => setShowLive(true);
-  const openRecent = () => setRecent(true);
+  const openLive = useCallback(() => setShowLive(true), []);
+  const openRecent = useCallback(() => setRecent(true), []);
   useEffect(() => dismissCardsFor(core, agentId), [core, agentId]);
   const name = info?.name ?? agentLabel(provider);
   useArrivals(state.running, request?.requestId, {
@@ -181,57 +213,75 @@ function ChatScreen({ core, agentId }: { core: string; agentId: string }) {
     },
     editing !== undefined || find !== null,
   );
+  useEffect(() => {
+    scrollHoldRef.current = scroll.hold;
+  }, [scroll.hold]);
   useRevealFound(scroll, shown, shownIndex);
-  const startEdit = (message: ChatMessage) => {
+  const startEdit = useCallback((message: ChatMessage) => {
     setOpen(undefined);
     setEditing(message.id);
-  };
+  }, []);
   const editingRow = useEditingRow(editing, setEditing, session, scroll, rows);
   const doing = chat.stoppingTurn ? { verb: t('Stopping') } : chat.permissions.length > 0 ? null : activityDoing(state.activity, t);
   const liveRun = liveRunKey(state.messages, state.activeTool);
   // While the run holding the running call is open, its line already names what runs.
   const runShown = useSyncExternalStore(session.folds.subscribe, () => liveRun !== null && session.folds.isOpen(liveRun, true));
   const activity = doing && runShown ? { verb: doing.verb } : doing;
-  const listed = live.snapshot?.inbox.agents.find((shown) => shown.agentId === agentId);
-  const projectId = listed?.project ?? live.snapshot?.workspace.agents?.find((shown) => shown.id === agentId)?.project;
+  const listed = host.listed;
+  const projectId = host.projectId;
   useEffect(() => {
     if (projectId) noteOpenProject(core, projectId);
   }, [core, projectId]);
   const own = state.title ?? (listed?.titled ? listed.title : undefined);
   const title = own ?? (info?.name ? undefined : (listed?.title ?? agentLabel(provider)));
   const crew = useCrew();
-  const crumbs = useMemo(() => crumbsOf(crew, agentId, listed?.project, live.snapshot), [crew, agentId, listed?.project, live.snapshot]);
+  const projectChief = host.project?.chief;
+  const listedLead = listed?.lead;
+  const crumbs = useMemo(() => {
+    const head = projectChief && projectChief !== agentId ? namedAgent(crew, projectChief) : undefined;
+    if (!head) return [];
+    const led = listedLead && listedLead !== projectChief ? namedAgent(crew, listedLead) : undefined;
+    return led ? [head, led] : [head];
+  }, [crew, agentId, projectChief, listedLead]);
   const steerable = state.capabilities.steering === true && state.running && !watchOnly;
   // The person may change how sending mid-turn goes between turns, so each turn reads it afresh.
   const preferences = useHostCall(connection, 'preferences', {}, String(state.running)).data;
   const steers = steerable && preferences?.midTurnSend !== 'queue';
-  const saved = live.snapshot?.workspace.agents?.find((shown) => shown.id === agentId);
+  const saved = host.saved;
   const worktree = worktreeOf(saved?.worktree);
-  const project = live.snapshot?.workspace.projects.find((known) => known.id === saved?.project);
-  const accounts = live.snapshot?.workspace.launchers.filter((known) => known.provider === provider) ?? [];
-  const place = {
-    host: devices.length > 1 ? hostName : undefined,
-    project: project?.name,
-    branch: worktree?.branch || project?.git?.branch,
-    account:
-      accounts.length > 1 && saved?.profileId ? accounts.find((known) => known.id.endsWith(`:${saved.profileId}`))?.label : undefined,
-  };
-  const startOver = saved
-    ? () => {
-        const launcher = live.snapshot?.workspace.launchers.find(
-          (known) => known.provider === saved.provider && (!saved.profileId || known.id.endsWith(`:${saved.profileId}`)),
-        );
-        const params = { core, project: saved.project, ...(launcher ? { launcher: launcher.id } : {}) };
-        router.push({ pathname: '/device/[core]/new', params });
-      }
-    : undefined;
+  const project = host.project;
+  const launchers = host.launchers;
+  const accounts = useMemo(() => launchers?.filter((known) => known.provider === provider) ?? [], [launchers, provider]);
+  const place = useMemo(
+    () => ({
+      host: devices.length > 1 ? hostName : undefined,
+      project: project?.name,
+      branch: worktree?.branch || project?.git?.branch,
+      account:
+        accounts.length > 1 && saved?.profileId ? accounts.find((known) => known.id.endsWith(`:${saved.profileId}`))?.label : undefined,
+    }),
+    [devices.length, hostName, project, worktree, accounts, saved],
+  );
+  const startOver = useMemo(
+    () =>
+      saved
+        ? () => {
+            const launcher = launchers?.find(
+              (known) => known.provider === saved.provider && (!saved.profileId || known.id.endsWith(`:${saved.profileId}`)),
+            );
+            const params = { core, project: saved.project, ...(launcher ? { launcher: launcher.id } : {}) };
+            router.push({ pathname: '/device/[core]/new', params });
+          }
+        : undefined,
+    [saved, launchers, core],
+  );
   const liveShown = hasLiveWork(fresh) && chat.attached === 'live';
   const recalls = !watchOnly && (queued.length > 0 || state.messages.some((message) => message.role === 'user'));
   const strip = liveShown ? <LiveStrip work={work} provider={provider} onOpen={openLive} /> : null;
   const input = useRef<TextInput>(null);
   // The hub keeps the host's calls as the same array while none changes, so typing beside the calls' rows does not
   // redraw them on every view the host sends.
-  const calls = live.snapshot?.calls;
+  const calls = host.calls;
   const queue = useMemo(() => queueOf(calls, agentId), [calls, agentId]);
   const waited = calls?.find((call) => call.state === 'open' && call.id === state.turn?.call?.id);
   // The composer says who an idle chat's words go to, as the Mac does: the chief, or a worker the chief hears.
@@ -250,10 +300,10 @@ function ChatScreen({ core, agentId }: { core: string; agentId: string }) {
       />
     </View>
   ) : null;
-  const unreachable = chat.attached !== 'live' && live.status === 'closed';
+  const unreachable = chat.attached !== 'live' && host.status === 'closed';
   const status = unreachable ? (
     <View style={styles.missing}>
-      <Text style={styles.gone}>{`${t("Can't reach {host}.", { host: hostName })} ${capitalised(live.problem)}`}</Text>
+      <Text style={styles.gone}>{`${t("Can't reach {host}.", { host: hostName })} ${capitalised(host.problem ?? '')}`}</Text>
       <Button title={t('Try again')} onPress={() => reconnect(core)} />
     </View>
   ) : chat.attached === 'missing' ? (
@@ -264,9 +314,15 @@ function ChatScreen({ core, agentId }: { core: string; agentId: string }) {
   ) : chat.attached === 'attaching' ? (
     <View style={styles.attaching} accessibilityLiveRegion="polite">
       <Working />
-      <Text style={type.meta}>{live.status === 'connecting' ? t('Reaching {host}…', { host: hostName }) : t('Opening the chat…')}</Text>
+      <Text style={type.meta}>{host.status === 'connecting' ? t('Reaching {host}…', { host: hostName }) : t('Opening the chat…')}</Text>
     </View>
   ) : null;
+
+  const keyExtractor = useCallback((message: ChatMessage) => message.id, []);
+  const getItemType = useCallback(
+    (message: ChatMessage) => (rowFold(message, workOpen, runs.get(message.id)).hidden ? 'folded' : message.role),
+    [workOpen, runs],
+  );
 
   const screen = (
     <Screen>
@@ -313,11 +369,9 @@ function ChatScreen({ core, agentId }: { core: string; agentId: string }) {
                                 ref={list}
                                 showsVerticalScrollIndicator={false}
                                 data={rows}
-                                keyExtractor={(message) => message.id}
+                                keyExtractor={keyExtractor}
                                 // Folded work draws nothing, so it is never recycled into a whole answer.
-                                getItemType={(message) =>
-                                  rowFold(message, workOpen, runs.get(message.id)).hidden ? 'folded' : message.role
-                                }
+                                getItemType={getItemType}
                                 extraData={marks}
                                 renderItem={({ item, index }) => {
                                   const run = runs.get(item.id);
@@ -400,7 +454,7 @@ function ChatScreen({ core, agentId }: { core: string; agentId: string }) {
                                         chief={state.chief === true}
                                         turn={state.turn}
                                         connection={connection}
-                                        canAct={!watchOnly && chat.attached === 'live' && live.status === 'open'}
+                                        canAct={!watchOnly && chat.attached === 'live' && host.status === 'open'}
                                         docked={queue.length > 0}
                                         onLook={() => (waited ? router.push(`/device/${core}/call/${waited.id}`) : input.current?.focus())}
                                       />
@@ -411,7 +465,7 @@ function ChatScreen({ core, agentId }: { core: string; agentId: string }) {
                                       hostName={hostName}
                                       connection={connection}
                                       session={session}
-                                      canAct={!watchOnly && chat.attached === 'live' && live.status === 'open'}
+                                      canAct={!watchOnly && chat.attached === 'live' && host.status === 'open'}
                                       onStartOver={startOver}
                                     />
                                   </>
@@ -448,7 +502,7 @@ function ChatScreen({ core, agentId }: { core: string; agentId: string }) {
         <KeyboardStickyView offset={{ opened: homeBar }}>
           {chat.attached === 'live' ? (
             <HostContext value={core}>
-              {showOffline ? <Reconnecting live={live} hostName={hostName} onTry={() => reconnect(core)} /> : null}
+              {showOffline ? <Reconnecting live={host} hostName={hostName} onTry={() => reconnect(core)} /> : null}
               {chat.notice ? <Notice text={chat.notice} onDismiss={session.dismissNotice} /> : null}
               {find ? (
                 <FindBar find={find} onClose={closeFind} />
@@ -481,7 +535,7 @@ function ChatScreen({ core, agentId }: { core: string; agentId: string }) {
                     t,
                   )}
                   permissionMode={chat.permissionMode ?? ''}
-                  modeLocked={state.running || chat.permissions.length > 0 || state.connection !== 'ready' || live.status !== 'open'}
+                  modeLocked={state.running || chat.permissions.length > 0 || state.connection !== 'ready' || host.status !== 'open'}
                   watchOnly={watchOnly}
                   offline={showOffline}
                   hostName={hostName}
@@ -542,8 +596,18 @@ function ChatScreen({ core, agentId }: { core: string; agentId: string }) {
           watchOnly || chat.attached !== 'live'
             ? undefined
             : async () => {
+                const overlay = applyHostOverlay(core, (snapshot) => ({
+                  ...snapshot,
+                  chats: snapshot.chats.filter((item) => item.agentId !== agentId),
+                  inbox: {
+                    ...snapshot.inbox,
+                    agents: snapshot.inbox.agents.filter((item) => item.agentId !== agentId),
+                  },
+                }));
+                goBack();
                 const stopped = await session.stopChat();
-                if (stopped) goBack();
+                if (stopped) overlay.settle();
+                else overlay.rollback();
                 return stopped;
               }
         }

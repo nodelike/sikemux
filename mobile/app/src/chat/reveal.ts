@@ -8,8 +8,8 @@ const PACE = 0.9;
 const MAX_BEHIND_MS = 1500;
 /** How long a word takes to fade in. */
 const FADE_MS = 180;
-/** The shortest time between redraws of the text, so a 120 Hz screen redraws it no more than a 60 Hz one. */
-const REDRAW_MS = 15;
+/** The shortest time between redraws of the text (~30 fps keeps JS/Fabric smooth while staying visually fluid). */
+const REDRAW_MS = 32;
 /** How far past the pace a step may run to finish the word it stopped in. */
 const WORD_REACH = 16;
 

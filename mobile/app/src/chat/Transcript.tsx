@@ -1,5 +1,5 @@
-import { Fragment, useContext, useMemo, useState, type ReactNode } from 'react';
-import { Animated, Easing, Image, Pressable, StyleSheet, Text, View, type LayoutChangeEvent } from 'react-native';
+import { Fragment, memo, useContext, useMemo, useState } from 'react';
+import { Image, Pressable, StyleSheet, Text, View } from 'react-native';
 
 import { durationLabel } from '@shared/chat/durationLabel';
 import { basename } from '@shared/lib/paths';
@@ -26,7 +26,6 @@ import { useT } from '@/i18n';
 import { AgentFace } from '@/devices/Buddy';
 import { AgentIcon, Icon } from '@/ui/Icon';
 import { fonts, mixed, type Palette, translucent, useColors, useStyles } from '@/ui/theme';
-import { useStill } from '@/ui/motion';
 import { Shimmer } from '@/ui/Shimmer';
 import { useFold } from './folds';
 import { FindingContext, markTyped, type Finding } from './found';
@@ -418,7 +417,7 @@ function letterGroups(letters: readonly Letter[]) {
 /** A long press is the text's own, for selecting it, so it must not also count as a tap. */
 const keepLongPress = () => {};
 
-export function Message({
+export const Message = memo(function Message({
   message,
   live = false,
   unsent,
@@ -584,53 +583,19 @@ export function Message({
   }
   return (
     <Pressable onPress={tap} onLongPress={keepLongPress} accessibilityHint={tap ? t('Tap for copy and how long it took') : undefined}>
-      <Grow id={message.id} live={live}>
-        <WhyChipsContext.Provider value={message.chips}>
-          <CrewContext value={crew}>
-            <Parts id={message.id} parts={shownParts(message.parts, kept)} apart={apart} live={live} restored={restored} />
-          </CrewContext>
-        </WhyChipsContext.Provider>
-        {live ? null : <LeftOut message={message} />}
-        {strip ? <Strip meta={strip} mine={false} /> : null}
-      </Grow>
+      <WhyChipsContext.Provider value={message.chips}>
+        <CrewContext value={crew}>
+          <Parts id={message.id} parts={shownParts(message.parts, kept)} apart={apart} live={live} restored={restored} />
+        </CrewContext>
+      </WhyChipsContext.Provider>
+      {live ? null : <LeftOut message={message} />}
+      {strip ? <Strip meta={strip} mine={false} /> : null}
     </Pressable>
   );
-}
-
-/** How long the answer being written takes to open up to a new line. */
-const GROW_MS = 220;
-
-/**
- * The answer being written opens up to each new line rather than stepping, so the chat slides up
- * and what is drawn under it, such as the activity line, holds still.
- */
-function Grow({ id, live, children }: { id: string; live: boolean; children: ReactNode }) {
-  const still = useStill();
-  const [height] = useState(() => new Animated.Value(0));
-  // The list hands this row to other messages, so the height it holds counts only for the message it measured.
-  const [measured, setMeasured] = useState<string | null>(null);
-  const growing = live && !still && measured === id;
-  const onLayout = ({ nativeEvent }: LayoutChangeEvent) => {
-    const next = nativeEvent.layout.height;
-    if (!growing) {
-      height.setValue(next);
-      setMeasured(id);
-      return;
-    }
-    height.stopAnimation((shown) => {
-      if (next <= shown) height.setValue(next);
-      else Animated.timing(height, { toValue: next, duration: GROW_MS, easing: Easing.out(Easing.quad), useNativeDriver: false }).start();
-    });
-  };
-  return (
-    <Animated.View style={growing ? { height, overflow: 'hidden' } : undefined}>
-      <View onLayout={onLayout}>{children}</View>
-    </Animated.View>
-  );
-}
+});
 
 /** The one line a run of messages between agents folds to, as on the Mac: a tap opens it where it is. */
-export function TeamFold({
+export const TeamFold = memo(function TeamFold({
   line,
   open,
   all,
@@ -686,10 +651,10 @@ export function TeamFold({
       ) : null}
     </View>
   );
-}
+});
 
 /** A finished answer's work, folded above the reply it closed with, as on the Mac. */
-export function WorkSummary({
+export const WorkSummary = memo(function WorkSummary({
   took,
   calls,
   thought,
@@ -737,7 +702,7 @@ export function WorkSummary({
       <View style={styles.workRule} />
     </View>
   );
-}
+});
 
 const makeStyles = (colors: Palette) => {
   return StyleSheet.create({

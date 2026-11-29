@@ -1,11 +1,19 @@
-import type { ReactNode } from 'react';
+import { memo, type ReactNode } from 'react';
 import { Pressable, StyleSheet, Text, View, type StyleProp, type ViewStyle } from 'react-native';
 
 import { Icon } from './Icon';
 import { fonts, type Palette, translucent, typeFor, useColors, useStyles } from './theme';
 
 /** A list's small-caps label, with a hairline running to the right as on the Mac's rail. */
-export function SectionLabel({ children, count, action }: { children: string; count?: number; action?: ReactNode }) {
+export const SectionLabel = memo(function SectionLabel({
+  children,
+  count,
+  action,
+}: {
+  children: string;
+  count?: number;
+  action?: ReactNode;
+}) {
   const styles = useStyles(makeStyles);
   return (
     <View style={styles.sectionLabel}>
@@ -15,14 +23,14 @@ export function SectionLabel({ children, count, action }: { children: string; co
       {action}
     </View>
   );
-}
+});
 
-export function Rows({ children, style }: { children: ReactNode; style?: StyleProp<ViewStyle> }) {
+export const Rows = memo(function Rows({ children, style }: { children: ReactNode; style?: StyleProp<ViewStyle> }) {
   const styles = useStyles(makeStyles);
   return <View style={[styles.rows, style]}>{children}</View>;
-}
+});
 
-export function Row({
+export const Row = memo(function Row({
   mark,
   name,
   lead,
@@ -144,7 +152,7 @@ export function Row({
       {after}
     </View>
   );
-}
+});
 
 const ROW_INSET = 8;
 const MARK = 20;

@@ -3,7 +3,7 @@ import { AppState } from 'react-native';
 
 import type { ConnectionLike } from '@sikemux/native';
 
-import { connectionOf, liveOf, onAnyHost, onChatEvents, onHostForgotten, useLive, watch } from '@/devices/hub';
+import { connectionOf, liveOf, onAnyHost, onChatEvents, onHostForgotten, shallowEqual, useHostSlice, watch } from '@/devices/hub';
 import { translate } from '@/i18n';
 import { keptChat, listPendingOutbox, unsavedDraft, waitingOutbox } from './kept';
 import { ChatSession, type ChatSnapshot, type OpenTimes } from './session';
@@ -141,15 +141,20 @@ export function useChat(
   core: string,
   agentId: string,
 ): { session: ChatSession; chat: ChatSnapshot; connection: ConnectionLike | undefined } {
-  const live = useLive(core);
+  const { connection, hasSnapshot, info } = useHostSlice(
+    core,
+    (live) => ({
+      connection: connectionOf(live),
+      hasSnapshot: Boolean(live.snapshot),
+      info: live.snapshot?.chats.find((chat) => chat.agentId === agentId),
+    }),
+    shallowEqual,
+  );
   const session = chatSession(core, agentId);
-  const connection = connectionOf(live);
-  const snapshot = live.snapshot;
-  const info = snapshot?.chats.find((chat) => chat.agentId === agentId);
   // Before the hold, so the first attach knows whether the chat needs waking.
   useEffect(() => {
-    if (snapshot) session.hostSaw(info);
-  }, [session, snapshot, info]);
+    if (hasSnapshot) session.hostSaw(info);
+  }, [session, hasSnapshot, info]);
   useEffect(() => {
     const release = session.hold(connection);
     return () => {
