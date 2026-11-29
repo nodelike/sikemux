@@ -4712,7 +4712,7 @@ mod environment_tests {
             "timeout 40 renamed 'select 1' 2>/dev/null",
             "bash q.sh 'select 1'",
         ] {
-            assert_eq!(seen(line), Vec::new(), "{line}");
+            assert_eq!(seen(line), [], "{line}");
         }
     }
 
@@ -4791,7 +4791,7 @@ mod environment_tests {
             "python3 q.py 'select 1'",
             "cat q.py",
         ] {
-            assert_eq!(seen(line), Vec::new(), "{line}");
+            assert_eq!(seen(line), [], "{line}");
         }
     }
 
@@ -4870,7 +4870,7 @@ mod environment_tests {
             format!("curl -s -X POST {query} -d '{{\"query\":\"select 1\"}}'"),
             format!("python3 -c 'import urllib.request as u; u.urlopen(\"{query}/read-only\")'"),
         ] {
-            assert_eq!(seen(&line), Vec::new(), "{line}");
+            assert_eq!(seen(&line), [], "{line}");
         }
     }
 
@@ -4924,7 +4924,7 @@ mod environment_tests {
             format!("for id in 1 2; do {read}; done"),
             format!("timeout 5 {read}"),
         ] {
-            assert_eq!(seen(&line), Vec::new(), "{line}");
+            assert_eq!(seen(&line), [], "{line}");
         }
     }
 
