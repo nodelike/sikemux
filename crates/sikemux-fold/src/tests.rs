@@ -4049,3 +4049,273 @@ fn consecutive_silent_wakes_fold_into_one_team_run_with_clean_preview() {
         "an assistant row that actually speaks ends the team run"
     );
 }
+
+struct StubAgents {
+    known: Vec<(String, String)>,
+}
+
+impl AgentBook for StubAgents {
+    fn called(&self, named: &str) -> Option<(String, String)> {
+        self.known
+            .iter()
+            .find(|(id, name)| id == named || name.eq_ignore_ascii_case(named))
+            .cloned()
+    }
+
+    fn hired(&self, _task: &str) -> Option<(String, String)> {
+        None
+    }
+
+    fn model(&self, _agent_id: &str) -> Option<String> {
+        None
+    }
+
+    fn mention(&self, name: &str) -> Option<sikemux_view::chat::NamedAgent> {
+        let (agent_id, canonical) = self.called(name)?;
+        Some(sikemux_view::chat::NamedAgent {
+            agent_id,
+            name: canonical,
+            cli: Some("antigravity".into()),
+            face: None,
+        })
+    }
+}
+
+fn folded_tools(chat: &mut Chat) -> Vec<ToolCall> {
+    chat.rows()
+        .into_iter()
+        .flat_map(|row| row.parts)
+        .filter_map(|part| match part {
+            ChatPart::Tool { tool, .. } => Some(tool),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn agent_tools_resolve_pills_across_aliases_gateway_calls_and_settled_outputs() {
+    let book: Agents = std::sync::Arc::new(StubAgents {
+        known: vec![
+            ("agent-sho".into(), "Sho".into()),
+            ("agent-toyohiro".into(), "Toyohiro".into()),
+            ("agent-marketer".into(), "Marketer".into()),
+        ],
+    });
+
+    // Direct MCP and unwrapped/wrapped gateway calls with agentId/agentIds aliases while in_progress.
+    let mut live = Chat::running();
+    live.fold.know_agents(book.clone());
+    live.update(json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "read-direct",
+        "title": "mcp__sikemux-tools__agent_read",
+        "kind": "other",
+        "status": "in_progress",
+        "rawInput": { "agentId": "agent-sho" }
+    }))
+    .update(json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "read-gateway",
+        "name": "mcp_sikemux-tools_call",
+        "title": "Run mcp_sikemux-tools_call",
+        "kind": "other",
+        "status": "in_progress",
+        "rawInput": { "name": "agent_read", "arguments": { "agentId": "agent-toyohiro" } }
+    }))
+    .update(json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "close-ids",
+        "title": "mcp__sikemux-tools__agent_close",
+        "kind": "other",
+        "status": "in_progress",
+        "rawInput": { "agentIds": ["agent-sho", "agent-toyohiro"] }
+    }))
+    .update(json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "send-alias",
+        "title": "mcp__sikemux-tools__agent_send",
+        "kind": "other",
+        "status": "in_progress",
+        "rawInput": { "recipient": "agent-sho", "message": "Check status" }
+    }))
+    .update(json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "stop-alias",
+        "title": "mcp__sikemux-tools__agent_stop",
+        "kind": "other",
+        "status": "in_progress",
+        "rawInput": { "agentIds": ["agent-sho"] }
+    }))
+    .update(json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "wait-alias",
+        "title": "mcp__sikemux-tools__agent_wait",
+        "kind": "other",
+        "status": "in_progress",
+        "rawInput": { "agentIds": ["agent-sho", "agent-toyohiro"], "until": "done" }
+    }))
+    .update(json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "account-alias",
+        "title": "mcp__sikemux-tools__agent_account",
+        "kind": "other",
+        "status": "in_progress",
+        "rawInput": { "agentIds": ["agent-sho"], "account": "work" }
+    }))
+    .update(json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "hire-direct",
+        "title": "mcp__sikemux-tools__agent_hire",
+        "kind": "other",
+        "status": "in_progress",
+        "rawInput": { "agentId": "agent-marketer", "name": "Marketer", "role": "Growth" }
+    }));
+
+    let tools = folded_tools(&mut live);
+    let by_id = |id: &str| {
+        tools
+            .iter()
+            .find(|tool| tool.tool_call_id == id)
+            .unwrap_or_else(|| panic!("missing tool {id}"))
+    };
+
+    assert_eq!(by_id("read-direct").row.verb.as_deref(), Some("read"));
+    assert_eq!(by_id("read-direct").row.target, "@Sho");
+    assert_eq!(by_id("read-direct").row.agents, vec!["agent-sho"]);
+
+    assert_eq!(by_id("read-gateway").row.verb.as_deref(), Some("read"));
+    assert_eq!(by_id("read-gateway").row.target, "@Toyohiro");
+    assert_eq!(by_id("read-gateway").row.agents, vec!["agent-toyohiro"]);
+
+    assert_eq!(by_id("close-ids").row.target, "@Sho, @Toyohiro");
+    assert_eq!(
+        by_id("close-ids").row.agents,
+        vec!["agent-sho", "agent-toyohiro"]
+    );
+
+    assert_eq!(by_id("send-alias").row.target, "@Sho");
+    assert_eq!(by_id("send-alias").row.agents, vec!["agent-sho"]);
+    assert_eq!(
+        by_id("send-alias").row.detail.as_deref(),
+        Some("Check status")
+    );
+
+    assert_eq!(by_id("stop-alias").row.target, "@Sho");
+    assert_eq!(by_id("stop-alias").row.agents, vec!["agent-sho"]);
+
+    assert_eq!(by_id("wait-alias").row.target, "@Sho, @Toyohiro");
+    assert_eq!(
+        by_id("wait-alias").row.agents,
+        vec!["agent-sho", "agent-toyohiro"]
+    );
+
+    assert_eq!(by_id("account-alias").row.target, "@Sho");
+    assert_eq!(by_id("account-alias").row.agents, vec!["agent-sho"]);
+
+    assert_eq!(by_id("hire-direct").row.target, "@Marketer");
+    assert_eq!(by_id("hire-direct").row.agents, vec!["agent-marketer"]);
+    assert_eq!(by_id("hire-direct").row.detail.as_deref(), Some("Growth"));
+
+    let named_ids: Vec<String> = live
+        .rows()
+        .into_iter()
+        .flat_map(|row| row.named)
+        .map(|agent| agent.agent_id)
+        .collect();
+    assert!(named_ids.contains(&"agent-sho".to_owned()), "{named_ids:?}");
+    assert!(
+        named_ids.contains(&"agent-toyohiro".to_owned()),
+        "{named_ids:?}"
+    );
+    assert!(
+        named_ids.contains(&"agent-marketer".to_owned()),
+        "{named_ids:?}"
+    );
+
+    // Settled outputs resolve pills even without an AgentBook (e.g., closed/evicted agents).
+    let mut settled = Chat::running();
+    settled
+        .update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "read-out",
+            "title": "mcp__sikemux-tools__agent_read",
+            "kind": "other",
+            "status": "in_progress",
+            "rawInput": { "agentId": "agent-sho" }
+        }))
+        .update(json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "read-out",
+            "status": "completed",
+            "rawOutput": "{\"name\":\"@Sho\",\"agentId\":\"agent-sho\",\"turns\":[]}"
+        }))
+        .update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "close-out",
+            "title": "mcp__sikemux-tools__agent_close",
+            "kind": "other",
+            "status": "in_progress",
+            "rawInput": { "agentIds": ["agent-sho", "agent-toyohiro"] }
+        }))
+        .update(json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "close-out",
+            "status": "completed",
+            "rawOutput": "{\"closed\":[\"@Sho\",\"@Toyohiro\"]}"
+        }))
+        .update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "spawn-out",
+            "title": "mcp__sikemux-tools__agent_spawn",
+            "kind": "other",
+            "status": "in_progress",
+            "rawInput": { "title": "Fix pills", "cli": "antigravity" }
+        }))
+        .update(json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "spawn-out",
+            "status": "completed",
+            "rawOutput": "{\"name\":\"@Sho\",\"agentId\":\"agent-sho\",\"model\":\"gemini-4-neon\"}"
+        }))
+        .update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "send-out",
+            "title": "mcp__sikemux-tools__agent_send",
+            "kind": "other",
+            "status": "in_progress",
+            "rawInput": { "agentId": "agent-toyohiro", "text": "Update?" }
+        }))
+        .update(json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "send-out",
+            "status": "completed",
+            "rawOutput": "{\"to\":\"@Toyohiro\",\"agentId\":\"agent-toyohiro\"}"
+        }));
+
+    let tools = folded_tools(&mut settled);
+    let by_id = |id: &str| {
+        tools
+            .iter()
+            .find(|tool| tool.tool_call_id == id)
+            .unwrap_or_else(|| panic!("missing tool {id}"))
+    };
+
+    assert_eq!(by_id("read-out").row.target, "@Sho");
+    assert_eq!(by_id("read-out").row.agents, vec!["agent-sho"]);
+
+    assert_eq!(by_id("close-out").row.target, "@Sho, @Toyohiro");
+    assert_eq!(
+        by_id("close-out").row.agents,
+        vec!["agent-sho", "agent-toyohiro"]
+    );
+
+    assert_eq!(by_id("spawn-out").row.target, "@Sho");
+    assert_eq!(by_id("spawn-out").row.agents, vec!["agent-sho"]);
+    assert_eq!(
+        by_id("spawn-out").row.model.as_deref(),
+        Some("gemini-4-neon")
+    );
+
+    assert_eq!(by_id("send-out").row.target, "@Toyohiro");
+    assert_eq!(by_id("send-out").row.agents, vec!["agent-toyohiro"]);
+}

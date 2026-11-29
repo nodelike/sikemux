@@ -278,6 +278,13 @@ impl Chats {
         Some(feed)
     }
 
+    pub fn know_agents(&self, core: &Arc<Core>, agent_id: &str, feed: &Feed) {
+        feed.know_agents(Arc::new(Book {
+            core: Arc::downgrade(core),
+            caller: agent_id.to_owned(),
+        }));
+    }
+
     /// The feeds chats kept while they sleep, which clients still read, by agent.
     pub fn resting_feeds(&self) -> Vec<(String, Arc<Feed>)> {
         (self.resting.locked().iter())
@@ -630,10 +637,7 @@ impl Chats {
             feed.offer_effort();
         }
         feed.work_in(launch.cwd.clone());
-        feed.know_agents(Arc::new(Book {
-            core: Arc::downgrade(core),
-            caller: launch.agent_id.clone(),
-        }));
+        self.know_agents(core, &launch.agent_id, &feed);
         feed.set_handoff(self.handoffs.shown(&launch.agent_id));
         (core.chat_above().triggers_seed)(core, &feed, &launch.agent_id);
         (core.chat_above().messages_seed)(core, &feed, &launch.agent_id);

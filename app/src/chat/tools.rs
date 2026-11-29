@@ -16,8 +16,8 @@ use gpui_kit::{
 };
 use gpui_transcript::{FileKind, FilePress};
 use sikemux_view::chat::{
-    ChatPart, DiffLine, DiffSummary, OutputPage, OutputSummary, ToolAction, ToolCall, ToolDetail,
-    ToolIntent, ToolRow,
+    ChatPart, DiffLine, DiffSummary, NamedAgent, OutputPage, OutputSummary, ToolAction, ToolCall,
+    ToolDetail, ToolIntent, ToolRow,
 };
 
 use super::Drawn;
@@ -345,6 +345,7 @@ fn arrivals(
 /// agent is still adding to it, or the reader opened it, each call's row.
 pub fn run(
     parts: &[&ChatPart],
+    named: &[NamedAgent],
     live: bool,
     looks: &Drawn,
     window: &mut Window,
@@ -458,7 +459,7 @@ pub fn run(
     );
     let body = (shown > 0.).then(|| {
         let rows = calls.iter().enumerate().map(|(ix, call)| {
-            let row = row(call, ix + 1 == calls.len(), kind, looks, window, cx);
+            let row = row(call, named, ix + 1 == calls.len(), kind, looks, window, cx);
             let id = &call.tool.tool_call_id;
             if !arriving.contains(id) {
                 return row;
@@ -556,6 +557,7 @@ fn opened_detail(
 /// it did, what it was about, and how long it took, opening onto its detail.
 fn row(
     call: &Call,
+    named: &[NamedAgent],
     last: bool,
     kind: usize,
     looks: &Drawn,
@@ -568,7 +570,7 @@ fn row(
     let opens = call.opens();
     let open = opens && looks.reading.tools.calls.contains(&id);
     let tint = tint(call, looks);
-    let target = (!row.target.is_empty()).then(|| target(row, running, &id, looks, cx));
+    let target = (!row.target.is_empty()).then(|| target(row, named, running, &id, looks, cx));
     let elapsed = if call.status() == ToolStatus::Cancelled {
         Some(t!("stopped").into_any_element())
     } else if running {
@@ -673,6 +675,7 @@ fn row(
 /// A pill for each agent a call reached, when every one is an agent the core knows.
 pub(super) fn agents_reached(
     row: &ToolRow,
+    named: &[NamedAgent],
     size: f32,
     looks: &Drawn,
     cx: &App,
@@ -684,7 +687,27 @@ pub(super) fn agents_reached(
     let from = bench.read(cx).chat_target(&looks.agent);
     let names = (row.target.split(", ")).map(|name| name.trim_start_matches('@'));
     let pills = (row.agents.iter().zip(names)).map(|(agent, name)| {
-        let mark = looks.mark_of(agent, &looks.provider, size + 1., cx);
+        let closed = named.iter().find(|known| known.agent_id == *agent);
+        let mark = if bench.read(cx).agent_by_id(agent).is_some() {
+            looks.mark_of(agent, &looks.provider, size + 1., cx)
+        } else if let Some(closed) = closed {
+            if closed.name == "Chief" {
+                crate::ui::chief_mark(size + 1.)
+            } else if closed.face.is_some() || closed.cli.is_some() {
+                let cli = closed.cli.as_deref().unwrap_or_default();
+                crate::ui::still_mark(
+                    cli,
+                    closed.face.as_ref(),
+                    sikemux_wire::protocol::AgentGroup::Idle,
+                    size + 1.,
+                    cx,
+                )
+            } else {
+                looks.mark_of(agent, &looks.provider, size + 1., cx)
+            }
+        } else {
+            looks.mark_of(agent, &looks.provider, size + 1., cx)
+        };
         super::agent_pill_of(agent, name, mark, size, from.clone(), &looks.bench, cx)
     });
     Some(pills.collect())
@@ -692,8 +715,15 @@ pub(super) fn agents_reached(
 
 /// The agents the call reached, each as the chip prose draws it, then what it said of them:
 /// for an agent it started, the task in full ink and the model it runs on.
-fn agent_pills(row: &ToolRow, running: bool, id: &str, looks: &Drawn, cx: &App) -> Option<Div> {
-    let pills = agents_reached(row, TEXT_2XS, looks, cx)?;
+fn agent_pills(
+    row: &ToolRow,
+    named: &[NamedAgent],
+    running: bool,
+    id: &str,
+    looks: &Drawn,
+    cx: &App,
+) -> Option<Div> {
+    let pills = agents_reached(row, named, TEXT_2XS, looks, cx)?;
     let started = row.intent == ToolIntent::Start;
     let words = |said: Div| match started {
         true => said
@@ -729,10 +759,17 @@ fn agent_pills(row: &ToolRow, running: bool, id: &str, looks: &Drawn, cx: &App) 
 
 /// Where the call reached, in its row: a file it names opens as a file the chat names does,
 /// and a page it names as a link does, without opening or closing the row.
-fn target(row: &ToolRow, running: bool, id: &str, looks: &Drawn, cx: &App) -> Div {
+fn target(
+    row: &ToolRow,
+    named: &[NamedAgent],
+    running: bool,
+    id: &str,
+    looks: &Drawn,
+    cx: &App,
+) -> Div {
     let ink = if running { looks.quiet } else { looks.ink };
     let text = row.target.as_str();
-    if let Some(pills) = agent_pills(row, running, id, looks, cx) {
+    if let Some(pills) = agent_pills(row, named, running, id, looks, cx) {
         return pills;
     }
     if running && !text.is_empty() {

@@ -11,7 +11,7 @@ use super::kinds;
 use super::own;
 use super::servers;
 use super::tool_rows::SPECS;
-use super::tools::{sikemux_tool, sikemux_tool_name};
+use super::tools::{sikemux_tool_name, sikemux_tool_of};
 
 /// How a row of one of our tools reads, declared beside the tool's schema in
 /// tools/tools.json or its plugin's manifest. The first template whose every
@@ -32,15 +32,20 @@ const MAX_VERB_CHARS: usize = 12;
 
 pub(super) fn row(tool: &ToolCall) -> ToolRow {
     let args = arguments(tool.raw_input.as_ref());
-    let mut row =
-        match spec(&sikemux_tool(&tool.title, &args)).or_else(|| browser_spec(&tool.title)) {
-            Some(spec) => ours(spec, &args),
-            None => {
-                let mut row = theirs(tool, &args);
-                own::reword(tool, &args, &mut row);
-                row
-            }
-        };
+    let mut row = match spec(&sikemux_tool_of(
+        &tool.title,
+        tool.raw_input.as_ref(),
+        &args,
+    ))
+    .or_else(|| browser_spec(&tool.title))
+    {
+        Some(spec) => ours(spec, &args),
+        None => {
+            let mut row = theirs(tool, &args);
+            own::reword(tool, &args, &mut row);
+            row
+        }
+    };
     let kind = kinds::kind(tool, &args, row.action, row.server.as_deref());
     row.family = kind.family;
     row.intent = kind.intent;
@@ -59,45 +64,105 @@ pub(super) fn row(tool: &ToolCall) -> ToolRow {
 }
 
 /// Names each agent one of our agent tools reached by its `@name`, keeping their ids for clients
-/// that draw the agent, when every one it named is an agent the core knows. A worker being
-/// started is found by the task title its lead gave it, and carries the model it runs on.
-pub(super) fn name_agents(tool: &mut ToolCall, agents: Option<&super::Agents>) {
-    let Some(agents) = agents else {
-        return;
-    };
+/// that draw the agent, when every one it named is an agent the core knows (or the settled call
+/// output reports them). A worker being started is found from its settled output or the task title
+/// its lead gave it, and carries the model it runs on.
+pub(super) fn name_agents(
+    tool: &mut ToolCall,
+    agents: Option<&super::Agents>,
+    output: Option<&Value>,
+) {
     let args = arguments(tool.raw_input.as_ref());
-    let name = sikemux_tool(&tool.title, &args);
+    let name = sikemux_tool_of(&tool.title, tool.raw_input.as_ref(), &args);
     let ours = spec(&name).is_some();
-    if !ours || !matches!(tool.row.family, ToolFamily::Agents | ToolFamily::Waiting) {
+    if !ours
+        || !matches!(tool.row.family, ToolFamily::Agents | ToolFamily::Waiting)
+        || matches!(name.as_ref(), "agent_list" | "agent_sessions")
+    {
         return;
     }
     let text = |key: &str| args.get(key).and_then(Value::as_str).map(str::trim);
-    let found = match (name.as_ref(), text("resume"), text("title")) {
-        ("agent_spawn", Some(session), _) => agents.called(session).map(|found| vec![found]),
-        ("agent_spawn", None, Some(task)) => agents.hired(task).map(|found| vec![found]),
-        ("agent_spawn", None, None) => None,
-        _ => called(&args, agents.as_ref()),
-    };
-    let Some(found) = found.filter(|found| !found.is_empty()) else {
+    let (output_items, output_model) = output
+        .map(|answer| output_agents(&name, answer))
+        .unwrap_or_default();
+    let from_output = resolve_output_agents(&output_items, &args, agents.map(AsRef::as_ref));
+    let found = from_output.or_else(|| {
+        let agents = agents?;
+        match (name.as_ref(), text("resume"), text("title")) {
+            ("agent_spawn", Some(session), _) => agents.called(session).map(|found| vec![found]),
+            ("agent_spawn", None, Some(task)) => agents.hired(task).map(|found| vec![found]),
+            ("agent_spawn", None, None) => None,
+            _ => called(&args, agents.as_ref()),
+        }
+    });
+    if let Some(found) = found.filter(|found| !found.is_empty()) {
+        let target = found
+            .iter()
+            .map(|(_, name)| format!("@{name}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let row = &mut tool.row;
+        if let Some(verb) = &row.verb {
+            row.activity = Some(activity(verb, &target));
+        }
+        if name == "agent_spawn" {
+            row.model = found
+                .first()
+                .and_then(|(id, _)| agents.and_then(|agents| agents.model(id)))
+                .or(output_model)
+                .or_else(|| text("model").map(str::to_owned));
+        }
+        row.subject = Some(target.clone());
+        row.target = target;
+        row.agents = found.into_iter().map(|(id, _)| id).collect();
         return;
+    }
+    if !output_items.is_empty() {
+        let target = output_items
+            .iter()
+            .map(|(_, name)| format!("@{name}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let row = &mut tool.row;
+        if let Some(verb) = &row.verb {
+            row.activity = Some(activity(verb, &target));
+        }
+        if name == "agent_spawn" && row.model.is_none() {
+            row.model = output_model.or_else(|| text("model").map(str::to_owned));
+        }
+        row.subject = Some(target.clone());
+        row.target = target;
+    }
+}
+
+/// The argument holding target agent names or ids, accepting the same aliases `tools_mcp` does.
+pub(super) fn agent_arg_value(args: &Map<String, Value>) -> Option<&Value> {
+    const CANONICAL: &[&str] = &["to", "agent", "agents"];
+    const ALIASES: &[&str] = &["agentid", "agent_id", "agentids", "agent_ids", "recipient"];
+    for key in CANONICAL {
+        if let Some(value) = args.get(*key) {
+            return Some(value);
+        }
+    }
+    args.iter()
+        .find(|(key, _)| ALIASES.contains(&key.to_ascii_lowercase().as_str()))
+        .map(|(_, value)| value)
+}
+
+fn agent_arg_names(args: &Map<String, Value>) -> Vec<&str> {
+    let Some(value) = agent_arg_value(args) else {
+        return Vec::new();
     };
-    let target = found
-        .iter()
-        .map(|(_, name)| format!("@{name}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let row = &mut tool.row;
-    if let Some(verb) = &row.verb {
-        row.activity = Some(activity(verb, &target));
-    }
-    if name == "agent_spawn" {
-        row.model = (found.first())
-            .and_then(|(id, _)| agents.model(id))
-            .or_else(|| text("model").map(str::to_owned));
-    }
-    row.subject = Some(target.clone());
-    row.target = target;
-    row.agents = found.into_iter().map(|(id, _)| id).collect();
+    let items: Vec<&str> = match value {
+        Value::String(text) => text.split(',').collect(),
+        Value::Array(items) => items.iter().filter_map(Value::as_str).collect(),
+        _ => Vec::new(),
+    };
+    items
+        .into_iter()
+        .map(|named| named.trim().trim_start_matches('@'))
+        .filter(|named| !named.is_empty())
+        .collect()
 }
 
 /// The agents a call names by id or `@name`, when the core knows every one.
@@ -105,18 +170,123 @@ fn called(
     args: &Map<String, Value>,
     agents: &dyn super::AgentBook,
 ) -> Option<Vec<(String, String)>> {
-    let named: Vec<&str> = ["to", "agent", "agents"]
-        .iter()
-        .filter_map(|key| args.get(*key))
-        .flat_map(|value| match value {
-            Value::String(text) => text.split(',').collect(),
-            Value::Array(items) => items.iter().filter_map(Value::as_str).collect(),
-            _ => Vec::new(),
-        })
-        .map(|named| named.trim().trim_start_matches('@'))
-        .filter(|named| !named.is_empty())
-        .collect();
+    let named = agent_arg_names(args);
     named.iter().map(|named| agents.called(named)).collect()
+}
+
+fn clean_agent_name(value: &str) -> Option<String> {
+    let stripped = value.trim().trim_start_matches('@');
+    let name = stripped
+        .split_once(" on ")
+        .map_or(stripped, |(name, _)| name);
+    (!name.is_empty() && !name.starts_with("agent-")).then(|| name.to_owned())
+}
+
+fn output_agents(tool: &str, answer: &Value) -> (Vec<(Option<String>, String)>, Option<String>) {
+    fn str_of<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+        value.get(key).and_then(Value::as_str)
+    }
+    let mut items = Vec::new();
+    let mut push = |id: Option<&str>, raw_name: Option<&str>| {
+        let Some(name) = raw_name.and_then(clean_agent_name) else {
+            return;
+        };
+        let id = id
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+        items.push((id, name));
+    };
+    let model = (tool == "agent_spawn")
+        .then(|| str_of(answer, "model").map(str::to_owned))
+        .flatten();
+    match tool {
+        "agent_spawn" => {
+            push(
+                str_of(answer, "agentId"),
+                str_of(answer, "name").or_else(|| str_of(answer, "to")),
+            );
+        }
+        "agent_read" => {
+            push(str_of(answer, "agentId"), str_of(answer, "name"));
+        }
+        "agent_send" => {
+            if let Some(sent) = answer.get("sent").and_then(Value::as_array) {
+                for entry in sent {
+                    push(str_of(entry, "agentId"), str_of(entry, "to"));
+                }
+            } else {
+                push(str_of(answer, "agentId"), str_of(answer, "to"));
+            }
+        }
+        "agent_wait" => {
+            if let Some(waited) = answer.get("agents").and_then(Value::as_array) {
+                for entry in waited {
+                    push(str_of(entry, "agentId"), str_of(entry, "name"));
+                }
+            }
+        }
+        "agent_close" => {
+            if let Some(closed) = answer.get("closed").and_then(Value::as_array) {
+                for entry in closed {
+                    push(None, entry.as_str());
+                }
+            }
+        }
+        "agent_stop" => {
+            for key in ["stopped", "stillStopping"] {
+                if let Some(stopped) = answer.get(key).and_then(Value::as_array) {
+                    for entry in stopped {
+                        push(None, entry.as_str());
+                    }
+                }
+            }
+        }
+        "agent_account" => {
+            if let Some(moved) = answer.get("moved").and_then(Value::as_array) {
+                for entry in moved {
+                    push(None, entry.as_str());
+                }
+            }
+        }
+        "agent_hire" => {
+            push(None, str_of(answer, "agent"));
+        }
+        _ => {}
+    }
+    (items, model)
+}
+
+fn resolve_output_agents(
+    items: &[(Option<String>, String)],
+    args: &Map<String, Value>,
+    agents: Option<&dyn super::AgentBook>,
+) -> Option<Vec<(String, String)>> {
+    if items.is_empty() {
+        return None;
+    }
+    let arg_ids: Vec<&str> = agent_arg_names(args)
+        .into_iter()
+        .filter(|named| named.starts_with("agent-"))
+        .collect();
+    let paired_arg_ids = arg_ids.len() == items.len();
+    let mut resolved = Vec::with_capacity(items.len());
+    for (index, (id, name)) in items.iter().enumerate() {
+        if let Some(id) = id {
+            let canonical = agents
+                .and_then(|book| book.called(id))
+                .unwrap_or_else(|| (id.clone(), name.clone()));
+            resolved.push(canonical);
+        } else if let Some(found) = agents.and_then(|book| book.called(name)) {
+            resolved.push(found);
+        } else {
+            let arg_id = paired_arg_ids
+                .then(|| arg_ids.get(index).copied())
+                .flatten()?;
+            resolved.push((arg_id.to_owned(), name.clone()));
+        }
+    }
+    Some(resolved)
 }
 
 /// The lines a read asked for, as `first-last`, when it gave where to start and how many.
@@ -162,6 +332,11 @@ fn ours(spec: &Spec, args: &Map<String, Value>) -> ToolRow {
         None => (filled, None),
     };
     let detail = fill(spec.detail, args)
+        .or_else(|| {
+            (spec.verb == "message" && spec.detail == ["{text}"])
+                .then(|| fill(&["{message}", "{content}", "{body}", "{value}"], args))
+                .flatten()
+        })
         .or(lines)
         .filter(|detail| !detail.is_empty() && *detail != target);
     ToolRow {
@@ -477,7 +652,12 @@ fn fill(templates: &[&str], args: &Map<String, Value>) -> Option<String> {
         while let Some((before, after_open)) = rest.split_once('{') {
             let (key, after) = after_open.split_once('}')?;
             filled.push_str(before);
-            filled.push_str(&value_text(key, args.get(key)?)?);
+            let value = args.get(key).or_else(|| {
+                matches!(key, "agent" | "agents" | "to")
+                    .then(|| agent_arg_value(args))
+                    .flatten()
+            })?;
+            filled.push_str(&value_text(key, value)?);
             rest = after;
         }
         filled.push_str(rest);

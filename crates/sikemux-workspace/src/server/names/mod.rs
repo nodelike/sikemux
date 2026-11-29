@@ -417,13 +417,18 @@ impl Names {
             })
     }
 
-    /// The id and name of the agent `named` names by its id or its name, a name read first among
-    /// the agents of `near`'s project.
+    /// The id and name of the agent `named` names by its id or its name, checking open agents
+    /// first and then recently closed sessions, preferring `near`'s project.
     pub fn called(&self, named: &str, near: &str) -> Option<(String, String)> {
         let book = self.book.locked();
         let project = (book.agents.iter())
             .find(|entry| entry.agent_id == near)
-            .map(|entry| entry.project.as_str());
+            .map(|entry| entry.project.as_str())
+            .or_else(|| {
+                (book.closed_sessions.iter())
+                    .find(|closed| closed.agent_id == near)
+                    .map(|closed| closed.ran.project.as_str())
+            });
         let by_id = book
             .agents
             .iter()
@@ -433,17 +438,49 @@ impl Names {
                 .filter(|entry| entry.name.eq_ignore_ascii_case(named))
                 .max_by_key(|entry| Some(entry.project.as_str()) == project)
         };
-        (by_id.or_else(by_name)).map(|entry| (entry.agent_id.clone(), entry.name.clone()))
+        if let Some(entry) = by_id.or_else(by_name) {
+            return Some((entry.agent_id.clone(), entry.name.clone()));
+        }
+        let closed_by_id = book.closed_sessions.iter().find(|closed| {
+            closed.name.is_some() && (closed.agent_id == named || closed.ran.session_id == named)
+        });
+        let closed_by_name = || {
+            let matches = |closed: &&ClosedSession| {
+                closed
+                    .name
+                    .as_deref()
+                    .is_some_and(|called| called.eq_ignore_ascii_case(named))
+            };
+            project
+                .and_then(|project| {
+                    book.closed_sessions
+                        .iter()
+                        .find(|closed| closed.ran.project == project && matches(closed))
+                })
+                .or_else(|| book.closed_sessions.iter().find(matches))
+        };
+        closed_by_id
+            .or_else(closed_by_name)
+            .and_then(|closed| Some((closed.agent_id.clone(), closed.name.clone()?)))
     }
 
     /// The id and name of the worker `lead` most lately started for the task titled `task`.
     pub fn hired(&self, lead: &str, task: &str) -> Option<(String, String)> {
         let book = self.book.locked();
-        (book.agents.iter())
+        if let Some(entry) = (book.agents.iter())
             .filter(|entry| entry.parent.as_deref() == Some(lead))
             .filter(|entry| entry.task.as_deref() == Some(task))
             .max_by_key(|entry| entry.at)
-            .map(|entry| (entry.agent_id.clone(), entry.name.clone()))
+        {
+            return Some((entry.agent_id.clone(), entry.name.clone()));
+        }
+        (book.closed_sessions.iter())
+            .find(|closed| {
+                closed.lead.as_deref() == Some(lead)
+                    && closed.ran.title.as_deref() == Some(task)
+                    && closed.name.is_some()
+            })
+            .and_then(|closed| Some((closed.agent_id.clone(), closed.name.clone()?)))
     }
 
     pub fn get(&self, agent_id: &str) -> Option<AgentName> {
@@ -1606,5 +1643,49 @@ mod tests {
         assert!(returned.same_name);
         let (again, _) = names.give(starting(&back), open(&["agent-a", "agent-b"]));
         assert_eq!(again, first);
+    }
+
+    #[test]
+    fn called_and_hired_find_recently_closed_workers() {
+        let names = Names::new(None);
+        let open = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect();
+        names.give(
+            Starting {
+                agent_id: "agent-lead",
+                project: "/p".into(),
+                provider: Some("claude"),
+                resume_id: None,
+            },
+            open(&["agent-lead"]),
+        );
+        let hired = names
+            .hire(
+                Worker {
+                    agent_id: "agent-w",
+                    lead: "agent-lead",
+                    project: None,
+                    provider: "claude",
+                    session: Some("ses-w"),
+                    reports: true,
+                    task: Some("Fix pills"),
+                },
+                open(&["agent-lead"]),
+            )
+            .unwrap();
+        names.settle(open(&["agent-lead", "agent-w"]));
+        names.settle(open(&["agent-lead"]));
+
+        assert_eq!(
+            names.called("agent-w", "agent-lead"),
+            Some(("agent-w".into(), hired.name.clone()))
+        );
+        assert_eq!(
+            names.called(&hired.name, "agent-lead"),
+            Some(("agent-w".into(), hired.name.clone()))
+        );
+        assert_eq!(
+            names.called("ses-w", "agent-lead"),
+            Some(("agent-w".into(), hired.name))
+        );
     }
 }

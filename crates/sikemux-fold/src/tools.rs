@@ -34,14 +34,27 @@ pub(super) fn running(status: Option<&str>) -> bool {
     !matches!(status, Some("completed" | "failed" | "cancelled"))
 }
 
-/// The tool of ours a call ran: a family's by the action it names, as `browser` with
-/// `action: "click"` runs browser_click, else the one it names.
-pub(super) fn sikemux_tool<'a>(title: &'a str, args: &Map<String, Value>) -> Cow<'a, str> {
-    let name = sikemux_tool_name(title);
+/// The tool of ours a call ran: a gateway `call` by the tool it names, a family's by the action
+/// it names, as `browser` with `action: "click"` runs browser_click, else the one it names.
+pub(super) fn sikemux_tool_of<'a>(
+    title: &'a str,
+    raw_input: Option<&'a Value>,
+    args: &Map<String, Value>,
+) -> Cow<'a, str> {
+    let base = sikemux_tool_name(title);
+    let ours = base != title.trim();
+    let name = if ours && base == "call" {
+        raw_input
+            .and_then(Value::as_object)
+            .and_then(|input| text(input.get("name")))
+            .map(str::trim)
+            .filter(|inner| !inner.is_empty() && *inner != "call")
+            .unwrap_or(base)
+    } else {
+        base
+    };
     match text(args.get("action")) {
-        Some(action) if name != title.trim() && FAMILIES.contains(&name) => {
-            Cow::Owned(format!("{name}_{action}"))
-        }
+        Some(action) if ours && FAMILIES.contains(&name) => Cow::Owned(format!("{name}_{action}")),
         _ => Cow::Borrowed(name),
     }
 }
@@ -52,7 +65,7 @@ pub(super) fn sikemux_tool_name(title: &str) -> &str {
         let rest = title.get(at + "sikemux-tools".len()..)?;
         let rest = match rest.strip_prefix("__") {
             Some(rest) => rest,
-            None => rest.strip_prefix(['.', '/', ':'])?.trim_start(),
+            None => rest.strip_prefix(['.', '/', ':', '_'])?.trim_start(),
         };
         let end = rest
             .find(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'))
@@ -488,7 +501,7 @@ pub(super) fn tool_failure(status: Option<&str>, raw_output: Option<&Value>) -> 
 }
 
 /// The JSON one of our tools answered with.
-fn printed(raw_output: Option<&Value>, content: Option<&Value>) -> Option<Value> {
+pub(super) fn printed(raw_output: Option<&Value>, content: Option<&Value>) -> Option<Value> {
     serde_json::from_str(&said(raw_output, content)?).ok()
 }
 
@@ -509,8 +522,9 @@ pub(super) fn reached_agent_names(raw: &Map<String, Value>) -> Vec<String> {
     let Some(title) = text(raw.get("title")) else {
         return Vec::new();
     };
-    let tool = sikemux_tool_name(title);
-    if !matches!(tool, "agent_spawn" | "agent_send") {
+    let args = super::row::arguments(raw.get("rawInput"));
+    let tool = sikemux_tool_of(title, raw.get("rawInput"), &args);
+    if !matches!(tool.as_ref(), "agent_spawn" | "agent_send") {
         return Vec::new();
     }
     let Some(answer) = printed(raw.get("rawOutput"), raw.get("content")) else {
@@ -673,13 +687,16 @@ pub(super) fn call(raw: &Map<String, Value>) -> ToolCall {
     let kind = text(raw.get("kind")).map(str::to_owned);
     let title = text(raw.get("title")).unwrap_or_default().to_owned();
     let mut input = short_input(raw.get("rawInput"));
-    if let Some(sent) = message(&title, raw.get("rawInput")) {
-        let kept = input
-            .as_mut()
-            .and_then(|input| match input.get("arguments") {
-                Some(Value::Object(_)) => input.pointer_mut("/arguments/text"),
-                _ => input.get_mut("text"),
-            });
+    if let Some((key, sent)) = message_field(&title, raw.get("rawInput")) {
+        let kept = input.as_mut().and_then(|input| {
+            if input.get("arguments").is_some_and(Value::is_object) {
+                input
+                    .get_mut("arguments")
+                    .and_then(|args| args.get_mut(key))
+            } else {
+                input.get_mut(key)
+            }
+        });
         if let Some(kept) = kept {
             *kept = Value::from(super::first_words(sent));
         }
@@ -748,14 +765,22 @@ pub(super) fn settle(raw: &Map<String, Value>) -> Settled {
 }
 
 fn sent(title: &str, input: Option<&Value>) -> Option<PartTree> {
-    message(title, input).map(super::send::read)
+    message_field(title, input).map(|(_, text)| super::send::read(text))
 }
 
-/// What an agent sends another with this call.
-fn message<'a>(title: &str, input: Option<&'a Value>) -> Option<&'a str> {
+/// What an agent sends another with this call, with the argument key that carried it.
+fn message_field<'a>(title: &str, input: Option<&'a Value>) -> Option<(&'a str, &'a str)> {
     let args = super::row::arguments_in(input)?;
-    let message = text(args.get("text")).filter(|message| !message.trim().is_empty())?;
-    (sikemux_tool(title, args) == "agent_send").then_some(message)
+    if sikemux_tool_of(title, input, args) != "agent_send" {
+        return None;
+    }
+    ["text", "message", "content", "body", "value"]
+        .into_iter()
+        .find_map(|key| {
+            let (found_key, value) = args.get_key_value(key)?;
+            let message = text(Some(value)).filter(|message| !message.trim().is_empty())?;
+            Some((found_key.as_str(), message))
+        })
 }
 
 /// The MCP app the core kept for a finished call, which it names on the call's last update.

@@ -5,8 +5,9 @@
 use serde_json::{Map, Value};
 use sikemux_view::chat::{ToolAction, ToolCall, ToolFamily, ToolIntent};
 
+use super::row::agent_arg_value;
 use super::servers;
-use super::tools::{sikemux_tool, sikemux_tool_name};
+use super::tools::{sikemux_tool_name, sikemux_tool_of};
 
 /// Calls the reader never needs to see as calls: they show as themselves, or only load
 /// what the agent goes on to use.
@@ -42,7 +43,7 @@ pub(super) fn kind(
     action: ToolAction,
     server: Option<&str>,
 ) -> Kind {
-    let called = sikemux_tool(&tool.title, args);
+    let called = sikemux_tool_of(&tool.title, tool.raw_input.as_ref(), args);
     let ours = (sikemux_tool_name(&tool.title) != tool.title.trim()).then_some(called.as_ref());
     let name = ours
         .or(tool.name.as_deref())
@@ -102,6 +103,14 @@ fn named(name: &str, tool: &ToolCall, args: &Map<String, Value>) -> Option<Kind>
         let text = text.trim().trim_start_matches('@');
         (!text.is_empty()).then(|| text.to_owned())
     };
+    let agent = || {
+        let text = match agent_arg_value(args)? {
+            Value::Array(items) => items.iter().find_map(Value::as_str)?,
+            value => value.as_str()?,
+        };
+        let text = text.trim().trim_start_matches('@');
+        (!text.is_empty()).then(|| text.to_owned())
+    };
     let (family, intent, subject) = match name {
         "Bash" | "PowerShell" => return Some(command(tool)),
         "WebSearch" => (F::Web, I::Search, arg("query")),
@@ -116,15 +125,16 @@ fn named(name: &str, tool: &ToolCall, args: &Map<String, Value>) -> Option<Kind>
             })
         }
         "ExitPlanMode" | "EnterPlanMode" => (F::Other, I::Mode, None),
-        "agent_send" | "SendMessage" => (F::Agents, I::Message, arg("to").or_else(|| arg("agent"))),
+        "agent_send" | "SendMessage" => (F::Agents, I::Message, agent()),
         "agent_spawn" => (F::Agents, I::Start, arg("name")),
         "Agent" | "Task" => (F::Agents, I::Start, arg("subagent_type")),
-        "agent_close" | "agent_stop" => (F::Agents, I::Stop, arg("agent")),
-        "agent_account" => (F::Agents, I::Move, arg("agent")),
+        "agent_close" | "agent_stop" => (F::Agents, I::Stop, agent()),
+        "agent_account" => (F::Agents, I::Move, agent()),
+        "agent_hire" => (F::Agents, I::Edit, agent()),
         "agent_read" | "agent_list" | "agent_sessions" | "ListAgents" => {
-            (F::Agents, I::Read, arg("agent"))
+            (F::Agents, I::Read, agent())
         }
-        "agent_wait" => (F::Waiting, I::Wait, arg("agent").or_else(|| arg("agents"))),
+        "agent_wait" => (F::Waiting, I::Wait, agent()),
         "events_wait" | "Monitor" | "ScheduleWakeup" | "process_read" | "task_read"
         | "BashOutput" | "TaskOutput" => (F::Waiting, I::Wait, None),
         "process_start" | "process_restart" | "task_start" | "task_restart" => {

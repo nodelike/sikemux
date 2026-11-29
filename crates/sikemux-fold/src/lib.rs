@@ -795,9 +795,13 @@ impl Fold {
     }
 
     /// A call made whole for its row: its paths against the chat's folder, its agents by name.
-    fn settled_call(&self, call: sikemux_view::chat::ToolCall) -> sikemux_view::chat::ToolCall {
+    fn settled_call(
+        &self,
+        call: sikemux_view::chat::ToolCall,
+        output: Option<&Value>,
+    ) -> sikemux_view::chat::ToolCall {
         let mut call = tools::root_call(self.folder.as_deref(), call);
-        row::name_agents(&mut call, self.agents.as_ref());
+        row::name_agents(&mut call, self.agents.as_ref(), output);
         call
     }
 
@@ -1240,7 +1244,7 @@ impl Fold {
             }
             ChatEventKind::PermissionRequest => {
                 if let Some(mut ask) = permission_ask(payload) {
-                    ask.tool_call = self.settled_call(ask.tool_call);
+                    ask.tool_call = self.settled_call(ask.tool_call, None);
                     let folder = self.folder.as_deref();
                     if let Some(diff) = ask.diff.as_mut() {
                         diff.path = tools::rooted(folder, std::mem::take(&mut diff.path));
@@ -2343,16 +2347,31 @@ impl Fold {
             if restated.path.is_some() {
                 tool.path = restated.path;
             }
-            if restated.raw_input.is_some() {
+            let raw_changed = restated.raw_input.is_some();
+            if raw_changed {
                 tool.raw_input = restated.raw_input;
                 tool.description = restated.description;
             }
             let times = tool.row.times;
+            let prev = (
+                tool.row.agents.clone(),
+                tool.row.target.clone(),
+                tool.row.subject.clone(),
+                tool.row.activity.clone(),
+                tool.row.model.clone(),
+            );
             let mut call = std::mem::take(tool).with_row();
             row::name_run(&mut call, &runs);
             call.row.times = times;
             *tool = tools::root_call(folder.as_deref(), call);
-            row::name_agents(tool, agents.as_ref());
+            row::name_agents(tool, agents.as_ref(), None);
+            if !raw_changed && tool.row.agents.is_empty() && !prev.0.is_empty() {
+                tool.row.agents = prev.0;
+                tool.row.target = prev.1;
+                tool.row.subject = prev.2;
+                tool.row.activity = prev.3;
+                tool.row.model = prev.4;
+            }
         });
     }
 
@@ -2417,7 +2436,13 @@ impl Fold {
     fn shown_call(&self, raw: &Map<String, Value>) -> sikemux_view::chat::ToolCall {
         let mut call = tools::call(raw);
         row::name_run(&mut call, &self.runs);
-        self.settled_call(call)
+        let output = matches!(
+            call.row.family,
+            sikemux_view::chat::ToolFamily::Agents | sikemux_view::chat::ToolFamily::Waiting
+        )
+        .then(|| tools::printed(raw.get("rawOutput"), raw.get("content")))
+        .flatten();
+        self.settled_call(call, output.as_ref())
     }
 
     /// A subagent's card counts its calls and names the last one; a change to
@@ -3350,10 +3375,9 @@ impl Fold {
     }
 
     fn note_reached(&mut self, call: &sikemux_view::chat::ToolCall, raw: &Map<String, Value>) {
-        if matches!(
-            tools::sikemux_tool_name(&call.title),
-            "agent_spawn" | "agent_send"
-        ) {
+        let args = row::arguments(call.raw_input.as_ref());
+        let tool = tools::sikemux_tool_of(&call.title, call.raw_input.as_ref(), &args);
+        if matches!(tool.as_ref(), "agent_spawn" | "agent_send") {
             for target in call.row.target.split(',') {
                 if let Some(rest) = target.trim().strip_prefix('@') {
                     let name = rest.split_once(" on ").map_or(rest, |(name, _)| name);
@@ -3447,41 +3471,67 @@ impl Fold {
             let part_count = row.msg.parts.len();
             let mut changed = false;
             for (at, (part, side)) in row.msg.parts.iter().zip(row.sides.iter_mut()).enumerate() {
-                let ChatPart::Text { text, .. } = part else {
-                    continue;
-                };
-                if side.named_scanned > text.len() {
-                    side.named_scanned = 0;
-                }
-                if side.named_scanned == text.len() {
-                    continue;
-                }
-                let Some(slice) = text.get(side.named_scanned..) else {
-                    continue;
-                };
-                side.named_scanned = if streaming && at + 1 == part_count {
-                    trailing_at_start(text).unwrap_or(text.len())
-                } else {
-                    text.len()
-                };
-                if !slice.contains('@') {
-                    continue;
-                }
-                for word in at_words(slice) {
-                    if row
-                        .msg
-                        .named
-                        .iter()
-                        .any(|agent| agent.name.eq_ignore_ascii_case(word))
-                    {
-                        continue;
-                    }
-                    if let Some(agent) = agents.mention(word) {
-                        if !row.msg.named.contains(&agent) {
-                            row.msg.named.push(agent);
-                            changed = true;
+                match part {
+                    ChatPart::Text { text, .. } => {
+                        if side.named_scanned > text.len() {
+                            side.named_scanned = 0;
+                        }
+                        if side.named_scanned == text.len() {
+                            continue;
+                        }
+                        let Some(slice) = text.get(side.named_scanned..) else {
+                            continue;
+                        };
+                        side.named_scanned = if streaming && at + 1 == part_count {
+                            trailing_at_start(text).unwrap_or(text.len())
+                        } else {
+                            text.len()
+                        };
+                        if !slice.contains('@') {
+                            continue;
+                        }
+                        for word in at_words(slice) {
+                            if row
+                                .msg
+                                .named
+                                .iter()
+                                .any(|agent| agent.name.eq_ignore_ascii_case(word))
+                            {
+                                continue;
+                            }
+                            if let Some(agent) = agents.mention(word) {
+                                if !row.msg.named.contains(&agent) {
+                                    row.msg.named.push(agent);
+                                    changed = true;
+                                }
+                            }
                         }
                     }
+                    ChatPart::Tool { tool, .. } if !tool.row.agents.is_empty() => {
+                        for word in tool
+                            .row
+                            .target
+                            .split(", ")
+                            .map(|name| name.trim_start_matches('@'))
+                            .filter(|name| !name.is_empty())
+                        {
+                            if row
+                                .msg
+                                .named
+                                .iter()
+                                .any(|agent| agent.name.eq_ignore_ascii_case(word))
+                            {
+                                continue;
+                            }
+                            if let Some(agent) = agents.mention(word) {
+                                if !row.msg.named.contains(&agent) {
+                                    row.msg.named.push(agent);
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
             if changed {
@@ -3507,23 +3557,40 @@ impl Fold {
             let mut mentioned = Vec::new();
             let mut seen = HashSet::new();
             for (at, (part, side)) in row.msg.parts.iter().zip(row.sides.iter_mut()).enumerate() {
-                let ChatPart::Text { text, .. } = part else {
-                    continue;
-                };
-                side.named_scanned = if streaming && at + 1 == part_count {
-                    trailing_at_start(text).unwrap_or(text.len())
-                } else {
-                    text.len()
-                };
-                if !text.contains('@') {
-                    continue;
-                }
-                for word in at_words(text) {
-                    if seen.insert(word) {
-                        if let Some(agent) = agents.mention(word) {
-                            mentioned.push(agent);
+                match part {
+                    ChatPart::Text { text, .. } => {
+                        side.named_scanned = if streaming && at + 1 == part_count {
+                            trailing_at_start(text).unwrap_or(text.len())
+                        } else {
+                            text.len()
+                        };
+                        if !text.contains('@') {
+                            continue;
+                        }
+                        for word in at_words(text) {
+                            if seen.insert(word) {
+                                if let Some(agent) = agents.mention(word) {
+                                    mentioned.push(agent);
+                                }
+                            }
                         }
                     }
+                    ChatPart::Tool { tool, .. } if !tool.row.agents.is_empty() => {
+                        for word in tool
+                            .row
+                            .target
+                            .split(", ")
+                            .map(|name| name.trim_start_matches('@'))
+                            .filter(|name| !name.is_empty())
+                        {
+                            if seen.insert(word) {
+                                if let Some(agent) = agents.mention(word) {
+                                    mentioned.push(agent);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
             if row.msg.named != mentioned {

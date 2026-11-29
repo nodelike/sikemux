@@ -46,6 +46,7 @@ pub async fn unshelve(core: &Arc<Core>, agent_id: &str, session: Option<&str>) {
         tokio::task::spawn_blocking(move || reading.chats().unshelve(&agent, session.as_deref()))
             .await;
     if let Ok(Some(feed)) = taken {
+        core.chats().know_agents(core, agent_id, &feed);
         (core.chat_above().kept_feed_taken_up)(core, agent_id, &feed);
     }
 }

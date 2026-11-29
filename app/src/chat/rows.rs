@@ -155,7 +155,14 @@ pub(super) fn row(
                     .child(self::part(row, part, user, pen, looks, window, cx))
                     .into_any_element(),
                 Shown::Part(part) => self::part(row, part, user, pen, looks, window, cx),
-                Shown::Run(calls) => tools::run(&calls, live && at + 1 == count, looks, window, cx),
+                Shown::Run(calls) => tools::run(
+                    &calls,
+                    &row.message.named,
+                    live && at + 1 == count,
+                    looks,
+                    window,
+                    cx,
+                ),
                 Shown::Sent(part, call) => {
                     sent_letter(row, part.id(), call, pen, looks, window, cx)
                 }
@@ -508,10 +515,11 @@ fn sent_letter(
     let key = format!("sent:{id}");
     let open = looks.reading.opened.contains(&key);
     let (toggle, toggled) = (team::holding(looks), key.clone());
-    let to = tools::agents_reached(&call.row, TEXT_XS_H, looks, cx).unwrap_or_else(|| {
-        let to = div().flex_none().child(call.row.target.clone());
-        vec![to.into_any_element()]
-    });
+    let to = tools::agents_reached(&call.row, &row.message.named, TEXT_XS_H, looks, cx)
+        .unwrap_or_else(|| {
+            let to = div().flex_none().child(call.row.target.clone());
+            vec![to.into_any_element()]
+        });
     let line = team::line(&key, open, looks)
         .clicks(move |_, _, cx| toggle(cx, &|reading| reading.toggle(&toggled)))
         .child(
@@ -1637,6 +1645,7 @@ pub(super) fn subagent(
                     }
                     Shown::Run(calls) => tools::run(
                         &calls,
+                        &row.message.named,
                         live && ix + 1 == rows.len() && at + 1 == count,
                         looks,
                         window,
