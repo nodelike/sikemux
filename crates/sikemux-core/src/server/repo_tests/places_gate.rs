@@ -1221,7 +1221,7 @@ async fn a_push_other_projects_ask_about_waits_on_one_call_naming_them_all() {
     assert!(!question.contains("shop on Vercel"), "{question}");
     assert_eq!(offers(&asked[0]), ["allow", "refuse"]);
     let said = asked[0].options[0].detail.clone().unwrap_or_default();
-    let claims = "This folder says it is linked to the Vercel project shop:";
+    let claims = "says it is linked to the Vercel project shop.";
     assert!(said.contains(claims), "{said}");
     answer(&core, &asked[0].id, "allow").await;
     core.ship().turn_started("agent");

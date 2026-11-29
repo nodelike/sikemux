@@ -301,21 +301,31 @@ pub(super) fn call_for(
         Some(Target::Vercel { .. })
     );
     let once = asking.is_some_and(|asking| asking.once);
-    let covers = of_others.then(|| {
+    let covers = asking.filter(|_| of_others).map(|asking| {
+        let projects: HashSet<&str> = (asking.among.iter())
+            .map(|asker| asker.project.as_str())
+            .collect();
+        let whose = match (asking.among.len(), projects.len()) {
+            (1, _) => "This place is on another project's list of places.",
+            (_, 1) => "These places are on another project's list of places.",
+            _ => "These places are on other projects' lists of places.",
+        };
         let why = match on_vercel {
             true => " A deploy on Vercel doesn't say which project it is for, so every project's Vercel place that waits for your yes is named.",
             false => "",
         };
-        let linked = on_vercel.then(|| places::found::vercel_link(cwd));
+        // A command that names its own folder, project or account doesn't deploy by this link.
+        let linked = (on_vercel && !names_its_own(&ship.what))
+            .then(|| places::found::vercel_link(cwd));
         let link = linked.flatten().map_or_else(String::new, |project| {
-            format!(" This folder says it is linked to the Vercel project {project}: that is the folder's own claim, and nothing was decided by it.")
+            format!(" The folder this was run from says it is linked to the Vercel project {project}. That is only the folder's claim: the command may deploy another project, and nothing was decided by it.")
         });
         let yes = match once {
             true => "runs this once",
             false => "covers this command from this folder until the agent's turn ends",
         };
         format!(
-            "This names another project's production, not this work's own.{why}{link} Your yes {yes} and changes no place's level."
+            "{whose}{why}{link} Your yes {yes} and changes no place's level."
         )
     });
     let question = match &write {
@@ -650,7 +660,7 @@ pub(super) fn gate(
                 project: project.to_owned(),
                 cwd: cwd.to_owned(),
                 at: epoch_ms(),
-                environment: Some(place.name().to_owned()),
+                environment: Some(named.clone()),
                 why: why.clone(),
                 because: None,
                 deploy: None,
@@ -830,7 +840,8 @@ pub async fn gate_answered(core: &Arc<Core>, call: &PersonCall, typed: Option<St
         .answer
         .as_ref()
         .and_then(|answer| answer.option.clone());
-    let once = person_calls::key_of(core, &call.id).is_some_and(|key| key.contains(":action:"));
+    let key = person_calls::key_of(core, &call.id).unwrap_or_default();
+    let (once, of_others) = (key.contains(":action:"), key.contains(EXACTLY));
     {
         let mut state = core.ship().state.locked();
         let mut waiting: Vec<String> = (state.holds.iter())
@@ -885,6 +896,10 @@ pub async fn gate_answered(core: &Arc<Core>, call: &PersonCall, typed: Option<St
         ),
         _ if said_yes(option.as_deref()) && once => format!(
             "The person said yes on the call \"{}\". Run exactly `{action}` again now. The yes lets it run once, and stands until it runs without failing.",
+            asked
+        ),
+        _ if said_yes(option.as_deref()) && of_others => format!(
+            "The person said yes on the call \"{}\". Run exactly `{action}` again now, from the same folder; the yes covers this command from this folder until the end of this turn.",
             asked
         ),
         _ if said_yes(option.as_deref()) => format!(
