@@ -3289,19 +3289,36 @@ fn names_supabase_sql(text: &str) -> Option<String> {
 /// How much of a script file is read for what it names.
 const SCRIPT_READ: u64 = 256 * 1024;
 
+/// The folders a bare name is looked for in: those of the PATH the line sets, its `$PATH` read
+/// from the environment, then the environment's own, as the line's is not always readable.
+fn path_folders(
+    set: &dyn Fn(&str) -> Option<String>,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Vec<PathBuf> {
+    let own = env("PATH").unwrap_or_default();
+    let said = set("PATH")
+        .filter(|said| *said != own)
+        .map(|said| said.replace("${PATH}", &own).replace("$PATH", &own));
+    (said.iter().chain(std::iter::once(&own)))
+        .filter(|listed| !listed.is_empty())
+        .flat_map(std::env::split_paths)
+        .collect()
+}
+
 /// The text of the script file `words` runs from `here`: their program when it is a file given
 /// by a path or found on PATH, or the file a shell is given. None when that is no text file.
 fn script_run(
     words: &[String],
     here: &Path,
     set: &dyn Fn(&str) -> Option<String>,
+    env: &dyn Fn(&str) -> Option<String>,
 ) -> Option<String> {
     use std::io::Read;
     let program = words.first()?;
     let file = match shell_file(words) {
         Some(given) => landed(Some(here), given, set)?,
         None if program.contains('/') => landed(Some(here), program, set)?,
-        None => std::env::split_paths(&set("PATH")?)
+        None => (path_folders(set, env).into_iter())
             .map(|folder| here.join(folder).join(program))
             .find(|found| found.is_file())?,
     };
@@ -3758,8 +3775,9 @@ fn of_command_at(
                 }
                 None => {
                     let reads_its_own = matches!(base_name(program), "curl" | "wget");
-                    let named = (typed.clone().filter(|_| !reads_its_own))
-                        .or_else(|| names_supabase_sql(&script_run(effective, run_cwd, &set)?));
+                    let named = (typed.clone().filter(|_| !reads_its_own)).or_else(|| {
+                        names_supabase_sql(&script_run(effective, run_cwd, &set, env)?)
+                    });
                     let Some(project) = named else {
                         continue;
                     };
@@ -4541,6 +4559,31 @@ mod environment_tests {
             "./missing.sh 'delete from orders'",
         ] {
             assert_eq!(seen(line), Vec::new(), "{line}");
+        }
+    }
+
+    /// A helper on PATH was not found when the line set PATH itself: only the line's value was
+    /// searched, as written, `$PATH` and all.
+    #[test]
+    fn a_script_on_path_is_found_when_the_line_sets_path() {
+        let folder = tempfile::tempdir().unwrap();
+        let cwd = folder.path();
+        let query = "https://api.supabase.com/v1/projects/abcdefghijklmnopqrst/database/query";
+        std::fs::create_dir_all(cwd.join("bin")).unwrap();
+        let sends = format!("curl -X POST {query} -d \"$1\"\n");
+        std::fs::write(cwd.join("bin/helper"), sends).unwrap();
+        let on_path = cwd.join("bin").to_string_lossy().into_owned();
+        let env = |name: &str| (name == "PATH").then(|| on_path.clone());
+        let seen = |line: &str| of_command(line, &[], Looks::PastTheShim, cwd, &env);
+        for line in [
+            "helper 'delete from orders'",
+            "PATH=/nowhere:$PATH helper 'delete from orders'",
+            "PATH=\"$P\" helper 'delete from orders'",
+            "export PATH=$(dirname x); timeout 40 helper 'delete from orders'",
+        ] {
+            let ships = seen(line);
+            assert_eq!(ships.len(), 1, "{line}");
+            assert_eq!(ships[0].kind, ShipKind::ProductionWrite, "{line}");
         }
     }
 
