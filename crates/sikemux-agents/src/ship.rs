@@ -3302,21 +3302,24 @@ fn names_supabase_sql(text: &str) -> Option<String> {
 }
 
 /// The one value `text` sets `name` to as written, as `NAME=value` or `name = "value"`; none
-/// when it is worked out as the script runs, or set to more than one.
+/// when any place that sets it works the value out as the script runs, or two set it differently.
 fn set_in<'a>(text: &'a str, name: &str) -> Option<&'a str> {
     let word = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
     let mut values = text.match_indices(name).filter_map(|(at, _)| {
         let starts = !text.get(..at)?.ends_with(word);
         let after = text.get(at + name.len()..)?.trim_start_matches([' ', '\t']);
-        let value = after.strip_prefix('=')?.trim_start_matches([' ', '\t']);
+        let set = after
+            .strip_prefix('=')
+            .filter(|set| starts && !set.starts_with('='))?;
+        let value = set.trim_start_matches([' ', '\t']);
         let value = value.strip_prefix(['"', '\'']).unwrap_or(value);
         let (value, rest) = value.split_at(value.find(|c: char| !word(c)).unwrap_or(value.len()));
         let whole = (rest.chars().next())
             .is_none_or(|c| c.is_whitespace() || matches!(c, '"' | '\'' | ';'));
-        (starts && whole && !value.is_empty()).then_some(value)
+        Some((whole && !value.is_empty()).then_some(value))
     });
-    let first = values.next()?;
-    values.all(|value| value == first).then_some(first)
+    let first = values.next()??;
+    values.all(|value| value == Some(first)).then_some(first)
 }
 
 /// How much of a script file is read for what it names.
@@ -4794,6 +4797,10 @@ mod environment_tests {
             ),
             (
                 format!("REF=one\nREF=two\ncurl {projects}/$REF/database/query\n"),
+                Some("$REF"),
+            ),
+            (
+                format!("REF=one\n[ $1 = two ] && REF=$TWO\ncurl {projects}/$REF/database/query\n"),
                 Some("$REF"),
             ),
             (
