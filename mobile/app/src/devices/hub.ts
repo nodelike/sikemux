@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from 'react';
 import { AppState } from 'react-native';
 import { CoreEvent, MobileError, type ConnectionLike, type CoreListener } from '@sikemux/native';
 
@@ -381,8 +381,14 @@ async function connect(core: string, found: Entry) {
     .then((host) => {
       const known = knownDevices().find((device) => device.core === core);
       const access = host.access ?? known?.access;
-      if (known?.model === host.model && known.channel === host.channel && known.access === access) return;
-      return updateDevice(core, { model: host.model, channel: host.channel, ...(access ? { access } : {}) }).then(reloadDevices);
+      if (known?.model === host.model && known.channel === host.channel && known.version === host.version && known.access === access)
+        return;
+      return updateDevice(core, {
+        model: host.model,
+        channel: host.channel,
+        version: host.version,
+        ...(access ? { access } : {}),
+      }).then(reloadDevices);
     })
     .catch((error: unknown) => console.warn('sikemux: could not keep what the host says it is', error));
 }
@@ -637,6 +643,45 @@ export function connectionOf(live: Live | undefined): ConnectionLike | undefined
 export function useLive(core: string, watching = true): Live {
   useEffect(() => (watching ? watch(core) : undefined), [core, watching]);
   return useHost(core, () => liveOf(core));
+}
+
+/** Every listed host's live state, watching each while mounted; only changes on those hosts re-render. */
+export function useAllLive(cores: readonly string[], watching = true): Readonly<Record<string, Live>> {
+  const key = cores.join('\0');
+  const stableCores = useMemo(() => (key ? key.split('\0') : []), [key]);
+  useEffect(() => {
+    if (!watching || !stableCores.length) return;
+    const stop = stableCores.map((core) => watch(core));
+    return () => stop.forEach((unwatch) => unwatch());
+  }, [stableCores, watching]);
+
+  const cache = useRef<Readonly<Record<string, Live>>>({});
+  const subscribe = useCallback(
+    (listener: () => void) => {
+      const off = stableCores.map((core) => subscribeHost(core, listener));
+      return () => off.forEach((fn) => fn());
+    },
+    [stableCores],
+  );
+  const getSnapshot = useCallback(() => {
+    const prev = cache.current;
+    let same = Object.keys(prev).length === stableCores.length;
+    if (same) {
+      for (const core of stableCores) {
+        if (prev[core] !== liveOf(core)) {
+          same = false;
+          break;
+        }
+      }
+    }
+    if (same) return prev;
+    const next: Record<string, Live> = {};
+    for (const core of stableCores) next[core] = liveOf(core);
+    cache.current = next;
+    return next;
+  }, [stableCores]);
+
+  return useSyncExternalStore(subscribe, getSnapshot);
 }
 
 /** A host's live state only while `needed`, for a screen already watching it; until then its changes re-render nothing. */

@@ -6,25 +6,89 @@ struct DeviceScreen: View {
     var linkedTab: Route.DeviceTab?
 
     var body: some View {
-        DeviceContent(core: core, linkedTab: linkedTab).watching(core)
+        DeviceStandalone(core: core, linkedTab: linkedTab).watching(core)
     }
 }
 
-private struct DeviceContent: View {
+private struct DeviceStandalone: View {
     @Environment(\.palette) private var palette
     let core: String
     let linkedTab: Route.DeviceTab?
     private let hub = Hub.shared
-
-    @State private var tab: Route.DeviceTab = .agents
-    @State private var followedLink = false
+    @State private var searching = false
     @State private var picking = false
     @State private var options = false
-    @State private var filter: String?
-    @State private var held: String?
-    @State private var searching = false
     @State private var scrolled: CGFloat = 0
     @State private var headHeight: CGFloat = 0
+    @State private var tab: Route.DeviceTab = .agents
+
+    var body: some View {
+        let live = hub.live(core)
+        let device = hub.device(core)
+        let status = HostStatus(live, device: device)
+        let showOnline = status.online || (status.stale && live.quietReconnect)
+        let view = live.view
+        let hostName = device?.displayName ?? String(localized: "Host")
+        let titleShown = Double(min(1, max(0, (scrolled - (headHeight - 48)) / 36)))
+
+        Screen {
+            Nav(
+                title: {
+                    HostTitle(
+                        name: hostName, online: showOnline,
+                        project: view.map { DeviceBody.projectLabel($0, device: device) }, shown: titleShown,
+                        onPick: view.flatMap { DeviceBody.pickable($0, device: device) ? { picking = true } : nil })
+                },
+                end: {
+                    if let view, !status.unpaired {
+                        let scope = view.project(id: device?.project)
+                        if status.online && !searching && tab != .artifacts {
+                            IconButton(icon: Icons.search, label: "Search chats") {
+                                Haptics.tap()
+                                searching = true
+                            }
+                        }
+                        if device?.access == .full && status.online {
+                            Button {
+                                Haptics.tap()
+                                Router.shared.push(.newChat(core: core, project: scope?.id))
+                            } label: {
+                                IconView(icon: Icons.plus, size: 20)
+                                    .foregroundStyle(palette.ink)
+                                    .frame(width: 44, height: 44)
+                                    .contentShape(Circle())
+                            }
+                            .buttonStyle(PressFade())
+                            .accessibilityLabel("New chat")
+                        }
+                    }
+                    if device != nil { IconButton(icon: Icons.more, label: "Options") { options = true } }
+                })
+            DeviceBody(
+                core: core, linkedTab: linkedTab, searching: $searching, picking: $picking, tab: $tab,
+                scrolled: $scrolled, headHeight: $headHeight)
+        }
+        .sheet(shown: $options) {
+            if let device { ForgetSheet(device: device) { options = false } }
+        }
+    }
+}
+
+/// Shared single-host content used both inside HomeScreen (for 1 paired host or a selected host pill) and DeviceScreen.
+struct DeviceBody: View {
+    @Environment(\.palette) private var palette
+    let core: String
+    var linkedTab: Route.DeviceTab?
+    @Binding var searching: Bool
+    @Binding var picking: Bool
+    @Binding var tab: Route.DeviceTab
+    @Binding var scrolled: CGFloat
+    @Binding var headHeight: CGFloat
+    private let hub = Hub.shared
+
+    @State private var followedLink = false
+    @State private var filter: String?
+    @State private var held: String?
     @State private var barHeight: CGFloat = 34
     @State private var listHeight: CGFloat = 0
     /// The rows that need the person scrolled out of the list, for the chips at its edges.
@@ -37,7 +101,6 @@ private struct DeviceContent: View {
         let live = hub.live(core)
         let device = hub.device(core)
         let status = HostStatus(live, device: device)
-        let showOnline = status.online || (status.stale && live.quietReconnect)
         let view = live.view
         let hostName = device?.displayName ?? String(localized: "Host")
         let away: Bool = {
@@ -45,18 +108,7 @@ private struct DeviceContent: View {
             return status.problem != nil
         }()
 
-        Screen {
-            Nav(
-                title: {
-                    HostTitle(
-                        name: hostName, online: showOnline,
-                        project: view.map { projectLabel($0, device: device) }, shown: titleShown,
-                        onPick: view.flatMap { pickable($0, device: device) ? { picking = true } : nil })
-                },
-                end: {
-                    if let view, !status.unpaired { navActions(view, device: device, status: status) }
-                    if device != nil { IconButton(icon: Icons.more, label: "Options") { options = true } }
-                })
+        Group {
             if view == nil || status.unpaired { HostHead(name: hostName, line: status.line, online: status.online) }
             if let view, searching, !status.unpaired {
                 ChatSearch(
@@ -72,11 +124,7 @@ private struct DeviceContent: View {
                 Working().frame(maxWidth: .infinity, maxHeight: .infinity).padding(.bottom, 120)
             }
         }
-        .sheet(shown: $options) {
-            if let device { ForgetSheet(device: device) { options = false } }
-        }
         .onAppear {
-            // Coming back from a chat shows this screen again; the tab switched to then stays.
             guard !followedLink else { return }
             followedLink = true
             follow(linkedTab)
@@ -141,9 +189,9 @@ private struct DeviceContent: View {
                 ScrollView(showsIndicators: false) {
                     VStack(spacing: 0) {
                         ProjectHead(
-                            title: projectLabel(view, device: device), line: shownFacts,
+                            title: Self.projectLabel(view, device: device), line: shownFacts,
                             provider: filtering ? provider : nil,
-                            onPick: pickable(view, device: device) ? { picking = true } : nil
+                            onPick: Self.pickable(view, device: device) ? { picking = true } : nil
                         )
                         .onGeometryChange(for: CGFloat.self) {
                             $0.size.height
@@ -249,38 +297,13 @@ private struct DeviceContent: View {
     }
 
     /// What the big title says: the project in view, or All projects.
-    private func projectLabel(_ view: DeviceView, device: PairedDevice?) -> String {
+    static func projectLabel(_ view: DeviceView, device: PairedDevice?) -> String {
         view.project(id: device?.project)?.name ?? String(localized: "All projects")
     }
 
     /// The title opens the project picker when there is something to pick.
-    private func pickable(_ view: DeviceView, device: PairedDevice?) -> Bool {
-        !view.workspace.projects.isEmpty || Self.providers(view, view.project(id: device?.project)).count > 1
-    }
-
-    /// New chat, in the bar beside Options.
-    @ViewBuilder
-    private func navActions(_ view: DeviceView, device: PairedDevice?, status: HostStatus) -> some View {
-        let scope = view.project(id: device?.project)
-        if status.online && !searching && tab != .artifacts {
-            IconButton(icon: Icons.search, label: "Search chats") {
-                Haptics.tap()
-                searching = true
-            }
-        }
-        if device?.access == .full && status.online {
-            Button {
-                Haptics.tap()
-                Router.shared.push(.newChat(core: core, project: scope?.id))
-            } label: {
-                IconView(icon: Icons.plus, size: 20)
-                    .foregroundStyle(palette.ink)
-                    .frame(width: 44, height: 44)
-                    .contentShape(Circle())
-            }
-            .buttonStyle(PressFade())
-            .accessibilityLabel("New chat")
-        }
+    static func pickable(_ view: DeviceView, device: PairedDevice?) -> Bool {
+        !view.workspace.projects.isEmpty || providers(view, view.project(id: device?.project)).count > 1
     }
 
     private func switchTo(_ next: Route.DeviceTab) {
@@ -346,7 +369,7 @@ private struct HostTitle: View {
     }
 }
 
-private struct OnlineDot: View {
+struct OnlineDot: View {
     @Environment(\.palette) private var palette
     let online: Bool
 
@@ -442,7 +465,7 @@ private struct HostHead: View {
 }
 
 /// Agents, Terminals and Calls as one segmented control, each with its icon in its own colour.
-private struct HostTabs: View {
+struct HostTabs: View {
     @Environment(\.palette) private var palette
     let tab: Route.DeviceTab
     let calling: Int
@@ -506,7 +529,7 @@ private struct HostTabs: View {
 }
 
 /// What runs in a project, as its row in the project sheet shows it.
-private struct ProjectTail: View {
+struct ProjectTail: View {
     @Environment(\.palette) private var palette
     let view: DeviceView
     let project: ProjectInfo

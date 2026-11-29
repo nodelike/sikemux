@@ -54,18 +54,11 @@ enum Route: Hashable {
         }
     }
 
-    /// The screens a link to this one opens over, so back goes where it would have.
-    var under: [Route] {
-        switch self {
-        case .chat(let core, _), .call(let core, _), .artifact(let core, _, _), .newChat(let core, _, _),
-            .pairing(let core):
-            [.device(core: core)]
-        default: []
-        }
-    }
+    /// The screens a link to this one opens over; Home sits at the root underneath.
+    var under: [Route] { [] }
 }
 
-/// The stack of screens over the devices list.
+/// The stack of screens over Home.
 @MainActor @Observable
 final class Router {
     static let shared = Router()

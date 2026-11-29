@@ -1,7 +1,7 @@
 import SikemuxCore
 import SwiftUI
 
-/// Forgets a host and goes back to Devices.
+/// Forgets a host and returns to Home.
 @MainActor @Observable
 final class Forgetting {
     private(set) var busy = false

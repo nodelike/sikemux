@@ -1,6 +1,6 @@
 import { router } from 'expo-router';
 
-/** Returns to the Devices screen already under everything, rather than stacking a second one. */
+/** Returns to the Home screen already under everything, rather than stacking a second one. */
 export function goHome() {
   router.dismissTo('/');
 }

@@ -15,7 +15,7 @@ import { forget } from './hub';
 import { forgotHost } from './hostJoins';
 import { deviceKind, deviceName, type PairedDevice } from './paired';
 
-/** Forgets a host and goes back to Devices; a failure stays to be shown. */
+/** Forgets a host and returns to Home; a failure stays to be shown. */
 export function useForget(device: PairedDevice | undefined, done?: () => void) {
   const [forgetting, setForgetting] = useState(false);
   const [problem, setProblem] = useState<string>();
@@ -43,7 +43,7 @@ export function useForget(device: PairedDevice | undefined, done?: () => void) {
     }
     haptics.success();
     done?.();
-    goHome();
+    if (router.canGoBack()) goHome();
   };
 
   return { forgetting, problem, leave };

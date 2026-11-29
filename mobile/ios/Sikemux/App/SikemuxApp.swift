@@ -104,7 +104,7 @@ struct RootView: View {
                     RestoreAccountScreen(deletesAt: deletesAt)
                 } else if hub.loaded {
                     NavigationStack(path: $router.path) {
-                        DevicesScreen()
+                        HomeScreen()
                             .navigationDestination(for: Route.self) { ScreenFor(route: $0) }
                     }
                 }

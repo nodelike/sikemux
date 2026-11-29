@@ -405,11 +405,15 @@ final class Hub {
         found.host = host
         let known = device(found.core)
         let access = host.access ?? known?.access
-        guard known?.model != host.model || known?.channel != host.channel || known?.access != access else { return }
+        guard
+            known?.model != host.model || known?.channel != host.channel || known?.version != host.version
+                || known?.access != access
+        else { return }
         await update(found.core) {
             if let access { $0.access = access }
             $0.model = host.model
             $0.channel = host.channel
+            $0.version = host.version
         }
     }
 

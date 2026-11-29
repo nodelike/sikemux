@@ -15,6 +15,7 @@ export type PairedDevice = {
   name?: string;
   model?: string;
   channel?: BuildChannel;
+  version?: string;
   /** The project the device screen is scoped to; absent shows them all. */
   project?: string;
   /** The host's theme colours as last seen, so its screens open in them before it connects. */

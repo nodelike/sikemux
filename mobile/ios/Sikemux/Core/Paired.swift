@@ -19,6 +19,7 @@ struct PairedDevice: Codable, Hashable, Identifiable {
     var name: String?
     var model: String?
     var channel: BuildChannel?
+    var version: String?
     /// The project the device screen is scoped to; absent shows them all.
     var project: String?
     /// The host's theme colours as last seen, so its screens open in them before it connects.

@@ -21,7 +21,7 @@ export function Crashed({ error, retry }: ErrorBoundaryProps) {
       actions={
         <>
           <Button kind="primary" title={t('Try again')} onPress={() => retry().catch(alertFailure(t("Couldn't try again")))} />
-          <Button kind="text" title={t('Go to Devices')} onPress={goHome} />
+          <Button kind="text" title={t('Go to Home')} onPress={goHome} />
         </>
       }>
       <Text style={styles.body} selectable>
