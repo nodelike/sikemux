@@ -436,6 +436,51 @@ mod reducer {
     }
 
     #[test]
+    fn activity_shows_waiting_subagent_after_parent_answer_until_subagent_finishes() {
+        let mut chat = Chat::running();
+        chat.update(json!({
+            "sessionUpdate": "subagent_spawned",
+            "subagentSessionId": "sub-1",
+            "name": "Progress Calculation Researcher",
+            "task": "Verify coverage calculation"
+        }));
+        chat.flush();
+        assert_eq!(
+            chat.head().activity,
+            Some(ChatActivity::Subagent {
+                name: "Progress Calculation Researcher".into(),
+                count: 1,
+            })
+        );
+
+        chat.update(json!({
+            "sessionUpdate": "agent_thought_chunk",
+            "messageId": "m-thought",
+            "content": { "type": "text", "text": "Checking live records" }
+        }));
+        chat.flush();
+        assert_eq!(chat.head().activity, Some(ChatActivity::Thinking));
+
+        chat.update(chunk("Yes, it's accurate — no bug.", "m-answer"));
+        chat.flush();
+        assert_eq!(
+            chat.head().activity,
+            Some(ChatActivity::Subagent {
+                name: "Progress Calculation Researcher".into(),
+                count: 1,
+            })
+        );
+
+        chat.update(json!({
+            "sessionUpdate": "subagent_state_update",
+            "subagentSessionId": "sub-1",
+            "state": "completed"
+        }));
+        chat.flush();
+        assert_eq!(chat.head().activity, Some(ChatActivity::Thinking));
+    }
+
+    #[test]
     fn a_catch_up_after_the_turn_clears_what_the_agent_was_doing() {
         let mut chat = Chat::new();
         chat.ready()

@@ -9,7 +9,7 @@ use sikemux_markdown::{Doc, MarkdownOptions, MdChange, MdOp, Patch};
 
 use sikemux_view::chat::{
     ChatActivity, ChatChange, ChatConnection, ChatHead, ChatMessage, ChatPage, ChatPart, ChatRole,
-    ChatView, PartTree, SubagentCard, ToolStatus,
+    ChatView, PartTree, SubagentCard, SubagentState, ToolStatus,
 };
 
 use super::event::ChatEvent;
@@ -653,7 +653,32 @@ impl Fold {
                 _ => None,
             })
         });
-        Some(running.map_or(ChatActivity::Thinking, |row| ChatActivity::Call { row }))
+        if let Some(row) = running {
+            return Some(ChatActivity::Call { row });
+        }
+        if let Some(first) = self.head.running_subagents.first() {
+            if self.waiting_on_subagent() {
+                return Some(ChatActivity::Subagent {
+                    name: first.name.clone(),
+                    count: self.head.running_subagents.len() as u32,
+                });
+            }
+        }
+        Some(ChatActivity::Thinking)
+    }
+
+    fn waiting_on_subagent(&self) -> bool {
+        let Some(last) = self.main.rows.last() else {
+            return false;
+        };
+        if last.msg.role != ChatRole::Assistant {
+            return false;
+        }
+        match last.msg.parts.last() {
+            Some(ChatPart::Text { .. }) => true,
+            Some(ChatPart::Subagent { subagent, .. }) => subagent.state == SubagentState::Running,
+            _ => false,
+        }
     }
 
     fn settle_active_tool(&mut self) {

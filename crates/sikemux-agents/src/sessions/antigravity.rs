@@ -79,41 +79,144 @@ pub fn subagent_started(parent: &str, prompt: &str, taken: &[String]) -> Option<
     })
 }
 
-/// How far a subagent conversation has got, as Antigravity's summary of it says.
+/// How far a subagent conversation has got, from its own step log and Antigravity's summary.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SubagentRun {
     Working,
-    Idle,
+    Idle { last_step: Option<i64> },
+    Failed,
     Killed,
     Gone,
 }
 
-pub fn subagent_run(child: &str) -> SubagentRun {
-    let row = summaries_db().and_then(|conn| {
-        conn.query_row(
-            "SELECT status, killed, not_fully_idle FROM conversation_summaries \
-             WHERE conversation_id = ?1",
-            [child],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, bool>(1)?,
-                    row.get::<_, bool>(2)?,
-                ))
-            },
-        )
-        .ok()
-    });
-    match row {
-        None => SubagentRun::Gone,
-        Some((_, true, _)) => SubagentRun::Killed,
-        Some((status, _, false)) if status == "CASCADE_RUN_STATUS_IDLE" => SubagentRun::Idle,
-        Some(_) => SubagentRun::Working,
-    }
-}
+const STEP_PENDING: i64 = 1;
+const STEP_RUNNING: i64 = 2;
+const STEP_CANCELLED: i64 = 6;
+const STEP_GENERATING: i64 = 8;
+const PLANNER_STEP: i64 = 15;
 
 /// The step Antigravity records when an error ends a turn.
 const ERROR_STEP: i64 = 17;
+
+enum StepsState {
+    Missing,
+    Busy,
+    Active,
+    Cancelled,
+    Failed,
+    At { idx: i64, planner: bool },
+}
+
+enum SummaryState {
+    Missing,
+    Busy,
+    Killed,
+    Working,
+    Idle,
+}
+
+fn open_read_only(path: &Path) -> Result<Connection, rusqlite::Error> {
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    conn.busy_timeout(std::time::Duration::from_millis(100))?;
+    Ok(conn)
+}
+
+fn steps_state(root: &Path, child: &str) -> StepsState {
+    if !is_conversation_id(child) {
+        return StepsState::Missing;
+    }
+    let db = root.join(format!("conversations/{child}.db"));
+    if !db.exists() {
+        return StepsState::Missing;
+    }
+    let conn = match open_read_only(&db) {
+        Ok(conn) => conn,
+        Err(_) => return StepsState::Busy,
+    };
+    let active = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM steps WHERE status IN (?1, ?2, ?3))",
+        [STEP_PENDING, STEP_RUNNING, STEP_GENERATING],
+        |row| row.get::<_, bool>(0),
+    );
+    match active {
+        Ok(true) => return StepsState::Active,
+        Ok(false) => {}
+        Err(_) => return StepsState::Busy,
+    }
+    match conn.query_row(
+        "SELECT idx, step_type, status FROM steps ORDER BY idx DESC LIMIT 1",
+        [],
+        |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        },
+    ) {
+        Ok((_, _, status)) if status == STEP_CANCELLED => StepsState::Cancelled,
+        Ok((_, kind, _)) if kind == ERROR_STEP => StepsState::Failed,
+        Ok((idx, kind, _)) => StepsState::At {
+            idx,
+            planner: kind == PLANNER_STEP,
+        },
+        Err(rusqlite::Error::QueryReturnedNoRows) => StepsState::Active,
+        Err(_) => StepsState::Busy,
+    }
+}
+
+fn summary_state(root: &Path, child: &str) -> SummaryState {
+    let db = root.join("conversation_summaries.db");
+    if !db.exists() {
+        return SummaryState::Missing;
+    }
+    let conn = match open_read_only(&db) {
+        Ok(conn) => conn,
+        Err(_) => return SummaryState::Busy,
+    };
+    match conn.query_row(
+        "SELECT status, killed, not_fully_idle FROM conversation_summaries \
+         WHERE conversation_id = ?1",
+        [child],
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, bool>(1)?,
+                row.get::<_, bool>(2)?,
+            ))
+        },
+    ) {
+        Err(rusqlite::Error::QueryReturnedNoRows) => SummaryState::Missing,
+        Err(_) => SummaryState::Busy,
+        Ok((_, true, _)) => SummaryState::Killed,
+        Ok((status, false, false)) if status == "CASCADE_RUN_STATUS_IDLE" => SummaryState::Idle,
+        Ok(_) => SummaryState::Working,
+    }
+}
+
+fn subagent_run_in(root: &Path, child: &str) -> SubagentRun {
+    match (steps_state(root, child), summary_state(root, child)) {
+        (StepsState::Cancelled, _) | (_, SummaryState::Killed) => SubagentRun::Killed,
+        (StepsState::Failed, _) => SubagentRun::Failed,
+        (StepsState::Active | StepsState::Busy, _)
+        | (_, SummaryState::Working | SummaryState::Busy) => SubagentRun::Working,
+        (StepsState::Missing, SummaryState::Missing) => SubagentRun::Gone,
+        (StepsState::At { planner: false, .. }, _) => SubagentRun::Working,
+        (StepsState::At { idx, planner: true }, SummaryState::Idle | SummaryState::Missing) => {
+            SubagentRun::Idle {
+                last_step: Some(idx),
+            }
+        }
+        (StepsState::Missing, SummaryState::Idle) => SubagentRun::Idle { last_step: None },
+    }
+}
+
+pub fn subagent_run(child: &str) -> SubagentRun {
+    let Some(root) = antigravity_root() else {
+        return SubagentRun::Gone;
+    };
+    subagent_run_in(&root, child)
+}
 
 fn steps_db(session: &str) -> Option<Connection> {
     if !is_conversation_id(session) {
@@ -338,5 +441,99 @@ impl AgentOps for Antigravity {
         env.get("GEMINI_API_KEY")
             .is_some_and(|key| !key.trim().is_empty())
             .then_some("gemini-api-key")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_summaries(root: &Path, child: &str, status: &str, killed: bool, not_fully_idle: bool) {
+        let conn = Connection::open(root.join("conversation_summaries.db")).expect("summaries db");
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                status TEXT NOT NULL,
+                killed INTEGER NOT NULL,
+                not_fully_idle INTEGER NOT NULL
+            )",
+            [],
+        )
+        .expect("create summaries");
+        conn.execute(
+            "INSERT OR REPLACE INTO conversation_summaries (conversation_id, status, killed, not_fully_idle)
+             VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![child, status, i64::from(killed), i64::from(not_fully_idle)],
+        )
+        .expect("insert summary");
+    }
+
+    fn write_steps(root: &Path, child: &str, rows: &[(i64, i64, i64)]) {
+        let dir = root.join("conversations");
+        std::fs::create_dir_all(&dir).expect("conversations dir");
+        let conn = Connection::open(dir.join(format!("{child}.db"))).expect("steps db");
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS steps (
+                idx INTEGER PRIMARY KEY,
+                step_type INTEGER NOT NULL,
+                status INTEGER NOT NULL
+            )",
+            [],
+        )
+        .expect("create steps");
+        conn.execute("DELETE FROM steps", []).expect("clear steps");
+        for &(idx, step_type, status) in rows {
+            conn.execute(
+                "INSERT INTO steps (idx, step_type, status) VALUES (?1, ?2, ?3)",
+                [idx, step_type, status],
+            )
+            .expect("insert step");
+        }
+    }
+
+    #[test]
+    fn subagent_stays_working_when_summary_is_overwritten_idle_mid_run() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let child = "314e78d0-72a1-4bbd-a65f-67af89fdfefb";
+        write_summaries(temp.path(), child, "CASCADE_RUN_STATUS_IDLE", false, false);
+
+        write_steps(
+            temp.path(),
+            child,
+            &[(48, 15, 3), (49, 132, 3), (50, 132, 3)],
+        );
+        assert_eq!(subagent_run_in(temp.path(), child), SubagentRun::Working);
+
+        write_steps(
+            temp.path(),
+            child,
+            &[(48, 15, 3), (49, 132, 3), (50, 132, 3), (51, 15, 8)],
+        );
+        assert_eq!(subagent_run_in(temp.path(), child), SubagentRun::Working);
+    }
+
+    #[test]
+    fn subagent_finishes_only_at_done_planner_step_and_detects_cancel_or_error() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let child = "314e78d0-72a1-4bbd-a65f-67af89fdfefb";
+        write_summaries(temp.path(), child, "CASCADE_RUN_STATUS_IDLE", false, false);
+
+        write_steps(temp.path(), child, &[(85, 132, 3), (86, 15, 3)]);
+        assert_eq!(
+            subagent_run_in(temp.path(), child),
+            SubagentRun::Idle {
+                last_step: Some(86)
+            }
+        );
+
+        write_summaries(temp.path(), child, "CASCADE_RUN_STATUS_IDLE", false, true);
+        assert_eq!(subagent_run_in(temp.path(), child), SubagentRun::Working);
+
+        write_summaries(temp.path(), child, "CASCADE_RUN_STATUS_IDLE", false, false);
+        write_steps(temp.path(), child, &[(30, 132, 3), (31, 132, 6)]);
+        assert_eq!(subagent_run_in(temp.path(), child), SubagentRun::Killed);
+
+        write_steps(temp.path(), child, &[(10, 17, 3)]);
+        assert_eq!(subagent_run_in(temp.path(), child), SubagentRun::Failed);
     }
 }

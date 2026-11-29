@@ -440,6 +440,13 @@ impl Chat {
                 Doing::on(&sentence, why.to_owned(), false)
             }
             ChatActivity::Call { row } => doing(row),
+            ChatActivity::Subagent { name, count } => {
+                if *count > 1 {
+                    Doing::said(t!("Waiting for {count} subagents", count = count))
+                } else {
+                    Doing::on(t!("Waiting for {what}"), name.clone(), false)
+                }
+            }
             ChatActivity::Thinking => Doing::said(t!("Thinking")),
             ChatActivity::Starting => Doing::said(t!("Starting agent")),
             ChatActivity::Connecting => Doing::said(t!("Connecting to agent session")),

@@ -388,13 +388,21 @@ pub(super) async fn follow(
             break Subagent::Disconnected;
         };
         log = returned;
+        let quiet = updates.is_empty();
         for (in_card, update) in updates {
             sink.update(if in_card { &card } else { &parent }, update);
         }
         match run {
             SubagentRun::Killed => break Subagent::Cancelled,
+            SubagentRun::Failed => break Subagent::Failed,
             SubagentRun::Gone => break Subagent::Disconnected,
-            SubagentRun::Idle if log.stepped => idle += 1,
+            SubagentRun::Idle { last_step }
+                if quiet
+                    && log.at_turn_end
+                    && last_step.is_none_or(|step| log.last_step == Some(step)) =>
+            {
+                idle += 1;
+            }
             _ => idle = 0,
         }
         if idle >= 2 {
@@ -418,8 +426,10 @@ struct ChildLog {
     open: Vec<String>,
     tokens: u64,
     model: bool,
-    /// Whether its model has taken a step yet, so an idle conversation is one that finished.
-    stepped: bool,
+    last_step: Option<i64>,
+    /// True only after a planner response with no tool calls, so an idle summary during tool
+    /// execution or between steps never finishes the card early.
+    at_turn_end: bool,
 }
 
 impl ChildLog {
@@ -432,7 +442,8 @@ impl ChildLog {
             open: Vec::new(),
             tokens: 0,
             model: false,
-            stepped: false,
+            last_step: None,
+            at_turn_end: false,
         }
     }
 
@@ -464,19 +475,24 @@ impl ChildLog {
 
     fn step(&mut self, step: &Value) -> Vec<(bool, Value)> {
         let index = step["step_index"].as_i64().unwrap_or_default();
+        self.last_step = Some(index);
         match step["type"].as_str() {
             Some("PLANNER_RESPONSE") => self.planned(index, step),
-            Some("GENERIC") => self
-                .done(step)
-                .into_iter()
-                .map(|update| (true, update))
-                .collect(),
-            _ => Vec::new(),
+            Some("GENERIC") => {
+                self.at_turn_end = false;
+                self.done(step)
+                    .into_iter()
+                    .map(|update| (true, update))
+                    .collect()
+            }
+            _ => {
+                self.at_turn_end = false;
+                Vec::new()
+            }
         }
     }
 
     fn planned(&mut self, index: i64, step: &Value) -> Vec<(bool, Value)> {
-        self.stepped = true;
         let mut out = Vec::new();
         let id = format!("{}-{index}", self.card);
         if let Some(text) = said(&step["thinking"]) {
@@ -485,16 +501,19 @@ impl ChildLog {
         if let Some(text) = said(&step["content"]) {
             out.push((true, agent_text(text, Some(&id))));
         }
+        let mut called = false;
         for (at, call) in step["tool_calls"]
             .as_array()
             .into_iter()
             .flatten()
             .enumerate()
         {
+            called = true;
             let call_id = format!("{id}-{at}");
             out.push((true, child_call(&call_id, call)));
             self.open.push(call_id);
         }
+        self.at_turn_end = !called;
         if let Some(model) = step["model"].as_str().filter(|_| !self.model) {
             self.model = true;
             out.push((false, subagent_model(&self.card, model)));
@@ -693,5 +712,38 @@ mod tests {
             update["content"][0]["content"]["text"],
             "./notes.txt:1:two\n"
         );
+    }
+
+    #[test]
+    fn child_log_reaches_turn_end_only_on_planner_response_without_tool_calls() {
+        let mut log = ChildLog::new(PathBuf::from("/dev/null"), "card-1".into());
+        assert!(!log.at_turn_end);
+
+        log.step(&json!({
+            "step_index": 48,
+            "type": "PLANNER_RESPONSE",
+            "tool_calls": [{ "name": "run_command", "args": { "CommandLine": "\"echo hi\"" } }],
+            "input_tokens": 100
+        }));
+        assert_eq!(log.last_step, Some(48));
+        assert!(!log.at_turn_end);
+
+        log.step(&json!({
+            "step_index": 49,
+            "type": "GENERIC",
+            "status": "DONE",
+            "content": "hi"
+        }));
+        assert_eq!(log.last_step, Some(49));
+        assert!(!log.at_turn_end);
+
+        log.step(&json!({
+            "step_index": 86,
+            "type": "PLANNER_RESPONSE",
+            "content": "Reported full investigation findings to parent agent.",
+            "input_tokens": 50
+        }));
+        assert_eq!(log.last_step, Some(86));
+        assert!(log.at_turn_end);
     }
 }

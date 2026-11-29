@@ -139008,6 +139008,7 @@
         }
       }
     },
+    "Waiting for {count} subagents": {},
     "Waiting for {label} to finish installing…": {
       "localizations": {
         "fr": {

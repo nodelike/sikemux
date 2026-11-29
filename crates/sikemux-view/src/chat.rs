@@ -131,11 +131,25 @@ pub enum ChatActivity {
     Call {
         row: Box<ToolRow>,
     },
+    /// Waiting on one or more running subagents after emitting output.
+    Subagent {
+        name: String,
+        #[serde(default = "one_u32", skip_serializing_if = "is_one_u32")]
+        count: u32,
+    },
     Thinking,
     /// The agent's program is starting, with something sent to it.
     Starting,
     /// Its session is being reached, with something sent to it.
     Connecting,
+}
+
+fn one_u32() -> u32 {
+    1
+}
+
+fn is_one_u32(value: &u32) -> bool {
+    *value == 1
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

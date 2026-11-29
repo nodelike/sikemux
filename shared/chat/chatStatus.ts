@@ -42,6 +42,10 @@ export function activityDoing(activity: ChatRows["activity"], say: Say = english
         }
         case "call":
             return callDoing(activity.row, say);
+        case "subagent": {
+            const count = activity.count ?? 1;
+            return count > 1 ? { verb: say("Waiting for {count} subagents", { count }) } : on(say("Waiting for {what}"), activity.name);
+        }
         case "thinking":
             return { verb: say("Thinking") };
         case "starting":
