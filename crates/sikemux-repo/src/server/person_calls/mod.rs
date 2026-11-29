@@ -688,11 +688,14 @@ impl PersonCalls {
     }
 
     /// What came of the newest production call `agent_id` asked or joined that has an outcome.
+    /// A yes a restart ended unused is passed over: it says nothing of the agent's work.
     pub fn latest_outcome(&self, agent_id: &str) -> Option<CallOutcome> {
+        let unused = (CallResult::NotShipped, Some(CallWhy::Restarted));
         (self.book.locked().iter())
             .map(|kept| &kept.call)
             .filter(|call| call.kind == CallKind::Production && waits_on(call, agent_id))
             .filter_map(|call| call.outcome.clone())
+            .filter(|outcome| (outcome.result, outcome.why) != unused)
             .max_by_key(|outcome| outcome.at)
     }
 
