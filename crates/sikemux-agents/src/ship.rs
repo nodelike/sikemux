@@ -3422,10 +3422,11 @@ fn with_program_read(words: &[String], set: &dyn Fn(&str) -> Option<String>) -> 
     }
 }
 
-/// Whether a script given `args` is given only SQL that reads: each of them, apart from where
-/// the shell sends the output, as `2>&1` or `> file`. An argument the shell puts a value or a
-/// command's output into is not read, and a script given nothing has its SQL from elsewhere.
-fn given_only_reads(args: &[String]) -> bool {
+/// Whether a script given `args` from `here` is given only SQL that reads: each of them, apart
+/// from where the shell sends the output, as `2>&1` or `> file`. An argument the shell puts a
+/// value or a command's output into is not read, one that names a file is that file and not
+/// SQL, and a script given nothing has its SQL from elsewhere.
+fn given_only_reads(args: &[String], here: &Path, set: &dyn Fn(&str) -> Option<String>) -> bool {
     let mut given = Vec::new();
     let mut words = args.iter();
     while let Some(word) = words.next() {
@@ -3436,7 +3437,11 @@ fn given_only_reads(args: &[String]) -> bool {
             words.next();
         }
     }
-    !given.is_empty() && (given.iter()).all(|sql| !sql.contains(['$', '`']) && statements_read(sql))
+    !given.is_empty()
+        && (given.iter()).all(|sql| {
+            let file = landed(Some(here), sql, set).is_some_and(|named| named.exists());
+            !file && !sql.contains(['$', '`']) && statements_read(sql)
+        })
 }
 
 /// Whether every body `program`, curl or wget, sends is a SQL query that only reads, as
@@ -3906,7 +3911,9 @@ fn of_command_at(
                                 continue;
                             };
                             let fed = set_before.iter().any(|word| base_name(word) == "xargs");
-                            if !(more_given || unknown_flag || fed) && given_only_reads(given) {
+                            if !(more_given || unknown_flag || fed)
+                                && given_only_reads(given, run_cwd, &set)
+                            {
                                 continue;
                             }
                             project
@@ -4660,6 +4667,7 @@ mod environment_tests {
         std::fs::create_dir_all(cwd.join("moved")).unwrap();
         std::fs::write(cwd.join("moved/renamed"), sends(query)).unwrap();
         std::fs::write(cwd.join("reads.sh"), sends(&format!("{query}/read-only"))).unwrap();
+        std::fs::write(cwd.join("select-and-fix.sql"), "delete from orders\n").unwrap();
         let on_path = cwd.join("moved").to_string_lossy().into_owned();
         let env = |name: &str| (name == "PATH").then(|| on_path.clone());
         let seen = |line: &str| of_command(line, &[], Looks::PastTheShim, cwd, &env);
@@ -4678,6 +4686,7 @@ mod environment_tests {
             "./q.sh 'select 1; delete from orders'".to_owned(),
             "./q.sh".to_owned(),
             "./q.sh -f cleanup.sql".to_owned(),
+            "./q.sh select-and-fix.sql".to_owned(),
             "./q.sh < cleanup.sql".to_owned(),
             "./q.sh \"$SQL\"".to_owned(),
             "./q.sh \"select '$ID'\"".to_owned(),
