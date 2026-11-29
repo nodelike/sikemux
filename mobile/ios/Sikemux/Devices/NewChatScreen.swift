@@ -268,7 +268,8 @@ private struct NewChatContent: View {
                 }
                 ComposerInput(
                     text: $draft, tokens: ImageTags.tokens(in: draft, count: attachments.count), placeholder: Self.idle,
-                    editable: !starting, focus: focus, focusOnShow: true, onFocus: { focused = $0 })
+                    editable: !starting, focus: focus, focusOnShow: true, onFocus: { focused = $0 },
+                    attachments: attachments)
                 HStack(spacing: 2) {
                     let room = WireLimits.maxAttachments - attachments.count
                     Button {

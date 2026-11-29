@@ -136,7 +136,7 @@ struct Composer: View {
             ComposerInput(
                 text: Binding(get: { session.draftText }, set: { session.setDraft($0) }),
                 tokens: draft.tokens, placeholder: placeholder, editable: !uploading, focus: focus,
-                onFocus: { focused = $0 }
+                onFocus: { focused = $0 }, attachments: attachments, core: core
             )
             bar(rows: rows, sendable: sendable, uploading: uploading, room: room)
         }

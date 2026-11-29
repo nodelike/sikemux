@@ -6,6 +6,7 @@ import type { AgentFace as Face, DeviceView, NamedAgent, TurnState } from '@shar
 import { callHost } from '@/core/hostCalls';
 import { AgentFace } from '@/devices/Buddy';
 import { connectionOf, liveOf } from '@/devices/hub';
+import { InlinePill } from '@/ui/InlinePill';
 import { HostContext } from '@/chat/hostFiles';
 import { translate } from '@/i18n';
 import { haptics } from '@/ui/haptics';
@@ -158,19 +159,17 @@ export function openChat(core: string, agent: string) {
 
 /** An agent named in prose, drawn in the line as the Mac's chip: its mark and name on a grey lift, opening its chat. */
 export function NamedChip({ agent, size }: { agent: Named; size: number }) {
-  const styles = useStyles(makeStyles);
   const core = useContext(HostContext);
+  const pillText = Math.max(12.5, size - 2);
   return (
-    <Text
-      style={styles.chip}
+    <InlinePill
+      size={pillText}
+      mark={<OwnMark agentId={agent.id} provider={agent.provider} chief={agent.chief} face={agent.face} size={14} still />}
+      label={agent.written}
       onPress={core ? () => openChat(core, agent.id) : undefined}
       accessibilityRole={core ? 'link' : 'text'}
-      accessibilityLabel={agent.written}>
-      <View style={styles.inlineMark}>
-        <OwnMark agentId={agent.id} provider={agent.provider} chief={agent.chief} face={agent.face} size={size} still />
-      </View>
-      {` ${agent.written} `}
-    </Text>
+      accessibilityLabel={agent.written}
+    />
   );
 }
 
@@ -234,8 +233,6 @@ export function CrumbTrail({ crumbs, cut, size }: { crumbs: readonly Named[]; cu
 
 const makeStyles = (colors: Palette) =>
   StyleSheet.create({
-    chip: { fontFamily: fonts.uiMedium, color: colors.ink, backgroundColor: colors.active },
-    inlineMark: { paddingLeft: 3 },
     pill: {
       flexDirection: 'row',
       alignItems: 'center',

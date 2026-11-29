@@ -1,15 +1,15 @@
 import { createContext, useContext } from 'react';
-import { StyleSheet, Text, View } from 'react-native';
 import { router } from 'expo-router';
 import { getCalendars } from 'expo-localization';
 
 import { whyWords } from '@shared/chat/why';
 import type { WhyChip } from '@shared/wire.generated';
 import { HostContext } from '@/chat/hostFiles';
+import { InlinePill } from '@/ui/InlinePill';
 import { AgentContext } from '@/chat/transcriptContext';
 import { useLanguage, useT } from '@/i18n';
 import { Icon } from '@/ui/Icon';
-import { fonts, type Palette, useColors, useStyles } from '@/ui/theme';
+import { useColors } from '@/ui/theme';
 
 /** The `why` links the core checked in the answer being drawn. */
 export const WhyChipsContext = createContext<WhyChip[] | undefined>(undefined);
@@ -20,7 +20,6 @@ export const WhyChipsContext = createContext<WhyChip[] | undefined>(undefined);
  */
 export function WhyChipText({ chip }: { chip: WhyChip }) {
   const colors = useColors();
-  const styles = useStyles(makeStyles);
   const t = useT();
   const locale = useLanguage();
   const core = useContext(HostContext);
@@ -28,22 +27,13 @@ export function WhyChipText({ chip }: { chip: WhyChip }) {
   const here = useContext(AgentContext);
   const agent = chip.open.kind === 'chat' && chip.open.agent !== here ? chip.open.agent : undefined;
   return (
-    <Text
-      style={styles.chip}
+    <InlinePill
+      size={13}
+      mark={<Icon name={icon} size={12} color={colors.tertiary} />}
+      label={key}
+      title={title || undefined}
       onPress={agent && core ? () => router.push(`/device/${core}/chat/${agent}`) : undefined}
-      accessibilityRole={agent && core ? 'link' : 'text'}>
-      <View style={styles.mark}>
-        <Icon name={icon} size={12} color={colors.tertiary} />
-      </View>{' '}
-      {key}
-      {title ? <Text style={styles.title}>{` ${title}`}</Text> : null}
-    </Text>
+      accessibilityRole={agent && core ? 'link' : 'text'}
+    />
   );
 }
-
-const makeStyles = (colors: Palette) =>
-  StyleSheet.create({
-    chip: { fontFamily: fonts.ui, color: colors.ink, backgroundColor: colors.active },
-    mark: { paddingLeft: 3 },
-    title: { color: colors.secondary },
-  });

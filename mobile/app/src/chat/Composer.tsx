@@ -290,6 +290,7 @@ export const Composer = memo(function Composer({
           ref={input}
           value={draft}
           tokens={tokens}
+          attachments={attachments}
           editable={!uploading}
           onChangeText={session.setDraft}
           placeholder={placeholder}

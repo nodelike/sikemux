@@ -142,18 +142,23 @@ struct NamedMark: View {
 enum AgentChip {
     static let scheme = "sikemux-agent"
 
-    static func run(_ agent: Crew.Named, palette: Palette, size: CGFloat) -> AttributedString {
-        var run =
-            AttributedString("\u{2009}") + FileGlyph.agent(agent, accent: palette.accent, size: size)
-            + AttributedString("\u{2009}\(agent.written)\u{2009}")
-        run.foregroundColor = palette.ink
-        run.backgroundColor = palette.raised
+    static func url(agentId: String) -> URL? {
         var parts = URLComponents()
         parts.scheme = scheme
         parts.host = "chat"
-        parts.queryItems = [URLQueryItem(name: "agent", value: agent.id)]
-        run.link = parts.url
-        return run
+        parts.queryItems = [URLQueryItem(name: "agent", value: agentId)]
+        return parts.url
+    }
+
+    static func run(_ agent: Crew.Named, palette: Palette, size: CGFloat) -> AttributedString {
+        var run =
+            AttributedString("\u{2009}") + FileGlyph.agent(agent, accent: palette.accent, size: 14)
+            + AttributedString("\u{2009}\(agent.written)\u{2009}")
+        run.font = Theme.ui(max(12.5, size - 1.5), .medium)
+        run.foregroundColor = palette.ink
+        run.backgroundColor = palette.active
+        run.link = url(agentId: agent.id)
+        return PillSpan.wrap(run)
     }
 
     /// The agent whose chat a tapped chip opens.
@@ -211,7 +216,7 @@ struct AgentPill: View {
             .padding(.leading, 4)
             .padding(.trailing, 6)
             .frame(height: size + 8)
-            .background(palette.raised, in: RoundedRectangle(cornerRadius: Radius.control * 0.5))
+            .background(palette.active, in: RoundedRectangle(cornerRadius: Radius.control * 0.5))
         }
         .buttonStyle(.plain)
         .accessibilityLabel(agent.written)

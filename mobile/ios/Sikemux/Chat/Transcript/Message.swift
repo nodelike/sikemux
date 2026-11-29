@@ -129,7 +129,10 @@ struct TranscriptMessage: View {
 
 private struct UserMessage: View {
     @Environment(\.palette) private var palette
+    @Environment(\.crew) private var crew
+    @Environment(\.displayScale) private var scale
     @Environment(TranscriptContext.self) private var context
+    @State private var thumbs: [String: UIImage] = [:]
     let message: ChatMessage
     let look: RowLook
     let tap: () -> Void
@@ -142,6 +145,10 @@ private struct UserMessage: View {
         }
         let text = typed.map(\.text).joined(separator: "\n\n")
         let spans = message.spans ?? []
+        let imagePaths = spans.compactMap { span -> String? in
+            guard span.chip?.kind == .image, let path = span.chip?.carried, !path.isEmpty else { return nil }
+            return path
+        }
         let context = (message.context ?? []).filter { item in !spans.contains { $0.chip?.carried == item.uri } }
         let attachments = message.attachments ?? []
         VStack(alignment: .trailing, spacing: 0) {
@@ -150,8 +157,9 @@ private struct UserMessage: View {
             if look.editing {
                 MessageEditor(rowId: message.id, text: text)
             } else if !text.isEmpty || (attachments.isEmpty && context.isEmpty) {
-                Text(words(text: text, spans: spans, typed: typed))
+                FileGlyph.text(words(text: text, spans: spans, typed: typed), ink: palette.inkDim, scale: scale)
                     .sentWords(palette)
+                    .pillRenderer(palette: palette)
                     .textSelection(.enabled)
                     .mineBubble(palette, failed: failed)
                     .opacity(look.unsent?.state == .sending ? 0.7 : 1)
@@ -190,21 +198,62 @@ private struct UserMessage: View {
         .frame(maxWidth: .infinity, alignment: .trailing)
         .padding(.top, look.followsOwn ? 4 : 20)
         .padding(.bottom, look.followedByOwn ? 0 : 10)
+        .task(id: imagePaths) {
+            guard let core = self.context.core else { return }
+            for path in imagePaths where thumbs[path] == nil {
+                guard let file = await HostFiles.shared.read(core: core, path: path) else { continue }
+                if let image = await Task.detached(operation: { UIImage.thumbnail(of: file, pixels: 96) }).value {
+                    thumbs[path] = image
+                }
+            }
+        }
     }
 
+    @MainActor
     private func words(text: String, spans: [SentSpan], typed: [ChatPart.Text]) -> AttributedString {
         if let finding = context.finding { return finding.marked(typed, palette: palette) }
         guard !spans.isEmpty else { return AttributedString(text) }
         var out = AttributedString()
         for span in spans {
-            if let chip = span.chip {
-                var run = AttributedString(chip.label)
-                run.foregroundColor = palette.accent
-                run.backgroundColor = palette.active
-                out += run
-            } else {
+            guard let chip = span.chip, chip.kind != .other else {
                 out += AttributedString(span.text)
+                continue
             }
+            let (key, title) = PillWords.words(kind: chip.kind, label: chip.label)
+            let mark: AttributedString
+            var link: URL?
+            switch chip.kind {
+            case .image:
+                if let path = chip.carried, let thumb = thumbs[path] {
+                    mark = FileGlyph.thumbnail(key: "sent:\(path)", image: thumb, size: 14)
+                } else {
+                    mark = FileGlyph.mark(icon: "IconImage", size: 12, tint: palette.tertiary)
+                }
+                if let path = chip.carried { link = TranscriptLink.file(path) }
+            case .agent:
+                let agentId = PillWords.agentId(from: chip.carried)
+                if let known = crew?.agent(agentId) {
+                    mark = FileGlyph.agent(known, accent: palette.accent, size: 13)
+                } else {
+                    mark = FileGlyph.mark(icon: "IconAgent", size: 12, tint: palette.tertiary)
+                }
+                if let agentId { link = AgentChip.url(agentId: agentId) }
+            default:
+                mark = FileGlyph.mark(icon: PillWords.icon(for: chip.kind), size: 12, tint: palette.tertiary)
+            }
+            var run = AttributedString("\u{2009}") + mark + AttributedString("\u{2009}\(key)")
+            run.font = Theme.ui(12.5, .medium)
+            run.foregroundColor = palette.ink
+            if let title {
+                var secondary = AttributedString(" \(title)")
+                secondary.font = Theme.ui(12.5)
+                secondary.foregroundColor = palette.secondary
+                run += secondary
+            }
+            run += AttributedString("\u{2009}")
+            run.backgroundColor = palette.active
+            if let link { run.link = link }
+            out += PillSpan.wrap(run)
         }
         return out
     }

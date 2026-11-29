@@ -426,6 +426,7 @@ export default function NewChat() {
             <ComposerInput
               value={draft}
               tokens={tagTokens(draft, attachments.length)}
+              attachments={attachments}
               onChangeText={setDraft}
               placeholder={composerPlaceholder({ connection: 'ready', running: false }, { resuming: false, disconnected: false }, t)}
               editable={!starting}

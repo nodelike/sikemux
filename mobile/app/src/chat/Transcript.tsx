@@ -34,7 +34,8 @@ import { Markdown, plainBlocks } from './Markdown';
 import { SentAttachments } from './Attachments';
 import { hostImagePath } from './FileRef';
 import { useHostFile } from './hostFiles';
-import { ImageViewer } from './ImageViewer';
+import { ImageViewer, ImageViewerHost } from './ImageViewer';
+import { SentChipPill } from './SentChip';
 import type { Strip as StripMeta } from './messageMeta';
 import type { Unsent } from './outbox';
 import type { Attachment } from './uploads';
@@ -533,31 +534,31 @@ export function Message({
         {editing ? (
           <MessageEditor key={message.id} text={text} editing={editing} />
         ) : text || (!message.attachments?.length && !context.length) ? (
-          <Pressable
-            onPress={tap}
-            onLongPress={keepLongPress}
-            style={[styles.bubble, unsent?.state === 'sending' && { opacity: 0.7 }]}
-            accessibilityHint={tap ? t('Tap for copy and the time it was sent') : undefined}>
-            <Bubble style={failed && styles.failedBubble}>
-              <Text style={bubbleText.text} selectable>
-                {finding ? (
-                  <TypedFound parts={typed} finding={finding} />
-                ) : spans.length ? (
-                  spans.map((span, index) =>
-                    span.chip ? (
-                      <Text key={index} style={styles.sentChip}>
-                        {span.chip.label}
-                      </Text>
-                    ) : (
-                      span.text
-                    ),
-                  )
-                ) : (
-                  text
-                )}
-              </Text>
-            </Bubble>
-          </Pressable>
+          <ImageViewerHost>
+            <Pressable
+              onPress={tap}
+              onLongPress={keepLongPress}
+              style={[styles.bubble, unsent?.state === 'sending' && { opacity: 0.7 }]}
+              accessibilityHint={tap ? t('Tap for copy and the time it was sent') : undefined}>
+              <Bubble style={failed && styles.failedBubble}>
+                <Text style={bubbleText.text} selectable>
+                  {finding ? (
+                    <TypedFound parts={typed} finding={finding} />
+                  ) : spans.length ? (
+                    spans.map((span, index) =>
+                      span.chip ? (
+                        <SentChipPill key={index} chip={span.chip} raw={span.text} sentFiles={sentFiles} />
+                      ) : (
+                        <Fragment key={index}>{span.text}</Fragment>
+                      ),
+                    )
+                  ) : (
+                    text
+                  )}
+                </Text>
+              </Bubble>
+            </Pressable>
+          </ImageViewerHost>
         ) : null}
         {failed ? (
           <Pressable
@@ -746,7 +747,6 @@ const makeStyles = (colors: Palette) => {
     sentTime: { height: 24, lineHeight: 24, fontFamily: fonts.ui, fontSize: 11, fontVariant: ['tabular-nums'], color: colors.inkFaint },
     bubble: { maxWidth: '84%' },
     letters: { gap: 14, marginTop: 14, marginBottom: 6 },
-    sentChip: { color: colors.accent, backgroundColor: colors.active },
     found: { backgroundColor: translucent(colors.accent, 0.34), color: colors.ink },
     foundCurrent: { backgroundColor: colors.accent, color: colors.sunken },
     failedBubble: { borderWidth: 1, borderColor: colors.danger },
