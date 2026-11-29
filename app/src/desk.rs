@@ -76,6 +76,8 @@ pub struct Desks {
     awaited: HashMap<String, String>,
     /// The agents in a turn as last heard, so each one's desk is tidied as its turn ends.
     working: HashSet<String>,
+    /// The agents mid-turn or waiting on background work or triggers, which keep their simulator claim.
+    sim_active: HashSet<String>,
     /// The terminals of runs that finished, which leave their desk once its agent's turn ends.
     finished_runs: HashSet<u64>,
     pub(crate) page_files: Arc<PageFiles>,
@@ -432,6 +434,7 @@ impl Desks {
             present: HashSet::new(),
             awaited: HashMap::new(),
             working: HashSet::new(),
+            sim_active: HashSet::new(),
             finished_runs: HashSet::new(),
             page_files,
             items: HashMap::new(),
@@ -1245,14 +1248,26 @@ impl Workbench {
             .filter(|row| matches!(row.status, AgentStatus::Working | AgentStatus::Blocked))
             .map(|row| row.agent_id.clone())
             .collect();
+        let sim_active: HashSet<String> = (view.inbox.agents.iter())
+            .filter(|row| {
+                matches!(row.status, AgentStatus::Working | AgentStatus::Blocked)
+                    || row.background
+                    || row.triggers > 0
+            })
+            .map(|row| row.agent_id.clone())
+            .collect();
         let place = self.place();
-        let (departed, ended) = self.desks.update(cx, |desks, cx| {
+        let (departed, sim_ended) = self.desks.update(cx, |desks, cx| {
             desks.stop_awaiting(|host| hosts.contains(host));
             for agent in present.difference(&desks.present) {
                 desks.known.entry(agent.clone()).or_default();
             }
             let departed: Vec<String> = desks.present.difference(&present).cloned().collect();
             let ended: Vec<String> = (desks.working.difference(&working))
+                .filter(|agent| present.contains(*agent))
+                .cloned()
+                .collect();
+            let sim_ended: Vec<String> = (desks.sim_active.difference(&sim_active))
                 .filter(|agent| present.contains(*agent))
                 .cloned()
                 .collect();
@@ -1266,6 +1281,7 @@ impl Workbench {
                 desks.clear_finished_runs(agent, cx);
             }
             desks.working = working;
+            desks.sim_active = sim_active;
             desks.present = present;
             for agent in &departed {
                 if let Some(engine) = &desks.engine {
@@ -1276,12 +1292,12 @@ impl Workbench {
             if !departed.is_empty() {
                 cx.notify();
             }
-            (departed, ended)
+            (departed, sim_ended)
         });
         for agent in departed.iter().chain(&asleep) {
             self.sims.update(cx, |sims, _| sims.let_go_device(agent));
         }
-        for agent in &ended {
+        for agent in &sim_ended {
             self.sims.update(cx, |sims, _| sims.turn_ended(agent));
         }
     }

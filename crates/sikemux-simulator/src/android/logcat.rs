@@ -4,11 +4,14 @@
 use sikemux_process::command::Stdio;
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 use sikemux_process::sync::Locked;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::sync::Notify;
 
 use crate::tools::{clip, LogFilter, MAX_LOG_LINE};
 
@@ -16,10 +19,17 @@ const CAPACITY: usize = 2000;
 const PID_LIMIT: usize = 64;
 const BATCH_LIMIT: usize = 64;
 const READ_BUFFER: usize = 64 * 1024;
+const INITIAL_TAIL: &str = "500";
+const INITIAL_BURST_CAP: usize = 500;
+const INITIAL_QUIET: Duration = Duration::from_millis(30);
+const MAX_STDERR_BYTES: usize = 2048;
 
 pub(crate) struct Logcat {
     generation: i64,
     lines: Arc<Mutex<Lines>>,
+    ready: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+    exit_error: Arc<Mutex<Option<String>>>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -236,29 +246,87 @@ impl Drop for Logcat {
 }
 
 impl Logcat {
-    /// Follows the device's log from now on.
+    /// Follows the device's log, seeding recent lines from the device ring buffer first.
     pub fn follow(adb: &Path, serial: &str) -> Result<Arc<Self>, String> {
         let mut child = sikemux_process::command::Command::into_async(
             sikemux_process::user_environment::command(adb),
         )
-        .args(["-s", serial, "logcat", "-v", "threadtime", "-T", "1"])
+        .args([
+            "-s",
+            serial,
+            "logcat",
+            "-v",
+            "threadtime",
+            "-T",
+            INITIAL_TAIL,
+        ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
         .map_err(|error| format!("could not read the device's log: {error}"))?;
         let stdout = child.stdout.take().ok_or("the log has no output")?;
+        let stderr = child.stderr.take();
         let lines = Arc::new(Mutex::new(Lines::default()));
+        let ready = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(Notify::new());
+        let exit_error = Arc::new(Mutex::new(None));
         let filled = Arc::clone(&lines);
+        let ready_flag = Arc::clone(&ready);
+        let ready_notify = Arc::clone(&notify);
+        let stderr_slot = Arc::clone(&exit_error);
         let task = tokio::spawn(async move {
-            let _child = child;
+            let mut child = child;
+            let stderr_task = stderr.map(|mut err| {
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 512];
+                    while let Ok(read) = err.read(&mut chunk).await {
+                        if read == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(chunk.get(..read).unwrap_or_default());
+                        let drop_len = buf.len().saturating_sub(MAX_STDERR_BYTES);
+                        if drop_len > 0 {
+                            buf.drain(..drop_len);
+                        }
+                    }
+                    String::from_utf8_lossy(&buf).trim().to_owned()
+                })
+            });
             let mut reader = BufReader::with_capacity(READ_BUFFER, stdout);
             let mut raw = Vec::new();
             let mut batch = Vec::with_capacity(BATCH_LIMIT);
+            let mut saw_lines = 0usize;
+            let mut settled = false;
+            let mark_ready = |settled: &mut bool| {
+                if !*settled {
+                    *settled = true;
+                    if !ready_flag.swap(true, Ordering::Release) {
+                        ready_notify.notify_waiters();
+                    }
+                }
+            };
             loop {
                 raw.clear();
-                match reader.read_until(b'\n', &mut raw).await {
+                let read = if !settled && saw_lines > 0 {
+                    match tokio::time::timeout(INITIAL_QUIET, reader.read_until(b'\n', &mut raw))
+                        .await
+                    {
+                        Ok(result) => result,
+                        Err(_) => {
+                            if !batch.is_empty() {
+                                filled.locked().push_batch(&mut batch);
+                            }
+                            mark_ready(&mut settled);
+                            continue;
+                        }
+                    }
+                } else {
+                    reader.read_until(b'\n', &mut raw).await
+                };
+                match read {
                     Ok(0) | Err(_) => break,
                     Ok(_) => {}
                 }
@@ -270,9 +338,14 @@ impl Logcat {
                 }
                 let line = String::from_utf8_lossy(&raw).into_owned();
                 batch.push((parse_pid(&line), line));
-                if batch.len() >= BATCH_LIMIT || reader.buffer().is_empty() {
+                saw_lines += 1;
+                let buffer_empty = reader.buffer().is_empty();
+                if batch.len() >= BATCH_LIMIT || buffer_empty {
                     let full = batch.len() >= BATCH_LIMIT;
                     filled.locked().push_batch(&mut batch);
+                    if !settled && saw_lines >= INITIAL_BURST_CAP {
+                        mark_ready(&mut settled);
+                    }
                     if full {
                         tokio::task::yield_now().await;
                     }
@@ -281,12 +354,45 @@ impl Logcat {
             if !batch.is_empty() {
                 filled.locked().push_batch(&mut batch);
             }
+            if saw_lines == 0 {
+                let status = child.wait().await.ok();
+                let err_text = match stderr_task {
+                    Some(handle) => handle.await.unwrap_or_default(),
+                    None => String::new(),
+                };
+                if !err_text.is_empty() {
+                    *stderr_slot.locked() = Some(err_text);
+                } else if status.is_some_and(|status| !status.success()) {
+                    *stderr_slot.locked() = Some("adb logcat exited unexpectedly".to_owned());
+                }
+            } else if let Some(handle) = stderr_task {
+                handle.abort();
+            }
+            mark_ready(&mut settled);
         });
         Ok(Arc::new(Self {
             generation: rand_generation(),
             lines,
+            ready,
+            notify,
+            exit_error,
             task,
         }))
+    }
+
+    /// Waits briefly for a freshly started logcat stream to flush its initial backlog.
+    /// Already-live streams return immediately without sleeping.
+    pub async fn wait_ready(&self, timeout: Duration) -> Result<(), String> {
+        if !self.ready.load(Ordering::Acquire) {
+            let notified = self.notify.notified();
+            if !self.ready.load(Ordering::Acquire) {
+                let _ = tokio::time::timeout(timeout, notified).await;
+            }
+        }
+        if let Some(error) = self.exit_error.locked().clone() {
+            return Err(format!("could not read the device's log: {error}"));
+        }
+        Ok(())
     }
 
     pub fn is_alive(&self) -> bool {

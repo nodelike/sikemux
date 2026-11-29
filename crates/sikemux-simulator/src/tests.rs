@@ -211,6 +211,7 @@ mod tools {
     fn device(name: &str, os: &str, booted: bool) -> Device {
         Device {
             udid: format!("{name}-{os}"),
+            serial: None,
             name: name.into(),
             os: os.into(),
             booted,
@@ -1867,6 +1868,7 @@ done
         let devices = [
             Device {
                 udid: "U-IPHONE".into(),
+                serial: None,
                 name: "iPhone 17".into(),
                 os: "iOS 27.0".into(),
                 booted: true,
@@ -1876,6 +1878,7 @@ done
             },
             Device {
                 udid: "U-IPAD".into(),
+                serial: None,
                 name: "iPad Pro 11-inch (M5)".into(),
                 os: "iOS 27.0".into(),
                 booted: false,
@@ -2187,6 +2190,487 @@ done
         );
         assert_eq!(page2["cursor"], json!(16));
         assert_eq!(page2["more"], json!(false));
+    }
+
+    fn android_manager(
+        adb_script: &str,
+    ) -> (tempfile::TempDir, std::sync::Arc<crate::SimulatorManager>) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let helper_path = dir.path().join("sikemux-sim");
+        let empty_ios = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -E 's/.*"id":([0-9]+).*/\1/')
+  case "$line" in
+    *'"type":"devices"'*) echo "{\"id\":$id,\"type\":\"result\",\"devices\":[]}" ;;
+    *) echo "{\"id\":$id,\"type\":\"result\"}" ;;
+  esac
+done
+"#;
+        std::fs::write(&helper_path, empty_ios).expect("write helper");
+        std::fs::set_permissions(&helper_path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod helper");
+
+        let sdk = dir.path().join("sdk");
+        let adb = sdk.join("platform-tools/adb");
+        std::fs::create_dir_all(adb.parent().unwrap()).expect("mkdir platform-tools");
+        std::fs::write(&adb, adb_script).expect("write adb");
+        std::fs::set_permissions(&adb, std::fs::Permissions::from_mode(0o755)).expect("chmod adb");
+
+        let avds = vec![crate::android::sdk::Avd {
+            id: "Pixel_10_Pro_XL".into(),
+            name: "Pixel 10 Pro XL".into(),
+            api: Some("37".into()),
+        }];
+        let running = vec![crate::android::sdk::Running {
+            avd: "Pixel_10_Pro_XL".into(),
+            serial: "emulator-5554".into(),
+            grpc: None,
+        }];
+        let android = crate::android::Android::with_test_devices(sdk, avds, running);
+        let manager =
+            crate::SimulatorManager::with_android(helper_path, android, super::Steps::STAND_IN);
+        (dir, manager)
+    }
+
+    #[test]
+    fn android_emulator_enforces_exclusive_claim_and_in_use_by_across_avd_and_serial() {
+        let adb_script = r#"#!/bin/sh
+if [ "$1" = "-s" ]; then shift 2; fi
+case "$1" in
+  devices)
+    echo "List of devices attached"
+    echo "emulator-5554          device product:sdk_gphone64_arm64 model:Pixel_10_Pro_XL"
+    ;;
+  get-state) echo "device" ;;
+  exec-in) cat >/dev/null ;;
+  logcat)
+    echo "11-29 18:00:00.001  6484  6484 I Academy: ready"
+    sleep 10
+    ;;
+  shell)
+    shift
+    case "$*" in
+      *"settings get system font_scale"*)
+        echo "Physical size: 1344x2992"
+        echo "---"
+        echo "Physical density: 480"
+        echo "---"
+        echo "1.0"
+        echo "---"
+        echo "1"
+        ;;
+      *"wm size"*"wm density"*)
+        echo "Physical size: 1344x2992"
+        echo "---"
+        echo "Physical density: 480"
+        ;;
+      *"user_rotation"*) echo "0" ;;
+      *"df -k /data"*)
+        echo "Filesystem 1K-blocks Used Available Use% Mounted on"
+        echo "/dev/block/dm-5 6082144 2000000 4082144 33% /data"
+        ;;
+      *"resolve-activity"*"HOME"*) echo "com.google.android.apps.nexuslauncher/.NexusLauncherActivity" ;;
+      *"com.sikemux.device.Main"*)
+        echo '{"type":"ready"}'
+        while IFS= read -r line; do
+          id=$(printf '%s' "$line" | sed -E 's/.*"id":([0-9]+).*/\1/')
+          case "$line" in
+            *'"type":"tree"'*)
+              echo "{\"id\":$id,\"type\":\"result\",\"package\":\"com.swishx.academy\",\"bounds\":[0,0,1344,2992],\"nodes\":[{\"class\":\"android.widget.Button\",\"text\":\"Home\",\"enabled\":true,\"clickable\":true,\"editable\":false,\"password\":false,\"checkable\":false,\"checked\":false,\"selected\":false,\"focused\":false,\"scrollable\":false,\"bounds\":[60,240,600,360]}],\"display\":{\"width\":1344,\"height\":2992,\"density\":480,\"rotation\":0}}"
+              ;;
+            *) echo "{\"id\":$id,\"type\":\"result\"}" ;;
+          esac
+        done
+        ;;
+    esac
+    ;;
+esac
+"#;
+        let (_dir, manager) = android_manager(adb_script);
+
+        run_now(
+            &manager,
+            "agent-sanemi",
+            "/work/academy-mobile",
+            "sim.attach",
+            &json!({ "device": "avd:Pixel_10_Pro_XL" }),
+        )
+        .expect("@Sanemi attaches Pixel 10 Pro XL");
+
+        let sanemi_devices = run_now(
+            &manager,
+            "agent-sanemi",
+            "/work/academy-mobile",
+            "sim.devices",
+            &json!({}),
+        )
+        .expect("sanemi sim.devices");
+        let pixel_for_sanemi = &sanemi_devices["devices"][0];
+        assert_eq!(pixel_for_sanemi["udid"], json!("avd:Pixel_10_Pro_XL"));
+        assert_eq!(pixel_for_sanemi["attached"], json!(true));
+        assert_eq!(pixel_for_sanemi["inUseBy"], json!(null));
+
+        let tianzi_devices = run_now(
+            &manager,
+            "agent-tianzi",
+            "/work/academy-mobile",
+            "sim.devices",
+            &json!({}),
+        )
+        .expect("tianzi sim.devices");
+        let pixel_for_tianzi = &tianzi_devices["devices"][0];
+        assert_eq!(pixel_for_tianzi["udid"], json!("avd:Pixel_10_Pro_XL"));
+        assert_eq!(pixel_for_tianzi["attached"], json!(false));
+        assert_eq!(
+            pixel_for_tianzi["inUseBy"],
+            json!("another agent in academy-mobile")
+        );
+
+        for alias in [
+            "avd:Pixel_10_Pro_XL",
+            "Pixel 10 Pro XL",
+            "emulator-5554",
+            "adb:emulator-5554",
+        ] {
+            let err = run_now(
+                &manager,
+                "agent-tianzi",
+                "/work/academy-mobile",
+                "sim.attach",
+                &json!({ "device": alias }),
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("Pixel 10 Pro XL is in use by another agent in academy-mobile"),
+                "alias {alias} must be rejected while held: {err}"
+            );
+        }
+
+        // Once @Sanemi detaches, @Tianzi can attach by emulator serial and claims the canonical AVD.
+        run_now(
+            &manager,
+            "agent-sanemi",
+            "/work/academy-mobile",
+            "sim.detach",
+            &json!({}),
+        )
+        .expect("sanemi detach");
+        let free_devices = run_now(
+            &manager,
+            "agent-tianzi",
+            "/work/academy-mobile",
+            "sim.devices",
+            &json!({}),
+        )
+        .expect("free sim.devices");
+        assert_eq!(free_devices["devices"][0]["attached"], json!(false));
+        assert_eq!(free_devices["devices"][0]["inUseBy"], json!(null));
+
+        run_now(
+            &manager,
+            "agent-tianzi",
+            "/work/academy-mobile",
+            "sim.attach",
+            &json!({ "device": "emulator-5554" }),
+        )
+        .expect("@Tianzi attaches via emulator-5554 serial");
+        let blocked = run_now(
+            &manager,
+            "agent-sanemi",
+            "/work/academy-mobile",
+            "sim.attach",
+            &json!({ "device": "avd:Pixel_10_Pro_XL" }),
+        )
+        .unwrap_err();
+        assert!(
+            blocked.contains("Pixel 10 Pro XL is in use by another agent in academy-mobile"),
+            "{blocked}"
+        );
+        manager.android().drain();
+    }
+
+    #[test]
+    fn android_sim_state_retries_transient_empty_tree_and_bounds_empty_screens() {
+        let state_dir = tempfile::tempdir().unwrap();
+        let mode = state_dir.path().join("mode");
+        let reads = state_dir.path().join("reads");
+        let tree_log = state_dir.path().join("tree.log");
+        std::fs::write(&mode, "ready").unwrap();
+        std::fs::write(&reads, "0").unwrap();
+        std::fs::write(&tree_log, "").unwrap();
+
+        let adb_script = format!(
+            r#"#!/bin/sh
+if [ "$1" = "-s" ]; then shift 2; fi
+case "$1" in
+  devices)
+    echo "List of devices attached"
+    echo "emulator-5554          device product:sdk_gphone64_arm64 model:Pixel_10_Pro_XL"
+    ;;
+  get-state) echo "device" ;;
+  exec-in) cat >/dev/null ;;
+  logcat)
+    echo "11-29 18:00:00.001  6484  6484 I Academy: ready"
+    sleep 10
+    ;;
+  shell)
+    shift
+    case "$*" in
+      *"settings get system font_scale"*)
+        echo "Physical size: 1344x2992"
+        echo "---"
+        echo "Physical density: 480"
+        echo "---"
+        echo "1.0"
+        echo "---"
+        echo "1"
+        ;;
+      *"wm size"*"wm density"*)
+        echo "Physical size: 1344x2992"
+        echo "---"
+        echo "Physical density: 480"
+        ;;
+      *"user_rotation"*) echo "0" ;;
+      *"df -k /data"*)
+        echo "Filesystem 1K-blocks Used Available Use% Mounted on"
+        echo "/dev/block/dm-5 6082144 2000000 4082144 33% /data"
+        ;;
+      *"resolve-activity"*"HOME"*) echo "com.google.android.apps.nexuslauncher/.NexusLauncherActivity" ;;
+      *"com.sikemux.device.Main"*)
+        echo '{{"type":"ready"}}'
+        while IFS= read -r line; do
+          id=$(printf '%s' "$line" | sed -E 's/.*"id":([0-9]+).*/\1/')
+          case "$line" in
+            *'"type":"tree"'*)
+              printf '%s\n' "$line" >> '{tree_log}'
+              m=$(cat '{mode}')
+              case "$m" in
+                transition)
+                  c=$(cat '{reads}')
+                  c=$((c + 1))
+                  printf '%s' "$c" > '{reads}'
+                  if [ "$c" -le 3 ]; then
+                    echo "{{\"id\":$id,\"type\":\"result\",\"package\":\"com.swishx.academy\",\"bounds\":[0,0,1344,2992],\"nodes\":[{{\"class\":\"android.widget.FrameLayout\",\"enabled\":true,\"clickable\":false,\"editable\":false,\"password\":false,\"checkable\":false,\"checked\":false,\"selected\":false,\"focused\":false,\"scrollable\":false,\"bounds\":[0,0,1344,2992]}}],\"display\":{{\"width\":1344,\"height\":2992,\"density\":480,\"rotation\":0}}}}"
+                  else
+                    echo "{{\"id\":$id,\"type\":\"result\",\"package\":\"com.swishx.academy\",\"bounds\":[0,0,1344,2992],\"nodes\":[{{\"class\":\"android.widget.TextView\",\"text\":\"Welcome Home\",\"enabled\":true,\"clickable\":false,\"editable\":false,\"password\":false,\"checkable\":false,\"checked\":false,\"selected\":false,\"focused\":false,\"scrollable\":false,\"bounds\":[60,180,900,260]}},{{\"class\":\"android.widget.Button\",\"text\":\"Start Lesson\",\"enabled\":true,\"clickable\":true,\"editable\":false,\"password\":false,\"checkable\":false,\"checked\":false,\"selected\":false,\"focused\":false,\"scrollable\":false,\"bounds\":[60,320,900,440]}}],\"display\":{{\"width\":1344,\"height\":2992,\"density\":480,\"rotation\":0}}}}"
+                  fi
+                  ;;
+                blank)
+                  echo "{{\"id\":$id,\"type\":\"result\",\"package\":\"com.swishx.academy\",\"bounds\":[0,0,1344,2992],\"nodes\":[],\"display\":{{\"width\":1344,\"height\":2992,\"density\":480,\"rotation\":0}}}}"
+                  ;;
+                *)
+                  echo "{{\"id\":$id,\"type\":\"result\",\"package\":\"com.swishx.academy\",\"bounds\":[0,0,1344,2992],\"nodes\":[{{\"class\":\"android.widget.Button\",\"text\":\"Start Lesson\",\"enabled\":true,\"clickable\":true,\"editable\":false,\"password\":false,\"checkable\":false,\"checked\":false,\"selected\":false,\"focused\":false,\"scrollable\":false,\"bounds\":[60,320,900,440]}}],\"display\":{{\"width\":1344,\"height\":2992,\"density\":480,\"rotation\":0}}}}"
+                  ;;
+              esac
+              ;;
+            *) echo "{{\"id\":$id,\"type\":\"result\"}}" ;;
+          esac
+        done
+        ;;
+    esac
+    ;;
+esac
+"#,
+            mode = mode.display(),
+            reads = reads.display(),
+            tree_log = tree_log.display(),
+        );
+        let (_dir, manager) = android_manager(&adb_script);
+        let call = |method: &str, params: serde_json::Value| {
+            run_now(
+                &manager,
+                "agent-sanemi",
+                "/work/academy-mobile",
+                method,
+                &params,
+            )
+        };
+        call("sim.attach", json!({ "device": "avd:Pixel_10_Pro_XL" })).expect("attach");
+
+        // 1. Happy path: populated screen does zero extra retries and sends no refresh flag.
+        std::fs::write(&tree_log, "").unwrap();
+        let ready = call("sim.state", json!({})).expect("ready state");
+        assert_eq!(ready["app"], json!("com.swishx.academy"));
+        let happy_log = std::fs::read_to_string(&tree_log).unwrap();
+        assert_eq!(
+            happy_log.lines().count(),
+            2,
+            "happy path should do only normal 2 settle reads: {happy_log}"
+        );
+        assert!(!happy_log.contains(r#""refresh":true"#), "{happy_log}");
+
+        // 2. Post-transition transient empty tree (container-only FrameLayout for 3 reads) settles onto Home controls.
+        std::fs::write(&mode, "transition").unwrap();
+        std::fs::write(&reads, "0").unwrap();
+        std::fs::write(&tree_log, "").unwrap();
+        let recovered = call("sim.state", json!({})).expect("recovered state");
+        assert_eq!(recovered["app"], json!("com.swishx.academy"));
+        let elements: Vec<&str> = recovered["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|el| el.as_str().unwrap())
+            .collect();
+        assert!(
+            elements.iter().any(|el| el.contains("Welcome Home"))
+                && elements.iter().any(|el| el.contains("Start Lesson")),
+            "sim state must recover populated Home screen after transient empty reads: {recovered}"
+        );
+        let retry_log = std::fs::read_to_string(&tree_log).unwrap();
+        assert!(
+            retry_log.contains(r#""refresh":true"#),
+            "retry pass should request cache refresh on device: {retry_log}"
+        );
+
+        // 3. Genuinely empty screen stays tightly bounded and returns elements: [].
+        std::fs::write(&mode, "blank").unwrap();
+        std::fs::write(&tree_log, "").unwrap();
+        let blank = call("sim.state", json!({})).expect("blank state");
+        assert_eq!(blank["app"], json!("com.swishx.academy"));
+        assert_eq!(blank["elements"], json!([]));
+        let blank_reads = std::fs::read_to_string(&tree_log).unwrap().lines().count();
+        assert_eq!(
+            blank_reads, 10,
+            "2 settle passes x (1 initial + 4 retries) = 10 bounded tree reads"
+        );
+        manager.android().drain();
+    }
+
+    #[test]
+    fn android_sim_logs_seeds_backlog_waits_for_initial_lines_and_surfaces_errors() {
+        let state_dir = tempfile::tempdir().unwrap();
+        let mode = state_dir.path().join("mode");
+        let logcat_args = state_dir.path().join("logcat-args");
+        std::fs::write(&mode, "ok").unwrap();
+        std::fs::write(&logcat_args, "").unwrap();
+
+        let adb_script = format!(
+            r#"#!/bin/sh
+if [ "$1" = "-s" ]; then shift 2; fi
+case "$1" in
+  devices)
+    echo "List of devices attached"
+    echo "emulator-5554          device product:sdk_gphone64_arm64 model:Pixel_10_Pro_XL"
+    ;;
+  get-state) echo "device" ;;
+  exec-in) cat >/dev/null ;;
+  logcat)
+    printf '%s\n' "$*" > '{args}'
+    if [ "$(cat '{mode}')" = "fail" ]; then
+      echo "logcat: failed to open log device" >&2
+      exit 1
+    fi
+    sleep 0.05
+    echo "--------- beginning of main"
+    echo "11-29 18:01:00.100  6484  6484 W ReactNativeJS: OTA bundle download started"
+    echo "11-29 18:01:00.200  1000  1001 W SystemServer: background warning"
+    echo "11-29 18:01:00.300  6484  6484 E ReactNativeJS: OTA manifest failed"
+    sleep 10
+    ;;
+  shell)
+    shift
+    case "$*" in
+      *"pidof"*) echo "6484" ;;
+      *"settings get system font_scale"*)
+        echo "Physical size: 1344x2992"
+        echo "---"
+        echo "Physical density: 480"
+        echo "---"
+        echo "1.0"
+        echo "---"
+        echo "1"
+        ;;
+      *"wm size"*"wm density"*)
+        echo "Physical size: 1344x2992"
+        echo "---"
+        echo "Physical density: 480"
+        ;;
+      *"user_rotation"*) echo "0" ;;
+      *"df -k /data"*)
+        echo "Filesystem 1K-blocks Used Available Use% Mounted on"
+        echo "/dev/block/dm-5 6082144 2000000 4082144 33% /data"
+        ;;
+      *"resolve-activity"*"HOME"*) echo "com.google.android.apps.nexuslauncher/.NexusLauncherActivity" ;;
+      *"com.sikemux.device.Main"*)
+        echo '{{"type":"ready"}}'
+        while IFS= read -r line; do
+          id=$(printf '%s' "$line" | sed -E 's/.*"id":([0-9]+).*/\1/')
+          case "$line" in
+            *'"type":"tree"'*)
+              echo "{{\"id\":$id,\"type\":\"result\",\"package\":\"com.swishx.academy\",\"bounds\":[0,0,1344,2992],\"nodes\":[{{\"class\":\"android.widget.Button\",\"text\":\"Home\",\"enabled\":true,\"clickable\":true,\"editable\":false,\"password\":false,\"checkable\":false,\"checked\":false,\"selected\":false,\"focused\":false,\"scrollable\":false,\"bounds\":[60,240,600,360]}}],\"display\":{{\"width\":1344,\"height\":2992,\"density\":480,\"rotation\":0}}}}"
+              ;;
+            *) echo "{{\"id\":$id,\"type\":\"result\"}}" ;;
+          esac
+        done
+        ;;
+    esac
+    ;;
+esac
+"#,
+            mode = mode.display(),
+            args = logcat_args.display(),
+        );
+        let (_dir, manager) = android_manager(&adb_script);
+        let call = |method: &str, params: serde_json::Value| {
+            run_now(
+                &manager,
+                "agent-tianzi",
+                "/work/academy-mobile",
+                method,
+                &params,
+            )
+        };
+        call("sim.attach", json!({ "device": "avd:Pixel_10_Pro_XL" })).expect("attach");
+
+        // Stop logcat (simulating a restart) and verify the very first sim.logs waits for initial backlog instead of returning cursor: 0.
+        sikemux_base::runtime::block_on(
+            manager.request("stopLogs", json!({ "udid": "avd:Pixel_10_Pro_XL" })),
+        )
+        .expect("stopLogs");
+        let app_logs = call(
+            "sim.logs",
+            json!({ "process": "com.swishx.academy", "level": "warn" }),
+        )
+        .expect("app logs");
+        assert!(
+            app_logs["cursor"].as_u64().unwrap_or(0) > 0,
+            "first sim.logs after start must not return cursor 0: {app_logs}"
+        );
+        assert_eq!(
+            app_logs["lines"].as_array().map(Vec::len),
+            Some(2),
+            "{app_logs}"
+        );
+        let ran_args = std::fs::read_to_string(&logcat_args).unwrap();
+        assert!(
+            ran_args.contains("-T 500"),
+            "should seed backlog: {ran_args}"
+        );
+
+        let unfiltered = call("sim.logs", json!({ "level": "warn" })).expect("unfiltered logs");
+        assert!(
+            unfiltered["cursor"].as_u64().unwrap_or(0) >= 4,
+            "{unfiltered}"
+        );
+        assert_eq!(
+            unfiltered["lines"].as_array().map(Vec::len),
+            Some(3),
+            "{unfiltered}"
+        );
+
+        // If adb logcat fails immediately with stderr, surface the error rather than returning empty cursor 0.
+        sikemux_base::runtime::block_on(
+            manager.request("stopLogs", json!({ "udid": "avd:Pixel_10_Pro_XL" })),
+        )
+        .expect("stopLogs");
+        std::fs::write(&mode, "fail").unwrap();
+        let err = call("sim.logs", json!({ "level": "warn" })).unwrap_err();
+        assert!(
+            err.contains("failed to open log device"),
+            "logcat error should surface clearly: {err}"
+        );
+        manager.android().drain();
     }
 
     /// An agent's whole round on a real simulator:

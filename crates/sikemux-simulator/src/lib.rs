@@ -239,7 +239,8 @@ pub(crate) async fn pause(duration: Duration) -> Result<(), String> {
 
 impl SimulatorManager {
     pub fn new(host: Arc<dyn Host>) -> Arc<Self> {
-        Self::made(host, None, tools::Steps::DEVICE, Claims::shared())
+        let android = android::Android::new(host.data_dir());
+        Self::made(host, None, android, tools::Steps::DEVICE, Claims::shared())
     }
 
     #[cfg(test)]
@@ -249,6 +250,24 @@ impl SimulatorManager {
         Self::made(
             Arc::new(NoHost),
             Some(path),
+            android::Android::new(None),
+            steps,
+            Claims::at(claims, std::process::id()),
+        )
+    }
+
+    #[cfg(test)]
+    #[cfg(unix)]
+    pub(crate) fn with_android(
+        helper: PathBuf,
+        android: android::Android,
+        steps: tools::Steps,
+    ) -> Arc<Self> {
+        let claims = tempfile::tempdir().expect("a claims folder").keep();
+        Self::made(
+            Arc::new(NoHost),
+            Some(helper),
+            android,
             steps,
             Claims::at(claims, std::process::id()),
         )
@@ -257,12 +276,13 @@ impl SimulatorManager {
     fn made(
         host: Arc<dyn Host>,
         helper: Option<PathBuf>,
+        android: android::Android,
         steps: tools::Steps,
         claims: Claims,
     ) -> Arc<Self> {
         Arc::new_cyclic(|me| Self {
             sim: SimManager::default(),
-            android: android::Android::new(host.data_dir()),
+            android,
             host,
             helper,
             steps,
@@ -462,6 +482,7 @@ impl SimulatorManager {
     }
 
     pub(crate) fn held_by_others(&self, agent_id: &str) -> HashMap<String, Claim> {
+        self.expire_leases(agent_id);
         self.claims
             .all()
             .into_iter()
@@ -549,7 +570,7 @@ impl SimulatorManager {
             return;
         };
         sikemux_base::runtime::spawn(async move {
-            if stop_logs {
+            if stop_logs && !manager.is_held(&udid) {
                 let _ = manager.request("stopLogs", json!({ "udid": udid })).await;
             }
             tokio::time::sleep(SHUTDOWN_GRACE).await;
@@ -558,6 +579,15 @@ impl SimulatorManager {
                 manager.shared.locked().booted.remove(&udid);
             }
         });
+    }
+
+    fn is_held(&self, udid: &str) -> bool {
+        self.shared
+            .locked()
+            .attachments
+            .values()
+            .any(|attachment| attachment.device.udid == udid)
+            || self.claims.holder(udid).is_some()
     }
 
     /// Sikemux booted the device and no agent anywhere holds it now.
@@ -646,6 +676,7 @@ impl SimulatorManager {
             }
             let device = Device {
                 udid: held.udid,
+                serial: None,
                 name: held.name,
                 os: held.os,
                 booted: true,
@@ -973,7 +1004,7 @@ impl SimulatorManager {
     }
 
     /// Lets go of the devices of agents other than `waiting` that have not used them for a while.
-    fn expire_leases(&self, waiting: &str) {
+    pub(crate) fn expire_leases(&self, waiting: &str) {
         let expired: Vec<String> = self
             .shared
             .locked()

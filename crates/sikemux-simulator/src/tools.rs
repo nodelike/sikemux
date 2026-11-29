@@ -160,6 +160,7 @@ pub(super) async fn run(
     let number = |key: &str| params.get(key).and_then(Value::as_f64);
     match method {
         "sim.devices" => {
+            manager.expire_leases(agent_id);
             let devices = list_devices(manager).await?;
             let claims = manager.claims.all();
             Ok(json!({
@@ -611,6 +612,7 @@ pub fn inspect(manager: &SimulatorManager, agent_id: Option<&str>) -> Value {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Device {
     pub udid: String,
+    pub serial: Option<String>,
     pub name: String,
     pub os: String,
     pub booted: bool,
@@ -749,6 +751,10 @@ fn device_from(value: &Value) -> Option<Device> {
     let booted = state == Some("booted");
     Some(Device {
         warm: booted || is_android(&udid) || super::load::booted_before(&udid),
+        serial: value
+            .get("serial")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
         name: value.get("name")?.as_str()?.to_owned(),
         os: value
             .get("runtime")
@@ -836,11 +842,19 @@ pub(super) fn pick_device<'a>(
         .map_or(Pick::Create, Pick::Use)
 }
 
-/// A named device by udid or name, newest iOS first when a name repeats, a booted one before one that is not.
+/// A named device by udid, running ADB serial, or name, newest OS first when a name repeats,
+/// a booted one before one that is not.
 pub(super) fn choose_device<'a>(devices: &'a [Device], wanted: &str) -> Result<&'a Device, String> {
+    let wanted_serial = wanted.strip_prefix("adb:").unwrap_or(wanted);
     devices
         .iter()
         .find(|device| device.udid == wanted)
+        .or_else(|| {
+            devices.iter().find(|device| {
+                device.serial.as_deref() == Some(wanted_serial)
+                    || device.udid.strip_prefix("adb:") == Some(wanted_serial)
+            })
+        })
         .or_else(|| {
             devices
                 .iter()
@@ -2116,8 +2130,10 @@ async fn settle_read(
             latest = read_screen(manager, device).await?;
         }
     }
+    let android = is_android(&device.udid);
     let retry_empty = |read: &Read| {
-        read.elements.is_empty()
+        !android
+            && read.elements.is_empty()
             && !is_launching(read)
             && before.is_none_or(|before| !before.elements.is_empty() || before.app != read.app)
     };

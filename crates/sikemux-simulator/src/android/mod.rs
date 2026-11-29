@@ -33,6 +33,9 @@ const AVD_READY_WAIT: Duration = Duration::from_secs(6);
 const PHONE_READY_WAIT: Duration = Duration::from_secs(3);
 const PACKAGE_SETTLE_TRIES: usize = 8;
 const PACKAGE_SETTLE_STEP: Duration = Duration::from_millis(150);
+const EMPTY_TREE_RETRIES: usize = 4;
+const EMPTY_TREE_STEP: Duration = Duration::from_millis(150);
+const LOGCAT_READY_WAIT: Duration = Duration::from_millis(500);
 const LOW_DATA_MB: u64 = 500;
 const LOW_DATA_KB: u64 = LOW_DATA_MB * 1024;
 const MAX_REPORTED_PACKAGES: usize = 5;
@@ -68,6 +71,10 @@ pub struct Android {
     data_dir: Option<PathBuf>,
     #[cfg(all(test, unix))]
     sdk_override: Option<PathBuf>,
+    #[cfg(all(test, unix))]
+    avds_override: Option<Vec<sdk::Avd>>,
+    #[cfg(all(test, unix))]
+    running_override: Option<Vec<sdk::Running>>,
     sessions: Mutex<HashMap<String, SimManager>>,
     displays: Mutex<HashMap<String, Display>>,
     launchers: Mutex<HashMap<String, Option<String>>>,
@@ -93,11 +100,41 @@ impl Android {
     }
 
     #[cfg(all(test, unix))]
-    fn with_sdk(sdk_root: PathBuf) -> Self {
+    pub(crate) fn with_sdk(sdk_root: PathBuf) -> Self {
         Self {
             sdk_override: Some(sdk_root),
             ..Self::default()
         }
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn with_test_devices(
+        sdk_root: PathBuf,
+        avds: Vec<sdk::Avd>,
+        running: Vec<sdk::Running>,
+    ) -> Self {
+        Self {
+            sdk_override: Some(sdk_root),
+            avds_override: Some(avds),
+            running_override: Some(running),
+            ..Self::default()
+        }
+    }
+
+    fn empty_tree_step(&self) -> Duration {
+        #[cfg(all(test, unix))]
+        if self.sdk_override.is_some() {
+            return Duration::from_millis(10);
+        }
+        EMPTY_TREE_STEP
+    }
+
+    fn list_running(&self) -> Vec<sdk::Running> {
+        #[cfg(all(test, unix))]
+        if let Some(running) = &self.running_override {
+            return running.clone();
+        }
+        sdk::running()
     }
 
     pub fn sdk(&self) -> Option<PathBuf> {
@@ -191,12 +228,38 @@ impl Android {
         if self.sdk().is_none() {
             return Vec::new();
         }
-        let running = tokio::task::spawn_blocking(sdk::running)
-            .await
-            .unwrap_or_default();
-        let avds = tokio::task::spawn_blocking(sdk::avds)
-            .await
-            .unwrap_or_default();
+        let running = {
+            #[cfg(all(test, unix))]
+            if let Some(running) = &self.running_override {
+                running.clone()
+            } else {
+                tokio::task::spawn_blocking(sdk::running)
+                    .await
+                    .unwrap_or_default()
+            }
+            #[cfg(not(all(test, unix)))]
+            {
+                tokio::task::spawn_blocking(sdk::running)
+                    .await
+                    .unwrap_or_default()
+            }
+        };
+        let avds = {
+            #[cfg(all(test, unix))]
+            if let Some(avds) = &self.avds_override {
+                avds.clone()
+            } else {
+                tokio::task::spawn_blocking(sdk::avds)
+                    .await
+                    .unwrap_or_default()
+            }
+            #[cfg(not(all(test, unix)))]
+            {
+                tokio::task::spawn_blocking(sdk::avds)
+                    .await
+                    .unwrap_or_default()
+            }
+        };
         let plugged = self.plugged().await;
         let mut devices = Vec::new();
         for avd in avds {
@@ -206,13 +269,17 @@ impl Android {
                     .iter()
                     .any(|(serial, state, _)| *serial == live.serial && state == "device")
             });
-            devices.push(json!({
+            let mut entry = json!({
                 "udid": format!("{VIRTUAL}{}", avd.id),
                 "name": avd.name,
                 "runtime": avd.api.as_deref().map_or("Android".into(), android_version),
                 "state": if booted { "booted" } else { "shutdown" },
                 "platform": "android",
-            }));
+            });
+            if let (Some(live), Some(map)) = (live, entry.as_object_mut()) {
+                map.insert("serial".into(), live.serial.clone().into());
+            }
+            devices.push(entry);
         }
         for (serial, state, model) in plugged {
             if serial.starts_with("emulator-") {
@@ -224,6 +291,7 @@ impl Android {
             };
             devices.push(json!({
                 "udid": format!("{PLUGGED}{serial}"),
+                "serial": serial,
                 "name": model,
                 "runtime": runtime,
                 "state": if state == "device" { "booted" } else { state.as_str() },
@@ -242,7 +310,8 @@ impl Android {
             };
         }
         let avd = udid.strip_prefix(VIRTUAL).unwrap_or(udid).to_owned();
-        let running = sdk::running()
+        let running = self
+            .list_running()
             .into_iter()
             .find(|running| running.avd == avd);
         Target {
@@ -548,22 +617,7 @@ impl Android {
             }
             "tree" => {
                 let serial = self.serial(&udid).await?;
-                let read = self.device(&serial, "tree", Map::new(), limit).await?;
-                let display = match read.get("display").and_then(display_from_value) {
-                    Some((display, rotation)) => {
-                        self.record_display(&serial, display, rotation);
-                        display
-                    }
-                    None => self.display(&serial).await?,
-                };
-                let launcher = self.launcher(&serial).await;
-                let package = read
-                    .get("package")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                let pid = self.pids.locked().get(&(serial.clone(), package)).copied();
-                Ok(tree(&read, display.scale, launcher.as_deref(), pid))
+                self.read_tree(&serial, limit).await
             }
             "tap" => {
                 let serial = self.serial(&udid).await?;
@@ -735,6 +789,16 @@ impl Android {
             }
             "logs" => {
                 let (serial, tail) = self.live_logcat(&udid).await?;
+                if let Err(error) = tail.wait_ready(LOGCAT_READY_WAIT).await {
+                    let mut logs = self.logs.locked();
+                    if logs
+                        .get(&serial)
+                        .is_some_and(|current| Arc::ptr_eq(current, &tail))
+                    {
+                        logs.remove(&serial);
+                    }
+                    return Err(error);
+                }
                 let pids = match text("process") {
                     Some(package) => Some(self.pids_for_logs(&serial, package).await),
                     None => None,
@@ -760,6 +824,53 @@ impl Android {
             }
             other => Err(format!("Android devices cannot {other} yet")),
         }
+    }
+
+    async fn read_tree(&self, serial: &str, limit: Duration) -> SimResult<Value> {
+        let started = Instant::now();
+        let launcher = self.launcher(serial).await;
+        let step = self.empty_tree_step();
+        let mut last_tree = None;
+        for attempt in 0..=EMPTY_TREE_RETRIES {
+            if attempt > 0 {
+                let left = limit.saturating_sub(started.elapsed());
+                if left <= step {
+                    break;
+                }
+                crate::pause(step).await?;
+            }
+            let remaining = limit.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                break;
+            }
+            let mut asked = Map::new();
+            if attempt > 0 {
+                asked.insert("refresh".into(), true.into());
+            }
+            let read = self.device(serial, "tree", asked, remaining).await?;
+            let display = match read.get("display").and_then(display_from_value) {
+                Some((display, rotation)) => {
+                    self.record_display(serial, display, rotation);
+                    display
+                }
+                None => self.display(serial).await?,
+            };
+            let package = read
+                .get("package")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let pid = self
+                .pids
+                .locked()
+                .get(&(serial.to_owned(), package.to_owned()))
+                .copied();
+            let converted = tree(&read, display.scale, launcher.as_deref(), pid);
+            if package.is_empty() || tree_has_elements(&converted) {
+                return Ok(converted);
+            }
+            last_tree = Some(converted);
+        }
+        Ok(last_tree.unwrap_or_else(|| json!({ "elements": [] })))
     }
 
     async fn gesture(&self, serial: &str, frames: Value, limit: Duration) -> SimResult<Value> {
@@ -1983,6 +2094,20 @@ async fn apk_package(root: Option<&Path>, apk: &str) -> Option<String> {
     .ok()?;
     let name = String::from_utf8_lossy(&output.stdout).trim().to_owned();
     (!name.is_empty()).then_some(name)
+}
+
+fn tree_has_elements(reply: &Value) -> bool {
+    reply["elements"].as_array().is_some_and(|elements| {
+        elements.iter().any(|element| {
+            if element["type"] == "Application" {
+                element["children"]
+                    .as_array()
+                    .is_some_and(|children| !children.is_empty())
+            } else {
+                true
+            }
+        })
+    })
 }
 
 /// Turns the device program's read into the iOS helper's shape: the app in front,

@@ -1,8 +1,10 @@
 package com.sikemux.device;
 
+import android.accessibilityservice.AccessibilityServiceInfo;
 import android.app.UiAutomation;
 import android.graphics.Bitmap;
 import android.graphics.Rect;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.HandlerThread;
 import android.os.Looper;
@@ -13,6 +15,7 @@ import android.view.KeyCharacterMap;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
+import android.view.accessibility.AccessibilityWindowInfo;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -24,6 +27,8 @@ import java.io.PrintStream;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
 
@@ -33,7 +38,7 @@ import java.util.concurrent.LinkedBlockingQueue;
  * stdin, one answer per line on stdout, each carrying the request's id.
  */
 public final class Main {
-    private static final int MAX_DEPTH = 60;
+    private static final int MAX_DEPTH = 128;
 
     private final UiAutomation automation;
     private final PrintStream out;
@@ -92,6 +97,15 @@ public final class Main {
             UiAutomation automation = made.newInstance(looper, connection.getDeclaredConstructor().newInstance());
             try {
                 connect.invoke(automation, UiAutomation.FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES);
+                try {
+                    AccessibilityServiceInfo info = automation.getServiceInfo();
+                    if (info != null) {
+                        info.flags |= AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
+                                | AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS;
+                        automation.setServiceInfo(info);
+                    }
+                } catch (Throwable ignored) {
+                }
                 return automation;
             } catch (InvocationTargetException error) {
                 Throwable cause = error.getCause();
@@ -132,7 +146,7 @@ public final class Main {
     private JSONObject handle(JSONObject request) throws Exception {
         switch (request.getString("type")) {
             case "tree":
-                return tree();
+                return tree(request.optBoolean("refresh", false));
             case "gesture":
                 gesture(request.getJSONArray("frames"));
                 return new JSONObject();
@@ -159,20 +173,121 @@ public final class Main {
         }
     }
 
-    private JSONObject tree() throws Exception {
+    private static final class WindowTree {
+        final AccessibilityNodeInfo root;
+        final JSONArray nodes;
+
+        WindowTree(AccessibilityNodeInfo root, JSONArray nodes) {
+            this.root = root;
+            this.nodes = nodes;
+        }
+    }
+
+    private void clearCache() {
+        if (Build.VERSION.SDK_INT >= 33) {
+            try {
+                automation.clearCache();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private static String packageOf(AccessibilityNodeInfo node) {
+        if (node == null) {
+            return "";
+        }
+        CharSequence pkg = node.getPackageName();
+        return pkg == null ? "" : pkg.toString();
+    }
+
+    private WindowTree fallbackWindowTree(String preferredPkg) {
+        try {
+            List<AccessibilityWindowInfo> windows = automation.getWindows();
+            if (windows == null || windows.isEmpty()) {
+                return null;
+            }
+            List<AccessibilityWindowInfo> apps = new ArrayList<>();
+            for (AccessibilityWindowInfo window : windows) {
+                if (window != null && window.getType() == AccessibilityWindowInfo.TYPE_APPLICATION) {
+                    apps.add(window);
+                }
+            }
+            apps.sort((a, b) -> Integer.compare(b.getLayer(), a.getLayer()));
+            WindowTree any = null;
+            for (AccessibilityWindowInfo window : apps) {
+                AccessibilityNodeInfo candidate = window.getRoot();
+                if (candidate == null) {
+                    continue;
+                }
+                candidate.refresh();
+                JSONArray candidateNodes = new JSONArray();
+                if (!walk(candidate, candidateNodes, 0)) {
+                    continue;
+                }
+                if (preferredPkg.isEmpty() || preferredPkg.equals(packageOf(candidate))) {
+                    return new WindowTree(candidate, candidateNodes);
+                }
+                if (any == null) {
+                    any = new WindowTree(candidate, candidateNodes);
+                }
+            }
+            return any;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private JSONObject tree(boolean refresh) throws Exception {
+        if (refresh) {
+            clearCache();
+        }
         AccessibilityNodeInfo root = automation.getRootInActiveWindow();
         for (int tries = 0; root == null && tries < 30; tries++) {
+            if (tries == 0) {
+                clearCache();
+            }
             Thread.sleep(50);
             root = automation.getRootInActiveWindow();
         }
-        JSONObject reply = new JSONObject();
+        if (refresh && root != null) {
+            root.refresh();
+        }
         JSONArray nodes = new JSONArray();
+        boolean useful = root != null && walk(root, nodes, 0);
+        if (!useful) {
+            if (!refresh) {
+                clearCache();
+                AccessibilityNodeInfo fresh = automation.getRootInActiveWindow();
+                if (fresh != null) {
+                    fresh.refresh();
+                    JSONArray freshNodes = new JSONArray();
+                    if (walk(fresh, freshNodes, 0)) {
+                        root = fresh;
+                        nodes = freshNodes;
+                        useful = true;
+                    } else if (root == null) {
+                        root = fresh;
+                        nodes = freshNodes;
+                    }
+                }
+            }
+            if (!useful) {
+                WindowTree fallback = fallbackWindowTree(packageOf(root));
+                if (fallback != null) {
+                    root = fallback.root;
+                    nodes = fallback.nodes;
+                }
+            }
+        }
+        JSONObject reply = new JSONObject();
         if (root != null) {
-            reply.put("package", String.valueOf(root.getPackageName()));
+            String pkg = packageOf(root);
+            if (!pkg.isEmpty()) {
+                reply.put("package", pkg);
+            }
             Rect bounds = new Rect();
             root.getBoundsInScreen(bounds);
             reply.put("bounds", rect(bounds));
-            walk(root, nodes, 0);
         }
         reply.put("nodes", nodes);
         int[] display = readDisplayInfo();
@@ -227,34 +342,52 @@ public final class Main {
                 .put("rotation", info[3]);
     }
 
-    private void walk(AccessibilityNodeInfo node, JSONArray nodes, int depth) throws Exception {
+    private boolean walk(AccessibilityNodeInfo node, JSONArray nodes, int depth) throws Exception {
         if (node == null || depth > MAX_DEPTH) {
-            return;
+            return false;
         }
+        boolean useful = false;
         if (node.isVisibleToUser()) {
             JSONObject read = new JSONObject();
-            read.put("class", String.valueOf(node.getClassName()));
-            put(read, "text", node.isShowingHintText() ? null : node.getText());
-            put(read, "description", node.getContentDescription());
+            CharSequence className = node.getClassName();
+            read.put("class", className != null ? className.toString() : "");
+            CharSequence text = node.isShowingHintText() ? null : node.getText();
+            CharSequence description = node.getContentDescription();
+            put(read, "text", text);
+            put(read, "description", description);
             put(read, "id", node.getViewIdResourceName());
             put(read, "hint", node.getHintText());
+            boolean clickable = node.isClickable();
+            boolean editable = node.isEditable();
+            boolean checkable = node.isCheckable();
+            boolean scrollable = node.isScrollable();
             read.put("enabled", node.isEnabled());
-            read.put("clickable", node.isClickable());
-            read.put("editable", node.isEditable());
+            read.put("clickable", clickable);
+            read.put("editable", editable);
             read.put("password", node.isPassword());
-            read.put("checkable", node.isCheckable());
+            read.put("checkable", checkable);
             read.put("checked", node.isChecked());
             read.put("selected", node.isSelected());
             read.put("focused", node.isFocused());
-            read.put("scrollable", node.isScrollable());
+            read.put("scrollable", scrollable);
             Rect bounds = new Rect();
             node.getBoundsInScreen(bounds);
             read.put("bounds", rect(bounds));
             nodes.put(read);
+            boolean hasText = (text != null && text.length() > 0)
+                    || (description != null && description.length() > 0);
+            if (bounds.right > bounds.left
+                    && bounds.bottom > bounds.top
+                    && (hasText || clickable || editable || checkable || scrollable)) {
+                useful = true;
+            }
         }
         for (int i = 0; i < node.getChildCount(); i++) {
-            walk(node.getChild(i), nodes, depth + 1);
+            if (walk(node.getChild(i), nodes, depth + 1)) {
+                useful = true;
+            }
         }
+        return useful;
     }
 
     private static void put(JSONObject read, String key, CharSequence value) throws Exception {
