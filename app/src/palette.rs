@@ -80,6 +80,9 @@ pub struct Row {
     pub unarmed: bool,
     /// Made from what is typed, it comes after the rows typing matches rather than before them.
     pub trailing: bool,
+    /// Made from what is typed, it comes after the rows holding all of it, such as the folders a
+    /// half-typed path is on the way to, but before those only holding its letters in order.
+    pub after_whole: bool,
     /// Everything typing matches against.
     pub search: String,
 }
@@ -101,11 +104,17 @@ impl Row {
             disabled: false,
             unarmed: false,
             trailing: false,
+            after_whole: false,
         }
     }
 
     pub fn trailing(mut self) -> Self {
         self.trailing = true;
+        self
+    }
+
+    pub fn after_whole(mut self) -> Self {
+        self.after_whole = true;
         self
     }
 
@@ -189,8 +198,8 @@ pub struct Spec {
     pub start: Option<SharedString>,
     /// A choice beside the field that the pick reads, such as the mode an agent starts in.
     pub choice: Option<Choice>,
-    /// A button beside the field that does something the rows cannot, such as opening a folder.
-    pub aside: Option<Aside>,
+    /// Buttons beside the field that do what the rows cannot, such as opening a folder.
+    pub asides: Vec<Aside>,
     /// A row made from what is typed, offered first, such as a folder named by its path.
     typed: Option<Typed>,
     /// A strip under the list about the row chosen, such as the project folder it lies in.
@@ -247,7 +256,7 @@ impl Spec {
             typing: None,
             start: None,
             choice: None,
-            aside: None,
+            asides: Vec::new(),
             typed: None,
             foot: None,
             deck: false,
@@ -289,7 +298,7 @@ impl Spec {
         label: impl Into<SharedString>,
         press: impl Fn(&mut Workbench, &mut Window, &mut Context<Workbench>) + 'static,
     ) -> Self {
-        self.aside = Some(Aside {
+        self.asides.push(Aside {
             icon,
             label: label.into(),
             press: Rc::new(press),
@@ -425,7 +434,8 @@ impl Palette {
         };
         if let Some(row) = typed {
             let line = Line::Row(self.spec.rows.len());
-            match row.trailing {
+            let trails = row.trailing || (row.after_whole && holds_whole(rows, query.trim()));
+            match trails {
                 true => self.lines.push(line),
                 false => self.lines.insert(0, line),
             }
@@ -514,6 +524,11 @@ impl Palette {
     }
 }
 
+fn holds_whole(rows: &[Row], query: &str) -> bool {
+    let query = query.to_lowercase();
+    (rows.iter()).any(|row| row.search.to_lowercase().contains(&query))
+}
+
 /// The lines of a palette whose groups are parted by hairlines: each group in its order,
 /// narrowed to what `query` finds in it and kept in its order, a rule between groups that show.
 fn ruled(rows: &[Row], query: &str) -> Vec<Line> {
@@ -600,6 +615,19 @@ impl Workbench {
         self.overlays.palette = Some(palette);
         self.parts.redraw(&self.parts.finder, cx);
         cx.notify();
+    }
+
+    /// Puts `text` in the open palette's field for the person to finish typing.
+    pub fn type_in_palette(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(palette) = self.overlays.palette.as_mut() else {
+            return;
+        };
+        palette.input.update(cx, |input, cx| {
+            input.set_value(text.clone(), window, cx);
+            input.focus(window, cx);
+        });
+        palette.filter(&text);
+        self.parts.redraw(&self.parts.finder, cx);
     }
 
     /// Closes the open palette with nothing picked.
@@ -818,10 +846,10 @@ pub fn overlay(
                                             .text_color(t.text_primary),
                                     ),
                             )
-                            .children(palette.spec.aside.as_ref().map(|aside| {
+                            .children(palette.spec.asides.iter().enumerate().map(|(at, aside)| {
                                 let press = aside.press.clone();
                                 ui::IconButton::new(
-                                    "palette-aside",
+                                    ("palette-aside", at),
                                     aside.icon,
                                     aside.label.clone(),
                                 )

@@ -70622,6 +70622,58 @@
         }
       }
     },
+    "New project…": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nouveau projet…"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nuevo proyecto…"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Neues Projekt …"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新建项目…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新規プロジェクト…"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "새 프로젝트…"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Новый проект…"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Novo projeto…"
+          }
+        }
+      }
+    },
     "New session": {
       "localizations": {
         "fr": {
@@ -146700,54 +146752,54 @@
         }
       }
     },
-    "a new git repository": {
+    "a file, not a folder": {
       "localizations": {
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "un nouveau dépôt git"
+            "value": "un fichier, pas un dossier"
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "un repositorio git nuevo"
+            "value": "es un archivo, no una carpeta"
           }
         },
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "ein neues Git-Repository"
+            "value": "eine Datei, kein Ordner"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "一个新的 git 仓库"
+            "value": "这是文件，不是文件夹"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "新しい git リポジトリ"
+            "value": "フォルダではなくファイルです"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "새 Git 저장소"
+            "value": "폴더가 아닌 파일"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "новый репозиторий git"
+            "value": "это файл, а не папка"
           }
         },
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "um novo repositório git"
+            "value": "um arquivo, não uma pasta"
           }
         }
       }
@@ -152208,6 +152260,58 @@
           "stringUnit": {
             "state": "translated",
             "value": "não foi possível carregar {path}: {error}"
+          }
+        }
+      }
+    },
+    "create & open folder": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "créer et ouvrir le dossier"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "crear y abrir carpeta"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ordner anlegen und öffnen"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "创建并打开文件夹"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "フォルダを作成して開く"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "폴더 만들고 열기"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "создать и открыть папку"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "criar e abrir pasta"
           }
         }
       }
@@ -162560,6 +162664,58 @@
         }
       }
     },
+    "new git repository in your projects folder": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "nouveau dépôt git dans votre dossier de projets"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "repositorio git nuevo en tu carpeta de proyectos"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "neues Git-Repository in deinem Projektordner"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在项目文件夹中新建 git 仓库"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "プロジェクトフォルダに新しい git リポジトリ"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "프로젝트 폴더에 새 Git 저장소"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "новый репозиторий git в папке проектов"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "novo repositório git na sua pasta de projetos"
+          }
+        }
+      }
+    },
     "new inverse commit": {
       "localizations": {
         "fr": {
@@ -166404,6 +166560,58 @@
           "stringUnit": {
             "state": "translated",
             "value": "abrir esta folha de atalhos"
+          }
+        }
+      }
+    },
+    "open, or type a new folder's name": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ouvrir, ou saisir le nom d’un nouveau dossier"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "abrir, o escribe el nombre de una carpeta nueva"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "öffnen oder Namen für einen neuen Ordner eingeben"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "打开，或输入新文件夹名称"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "開くか、新しいフォルダ名を入力"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "열거나 새 폴더 이름 입력"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "открыть или ввести имя новой папки"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "abrir, ou digite o nome de uma nova pasta"
           }
         }
       }
