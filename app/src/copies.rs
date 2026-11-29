@@ -12,7 +12,7 @@ use gpui_kit::{
     ParentElement, SharedString, StatefulInteractiveElement, Styled, Transformation, Window,
 };
 use sikemux_calls::call;
-use sikemux_calls::hosts::MoveChatToHostParams;
+use sikemux_calls::hosts::{MoveChatToHostParams, Reach};
 use sikemux_calls::layout::ActivateProjectParams;
 use sikemux_calls::workspace::MoveProjectParams;
 use sikemux_view::layout::{At, OpenTab, PaneKind};
@@ -225,6 +225,18 @@ impl Workbench {
         let place = self.place();
         let project = self.project()?;
         (folded.copies.iter()).find(|copy| copy.place == place && copy.project == project.id)
+    }
+
+    /// Whether the side rail leaves `folded` out: only hosts that failed to answer hold it, and
+    /// it isn't the project in front.
+    pub fn left_off_rail(&self, folded: &Folded) -> bool {
+        folded.own.is_none()
+            && self.copy_in_front(folded).is_none()
+            && (folded.copies.iter()).all(|copy| match &copy.place {
+                Place::This => false,
+                Place::Account(key) => (self.reads.hosts.iter())
+                    .any(|row| row.id.as_ref() == Some(key) && row.reach == Reach::Away),
+            })
     }
 
     /// The copy of `folded` the person works on, as [`pick_copy`] picks it.

@@ -226,6 +226,7 @@ pub fn side_rail(bench: &Workbench, cx: &mut Context<Workbench>) -> impl IntoEle
     let listed = bench.folded();
     let projects: Vec<_> = (listed.iter())
         .filter(|folded| space.is_none_or(|space| bench.space_of(folded) == Some(&space.id)))
+        .filter(|folded| !bench.left_off_rail(folded))
         .map(|folded| project_tree(bench, folded, cx).into_any_element())
         .collect();
     let empty = match space {
