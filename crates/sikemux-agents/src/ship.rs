@@ -3303,10 +3303,11 @@ fn names_supabase_sql(text: &str) -> Option<String> {
 
 /// The one value `text` sets `name` to as written, as `NAME=value` or `name = "value"`; none
 /// when any place that sets it works the value out as the script runs, or two set it differently.
+/// A name behind a `$` is read there, as in `[ $REF = staging ]`, so it sets nothing.
 fn set_in<'a>(text: &'a str, name: &str) -> Option<&'a str> {
     let word = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
     let mut values = text.match_indices(name).filter_map(|(at, _)| {
-        let starts = !text.get(..at)?.ends_with(word);
+        let starts = !text.get(..at)?.ends_with(|c: char| word(c) || c == '$');
         let after = text.get(at + name.len()..)?.trim_start_matches([' ', '\t']);
         let set = after
             .strip_prefix('=')
@@ -4829,6 +4830,10 @@ mod environment_tests {
             ),
             (
                 format!("REF=one\n[ $1 = two ] && REF=$TWO\ncurl {projects}/$REF/database/query\n"),
+                Some("$REF"),
+            ),
+            (
+                format!("[ $REF = staging ] && echo it\ncurl {projects}/$REF/database/query\n"),
                 Some("$REF"),
             ),
             (
