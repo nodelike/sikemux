@@ -1608,10 +1608,17 @@ async fn a_retry_that_started_after_an_end_may_have_run() {
     );
 }
 
-/// On 2026-11-29 a restart told an agent nothing ran on an always allow that another project's
-/// place had asked for, an hour after the deploy shipped with its own project telling of it.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_restart_leaves_alone_a_yes_that_set_another_projects_place_to_tell() {
+/// A deploy another project's place asked about, always allowed there, which then shipped with
+/// the agent's own project telling of it.
+struct AllowedElsewhere {
+    core: Arc<Core>,
+    data: tempfile::TempDir,
+    call: PersonCall,
+    other: String,
+    _repos: (tempfile::TempDir, tempfile::TempDir),
+}
+
+async fn allowed_elsewhere() -> AllowedElsewhere {
     let (ours, theirs) = (repo(), repo());
     let data = tempfile::tempdir().unwrap();
     let (cwd, project) = work_of(&ours);
@@ -1647,33 +1654,80 @@ async fn a_restart_leaves_alone_a_yes_that_set_another_projects_place_to_tell() 
         .and_then(|told| told.outcome)
         .map(|outcome| outcome.result);
     assert_eq!(shipped, Some(CallResult::Shipped));
-    drop(core);
+    AllowedElsewhere {
+        core,
+        data,
+        call,
+        other,
+        _repos: (ours, theirs),
+    }
+}
 
-    let kept = after_a_restart(data.path(), &call.id).await;
-    assert_eq!(kept.outcome.map(|outcome| outcome.result), None);
+/// What a restart makes of the call `id`, and of the agent's newest production outcome.
+async fn left_by_a_restart(data: &Path, id: &str) -> (Option<CallResult>, Option<CallResult>) {
+    let again = Core::new(Default::default(), Some(data)).unwrap();
+    for finishing in again.person_calls().start(&again) {
+        finishing.await.unwrap();
+    }
+    let came = crate::server::person_calls::shown(&again)
+        .into_iter()
+        .find(|call| call.id == id)
+        .and_then(|call| call.outcome);
+    let newest = again.person_calls().latest_outcome("agent");
+    (
+        came.map(|outcome| outcome.result),
+        newest.map(|outcome| outcome.result),
+    )
+}
 
-    let again = Core::new(Default::default(), Some(data.path())).unwrap();
-    change(&again, &other, |kept| {
+/// On 2026-11-29 a restart told an agent nothing ran on an always allow that another project's
+/// place had asked for, an hour after the deploy shipped with its own project telling of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_says_nothing_of_a_yes_that_set_another_projects_place_to_tell() {
+    let case = allowed_elsewhere().await;
+    drop(case.core);
+    assert_eq!(
+        left_by_a_restart(case.data.path(), &case.call.id).await,
+        (Some(CallResult::Heard), Some(CallResult::Shipped))
+    );
+}
+
+/// A core that stops between the answer and the place's new level leaves the place asking, with
+/// nothing said of it since.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_closes_a_level_setting_yes_its_place_never_took() {
+    let case = allowed_elsewhere().await;
+    change(&case.core, &case.other, |kept| {
         kept.places = vec![vercel_place()];
         Ok(())
     })
     .unwrap();
-    drop(again);
-    let again = Core::new(Default::default(), Some(data.path())).unwrap();
-    for finishing in again.person_calls().start(&again) {
-        finishing.await.unwrap();
-    }
-    let closed = crate::server::person_calls::shown(&again)
-        .into_iter()
-        .find(|shown| shown.id == call.id)
-        .and_then(|shown| shown.outcome)
-        .map(|outcome| (outcome.result, outcome.why));
-    let unused = (CallResult::NotShipped, Some(CallWhy::Restarted));
-    assert_eq!(closed, Some(unused));
-    let newest = again.person_calls().latest_outcome("agent");
+    drop(case.core);
     assert_eq!(
-        newest.map(|outcome| outcome.result),
-        Some(CallResult::Shipped)
+        left_by_a_restart(case.data.path(), &case.call.id).await,
+        (Some(CallResult::NotShipped), Some(CallResult::Shipped))
+    );
+}
+
+/// The person set the place back to Mine after the deploy shipped, and the next restart closed
+/// the call as not shipped and told the agent Sikemux didn't know whether it ran.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_says_nothing_of_a_level_the_person_set_back_to_mine() {
+    let case = allowed_elsewhere().await;
+    let place = case.call.place.as_ref().unwrap().id.clone();
+    change(&case.core, &case.other, |kept| {
+        let kept = (kept.places.iter_mut())
+            .find(|kept| kept.shown.id == place)
+            .unwrap();
+        kept.shown.level = Level::Mine;
+        kept.shown.said_by.as_mut().unwrap().at = epoch_ms();
+        Ok(())
+    })
+    .unwrap();
+    drop(case.core);
+    assert_eq!(
+        left_by_a_restart(case.data.path(), &case.call.id).await,
+        (Some(CallResult::Heard), Some(CallResult::Shipped))
     );
 }
 
