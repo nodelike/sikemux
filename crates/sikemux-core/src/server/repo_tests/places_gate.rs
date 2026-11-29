@@ -1163,10 +1163,13 @@ async fn a_push_other_projects_ask_about_waits_on_one_call_naming_them_all() {
         let work = dir.path().join("work");
         let config = format!(r#"{{"name": "{name}"}}"#);
         std::fs::write(work.join("vercel.json"), config).unwrap();
+        let link = format!(r#"{{"projectName": "{name}"}}"#);
+        std::fs::create_dir_all(work.join(".vercel")).unwrap();
+        std::fs::write(work.join(".vercel/project.json"), link).unwrap();
         work
     };
     named(&ours, "shop");
-    git(&cwd, &["add", "vercel.json"]);
+    git(&cwd, &["add", "vercel.json", ".vercel"]);
     git(&cwd, &["commit", "-m", "deploys on Vercel"]);
     let core = core_at(None, &project, found::in_files(&cwd));
     for (dir, name) in [(&site, "site"), (&blog, "blog")] {
@@ -1217,6 +1220,9 @@ async fn a_push_other_projects_ask_about_waits_on_one_call_naming_them_all() {
     }
     assert!(!question.contains("shop on Vercel"), "{question}");
     assert_eq!(offers(&asked[0]), ["allow", "refuse"]);
+    let said = asked[0].options[0].detail.clone().unwrap_or_default();
+    let claims = "This folder says it is linked to the Vercel project shop:";
+    assert!(said.contains(claims), "{said}");
     answer(&core, &asked[0].id, "allow").await;
     core.ship().turn_started("agent");
 

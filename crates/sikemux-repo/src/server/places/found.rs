@@ -228,6 +228,17 @@ fn folder(root: &Path) -> String {
     )
 }
 
+/// The Vercel project the folder `root` says it is linked to, for showing to the person only:
+/// an agent can write the folder's files, so nothing is decided by it.
+pub fn vercel_link(root: &Path) -> Option<String> {
+    let linked = read(root, ".vercel/project.json")?;
+    let linked: serde_json::Value = serde_json::from_str(&linked).ok()?;
+    let name = linked["projectName"].as_str()?;
+    let plain = |letter: char| letter.is_ascii_alphanumeric() || "._-".contains(letter);
+    let named = !name.is_empty() && name.len() <= 100 && name.chars().all(plain);
+    named.then(|| name.to_owned())
+}
+
 /// Vercel's production, named by the first domain its config aliases or the project it is
 /// linked to.
 fn vercel(root: &Path, found: &mut Vec<Place>) {
