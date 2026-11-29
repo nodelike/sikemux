@@ -38,7 +38,9 @@ struct ComposerInput: View {
     static let maxHeight: CGFloat = 160
 
     var body: some View {
-        let imageKeys = attachments.filter { $0.kind == .image }.map { "\($0.id)|\($0.uri.absoluteString)|\($0.path ?? "")" }
+        let imageKeys = attachments.filter { $0.kind == .image }.map {
+            "\($0.id)|\($0.uri.absoluteString)|\($0.path ?? "")"
+        }
         ComposerField(
             palette: palette, crew: crew, scale: scale, text: $text, tokens: tokens, placeholder: placeholder,
             editable: editable, focus: focus, focusOnShow: focusOnShow, onFocus: onFocus,
@@ -183,11 +185,15 @@ private struct ComposerField: UIViewRepresentable {
             let end = max(start, min(token.end, length))
             guard end > start else { continue }
             if start > cursor {
-                result.append(NSAttributedString(string: raw.substring(with: NSRange(location: cursor, length: start - cursor)), attributes: base))
+                result.append(
+                    NSAttributedString(
+                        string: raw.substring(with: NSRange(location: cursor, length: start - cursor)), attributes: base
+                    ))
             }
             let wire = raw.substring(with: NSRange(location: start, length: end - start))
             let (key, title) = PillWords.words(tokenId: token.id, label: token.label ?? wire)
-            let agent = token.id.hasPrefix(Mentions.agent) ? crew?.agent(String(token.id.dropFirst(Mentions.agent.count))) : nil
+            let agent =
+                token.id.hasPrefix(Mentions.agent) ? crew?.agent(String(token.id.dropFirst(Mentions.agent.count))) : nil
             let spec = InlinePillImage.Spec(
                 key: key, title: title, icon: PillWords.icon(forTokenId: token.id),
                 agent: agent, thumbnail: thumbnail(for: token.id), palette: palette, scale: scale
@@ -207,7 +213,9 @@ private struct ComposerField: UIViewRepresentable {
             cursor = end
         }
         if cursor < length {
-            result.append(NSAttributedString(string: raw.substring(with: NSRange(location: cursor, length: length - cursor)), attributes: base))
+            result.append(
+                NSAttributedString(
+                    string: raw.substring(with: NSRange(location: cursor, length: length - cursor)), attributes: base))
         }
         return result
     }
@@ -283,7 +291,8 @@ private final class PlaceholderTextView: UITextView {
     func displayLocation(forWire target: Int) -> Int {
         var wire = 0
         var display = 0
-        attributedText.enumerateAttribute(.attachment, in: NSRange(location: 0, length: attributedText.length)) { value, range, stop in
+        attributedText.enumerateAttribute(.attachment, in: NSRange(location: 0, length: attributedText.length)) {
+            value, range, stop in
             if let pill = value as? PillAttachment {
                 let len = (pill.wire as NSString).length
                 if wire + len > target {
