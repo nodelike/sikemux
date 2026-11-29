@@ -3273,17 +3273,50 @@ fn supabase_database(project: &str) -> Target {
 }
 
 /// The Supabase project whose SQL endpoint `text` names: the address [`supabase_sql`] reads
-/// from curl's arguments, wherever it sits in a script's text or in a word of a command.
+/// from curl's arguments, wherever it sits in a script's text or in a word of a command, whole
+/// or put together from parts. A project kept in a variable is read from where `text` sets it.
 fn names_supabase_sql(text: &str) -> Option<String> {
     const PROJECTS: &str = "api.supabase.com/v1/projects/";
-    text.match_indices(PROJECTS).find_map(|(at, found)| {
-        let (project, rest) = text.get(at + found.len()..)?.split_once('/')?;
-        let named = !project.is_empty()
-            && !project.contains(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`'));
-        let longer = (rest.strip_prefix("database/query")?.trim_start_matches('/'))
-            .starts_with(|c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '%'));
-        (named && !longer).then(|| project.to_owned())
-    })
+    const QUERY: &str = "database/query";
+    if !text.contains("api.supabase.com") {
+        return None;
+    }
+    let at = text.match_indices(QUERY).map(|(at, _)| at).find(|at| {
+        let after = text.get(at + QUERY.len()..).unwrap_or_default();
+        !(after.trim_start_matches('/'))
+            .starts_with(|c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '%'))
+    })?;
+    let ends = |c: char| c == '/' || c.is_whitespace() || matches!(c, '"' | '\'' | '`');
+    let before = (text.get(..at)?.strip_suffix('/'))
+        .and_then(|address| Some(address.rsplit_once("/projects/")?.1));
+    let listed = (text.split_once(PROJECTS)).and_then(|(_, after)| after.split(ends).next());
+    let project = (before.into_iter().chain(listed))
+        .find(|project| !project.is_empty() && !project.contains(ends))
+        .unwrap_or("whose ref is not read here");
+    let name = project.trim_start_matches(['$', '{']).trim_end_matches('}');
+    let variable = name.len() < project.len()
+        && name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    let said = variable.then(|| set_in(text, name)).flatten();
+    Some(said.unwrap_or(project).to_owned())
+}
+
+/// The one value `text` sets `name` to as written, as `NAME=value` or `name = "value"`; none
+/// when it is worked out as the script runs, or set to more than one.
+fn set_in<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    let word = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
+    let mut values = text.match_indices(name).filter_map(|(at, _)| {
+        let starts = !text.get(..at)?.ends_with(word);
+        let after = text.get(at + name.len()..)?.trim_start_matches([' ', '\t']);
+        let value = after.strip_prefix('=')?.trim_start_matches([' ', '\t']);
+        let value = value.strip_prefix(['"', '\'']).unwrap_or(value);
+        let (value, rest) = value.split_at(value.find(|c: char| !word(c)).unwrap_or(value.len()));
+        let whole = (rest.chars().next())
+            .is_none_or(|c| c.is_whitespace() || matches!(c, '"' | '\'' | ';'));
+        (starts && whole && !value.is_empty()).then_some(value)
+    });
+    let first = values.next()?;
+    values.all(|value| value == first).then_some(first)
 }
 
 /// How much of a script file is read for what it names.
@@ -4711,6 +4744,51 @@ mod environment_tests {
             "cat q.py",
         ] {
             assert_eq!(seen(line), Vec::new(), "{line}");
+        }
+    }
+
+    /// The ask named the variable a script keeps its project in, not the project, and a script
+    /// that puts the address together from parts was not seen to name the endpoint at all.
+    #[test]
+    fn a_scripts_project_is_read_where_its_text_sets_it() {
+        let projects = "https://api.supabase.com/v1/projects";
+        for script in [
+            format!(
+                "REF=abcdefghijklmnopqrst\ncurl \"{projects}/$REF/database/query\" -d \"$1\"\n"
+            ),
+            format!(
+                "export REF=\"abcdefghijklmnopqrst\"\ncurl {projects}/${{REF}}/database/query\n"
+            ),
+            format!("ref = 'abcdefghijklmnopqrst'\npost(f\"{projects}/{{ref}}/database/query\")\n"),
+            "API=https://api.supabase.com\nREF=abcdefghijklmnopqrst\n\
+             curl \"$API/v1/projects/$REF/database/query\"\n"
+                .to_owned(),
+        ] {
+            let project = names_supabase_sql(&script);
+            assert_eq!(project.as_deref(), Some("abcdefghijklmnopqrst"), "{script}");
+        }
+        for (script, project) in [
+            (
+                format!("REF=$(cat ref)\ncurl {projects}/$REF/database/query\n"),
+                Some("$REF"),
+            ),
+            (
+                format!("REF=one\nREF=two\ncurl {projects}/$REF/database/query\n"),
+                Some("$REF"),
+            ),
+            (
+                format!("base = \"{projects}/\" + ref\npost(base + \"/database/query\")\n"),
+                Some("whose ref is not read here"),
+            ),
+            (
+                "API=https://api.supabase.com\n\
+                 curl \"$API/v1/projects/$REF/database/query/read-only\"\n"
+                    .to_owned(),
+                None,
+            ),
+            ("curl https://example.com/database/query\n".to_owned(), None),
+        ] {
+            assert_eq!(names_supabase_sql(&script).as_deref(), project, "{script}");
         }
     }
 
