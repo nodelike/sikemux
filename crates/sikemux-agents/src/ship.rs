@@ -3425,8 +3425,8 @@ fn with_program_read(words: &[String], set: &dyn Fn(&str) -> Option<String>) -> 
 
 /// Whether a script given `args` from `here` is given only SQL that reads: each of them, apart
 /// from where the shell sends the output, as `2>&1` or `> file`. An argument the shell fills
-/// in, one that names a file or feeds one in with `<`, and no argument at all are not SQL
-/// read here.
+/// in, one that names a file, feeds one in with `<` or has no space in it, as SQL that reads
+/// has one, and no argument at all are not SQL read here.
 fn given_only_reads(args: &[String], here: &Path, set: &dyn Fn(&str) -> Option<String>) -> bool {
     let mut given = Vec::new();
     let mut words = args.iter();
@@ -3441,7 +3441,7 @@ fn given_only_reads(args: &[String], here: &Path, set: &dyn Fn(&str) -> Option<S
     !given.is_empty()
         && (given.iter()).all(|sql| {
             let file = landed(Some(here), sql, set).is_some_and(|named| named.exists());
-            let fed = sql.starts_with('<');
+            let fed = sql.starts_with('<') || !sql.trim().contains(char::is_whitespace);
             !file && !fed && !sql.contains(['$', '`']) && statements_read(sql)
         })
 }
@@ -4698,6 +4698,7 @@ mod environment_tests {
             "./q.sh select-and-fix.sql".to_owned(),
             "./q.sh < cleanup.sql".to_owned(),
             "./q.sh <select-orders.sql".to_owned(),
+            "./q.sh 0<select-orders.sql".to_owned(),
             "./q.sh \"$SQL\"".to_owned(),
             "./q.sh \"select '$ID'\"".to_owned(),
             "./q.sh 'select 1' `cat cleanup.sql`".to_owned(),
