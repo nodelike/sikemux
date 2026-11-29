@@ -6,7 +6,27 @@ import { writeWhole } from '@/devices/disk';
 
 const MAX_MEMORY_ENTRIES = 160;
 const DEFAULT_MAX_DISK_BYTES = 1024 * 1024;
-const DISK_DEBOUNCE_MS = 120;
+const DISK_DEBOUNCE_MS = 500;
+
+function exceedsFastLimit(data: unknown, maxBytes: number): boolean {
+  if (typeof data === 'string') return data.length > maxBytes;
+  if (data && typeof data === 'object' && 'html' in data) {
+    const html = (data as { html?: unknown }).html;
+    if (typeof html === 'string' && html.length > maxBytes) return true;
+  }
+  return false;
+}
+
+function scheduleIdle(run: () => void): () => void {
+  const ric = (globalThis as { requestIdleCallback?: (cb: () => void, opts?: { timeout?: number }) => number }).requestIdleCallback;
+  const cic = (globalThis as { cancelIdleCallback?: (id: number) => void }).cancelIdleCallback;
+  if (typeof ric === 'function') {
+    const id = ric(run, { timeout: 1500 });
+    return () => cic?.(id);
+  }
+  const id = setTimeout(run, 0);
+  return () => clearTimeout(id);
+}
 
 const folder = new Directory(Paths.cache, 'swr');
 
@@ -33,7 +53,7 @@ const EMPTY: Snapshot<undefined> = { data: undefined, error: undefined, fetching
 const entries = new Map<string, Entry<unknown>>();
 const snapshots = new Map<string, Snapshot<unknown>>();
 const listeners = new Map<string, Set<() => void>>();
-const pendingDiskWrites = new Map<string, ReturnType<typeof setTimeout>>();
+const pendingDiskWrites = new Map<string, () => void>();
 
 function diskFile(diskKey: string): File {
   let hash = 5381;
@@ -43,25 +63,35 @@ function diskFile(diskKey: string): File {
 
 function scheduleDiskWrite(diskKey: string, data: unknown, maxBytes: number) {
   const existing = pendingDiskWrites.get(diskKey);
-  if (existing) clearTimeout(existing);
-  const timer = setTimeout(() => {
+  if (existing) {
+    existing();
     pendingDiskWrites.delete(diskKey);
-    try {
-      const text = JSON.stringify({ v: 1, at: Date.now(), data });
-      if (text.length > maxBytes) return;
-      folder.create({ idempotent: true, intermediates: true });
-      writeWhole(diskFile(diskKey), text);
-    } catch {
-      // Cache persistence is best-effort; in-memory SWR stays intact.
-    }
+  }
+  if (exceedsFastLimit(data, maxBytes)) return;
+  let cancelIdle: (() => void) | undefined;
+  const timer = setTimeout(() => {
+    cancelIdle = scheduleIdle(() => {
+      pendingDiskWrites.delete(diskKey);
+      try {
+        const text = JSON.stringify({ v: 1, at: Date.now(), data });
+        if (text.length > maxBytes) return;
+        folder.create({ idempotent: true, intermediates: true });
+        writeWhole(diskFile(diskKey), text);
+      } catch {
+        // Cache persistence is best-effort; in-memory SWR stays intact.
+      }
+    });
   }, DISK_DEBOUNCE_MS);
-  pendingDiskWrites.set(diskKey, timer);
+  pendingDiskWrites.set(diskKey, () => {
+    clearTimeout(timer);
+    cancelIdle?.();
+  });
 }
 
 function deleteDiskFile(diskKey: string) {
   const pending = pendingDiskWrites.get(diskKey);
   if (pending) {
-    clearTimeout(pending);
+    pending();
     pendingDiskWrites.delete(diskKey);
   }
   try {

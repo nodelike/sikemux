@@ -377,6 +377,8 @@ export const ChatRow = memo(function ChatRow({
 }) {
   const away = shown.snoozedUntil != null;
   const settled = shown.settledAt != null;
+  const open = useCallback(() => router.push(`/device/${core}/chat/${shown.agentId}`), [core, shown.agentId]);
+  const hold = useCallback(() => onHold?.(shown), [onHold, shown]);
   return (
     <Row
       mark={
@@ -406,8 +408,8 @@ export const ChatRow = memo(function ChatRow({
           </>
         )
       }
-      onPress={() => router.push(`/device/${core}/chat/${shown.agentId}`)}
-      onLongPress={onHold && (() => onHold(shown))}
+      onPress={open}
+      onLongPress={onHold ? hold : undefined}
     />
   );
 });
@@ -463,6 +465,7 @@ export const TerminalAgentRow = memo(function TerminalAgentRow({
 }) {
   const away = shown.snoozedUntil != null;
   const settled = shown.settledAt != null;
+  const hold = useCallback(() => onHold?.(shown), [onHold, shown]);
   return (
     <Row
       mark={
@@ -490,7 +493,7 @@ export const TerminalAgentRow = memo(function TerminalAgentRow({
         )
       }
       onPress={onOpen}
-      onLongPress={onHold && (() => onHold(shown))}
+      onLongPress={onHold ? hold : undefined}
     />
   );
 });

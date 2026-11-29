@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, startTransition, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Animated, Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { router, useIsFocused } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
@@ -20,11 +20,13 @@ import { deviceName, type PairedDevice } from '@/devices/paired';
 import { useDevicePalette } from '@/devices/palette';
 import { UnifiedHome } from '@/devices/UnifiedHome';
 import { useT } from '@/i18n';
-import { BackdropContext } from '@/ui/Backdrop';
+import { Backdrop, BackdropContext } from '@/ui/Backdrop';
 import { IconButton } from '@/ui/controls';
 import { haptics } from '@/ui/haptics';
 import { Icon } from '@/ui/Icon';
+import { useDeferredActive } from '@/ui/motion';
 import { Screen, useBottomGap } from '@/ui/screen';
+import { StackedPane } from '@/ui/StackedPane';
 import { isLight, PaletteProvider, type Palette, typeFor, useColors, useStyles } from '@/ui/theme';
 
 /** Onboarding shown directly at root when 0 hosts are paired. */
@@ -295,35 +297,46 @@ const KeptHostPane = memo(function KeptHostPane({
   searching: boolean;
   onCloseSearch: () => void;
 }) {
-  const palette = useDevicePalette(core, !active);
-  const { agents, style, snapshot } = useHostSlice(core, selectFacesAndSnapshot, shallowEqual, watching, !active);
+  const liveActive = useDeferredActive(active);
+  const palette = useDevicePalette(core, !liveActive);
+  const backdrop = useDeviceBackdrop(core, !liveActive);
+  const { agents, style, snapshot } = useHostSlice(core, selectFacesAndSnapshot, shallowEqual, watching, !liveActive);
   const faces = useMemo(
     () => (agents && style ? { faces: Object.fromEntries(agents.map((agent) => [agent.id, agent.face ?? null])), style } : undefined),
     [agents, style],
   );
   const crew = useCrewOf(snapshot);
   const [picking, setPicking] = useState(false);
-  const [scrolled] = useState(() => new Animated.Value(0));
+  const openPick = useCallback(() => setPicking(true), []);
+  const closePick = useCallback(() => setPicking(false), []);
 
   return (
     <PaletteProvider value={palette}>
-      <FacesContext.Provider value={faces}>
-        <CrewContext value={crew}>
-          <HostBody
-            core={core}
-            searching={searching}
-            onCloseSearch={onCloseSearch}
-            picking={picking}
-            onOpenPick={() => setPicking(true)}
-            onClosePick={() => setPicking(false)}
-            scrolled={scrolled}
-            active={active}
-            watching={watching}
-          />
-        </CrewContext>
-      </FacesContext.Provider>
+      <BackdropContext.Provider value={backdrop}>
+        <FacesContext.Provider value={faces}>
+          <CrewContext value={crew}>
+            <View style={[stylesShared.hostPaneBg, { backgroundColor: palette.ground }]}>
+              {active ? <Backdrop /> : null}
+              <HostBody
+                core={core}
+                searching={searching}
+                onCloseSearch={onCloseSearch}
+                picking={picking}
+                onOpenPick={openPick}
+                onClosePick={closePick}
+                active={liveActive}
+                watching={watching}
+              />
+            </View>
+          </CrewContext>
+        </FacesContext.Provider>
+      </BackdropContext.Provider>
     </PaletteProvider>
   );
+});
+
+const stylesShared = StyleSheet.create({
+  hostPaneBg: { flex: 1 },
 });
 
 /** Top-bar action buttons for the selected host pill in multi-host Home, isolated so host ticks never re-render sibling panes. */
@@ -408,21 +421,30 @@ export function HomeScreen({ devices }: { devices: PairedDevice[] }) {
   const activeCore =
     devices.length === 1 ? devices[0].core : selectedCore && devices.some((device) => device.core === selectedCore) ? selectedCore : null;
 
+  const visitedCoresRef = useRef(visitedCores);
+  useEffect(() => {
+    visitedCoresRef.current = visitedCores;
+  }, [visitedCores]);
+
   const selectCore = useCallback((core: string | null) => {
     setSelectedCore(core);
     setSearchingCore(null);
-    if (core) setVisitedCores((prev) => (prev.includes(core) ? prev : [...prev, core]));
+    if (core && !visitedCoresRef.current.includes(core)) {
+      // Paint the selected host pill on frame 0 before mounting a cold host pane.
+      requestAnimationFrame(() => {
+        startTransition(() => {
+          setVisitedCores((prev) => (prev.includes(core) ? prev : [...prev, core]));
+        });
+      });
+    }
   }, []);
 
   const keptCores = useMemo(() => {
     const valid = new Set(devices.map((device) => device.core));
-    const list = visitedCores.filter((core) => valid.has(core));
-    if (activeCore && valid.has(activeCore) && !list.includes(activeCore)) list.push(activeCore);
-    return list;
-  }, [devices, visitedCores, activeCore]);
+    return visitedCores.filter((core) => valid.has(core));
+  }, [devices, visitedCores]);
 
   const activePalette = useDevicePalette(activeCore ?? '', !focused || !activeCore);
-  const activeBackdrop = useDeviceBackdrop(activeCore ?? '', !focused || !activeCore);
   const fullAccessDevices = useMemo(() => devices.filter((device) => device.access === 'full'), [devices]);
 
   const openHosts = useCallback(() => {
@@ -437,8 +459,11 @@ export function HomeScreen({ devices }: { devices: PairedDevice[] }) {
 
   const openAccount = useCallback(() => setAccountOpen(true), []);
   const closeSearch = useCallback(() => setSearchingCore(null), []);
+  const openSearchForActive = useCallback(() => {
+    if (activeCore) setSearchingCore(activeCore);
+  }, [activeCore]);
 
-  const startNewChatInAll = () => {
+  const startNewChatInAll = useCallback(() => {
     haptics.tap();
     const onlineFull = fullAccessDevices.filter((device) => liveOf(device.core).status === 'open');
     if (onlineFull.length === 1) {
@@ -450,7 +475,7 @@ export function HomeScreen({ devices }: { devices: PairedDevice[] }) {
       return;
     }
     setNewChatPickOpen(true);
-  };
+  }, [fullAccessDevices]);
 
   if (devices.length === 0) {
     return <EmptyHome unpaired={unpaired} loaded={loaded} problem={problem} />;
@@ -459,7 +484,6 @@ export function HomeScreen({ devices }: { devices: PairedDevice[] }) {
   const singleHost = devices.length === 1;
   const activeDevice = activeCore ? devices.find((device) => device.core === activeCore) : undefined;
   const shellPalette = activeCore ? activePalette : colors;
-  const shellBackdrop = activeCore ? activeBackdrop : undefined;
 
   return (
     <>
@@ -477,72 +501,70 @@ export function HomeScreen({ devices }: { devices: PairedDevice[] }) {
           onOpenAccount={openAccount}
         />
       ) : (
-        <PaletteProvider value={shellPalette}>
-          <BackdropContext.Provider value={shellBackdrop}>
-            <Screen>
-              <StatusBar style={activeCore && isLight(shellPalette) ? 'dark' : 'light'} />
-              <View style={styles.nav}>
-                <Text style={[styles.title, { color: shellPalette.ink }]} accessibilityRole="header">
-                  {t('Home')}
-                </Text>
-                <View style={styles.navEnd}>
-                  {activeCore ? (
-                    <SelectedHostNavActions
-                      core={activeCore}
-                      device={activeDevice}
-                      watching={focused}
-                      searching={searchingCore === activeCore}
-                      onSearch={() => setSearchingCore(activeCore)}
-                    />
-                  ) : fullAccessDevices.length > 0 ? (
-                    <Pressable
-                      onPress={startNewChatInAll}
-                      hitSlop={6}
-                      style={({ pressed }) => [styles.navButton, pressed && { opacity: 0.6 }]}
-                      accessibilityRole="button"
-                      accessibilityLabel={t('New chat')}>
-                      <Icon name="IconPlus" size={20} color={shellPalette.ink} />
-                    </Pressable>
-                  ) : null}
-                  <Pressable onPress={openAccount} accessibilityRole="button" accessibilityLabel={t('Account')} style={styles.account}>
-                    <Avatar size={28} />
+        <Screen style={{ backgroundColor: shellPalette.ground }}>
+          <StatusBar style={activeCore && isLight(shellPalette) ? 'dark' : 'light'} />
+          <PaletteProvider value={shellPalette}>
+            <View style={styles.nav}>
+              <Text style={[styles.title, { color: shellPalette.ink }]} accessibilityRole="header">
+                {t('Home')}
+              </Text>
+              <View style={styles.navEnd}>
+                {activeCore ? (
+                  <SelectedHostNavActions
+                    core={activeCore}
+                    device={activeDevice}
+                    watching={focused}
+                    searching={searchingCore === activeCore}
+                    onSearch={openSearchForActive}
+                  />
+                ) : fullAccessDevices.length > 0 ? (
+                  <Pressable
+                    onPress={startNewChatInAll}
+                    hitSlop={6}
+                    style={({ pressed }) => [styles.navButton, pressed && { opacity: 0.6 }]}
+                    accessibilityRole="button"
+                    accessibilityLabel={t('New chat')}>
+                    <Icon name="IconPlus" size={20} color={shellPalette.ink} />
                   </Pressable>
-                </View>
+                ) : null}
+                <Pressable onPress={openAccount} accessibilityRole="button" accessibilityLabel={t('Account')} style={styles.account}>
+                  <Avatar size={28} />
+                </Pressable>
               </View>
-              <HostSwitcher
+            </View>
+            <HostSwitcher
+              devices={devices}
+              accountHosts={accountHosts}
+              selectedCore={activeCore}
+              watching={focused}
+              onSelect={selectCore}
+              onOpenHosts={openHosts}
+              onManageHost={openManageHost}
+            />
+          </PaletteProvider>
+          <View style={styles.panes}>
+            <StackedPane active={activeCore === null}>
+              <UnifiedHome
                 devices={devices}
                 accountHosts={accountHosts}
-                selectedCore={activeCore}
+                unpaired={unpaired}
                 watching={focused}
-                onSelect={selectCore}
-                onOpenHosts={openHosts}
-                onManageHost={openManageHost}
+                active={focused && activeCore === null}
               />
-              <View style={styles.panes}>
-                <View style={activeCore === null ? styles.pane : styles.paneHidden}>
-                  <UnifiedHome
-                    devices={devices}
-                    accountHosts={accountHosts}
-                    unpaired={unpaired}
-                    watching={focused}
-                    active={focused && activeCore === null}
-                  />
-                </View>
-                {keptCores.map((core) => (
-                  <View key={core} style={activeCore === core ? styles.pane : styles.paneHidden}>
-                    <KeptHostPane
-                      core={core}
-                      active={focused && activeCore === core}
-                      watching={focused}
-                      searching={searchingCore === core}
-                      onCloseSearch={closeSearch}
-                    />
-                  </View>
-                ))}
-              </View>
-            </Screen>
-          </BackdropContext.Provider>
-        </PaletteProvider>
+            </StackedPane>
+            {keptCores.map((core) => (
+              <StackedPane key={core} active={activeCore === core}>
+                <KeptHostPane
+                  core={core}
+                  active={focused && activeCore === core}
+                  watching={focused}
+                  searching={searchingCore === core}
+                  onCloseSearch={closeSearch}
+                />
+              </StackedPane>
+            ))}
+          </View>
+        </Screen>
       )}
       <HostsSheet
         visible={hostsOpen}
@@ -589,8 +611,6 @@ const makeStyles = (colors: Palette) => {
     navButton: { width: 42, height: 44, alignItems: 'center', justifyContent: 'center' },
     account: { width: 42, height: 44, alignItems: 'center', justifyContent: 'center' },
     onboardingList: { paddingHorizontal: 16, paddingTop: 6, gap: 10 },
-    panes: { flex: 1 },
-    pane: { flex: 1 },
-    paneHidden: { display: 'none' },
+    panes: { flex: 1, position: 'relative' },
   });
 };

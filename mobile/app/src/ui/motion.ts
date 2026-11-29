@@ -1,8 +1,39 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { AccessibilityInfo, AppState } from 'react-native';
 import { useIsFocused } from 'expo-router';
 
 import { externalValue, useExternalValue, type ExternalValue } from '@shared/lib/externalValue';
+
+/**
+ * Mirrors `active`, turning off synchronously when hidden and turning on one animation frame later when shown
+ * so a tab/host visibility flip paints before live-store catch-up work runs.
+ */
+export function useDeferredActive(active: boolean): boolean {
+  const [deferred, setDeferred] = useState(active);
+  if (!active && deferred) setDeferred(false);
+  useEffect(() => {
+    if (!active) return;
+    let cancelled = false;
+    const frame = requestAnimationFrame(() => {
+      if (!cancelled) setDeferred(true);
+    });
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(frame);
+    };
+  }, [active]);
+  return active && deferred;
+}
+
+/**
+ * Holds the last prop value seen while `active` was true, returning the exact same reference while hidden
+ * so memoized kept-alive panes do zero work on background host ticks and zero work on the frame they become visible.
+ */
+export function useLatestWhileActive<T>(value: T, active: boolean): T {
+  const [kept, setKept] = useState(value);
+  if (active && kept !== value) setKept(value);
+  return active ? value : kept;
+}
 
 const reduceMotion: ExternalValue<boolean> = externalValue(false, () => {
   AccessibilityInfo.isReduceMotionEnabled()

@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useState } from 'react';
+import { memo, useEffect, useState } from 'react';
 import { Animated, Easing, StyleSheet, Text, View } from 'react-native';
 
 import Svg, { Circle } from 'react-native-svg';
@@ -29,32 +29,48 @@ function phaseCurve(phase: number): { inputRange: number[]; outputRange: number[
 
 const TWINKLE_CURVES = TWINKLE_PHASES.map(phaseCurve);
 
+// One shared native driver clock across all Working spinners keeps dozens of active rows on 1 native loop.
+const workingClock = new Animated.Value(0);
+const WORKING_OPACITIES = TWINKLE_CURVES.map((curve) => workingClock.interpolate(curve));
+let workingRefs = 0;
+let workingLoop: Animated.CompositeAnimation | null = null;
+
+function retainWorkingClock() {
+  workingRefs += 1;
+  if (workingRefs === 1) {
+    workingClock.setValue(0);
+    workingLoop = Animated.loop(
+      Animated.timing(workingClock, { toValue: 1, duration: TWINKLE_PERIOD_MS, easing: Easing.linear, useNativeDriver: true }),
+    );
+    workingLoop.start();
+  }
+}
+
+function releaseWorkingClock() {
+  workingRefs = Math.max(0, workingRefs - 1);
+  if (workingRefs === 0) {
+    workingLoop?.stop();
+    workingLoop = null;
+    workingClock.setValue(0);
+  }
+}
+
 /** An agent at work: the rail's three-by-three twinkling squares driven by one shared native loop. */
 export const Working = memo(function Working() {
   const styles = useStyles(makeStyles);
   const animating = useAnimating();
   const t = useT();
-  const [clock] = useState(() => new Animated.Value(0));
 
   useEffect(() => {
-    if (!animating) {
-      clock.setValue(0);
-      return;
-    }
-    clock.setValue(0);
-    const loop = Animated.loop(
-      Animated.timing(clock, { toValue: 1, duration: TWINKLE_PERIOD_MS, easing: Easing.linear, useNativeDriver: true }),
-    );
-    loop.start();
-    return () => loop.stop();
-  }, [clock, animating]);
-
-  const opacities = useMemo(() => TWINKLE_CURVES.map((curve) => clock.interpolate(curve)), [clock]);
+    if (!animating) return;
+    retainWorkingClock();
+    return releaseWorkingClock;
+  }, [animating]);
 
   return (
     <View style={styles.loader} accessible accessibilityLabel={t('Working')}>
-      {opacities.map((opacity, index) => (
-        <Animated.View key={index} style={[styles.cell, { opacity }]} />
+      {WORKING_OPACITIES.map((opacity, index) => (
+        <Animated.View key={index} style={[styles.cell, animating ? { opacity } : styles.cellStill]} />
       ))}
     </View>
   );
@@ -251,6 +267,7 @@ const makeStyles = (colors: Palette) => {
   return StyleSheet.create({
     loader: { width: 13.5, height: 13.5, flexDirection: 'row', flexWrap: 'wrap', gap: 1.5 },
     cell: { width: 3.5, height: 3.5, borderRadius: 0.75, backgroundColor: colors.live },
+    cellStill: { opacity: 0.65 },
     dotBox: { width: 16, height: 16, alignItems: 'center', justifyContent: 'center' },
     ring: { position: 'absolute', width: 7, height: 7, borderRadius: 4, borderWidth: 1, borderColor: colors.warn },
     dot: { width: 7, height: 7, borderRadius: 4 },

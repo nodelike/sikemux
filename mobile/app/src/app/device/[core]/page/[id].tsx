@@ -4,7 +4,7 @@ import { useLocalSearchParams } from 'expo-router';
 
 import { problem as problemOf } from '@/core/problem';
 import { Working } from '@/devices/AgentMarks';
-import { connectionOf, retry, useDevices, useLive } from '@/devices/hub';
+import { connectionOf, retry, shallowEqual, useDevices, useHostSlice, type Live } from '@/devices/hub';
 import { useT } from '@/i18n';
 import { ArtifactWebView } from '@/pages/ArtifactWebView';
 import { PageShareSheet } from '@/pages/PageShareSheet';
@@ -27,6 +27,13 @@ import { Nav, Screen, useBottomGap } from '@/ui/screen';
 import { fonts, type Palette, useColors, useStyles, useType } from '@/ui/theme';
 
 const TOAST_MS = 2400;
+const WEB_REVEAL_FALLBACK_MS = 2500;
+
+const selectArtifactHost = (live: Live) => ({
+  status: live.status,
+  connection: connectionOf(live),
+  problem: live.status === 'closed' ? live.problem : undefined,
+});
 
 export { Crashed as ErrorBoundary } from '@/ui/Crashed';
 
@@ -36,18 +43,18 @@ export default function ArtifactScreen() {
   const styles = useStyles(makeStyles);
   const type = useType();
   const t = useT();
-  const live = useLive(core);
-  const connection = connectionOf(live);
+  const host = useHostSlice(core, selectArtifactHost, shallowEqual);
+  const connection = host.connection;
   const { devices } = useDevices();
   const watchOnly = devices.find((paired) => paired.core === core)?.access === 'watch';
-  const canAct = !watchOnly && live.status === 'open';
+  const canAct = !watchOnly && host.status === 'open';
   const minute = useMinute();
   const bottom = useBottomGap();
 
   const [initialMeta] = useState<ListedPage | undefined>(() => cachedPage(core, id));
   const [overrideMeta, setOverrideMeta] = useState<ListedPage | undefined>();
   const [fallbackShare, setFallbackShare] = useState<PageShare>();
-  const [paintedHtml, setPaintedHtml] = useState<string>();
+  const [paintedOnce, setPaintedOnce] = useState(false);
   const [reloadTick, setReloadTick] = useState(0);
   const [sharingOpen, setSharingOpen] = useState(false);
   const [toast, setToast] = useState<string>();
@@ -77,7 +84,15 @@ export default function ArtifactScreen() {
 
   const meta = overrideMeta ?? doc?.page ?? initialMeta;
   const html = doc?.html;
-  const painted = html !== undefined && paintedHtml === html;
+
+  useEffect(() => {
+    if (html === undefined || paintedOnce) return;
+    const timer = setTimeout(() => setPaintedOnce(true), WEB_REVEAL_FALLBACK_MS);
+    return () => clearTimeout(timer);
+  }, [html, paintedOnce]);
+
+  const handleWebReady = useCallback(() => setPaintedOnce(true), []);
+  const painted = html !== undefined && paintedOnce;
 
   const title = meta?.title ?? initialTitle ?? t('Artifact');
   const shared = meta ? meta.shared : fallbackShare;
@@ -129,7 +144,7 @@ export default function ArtifactScreen() {
     }
   };
 
-  const offline = live.status === 'closed' && html === undefined;
+  const offline = host.status === 'closed' && html === undefined;
   const loading = !offline && !error && (html === undefined || !painted);
 
   return (
@@ -169,7 +184,7 @@ export default function ArtifactScreen() {
 
       <View style={[styles.stage, { backgroundColor: colors.ground }]}>
         {offline ? (
-          <Prompt icon="IconWarning" title={t("Can't reach this host")} detail={live.problem} fill>
+          <Prompt icon="IconWarning" title={t("Can't reach this host")} detail={host.problem} fill>
             <Button
               title={t('Try again')}
               onPress={() => {
@@ -192,9 +207,12 @@ export default function ArtifactScreen() {
           </Prompt>
         ) : (
           <>
-            {html !== undefined ? <ArtifactWebView html={html} ready={painted} onReady={() => setPaintedHtml(html)} /> : null}
+            {html !== undefined ? <ArtifactWebView html={html} ready={painted} onReady={handleWebReady} /> : null}
             {loading ? (
-              <View style={[StyleSheet.absoluteFill, styles.loading, { backgroundColor: colors.ground }]} accessibilityLiveRegion="polite">
+              <View
+                pointerEvents="none"
+                style={[StyleSheet.absoluteFill, styles.loading, { backgroundColor: colors.ground }]}
+                accessibilityLiveRegion="polite">
                 <Working />
                 <Text style={type.meta}>{t('Loading artifact…')}</Text>
               </View>

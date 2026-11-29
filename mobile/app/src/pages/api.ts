@@ -21,14 +21,31 @@ import type { KeepPageParams, ListedPage, PageHtml, PageParams, PageShare, Pages
 export type { KeepPageParams, ListedPage, PageHtml, PageParams, PageShare, PagesParams, SharePageParams };
 
 const PAGES_STALE_MS = 15_000;
-const HTML_MAX_DISK_BYTES = 1_500_000;
+const HTML_MAX_DISK_BYTES = 1_000_000;
+const PAGE_READ_TIMEOUT_MS = 25_000;
+
+function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(message)), ms);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+}
 
 export function listPages(connection: ConnectionLike, params: PagesParams): Promise<ListedPage[]> {
   return callHost(connection, 'pages', params);
 }
 
 export function readPage(connection: ConnectionLike, params: PageParams): Promise<PageHtml> {
-  return callHost(connection, 'page', params);
+  return withTimeout(callHost(connection, 'page', params), PAGE_READ_TIMEOUT_MS, 'Timed out loading artifact.');
 }
 
 export function keepPage(connection: ConnectionLike, params: KeepPageParams): Promise<null> {
@@ -212,13 +229,16 @@ export function recordPageUpdate(core: string, page: ListedPage) {
   patchMatching<ListedPage[]>(listPrefix(core), (list) => {
     let changed = false;
     const next = list.map((item) => {
-      if (item.id !== page.id) return item;
+      if (item.id !== page.id || item === page) return item;
       changed = true;
       return page;
     });
     return changed ? next : list;
   });
-  patchCache<CachedHtml>(pageHtmlKey(core, page.id), (prev) => (prev ? { ...prev, page, versions: page.versions } : prev));
+  patchCache<CachedHtml>(pageHtmlKey(core, page.id), (prev) => {
+    if (!prev || (prev.page === page && prev.versions === page.versions)) return prev;
+    return { ...prev, page, versions: page.versions };
+  });
 }
 
 export async function optimisticKeepPage(core: string, connection: ConnectionLike, id: string, keep: boolean): Promise<void> {

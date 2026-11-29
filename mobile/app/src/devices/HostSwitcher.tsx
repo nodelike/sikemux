@@ -89,7 +89,7 @@ const HostPill = memo(function HostPill({
  * Horizontal strip of 1-tap host switcher pills rendered directly under the Home header when 2+ hosts are paired:
  * All (unified view) + one pill per host with status dot and live asks/working badge, plus a pinned hosts button.
  */
-export function HostSwitcher({
+export const HostSwitcher = memo(function HostSwitcher({
   devices,
   accountHosts,
   selectedCore,
@@ -152,7 +152,7 @@ export function HostSwitcher({
       </Pressable>
     </View>
   );
-}
+});
 
 const makeStyles = (colors: Palette) =>
   StyleSheet.create({

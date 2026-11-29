@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { memo, startTransition, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { LayoutAnimation, Pressable, RefreshControl, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { FlashList } from '@shopify/flash-list';
 import { router, useIsFocused } from 'expo-router';
@@ -35,9 +35,10 @@ import { expiryShort, projectNameOf } from '@/pages/life';
 import { haptics } from '@/ui/haptics';
 import { AgentIcon, Icon } from '@/ui/Icon';
 import { Row, Rows, SectionLabel } from '@/ui/list';
-import { useAnimating, useMinute } from '@/ui/motion';
+import { useAnimating, useDeferredActive, useLatestWhileActive, useMinute } from '@/ui/motion';
 import { EmptyState } from '@/ui/prompt';
 import { useBottomGap } from '@/ui/screen';
+import { StackedPane } from '@/ui/StackedPane';
 import { fonts, keyboardFor, type Palette, typeFor, useColors, useStyles, useType } from '@/ui/theme';
 
 type HostData = UnifiedHostRef & {
@@ -67,6 +68,7 @@ function scopeForSnapshot(snapshot: Snapshot | undefined): HostScope {
 
 const RECENT_SHOWN = 10;
 const leafOf = (item: UnifiedItem<HostData>) => item;
+const PREWARM_TABS: readonly Tab[] = ['terminals', 'calls', 'pages'];
 
 function HostRowScope({ snapshot, children }: { snapshot?: Snapshot; children: ReactNode }) {
   const scope = scopeForSnapshot(snapshot);
@@ -127,21 +129,12 @@ export const UnifiedHome = memo(function UnifiedHome({
   watching: boolean;
   active?: boolean;
 }) {
-  const colors = useColors();
   const styles = useStyles(makeStyles);
   const t = useT();
   const bottom = useBottomGap();
-  const minute = useMinute();
-  const now = minute * 60_000;
-  const animating = useAnimating();
+  const liveActive = useDeferredActive(active);
   const cores = useMemo(() => devices.map((device) => device.core), [devices]);
-  const lives = useAllLive(cores, watching, !active);
-  const foldedKeys = useFoldedKeys();
-  const snoozedFolded = useFolded('snoozed');
-  const folded = useMemo(
-    () => new Set(foldedKeys.flatMap((key) => (key.startsWith(teamFold('')) ? [key.slice(teamFold('').length)] : []))),
-    [foldedKeys],
-  );
+  const lives = useAllLive(cores, watching, !liveActive);
 
   const [tab, setTab] = useState<Tab>('agents');
   const [visitedTabs, setVisitedTabs] = useState<Record<Tab, boolean>>({
@@ -151,11 +144,30 @@ export const UnifiedHome = memo(function UnifiedHome({
     pages: false,
   });
   const [refreshing, setRefreshing] = useState(false);
-  const [showAllRecent, setShowAllRecent] = useState(false);
-  const [resuming, setResuming] = useState<string>();
-  const [resumeNote, setResumeNote] = useState<{ text: string; failed: boolean }>();
-  const [snoozing, setSnoozing] = useState<{ core: string; agentId: string }>();
   const [pagesRefresh, setPagesRefresh] = useState(0);
+
+  // Quietly pre-mount sibling tabs during idle frames after Home paints so even the first tab switch is a 0-mount flip.
+  useEffect(() => {
+    if (!active) return;
+    let cancelled = false;
+    const timers: ReturnType<typeof setTimeout>[] = [];
+    PREWARM_TABS.forEach((next, index) => {
+      const timer = setTimeout(
+        () => {
+          if (cancelled) return;
+          startTransition(() => {
+            setVisitedTabs((prev) => (prev[next] ? prev : { ...prev, [next]: true }));
+          });
+        },
+        280 + index * 180,
+      );
+      timers.push(timer);
+    });
+    return () => {
+      cancelled = true;
+      timers.forEach(clearTimeout);
+    };
+  }, [active]);
 
   const hosts: HostData[] = useMemo(
     () =>
@@ -190,16 +202,143 @@ export const UnifiedHome = memo(function UnifiedHome({
       if (next !== current) haptics.select();
       return next;
     });
-    setVisitedTabs((prev) => (prev[next] ? prev : { ...prev, [next]: true }));
+    startTransition(() => {
+      setVisitedTabs((prev) => (prev[next] ? prev : { ...prev, [next]: true }));
+    });
   }, []);
 
   const refresh = useCallback(() => {
     setRefreshing(true);
     devices.forEach((device) => retry(device.core));
     retryHosts();
-    if (tab === 'pages') setPagesRefresh((n) => n + 1);
     void reloadDevices().finally(() => setRefreshing(false));
-  }, [devices, tab]);
+  }, [devices]);
+
+  const refreshPages = useCallback(() => {
+    setRefreshing(true);
+    devices.forEach((device) => retry(device.core));
+    retryHosts();
+    setPagesRefresh((n) => n + 1);
+    void reloadDevices().finally(() => setRefreshing(false));
+  }, [devices]);
+
+  const openTerminals = useCallback(() => switchTo('terminals'), [switchTo]);
+  const contentContainerStyle = useMemo(() => [styles.scroll, { paddingBottom: bottom + 24 }], [styles.scroll, bottom]);
+
+  const agentsActive = useDeferredActive(liveActive && tab === 'agents');
+  const terminalsActive = useDeferredActive(liveActive && tab === 'terminals');
+  const callsActive = useDeferredActive(liveActive && tab === 'calls');
+  const pagesActive = useDeferredActive(liveActive && tab === 'pages');
+
+  const agentsHosts = useLatestWhileActive(hosts, agentsActive);
+  const terminalsHosts = useLatestWhileActive(hosts, terminalsActive);
+  const callsHosts = useLatestWhileActive(hosts, callsActive);
+  const pagesHosts = useLatestWhileActive(hosts, pagesActive);
+
+  return (
+    <View style={styles.wrap}>
+      <View style={styles.tabsBar}>
+        <HostTabs tab={tab} calling={totalOpenCalls} onSwitch={switchTo} />
+      </View>
+      <View style={styles.panes}>
+        {visitedTabs.agents ? (
+          <StackedPane active={active && tab === 'agents'}>
+            <UnifiedAgentsPane
+              hosts={agentsHosts}
+              unpaired={unpaired}
+              showHostTags={showHostTags}
+              refreshing={refreshing}
+              onRefresh={refresh}
+              onOpenTerminals={openTerminals}
+              contentContainerStyle={contentContainerStyle}
+            />
+          </StackedPane>
+        ) : null}
+        {visitedTabs.terminals ? (
+          <StackedPane active={active && tab === 'terminals'}>
+            <UnifiedTerminalsPane
+              hosts={terminalsHosts}
+              showHostTags={showHostTags}
+              refreshing={refreshing}
+              onRefresh={refresh}
+              contentContainerStyle={contentContainerStyle}
+            />
+          </StackedPane>
+        ) : null}
+        {visitedTabs.calls ? (
+          <StackedPane active={active && tab === 'calls'}>
+            <UnifiedCallsPane
+              hosts={callsHosts}
+              showHostTags={showHostTags}
+              refreshing={refreshing}
+              onRefresh={refresh}
+              contentContainerStyle={contentContainerStyle}
+            />
+          </StackedPane>
+        ) : null}
+        {visitedTabs.pages ? (
+          <StackedPane active={active && tab === 'pages'}>
+            <UnifiedArtifactsPane
+              hosts={pagesHosts}
+              refreshSignal={pagesRefresh}
+              showHostTags={showHostTags}
+              active={pagesActive}
+              refreshing={refreshing}
+              onRefresh={refreshPages}
+              contentContainerStyle={contentContainerStyle}
+            />
+          </StackedPane>
+        ) : null}
+      </View>
+    </View>
+  );
+});
+
+const UnifiedAgentsPane = memo(function UnifiedAgentsPane({
+  hosts,
+  unpaired,
+  showHostTags,
+  refreshing,
+  onRefresh,
+  onOpenTerminals,
+  contentContainerStyle,
+}: {
+  hosts: HostData[];
+  unpaired: readonly Device[];
+  showHostTags: boolean;
+  refreshing: boolean;
+  onRefresh: () => void;
+  onOpenTerminals: () => void;
+  contentContainerStyle: ReturnType<typeof StyleSheet.flatten> | readonly unknown[];
+}) {
+  const colors = useColors();
+  const styles = useStyles(makeStyles);
+  const t = useT();
+  const minute = useMinute();
+  const now = minute * 60_000;
+  const animating = useAnimating();
+  const foldedKeys = useFoldedKeys();
+  const snoozedFolded = useFolded('snoozed');
+  const folded = useMemo(
+    () => new Set(foldedKeys.flatMap((key) => (key.startsWith(teamFold('')) ? [key.slice(teamFold('').length)] : []))),
+    [foldedKeys],
+  );
+
+  const [showAllRecent, setShowAllRecent] = useState(false);
+  const [resuming, setResuming] = useState<string>();
+  const [resumeNote, setResumeNote] = useState<{ text: string; failed: boolean }>();
+  const [snoozing, setSnoozing] = useState<{ core: string; agentId: string }>();
+
+  // Stable per-host onHold callbacks so React.memo(ChatRow / TerminalAgentRow) never busts on re-renders.
+  const holdCallbacks = useRef(new Map<string, (shown: AgentShown) => void>());
+  const holdFor = useCallback((core: string) => {
+    let cb = holdCallbacks.current.get(core);
+    if (!cb) {
+      cb = (shown: AgentShown) => setSnoozing({ core, agentId: shown.agentId });
+      holdCallbacks.current.set(core, cb);
+    }
+    return cb;
+  }, []);
 
   const resumeRecent = useCallback(
     async (host: HostData, chat: RecentInfo) => {
@@ -294,7 +433,6 @@ export const UnifiedHome = memo(function UnifiedHome({
 
   const awayPlaced = useMemo(() => tree(snoozed, leafOf, 0, new Set()), [snoozed]);
   const hasTeams = teams.some((team) => team.project || team.items.length > 0);
-  const openTerminals = useCallback(() => switchTo('terminals'), [switchTo]);
 
   const agentRows = useMemo<AgentListItem[]>(() => {
     const rows: AgentListItem[] = [];
@@ -438,7 +576,7 @@ export const UnifiedHome = memo(function UnifiedHome({
           const teamNeedsYou = fold != null && !fold.open && needingAbove.has(entry.id);
           const lead = placed.leadApart ? names.get(placed.leadApart) : undefined;
           const rowHostTag = showHostTags && (!teamHostCore || entry.host.core !== teamHostCore) ? entry.host.name : undefined;
-          const onHold = entry.host.full ? () => setSnoozing({ core: entry.host.core, agentId: entry.id }) : undefined;
+          const onHold = entry.host.full ? holdFor(entry.host.core) : undefined;
 
           return (
             <HostRowScope snapshot={entry.host.snapshot}>
@@ -462,7 +600,7 @@ export const UnifiedHome = memo(function UnifiedHome({
                     <TerminalAgentRow
                       shown={entry.agent}
                       minute={minute}
-                      onOpen={openTerminals}
+                      onOpen={onOpenTerminals}
                       onHold={onHold}
                       lead={lead}
                       hostTag={rowHostTag}
@@ -549,91 +687,116 @@ export const UnifiedHome = memo(function UnifiedHome({
           return <EmptyState icon="IconAgent" text={t('No agents running.')} />;
       }
     },
-    [styles, colors, now, showHostTags, folded, needingAbove, names, minute, openTerminals, t, resuming, resumeRecent],
+    [styles, colors, now, showHostTags, folded, needingAbove, names, minute, onOpenTerminals, holdFor, t, resuming, resumeRecent],
   );
 
   const keyExtractor = useCallback((item: AgentListItem) => item.key, []);
   const getItemType = useCallback((item: AgentListItem) => item.type, []);
-  const refreshControl = (
-    <RefreshControl
-      refreshing={refreshing}
-      onRefresh={refresh}
-      tintColor={colors.accent}
-      colors={[colors.accent]}
-      progressBackgroundColor={colors.raised}
-    />
+  const refreshControl = useMemo(
+    () => (
+      <RefreshControl
+        refreshing={refreshing}
+        onRefresh={onRefresh}
+        tintColor={colors.accent}
+        colors={[colors.accent]}
+        progressBackgroundColor={colors.raised}
+      />
+    ),
+    [refreshing, onRefresh, colors.accent, colors.raised],
   );
 
   return (
-    <View style={styles.wrap}>
-      <View style={styles.tabsBar}>
-        <HostTabs tab={tab} calling={totalOpenCalls} onSwitch={switchTo} />
-      </View>
-      <View style={styles.panes}>
-        {visitedTabs.agents ? (
-          <View
-            style={tab === 'agents' ? styles.pane : styles.paneHidden}
-            onTouchStart={handleTouchStart}
-            onTouchEnd={handleTouchRelease}
-            onTouchCancel={handleTouchRelease}>
-            <FlashList
-              data={agentRows}
-              renderItem={renderAgentItem}
-              keyExtractor={keyExtractor}
-              getItemType={getItemType}
-              showsVerticalScrollIndicator={false}
-              keyboardShouldPersistTaps="handled"
-              keyboardDismissMode="on-drag"
-              refreshControl={refreshControl}
-              contentContainerStyle={[styles.scroll, { paddingBottom: bottom + 24 }]}
-            />
-          </View>
-        ) : null}
-        {visitedTabs.terminals ? (
-          <View style={tab === 'terminals' ? styles.pane : styles.paneHidden}>
-            <ScrollView
-              showsVerticalScrollIndicator={false}
-              keyboardShouldPersistTaps="handled"
-              keyboardDismissMode="on-drag"
-              refreshControl={refreshControl}
-              contentContainerStyle={[styles.scroll, { paddingBottom: bottom + 24 }]}>
-              <UnifiedTerminals hosts={hosts} showHostTags={showHostTags} />
-            </ScrollView>
-          </View>
-        ) : null}
-        {visitedTabs.calls ? (
-          <View style={tab === 'calls' ? styles.pane : styles.paneHidden}>
-            <ScrollView
-              showsVerticalScrollIndicator={false}
-              keyboardShouldPersistTaps="handled"
-              keyboardDismissMode="on-drag"
-              refreshControl={refreshControl}
-              contentContainerStyle={[styles.scroll, { paddingBottom: bottom + 24 }]}>
-              <UnifiedCalls hosts={hosts} now={now} showHostTags={showHostTags} />
-            </ScrollView>
-          </View>
-        ) : null}
-        {visitedTabs.pages ? (
-          <View style={tab === 'pages' ? styles.pane : styles.paneHidden}>
-            <ScrollView
-              showsVerticalScrollIndicator={false}
-              keyboardShouldPersistTaps="handled"
-              keyboardDismissMode="on-drag"
-              refreshControl={refreshControl}
-              contentContainerStyle={[styles.scroll, { paddingBottom: bottom + 24 }]}>
-              <UnifiedArtifacts
-                hosts={hosts}
-                now={now}
-                refreshSignal={pagesRefresh}
-                showHostTags={showHostTags}
-                active={active && tab === 'pages'}
-              />
-            </ScrollView>
-          </View>
-        ) : null}
-      </View>
+    <View style={styles.wrap} onTouchStart={handleTouchStart} onTouchEnd={handleTouchRelease} onTouchCancel={handleTouchRelease}>
+      <FlashList
+        data={agentRows}
+        renderItem={renderAgentItem}
+        keyExtractor={keyExtractor}
+        getItemType={getItemType}
+        showsVerticalScrollIndicator={false}
+        keyboardShouldPersistTaps="handled"
+        keyboardDismissMode="on-drag"
+        refreshControl={refreshControl}
+        contentContainerStyle={contentContainerStyle as never}
+      />
       {snoozingHost ? <AwaySheet core={snoozingHost.core} shown={snoozingShown} onClose={() => setSnoozing(undefined)} /> : null}
     </View>
+  );
+});
+
+const UnifiedTerminalsPane = memo(function UnifiedTerminalsPane({
+  hosts,
+  showHostTags,
+  refreshing,
+  onRefresh,
+  contentContainerStyle,
+}: {
+  hosts: HostData[];
+  showHostTags: boolean;
+  refreshing: boolean;
+  onRefresh: () => void;
+  contentContainerStyle: ReturnType<typeof StyleSheet.flatten> | readonly unknown[];
+}) {
+  const colors = useColors();
+  const refreshControl = useMemo(
+    () => (
+      <RefreshControl
+        refreshing={refreshing}
+        onRefresh={onRefresh}
+        tintColor={colors.accent}
+        colors={[colors.accent]}
+        progressBackgroundColor={colors.raised}
+      />
+    ),
+    [refreshing, onRefresh, colors.accent, colors.raised],
+  );
+  return (
+    <ScrollView
+      showsVerticalScrollIndicator={false}
+      keyboardShouldPersistTaps="handled"
+      keyboardDismissMode="on-drag"
+      refreshControl={refreshControl}
+      contentContainerStyle={contentContainerStyle as never}>
+      <UnifiedTerminals hosts={hosts} showHostTags={showHostTags} />
+    </ScrollView>
+  );
+});
+
+const UnifiedCallsPane = memo(function UnifiedCallsPane({
+  hosts,
+  showHostTags,
+  refreshing,
+  onRefresh,
+  contentContainerStyle,
+}: {
+  hosts: HostData[];
+  showHostTags: boolean;
+  refreshing: boolean;
+  onRefresh: () => void;
+  contentContainerStyle: ReturnType<typeof StyleSheet.flatten> | readonly unknown[];
+}) {
+  const colors = useColors();
+  const minute = useMinute();
+  const refreshControl = useMemo(
+    () => (
+      <RefreshControl
+        refreshing={refreshing}
+        onRefresh={onRefresh}
+        tintColor={colors.accent}
+        colors={[colors.accent]}
+        progressBackgroundColor={colors.raised}
+      />
+    ),
+    [refreshing, onRefresh, colors.accent, colors.raised],
+  );
+  return (
+    <ScrollView
+      showsVerticalScrollIndicator={false}
+      keyboardShouldPersistTaps="handled"
+      keyboardDismissMode="on-drag"
+      refreshControl={refreshControl}
+      contentContainerStyle={contentContainerStyle as never}>
+      <UnifiedCalls hosts={hosts} now={minute * 60_000} showHostTags={showHostTags} />
+    </ScrollView>
   );
 });
 
@@ -754,6 +917,11 @@ const UnifiedCalls = memo(function UnifiedCalls({ hosts, now, showHostTags }: { 
 });
 
 type HostPage = { host: HostData; page: ListedPage };
+type ArtifactListItem =
+  | { type: 'section'; key: string; label: string; count: number }
+  | { type: 'page'; key: string; host: HostData; page: ListedPage }
+  | { type: 'loading'; key: string }
+  | { type: 'empty'; key: string; filtered: boolean };
 
 const UnifiedArtifactRow = memo(function UnifiedArtifactRow({
   host,
@@ -781,40 +949,48 @@ const UnifiedArtifactRow = memo(function UnifiedArtifactRow({
   }, [host.core, page.id, page.title]);
 
   return (
-    <Row
-      mark={<Icon name="IconPresentation" size={16} color={page.shared ? colors.accent : colors.tertiary} />}
-      title={page.title}
-      place={place}
-      detail={formatAge(page.shownAt, now, t)}
-      end={
-        <View style={styles.artifactEnd}>
-          {showHostTags ? <HostTag name={host.name} /> : null}
-          {kept ? <Icon name="IconPin" size={13} color={colors.accent} filled /> : left ? <Text style={styles.age}>{left}</Text> : null}
-        </View>
-      }
-      onPress={open}
-    />
+    <View style={styles.rowGap}>
+      <Row
+        mark={<Icon name="IconPresentation" size={16} color={page.shared ? colors.accent : colors.tertiary} />}
+        title={page.title}
+        place={place}
+        detail={formatAge(page.shownAt, now, t)}
+        end={
+          <View style={styles.artifactEnd}>
+            {showHostTags ? <HostTag name={host.name} /> : null}
+            {kept ? <Icon name="IconPin" size={13} color={colors.accent} filled /> : left ? <Text style={styles.age}>{left}</Text> : null}
+          </View>
+        }
+        onPress={open}
+      />
+    </View>
   );
 });
 
-const UnifiedArtifacts = memo(function UnifiedArtifacts({
+const UnifiedArtifactsPane = memo(function UnifiedArtifactsPane({
   hosts,
-  now,
   refreshSignal,
   showHostTags,
   active,
+  refreshing,
+  onRefresh,
+  contentContainerStyle,
 }: {
   hosts: HostData[];
-  now: number;
   refreshSignal: number;
   showHostTags: boolean;
   active: boolean;
+  refreshing: boolean;
+  onRefresh: () => void;
+  contentContainerStyle: ReturnType<typeof StyleSheet.flatten> | readonly unknown[];
 }) {
   const colors = useColors();
   const styles = useStyles(makeStyles);
   const type = useType();
   const t = useT();
   const focused = useIsFocused();
+  const minute = useMinute();
+  const now = minute * 60_000;
   const [query, setQuery] = useState('');
   const [debounced, setDebounced] = useState('');
   const [searchFocused, setSearchFocused] = useState(false);
@@ -834,7 +1010,7 @@ const UnifiedArtifacts = memo(function UnifiedArtifacts({
     refreshSignal,
   });
 
-  const { items, hasAnyData } = useMemo(() => {
+  const listItems = useMemo<ArtifactListItem[]>(() => {
     let loaded = false;
     const merged: HostPage[] = [];
     for (const host of hosts) {
@@ -844,75 +1020,120 @@ const UnifiedArtifacts = memo(function UnifiedArtifacts({
         for (const page of list) merged.push({ host, page });
       }
     }
+    if (!loaded && loading) return [{ type: 'loading', key: 'loading' }];
     merged.sort((a, b) => b.page.shownAt - a.page.shownAt);
-    return { items: merged, hasAnyData: loaded };
-  }, [hosts, byCore]);
-
-  const sections = useMemo(() => {
     const shared: HostPage[] = [];
     const expiring: HostPage[] = [];
     const kept: HostPage[] = [];
-    for (const entry of items) {
+    for (const entry of merged) {
       if (entry.page.shared) shared.push(entry);
       else if (entry.page.life === 'kept') kept.push(entry);
       else expiring.push(entry);
     }
-    return [
-      { key: 'shared', label: t('Shared'), items: shared },
-      { key: 'expiring', label: t('Expiring'), items: expiring },
-      { key: 'kept', label: t('Kept'), items: kept },
-    ].filter((section) => section.items.length > 0);
-  }, [items, t]);
+    const rows: ArtifactListItem[] = [];
+    const pushSection = (key: string, label: string, items: HostPage[]) => {
+      if (!items.length) return;
+      rows.push({ type: 'section', key: `sec:${key}`, label, count: items.length });
+      for (const entry of items) {
+        rows.push({ type: 'page', key: `${entry.host.core}:${entry.page.id}`, host: entry.host, page: entry.page });
+      }
+    };
+    pushSection('shared', t('Shared'), shared);
+    pushSection('expiring', t('Expiring'), expiring);
+    pushSection('kept', t('Kept'), kept);
+    if (!rows.length) rows.push({ type: 'empty', key: 'empty', filtered: Boolean(words) });
+    return rows;
+  }, [hosts, byCore, loading, t, words]);
+
+  const renderArtifactItem = useCallback(
+    ({ item }: { item: ArtifactListItem }) => {
+      switch (item.type) {
+        case 'section':
+          return <SectionLabel count={item.count}>{item.label}</SectionLabel>;
+        case 'page':
+          return <UnifiedArtifactRow host={item.host} page={item.page} now={now} showHostTags={showHostTags} />;
+        case 'loading':
+          return (
+            <View style={styles.loading}>
+              <Working />
+              <Text style={type.meta}>{t('Loading artifacts…')}</Text>
+            </View>
+          );
+        case 'empty':
+          return (
+            <EmptyState
+              icon={item.filtered ? 'IconSearch' : 'IconPresentation'}
+              text={item.filtered ? t('No artifacts match.') : t('No artifacts yet.')}
+            />
+          );
+      }
+    },
+    [now, showHostTags, styles.loading, type.meta, t],
+  );
+
+  const keyExtractor = useCallback((item: ArtifactListItem) => item.key, []);
+  const getItemType = useCallback((item: ArtifactListItem) => item.type, []);
+  const refreshControl = useMemo(
+    () => (
+      <RefreshControl
+        refreshing={refreshing}
+        onRefresh={onRefresh}
+        tintColor={colors.accent}
+        colors={[colors.accent]}
+        progressBackgroundColor={colors.raised}
+      />
+    ),
+    [refreshing, onRefresh, colors.accent, colors.raised],
+  );
+
+  const searchHeader = useMemo(
+    () => (
+      <View style={styles.topGap}>
+        <View style={[styles.search, searchFocused && styles.searchFocused]}>
+          <Icon name="IconSearch" size={15} color={colors.tertiary} />
+          <TextInput
+            value={query}
+            onChangeText={setQuery}
+            placeholder={t('Find an artifact…')}
+            placeholderTextColor={colors.tertiary}
+            style={styles.searchInput}
+            autoCorrect={false}
+            autoCapitalize="none"
+            keyboardAppearance={keyboardFor(colors)}
+            returnKeyType="search"
+            onFocus={() => setSearchFocused(true)}
+            onBlur={() => setSearchFocused(false)}
+            accessibilityLabel={t('Search artifacts')}
+          />
+          {query ? (
+            <Pressable
+              onPress={() => setQuery('')}
+              hitSlop={8}
+              accessibilityRole="button"
+              accessibilityLabel={t('Clear search')}
+              style={styles.clear}>
+              <Icon name="IconClose" size={13} color={colors.tertiary} />
+            </Pressable>
+          ) : null}
+        </View>
+      </View>
+    ),
+    [colors, query, searchFocused, styles.clear, styles.search, styles.searchFocused, styles.searchInput, styles.topGap, t],
+  );
 
   return (
-    <View style={styles.topGap}>
-      <View style={[styles.search, searchFocused && styles.searchFocused]}>
-        <Icon name="IconSearch" size={15} color={colors.tertiary} />
-        <TextInput
-          value={query}
-          onChangeText={setQuery}
-          placeholder={t('Find an artifact…')}
-          placeholderTextColor={colors.tertiary}
-          style={styles.searchInput}
-          autoCorrect={false}
-          autoCapitalize="none"
-          keyboardAppearance={keyboardFor(colors)}
-          returnKeyType="search"
-          onFocus={() => setSearchFocused(true)}
-          onBlur={() => setSearchFocused(false)}
-          accessibilityLabel={t('Search artifacts')}
-        />
-        {query ? (
-          <Pressable
-            onPress={() => setQuery('')}
-            hitSlop={8}
-            accessibilityRole="button"
-            accessibilityLabel={t('Clear search')}
-            style={styles.clear}>
-            <Icon name="IconClose" size={13} color={colors.tertiary} />
-          </Pressable>
-        ) : null}
-      </View>
-      {!hasAnyData && loading ? (
-        <View style={styles.loading}>
-          <Working />
-          <Text style={type.meta}>{t('Loading artifacts…')}</Text>
-        </View>
-      ) : !sections.length ? (
-        <EmptyState icon={words ? 'IconSearch' : 'IconPresentation'} text={words ? t('No artifacts match.') : t('No artifacts yet.')} />
-      ) : (
-        sections.map((section) => (
-          <View key={section.key}>
-            <SectionLabel count={section.items.length}>{section.label}</SectionLabel>
-            <Rows>
-              {section.items.map(({ host, page }) => (
-                <UnifiedArtifactRow key={`${host.core}:${page.id}`} host={host} page={page} now={now} showHostTags={showHostTags} />
-              ))}
-            </Rows>
-          </View>
-        ))
-      )}
-    </View>
+    <FlashList
+      data={listItems}
+      renderItem={renderArtifactItem}
+      keyExtractor={keyExtractor}
+      getItemType={getItemType}
+      ListHeaderComponent={searchHeader}
+      showsVerticalScrollIndicator={false}
+      keyboardShouldPersistTaps="handled"
+      keyboardDismissMode="on-drag"
+      refreshControl={refreshControl}
+      contentContainerStyle={contentContainerStyle as never}
+    />
   );
 });
 
@@ -921,9 +1142,7 @@ const makeStyles = (colors: Palette) => {
   return StyleSheet.create({
     wrap: { flex: 1 },
     tabsBar: { paddingHorizontal: 16, paddingBottom: 6 },
-    panes: { flex: 1 },
-    pane: { flex: 1 },
-    paneHidden: { display: 'none' },
+    panes: { flex: 1, position: 'relative' },
     scroll: { paddingHorizontal: 16 },
     unpairedItem: { paddingTop: 6, marginBottom: 4 },
     rowGap: { marginBottom: 2 },

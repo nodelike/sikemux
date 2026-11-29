@@ -1,8 +1,11 @@
+import { memo, useMemo } from 'react';
 import { StyleSheet, View } from 'react-native';
 import { WebView } from 'react-native-webview';
 
 import { openLink } from '@/ui/prompt';
 import { useColors } from '@/ui/theme';
+
+const ORIGIN_WHITELIST = ['about:blank', 'data:*'];
 
 function allowRequest(request: { url: string }): boolean {
   const url = request.url;
@@ -11,16 +14,32 @@ function allowRequest(request: { url: string }): boolean {
   return false;
 }
 
-export function ArtifactWebView({ html, ready, onReady }: { html: string; ready: boolean; onReady: () => void }) {
+export const ArtifactWebView = memo(function ArtifactWebView({
+  html,
+  ready,
+  onReady,
+}: {
+  html: string;
+  ready: boolean;
+  onReady: () => void;
+}) {
   const colors = useColors();
+  const source = useMemo(() => ({ html, baseUrl: 'about:blank' }), [html]);
+  const ground = useMemo(() => ({ backgroundColor: colors.ground }), [colors.ground]);
+  const containerStyle = useMemo(() => [styles.container, ground], [ground]);
+  const webStyle = useMemo(() => [styles.web, ground], [ground]);
+
   return (
-    <View style={[styles.wrap, { backgroundColor: colors.ground }]}>
+    <View style={[styles.wrap, ground, !ready && styles.hidden]}>
       <WebView
-        source={{ html, baseUrl: 'about:blank' }}
-        originWhitelist={['about:blank', 'data:*']}
+        source={source}
+        originWhitelist={ORIGIN_WHITELIST}
         onShouldStartLoadWithRequest={allowRequest}
         onLoadEnd={onReady}
         onError={onReady}
+        onHttpError={onReady}
+        onRenderProcessGone={onReady}
+        onContentProcessDidTerminate={onReady}
         javaScriptEnabled
         domStorageEnabled={false}
         allowFileAccess={false}
@@ -31,12 +50,12 @@ export function ArtifactWebView({ html, ready, onReady }: { html: string; ready:
         overScrollMode="never"
         showsHorizontalScrollIndicator={false}
         androidLayerType="hardware"
-        containerStyle={[styles.container, { backgroundColor: colors.ground }]}
-        style={[styles.web, { backgroundColor: colors.ground }, !ready && styles.hidden]}
+        containerStyle={containerStyle}
+        style={webStyle}
       />
     </View>
   );
-}
+});
 
 const styles = StyleSheet.create({
   wrap: { flex: 1 },
