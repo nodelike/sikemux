@@ -148,7 +148,9 @@ fn said_yes(option: Option<&str>) -> bool {
 
 /// What a gate asks the person about: the place, the key its answer is kept under, and whether
 /// a yes covers the action once. A routine change offers to stop asking for the repository it
-/// goes through; where `always`, the call offers to stop asking at the place altogether.
+/// goes through; where `always`, the call offers to stop asking at the place altogether. Where
+/// another project's place decided, `among` names every such place that asks, and the call
+/// offers neither.
 pub(super) struct Asking<'a> {
     pub(super) place: &'a places::Place,
     pub(super) key: String,
@@ -156,6 +158,18 @@ pub(super) struct Asking<'a> {
     pub(super) routine: Option<String>,
     pub(super) always: bool,
     pub(super) attempt: Option<Attempt>,
+    pub(super) among: Vec<String>,
+}
+
+impl Asking<'_> {
+    /// The places it asks about, by name: "A", "A or B", "A, B or C".
+    fn named(&self) -> String {
+        match self.among.split_last() {
+            None => self.place.name().to_owned(),
+            Some((only, [])) => only.clone(),
+            Some((last, others)) => format!("{} or {last}", others.join(", ")),
+        }
+    }
 }
 
 /// Whether an ask about `ship` at `place` may offer to stop asking there: the project keeps the
@@ -234,6 +248,21 @@ pub(super) fn call_for(
     let write = tag
         .or_else(|| github_release_write(&ship.what, place.name()))
         .or_else(|| github_write(&ship.what, here).map(|said| (said.clone(), said)));
+    let named = asking.map_or_else(|| place.name().to_owned(), Asking::named);
+    let of_others = asking.is_some_and(|asking| !asking.among.is_empty());
+    let on_vercel = matches!(
+        ship.target.as_ref().map(Target::bare),
+        Some(Target::Vercel { .. })
+    );
+    let once = of_others.then(|| {
+        let why = match on_vercel {
+            true => " A deploy on Vercel doesn't say which project it is for, so every project's Vercel place that waits for your yes is named.",
+            false => "",
+        };
+        format!(
+            "This names another project's production, not this work's own.{why} Your yes runs this once and changes no place's level."
+        )
+    });
     let option = |id: &str, label: String| CallOption {
         id: id.to_owned(),
         label,
@@ -250,13 +279,22 @@ pub(super) fn call_for(
             chief: false,
         },
         question: (write.as_ref().map(|(write, _)| format!("{write}?")))
-            .unwrap_or_else(|| format!("Change {} with this work?", place.name())),
+            .unwrap_or_else(|| format!("Change {named} with this work?")),
         context: subject.map(|subject| format!("The work's latest commit: {subject}")),
         options: [
-            Some(option(
-                person_calls::HOLD_ALLOW,
-                write.map_or_else(|| format!("Change {}", place.name()), |(_, button)| button),
-            )),
+            Some(CallOption {
+                detail: once,
+                ..option(
+                    person_calls::HOLD_ALLOW,
+                    write.map_or_else(
+                        || match of_others {
+                            true => "Run it once".to_owned(),
+                            false => format!("Change {}", place.name()),
+                        },
+                        |(_, button)| button,
+                    ),
+                )
+            }),
             asking
                 .and_then(|asking| asking.routine.as_ref())
                 .map(|repository| CallOption {
@@ -483,6 +521,7 @@ pub(super) fn gate(
         place, key, once, ..
     } = &asking;
     let once = *once;
+    let named = asking.named();
     if let Some(no) = person_calls::find_key(core, project, key).filter(refused) {
         let answered = no.answer.as_ref().map_or(0, |answer| answer.at);
         let spoke = core.ship().spoke_at(agent_id);
@@ -492,8 +531,7 @@ pub(super) fn gate(
             .any(|answer| said_yes(answer.option.as_deref()) && answer.at > answered);
         if spoke.is_none_or(|spoke| spoke <= answered) && !yes_since {
             return Err(format!(
-                "Not yet: the person said no to changing {} with this work, until the work changes or they tell you otherwise.",
-                place.name()
+                "Not yet: the person said no to changing {named} with this work, until the work changes or they tell you otherwise."
             ));
         }
     }
@@ -566,9 +604,8 @@ pub(super) fn gate(
         false => "this work's deploy there until the end of that turn",
     };
     let mut said = format!(
-        "Waits for the person's yes: `{}` changes {}, a production place. You will hear their answer; a yes covers {covers}. Running anything else there withdraws this call, so put every change you need there in one command. Go on with other work meanwhile.",
-        ship.what,
-        place.name()
+        "Waits for the person's yes: `{}` changes {named}, a production place. You will hear their answer; a yes covers {covers}. Running anything else there withdraws this call, so put every change you need there in one command. Go on with other work meanwhile.",
+        ship.what
     );
     if let Some(why) = why {
         said = format!("{said} {why}");
