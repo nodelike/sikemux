@@ -13,6 +13,8 @@ import type { Kysely, Transaction } from "kysely";
 
 import { audit } from "../audit.ts";
 import type { Tables } from "../db.ts";
+import type { R2Client } from "../storage/r2.ts";
+import { updateAssetKey } from "./assets.ts";
 import {
   ASSET_URL,
   isChannel,
@@ -245,9 +247,17 @@ export async function publishUpdate(
   {
     dir,
     assetsDir,
+    assetsR2 = null,
     certificate,
-  }: { dir: string; assetsDir: string; certificate: string },
+  }: {
+    dir: string;
+    assetsDir?: string;
+    assetsR2?: R2Client | null;
+    certificate: string;
+  },
 ): Promise<Published> {
+  if (!assetsR2 && !assetsDir)
+    refuse("No asset destination (R2 or asset folder) is configured.");
   const update = readUpdateInfo(
     readJson(
       await regularFile(join(dir, "update.json"), "update.json"),
@@ -284,8 +294,19 @@ export async function publishUpdate(
 
   let assetsAdded = 0;
   for (const [hex, { bytes, contentType }] of files) {
-    if (await addFile(assetsDir, assetFileName(hex, contentType), bytes))
-      assetsAdded += 1;
+    if (assetsR2) {
+      const key = updateAssetKey(hex);
+      if (!(await assetsR2.head(key))) {
+        await assetsR2.put(key, bytes, {
+          contentType,
+          cacheControl: "public, max-age=31536000, immutable",
+        });
+        assetsAdded += 1;
+      }
+    } else if (assetsDir) {
+      if (await addFile(assetsDir, assetFileName(hex, contentType), bytes))
+        assetsAdded += 1;
+    }
   }
 
   const added = await db.transaction().execute(async (trx) => {

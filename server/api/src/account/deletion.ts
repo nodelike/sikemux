@@ -13,7 +13,7 @@ import { membersOf, orgsChanged } from "../orgs/shared.ts";
 import { dropUnshared } from "../orgvault/projects.ts";
 import { endAccountPages } from "../pages/store.ts";
 import { retryLater } from "../retry.ts";
-import { removeStashFiles, type StashFiles } from "../stash/files.ts";
+import { removePageFiles, type StashFiles } from "../stash/files.ts";
 import { endSessionInClerk, type ClerkBackend } from "./clerk.ts";
 import { dropSeatProofs } from "./proofs.ts";
 
@@ -141,8 +141,7 @@ export async function markDeleted(
         storedPages,
       };
     });
-  if (storedPages.length && stash)
-    await removeStashFiles(stash.dir, storedPages);
+  if (storedPages.length && stash) await removePageFiles(stash, storedPages);
   return deletion;
 }
 

@@ -78,6 +78,7 @@ async function fetchPage(
   const response = await fetch(`${config.apiUrl}/v1/pages/${link.id}`, {
     cache: "no-store",
     headers: {
+      accept: "application/vnd.sikemux.page-url+json, text/plain",
       "x-page-proof": proof,
       ...(token ? { authorization: `Bearer ${token}` } : {}),
       ...(ifNoneMatch ? { "if-none-match": ifNoneMatch } : {}),
@@ -87,13 +88,27 @@ async function fetchPage(
   if (response.status === 401) return { kind: "signIn" };
   if (response.status === 404) return { kind: "gone" };
   if (!response.ok) return { kind: "failed" };
-  const text = await cipher.open(await response.text());
+  const etag = response.headers.get("etag");
+  let sealed: string;
+  if (
+    response.headers
+      .get("content-type")
+      ?.includes("application/vnd.sikemux.page-url+json")
+  ) {
+    const payload = (await response.json()) as { url?: unknown };
+    if (typeof payload.url !== "string") return { kind: "failed" };
+    const blob = await fetch(payload.url, { cache: "no-store" });
+    if (blob.status === 404) return { kind: "gone" };
+    if (!blob.ok) return { kind: "failed" };
+    sealed = await blob.text();
+  } else {
+    sealed = await response.text();
+  }
+  const text = await cipher.open(sealed);
   if (text === null) return { kind: "gone" };
   try {
     const page: unknown = JSON.parse(text);
-    return isSealed(page)
-      ? { kind: "page", page, etag: response.headers.get("etag") }
-      : { kind: "gone" };
+    return isSealed(page) ? { kind: "page", page, etag } : { kind: "gone" };
   } catch {
     return { kind: "gone" };
   }

@@ -35,6 +35,7 @@ import { Pusher } from "./push/send.ts";
 import { RelayAccess } from "./relay/access.ts";
 import { attachShares } from "./share/server.ts";
 import { StashFiles } from "./stash/files.ts";
+import { R2Client } from "./storage/r2.ts";
 import { StandInProvider } from "./billing/stand-in.ts";
 
 /** How long a stop waits for requests in flight before closing them anyway. */
@@ -136,11 +137,17 @@ export async function startServer(config: Config, log: Logger) {
     log.warn(
       "RELAY_ACCESS_TOKEN is not set: the relay is refused every device it asks about",
     );
-  if (config.stash)
+  const r2 = config.r2 ? new R2Client(config.r2) : null;
+  if (r2)
+    log.info(
+      { bucket: r2.bucket, publicOrigin: r2.publicOrigin },
+      "storing large blobs and update assets in Cloudflare R2",
+    );
+  if (config.stash?.dir)
     mkdirSync(config.stash.dir, { recursive: true, mode: 0o700 });
-  else
+  if (!config.stash)
     log.warn(
-      "STASH_DIR and STASH_KEY are not set: the stash answers unavailable",
+      "STASH_DIR (or R2_*) and STASH_KEY are not set: the stash answers unavailable",
     );
   const inviteMail = config.resend ? resendInviteMailer(config.resend) : null;
   if (!inviteMail)
@@ -191,7 +198,8 @@ export async function startServer(config: Config, log: Logger) {
     join: config.join,
     places,
     relayAccessToken: config.relayAccessToken,
-    stash: config.stash ? new StashFiles(config.stash) : null,
+    stash: config.stash ? new StashFiles({ ...config.stash, r2 }) : null,
+    r2,
     previews: openPreviews(log),
     hookHosts,
     presence,

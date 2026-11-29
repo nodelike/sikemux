@@ -28,6 +28,7 @@ const table = (
  */
 const NOT_IN_THE_TABLE = [
   "GET /updates/manifest",
+  "GET /updates/assets/:hex",
   "POST /internal/relay-access",
   "GET /internal/shared-pages/:id",
   "GET /internal/shared-pages/:id/preview.png",

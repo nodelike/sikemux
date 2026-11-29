@@ -7,8 +7,8 @@ import type { Tables } from "../db.ts";
 import { signInOf } from "../devices/register.ts";
 import { ApiFailure, conflict, notFound } from "../http.ts";
 import type { Logger } from "../log.ts";
-import type { StashFiles } from "../stash/files.ts";
-import { removeStashFiles } from "../stash/files.ts";
+import type { StashFiles, StashTarget } from "../stash/files.ts";
+import { removePageFiles } from "../stash/files.ts";
 
 /** A sealed page as the host sends it: 25 MiB of base64url text. */
 export const MAX_PAGE_BYTES = 25 * 1024 * 1024;
@@ -80,7 +80,7 @@ export async function putPage(
       `A sealed page is limited to ${MAX_PAGE_BYTES} bytes.`,
     );
   const name = randomBytes(16).toString("base64url");
-  const written = await store.write(name, body, MAX_PAGE_BYTES);
+  const written = await store.writeSealedPage(name, body, MAX_PAGE_BYTES);
   let committed = false;
   try {
     checkBody(written.sha256);
@@ -136,15 +136,15 @@ export async function putPage(
             .executeTakeFirstOrThrow();
       return { row, replaced: before?.stored_as ?? null };
     });
-    await store.commit(name);
+    await store.commitSealedPage(name);
     committed = true;
     if (replaced)
-      await removeStashFiles(store.dir, [replaced]).catch((error: unknown) =>
+      await removePageFiles(store, [replaced]).catch((error: unknown) =>
         log.warn({ err: error, id }, "could not delete a page's old version"),
       );
     return share(row);
   } catch (error) {
-    if (!committed) await store.discard(name);
+    if (!committed) await store.discardSealedPage(name);
     throw error;
   }
 }
@@ -172,7 +172,7 @@ export async function stopPage(
       .executeTakeFirstOrThrow();
     return { row, stored: before.stored_as };
   });
-  if (stored && store) await removeStashFiles(store.dir, [stored]);
+  if (stored && store) await removePageFiles(store, [stored]);
   return state(row);
 }
 
@@ -290,7 +290,7 @@ export async function countView(db: Kysely<Tables>, id: string): Promise<void> {
  */
 export async function purgePages(
   db: Kysely<Tables>,
-  dir: string | null,
+  target: string | StashTarget | null,
   log: Logger,
 ): Promise<void> {
   const expired = await db
@@ -309,7 +309,7 @@ export async function purgePages(
     .returning("old.stored_as as stored")
     .execute();
   const files = expired.flatMap((row) => (row.stored ? [row.stored] : []));
-  if (dir) await removeStashFiles(dir, files);
+  if (target) await removePageFiles(target, files);
   if (files.length) log.info({ pages: files.length }, "deleted expired pages");
   const kept = sql<Date>`now() - make_interval(days => ${KEPT_AFTER_DAYS})`;
   const gone = await db

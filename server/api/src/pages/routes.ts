@@ -166,6 +166,25 @@ export function pageRoutes({
             "cache-control": "private, no-store",
           });
         }
+        const directUrl = await stored().sealedPageUrl(page.storedAs);
+        if (directUrl) {
+          await countView(db, id);
+          const accept = c.req.header("accept") ?? "";
+          if (accept.includes("application/vnd.sikemux.page-url+json")) {
+            return c.body(JSON.stringify({ url: directUrl }), 200, {
+              etag,
+              "content-type":
+                "application/vnd.sikemux.page-url+json; charset=utf-8",
+              "x-content-type-options": "nosniff",
+              "cache-control": "private, no-store",
+            });
+          }
+          return c.body(null, 302, {
+            location: directUrl,
+            etag,
+            "cache-control": "private, no-store",
+          });
+        }
         const stream = await stored().read(page.storedAs, c.get("log"));
         if (!stream) {
           log.error({ id }, "a shared page's file is missing");

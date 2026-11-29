@@ -201,7 +201,7 @@ export function stashRoutes({
       const id = itemId(c);
       const withFiles = await removeItem(db, c.get("identity").userId, id);
       if (withFiles.length && files)
-        await removeStashFiles(files.dir, withFiles).catch((error: unknown) =>
+        await removeStashFiles(files, withFiles).catch((error: unknown) =>
           c
             .get("log")
             .warn({ err: error, id }, "could not delete a stashed file"),

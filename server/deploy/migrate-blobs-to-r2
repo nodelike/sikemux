@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# One-shot migration of existing Expo OTA assets and encrypted stash/mod blobs from citadel NVMe
+# to Cloudflare R2. Idempotent: objects already present in R2 are skipped.
+#
+# Usage (as root on citadel):
+#   migrate-blobs-to-r2 [--env /etc/sikemux/api.env] [--prune-updates]
+#
+# Reads R2_BUCKET, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, and R2_ACCOUNT_ID (or R2_ENDPOINT)
+# from the environment or --env (defaults to /etc/sikemux/api.env).
+#
+# Local /var/lib/sikemux-stash files are left in place as a fallback for any pre-migration shared
+# pages (which expire within 30 days); pass --prune-updates to delete local copies under
+# /srv/sikemux/updates/assets once every asset has been verified in R2.
+set -euo pipefail
+# shellcheck source=lib.sh
+. "$(dirname "$0")/lib.sh"
+
+env_file="${BLOBS_ENV:-/etc/sikemux/api.env}"
+updates_dir="${UPDATES_ASSETS_DIR:-/srv/sikemux/updates/assets}"
+stash_dir="${STASH_DIR:-/var/lib/sikemux-stash}"
+prune_updates=no
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --env) env_file="${2:?--env needs a path}"; shift 2 ;;
+    --prune-updates) prune_updates=yes; shift ;;
+    *) sed -n '2,12s/^# \{0,1\}//p' "$0" >&2; exit 2 ;;
+  esac
+done
+
+if [ -z "${R2_BUCKET:-}" ] && [ -f "$env_file" ]; then
+  set -a
+  # shellcheck disable=SC1090
+  . "$env_file"
+  set +a
+fi
+use_r2
+
+if [ -d "$updates_dir" ]; then
+  echo "syncing Expo OTA assets from $updates_dir to r2:$R2_BUCKET/updates/assets/"
+  uploaded=0
+  skipped=0
+  for file in "$updates_dir"/*; do
+    [ -f "$file" ] || continue
+    base="$(basename "$file")"
+    if [[ "$base" =~ ^([0-9a-f]{64})\.([a-z]+)\.([a-z0-9.+-]+)$ ]]; then
+      hex="${BASH_REMATCH[1]}"
+      mime="${BASH_REMATCH[2]}/${BASH_REMATCH[3]}"
+      dest="r2:$R2_BUCKET/updates/assets/$hex"
+      if rclone lsf "$dest" 2>/dev/null | grep -qx "$hex"; then
+        skipped=$((skipped + 1))
+      else
+        rclone copyto "$file" "$dest" \
+          --header-upload "Content-Type: $mime" \
+          --header-upload "Cache-Control: public, max-age=31536000, immutable"
+        uploaded=$((uploaded + 1))
+      fi
+      if [ "$prune_updates" = yes ]; then
+        rm -f "$file"
+      fi
+    fi
+  done
+  echo "OTA assets: uploaded $uploaded, already in R2 $skipped"
+fi
+
+if [ -d "$stash_dir" ]; then
+  echo "syncing encrypted stash/mod blobs from $stash_dir to r2:$R2_BUCKET/stash/"
+  rclone copy "$stash_dir" "r2:$R2_BUCKET/stash" --ignore-existing --exclude '.*'
+  echo "stash/mod sync complete"
+fi

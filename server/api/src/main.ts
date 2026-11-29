@@ -19,6 +19,7 @@ import { migrate, readMigrations } from "./migrations.ts";
 import { flushSentry, startSentry } from "./sentry.ts";
 import { startServer } from "./server.ts";
 import { checkStashFiles, StashFiles } from "./stash/files.ts";
+import { R2Client, readR2Settings } from "./storage/r2.ts";
 import { purgeHookDeliveries } from "./hooks/purge.ts";
 import { purgePages } from "./pages/store.ts";
 import { purgeStash } from "./stash/purge.ts";
@@ -111,11 +112,14 @@ const COMMANDS: Record<string, () => void | Promise<void>> = {
     ),
   purge() {
     const config = loadPurgeConfig(process.env);
+    const r2 = config.r2 ? new R2Client(config.r2) : null;
+    const stashTarget =
+      config.stashDir || r2 ? { dir: config.stashDir, r2 } : null;
     return withDatabase(config, "purging failed", async (database, log) => {
       await purgeAccounts(database.db, log);
       await pruneHistory(database.db, log);
-      await purgePages(database.db, config.stashDir, log);
-      await purgeStash(database.db, config.stashDir, log);
+      await purgePages(database.db, stashTarget, log);
+      await purgeStash(database.db, stashTarget, log);
       await purgeHookDeliveries(database.db, log);
       await purgeVaultUses(database.db, log);
       await purgeModRemovals(database.db, log);
@@ -154,13 +158,18 @@ const COMMANDS: Record<string, () => void | Promise<void>> = {
   "publish-update": updateCommand(
     "publish-update",
     async (database, log, first, second) => {
-      if (!first || !second)
+      const problems: string[] = [];
+      const r2Settings = readR2Settings(process.env, problems);
+      if (problems.length) throw new UpdateRefused(problems.join("; "));
+      const assetsR2 = r2Settings ? new R2Client(r2Settings) : null;
+      if (!first || (!second && !assetsR2))
         throw new UpdateRefused(
-          "usage: publish-update <unpacked bundle> <asset folder>",
+          "usage: publish-update <unpacked bundle> [asset folder]",
         );
       const published = await publishUpdate(database.db, {
         dir: resolve(first),
-        assetsDir: resolve(second),
+        ...(second ? { assetsDir: resolve(second) } : {}),
+        assetsR2,
         certificate: updatesCertificate(),
       });
       log.info(

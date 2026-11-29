@@ -159,5 +159,5 @@ export async function removeFile(
         .execute();
     return row?.stored_as;
   });
-  if (removed && store) await removeStashFiles(store.dir, [removed]);
+  if (removed && store) await removeStashFiles(store, [removed]);
 }

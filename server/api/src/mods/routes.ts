@@ -94,7 +94,7 @@ export function modRoutes({
       perUser(limiter, "mods-purge", 30),
       async (c) => {
         const { storedAs, ...purged } = await purgeMod(db, asker(c), modId(c));
-        if (stash) await removeStashFiles(stash.dir, storedAs);
+        if (stash) await removeStashFiles(stash, storedAs);
         return c.json(purged);
       },
     )

@@ -16,6 +16,7 @@ import { readJoinSigner, type JoinSigner } from "./join/signer.ts";
 import { readNetwork } from "./network/network.ts";
 import { readResend, type ResendSettings } from "./orgs/mail.ts";
 import { readPush, type PushSettings } from "./push/settings.ts";
+import { readR2Settings, type R2Settings } from "./storage/r2.ts";
 import { version } from "./version.ts";
 
 interface MigrationConfig {
@@ -24,13 +25,15 @@ interface MigrationConfig {
 }
 
 interface PurgeConfig extends MigrationConfig {
-  /** Where stashed files are kept, so purging can delete them with their items; null without a stash. */
+  /** Where stashed files are kept on local disk, so purging can delete them; null without a local folder. */
   stashDir: string | null;
+  /** Cloudflare R2 blob bucket, so purging can delete expired pages and stale stash/mod objects. */
+  r2: R2Settings | null;
 }
 
 /** Where stashed files are kept and the key they are encrypted with. */
 interface StashSettings {
-  dir: string;
+  dir: string | null;
   key: Buffer;
 }
 
@@ -62,8 +65,10 @@ export interface Config extends MigrationConfig {
   placesDir: string | null;
   /** What the relay sends to ask whether a device may use it; null leaves the relay's question unanswered. */
   relayAccessToken: string | null;
-  /** Null when STASH_DIR and STASH_KEY are not set, and the stash answers that it is not set up. */
+  /** Null when STASH_KEY is not set (or neither STASH_DIR nor R2_* is set). */
   stash: StashSettings | null;
+  /** Cloudflare R2 bucket for large blobs (shared pages, Expo OTA assets, stash/mod files), or null. */
+  r2: R2Settings | null;
   /** The Clerk user that is the store reviewers' demo account, or null for no demo sign-in. */
   reviewAccountUserId: string | null;
   /** Keys the hash a proven work address is kept as. Null leaves addresses unproven; every release has one. */
@@ -140,11 +145,13 @@ export function loadMigrationConfig(env: NodeJS.ProcessEnv): MigrationConfig {
 }
 
 export function loadPurgeConfig(env: NodeJS.ProcessEnv): PurgeConfig {
-  const { readDatabaseUrl, readLogLevel, readStashDir, finish } = reader(env);
+  const { problems, readDatabaseUrl, readLogLevel, readStashDir, finish } =
+    reader(env);
   return finish({
     databaseUrl: readDatabaseUrl(),
     logLevel: readLogLevel(),
     stashDir: readStashDir(),
+    r2: readR2Settings(env, problems),
   });
 }
 
@@ -231,14 +238,17 @@ export function loadConfig(
   const relayAccessToken = optional("RELAY_ACCESS_TOKEN") ?? null;
   if (relayAccessToken !== null && relayAccessToken.length < 32)
     problems.push("RELAY_ACCESS_TOKEN is shorter than 32 characters");
+  const r2 = readR2Settings(env, problems);
   const stashDir = readStashDir();
   const stashKey = optional("STASH_KEY") ?? null;
   if (stashKey !== null && !/^[0-9a-f]{64}$/.test(stashKey))
     problems.push("STASH_KEY is not 32 bytes in lowercase hex");
-  if ((stashDir === null) !== (stashKey === null))
+  if (!r2 && (stashDir === null) !== (stashKey === null))
+    problems.push("STASH_DIR and STASH_KEY are set together or not at all");
+  if (r2 && stashDir !== null && stashKey === null)
     problems.push("STASH_DIR and STASH_KEY are set together or not at all");
   const stash =
-    stashDir && stashKey
+    stashKey && (stashDir || r2)
       ? { dir: stashDir, key: Buffer.from(stashKey, "hex") }
       : null;
 
@@ -302,6 +312,7 @@ export function loadConfig(
     placesDir,
     relayAccessToken,
     stash,
+    r2,
     addressProofKey: addressProofKey
       ? Buffer.from(addressProofKey, "hex")
       : null,

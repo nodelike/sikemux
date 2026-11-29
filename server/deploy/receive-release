@@ -74,6 +74,12 @@ publish_update() {
     fail "the update holds something other than files and folders"
 
   say "publishing the update"
+  if [ -r /etc/sikemux/updates-r2.env ]; then
+    set -a
+    # shellcheck disable=SC1091
+    . /etc/sikemux/updates-r2.env
+    set +a
+  fi
   api publish-update "$incoming/bundle" "$UPDATES/assets" || fail "the update was refused"
   say "the update is published"
   exit 0

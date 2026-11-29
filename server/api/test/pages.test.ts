@@ -27,6 +27,7 @@ const DAY = 86_400_000;
 let database: Database;
 let drop: () => Promise<void>;
 let app: ReturnType<typeof testApp>;
+let dir: string;
 let stash: StashFiles;
 let host: TestDevice;
 
@@ -36,8 +37,9 @@ beforeAll(async () => {
 
 beforeEach(async () => {
   await emptyTables(database);
+  dir = mkdtempSync(join(tmpdir(), "sikemux-pages-"));
   stash = new StashFiles({
-    dir: mkdtempSync(join(tmpdir(), "sikemux-pages-")),
+    dir,
     key: randomBytes(32),
   });
   app = testApp(database, undefined, { stash });
@@ -241,7 +243,7 @@ describe("shared pages", () => {
   it("stops shared pages and deletes their stored files when the account is deleted", async () => {
     const page = link();
     expect((await share(page)).status).toBe(200);
-    expect(readdirSync(stash.dir).length).toBe(1);
+    expect(readdirSync(dir).length).toBe(1);
 
     await markDeleted(
       database.db,
@@ -255,7 +257,7 @@ describe("shared pages", () => {
     );
 
     expect((await view(page.id, page.proof)).status).toBe(404);
-    expect(readdirSync(stash.dir)).toEqual([]);
+    expect(readdirSync(dir)).toEqual([]);
   });
 
   it("answers 304 on a matching ETag without counting a view, and 200 on a new version", async () => {
