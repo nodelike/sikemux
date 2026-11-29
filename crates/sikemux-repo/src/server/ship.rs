@@ -46,8 +46,8 @@ use crate::cli::protocol::HarnessRequest;
 use crate::git::Git;
 use crate::ship::{Lands, Looks, Ship, Target};
 use gate::{
-    call_for, checkout_of, gate, may_stop_asking, names_its_own, owned_here, passes,
-    releases_on_tags, same_repository, tag_places, Asking,
+    call_for, checkout_of, exactly, gate, may_stop_asking, names_its_own, owned_here, passes,
+    refused_about, releases_on_tags, same_repository, tag_places, Asking,
 };
 use hold::hold;
 use sikemux_calls::board::Landing;
@@ -425,9 +425,9 @@ struct Reads {
     /// The repository it changes when it is a push or merge through git with nothing else to it.
     plain: Option<String>,
     judged: Judged,
-    /// Every other project's place that asks about it, by name, where one of those decided
+    /// Every place of every other project that asks about it, where one of those decided
     /// rather than the action's own project.
-    among: Vec<String>,
+    among: Vec<places::Asker>,
 }
 
 impl Reads {
@@ -436,36 +436,28 @@ impl Reads {
         // Pull requests, reruns, rewrites and non-deploy actions keep an exact once-only key so a
         // yes to an ordinary deploy never covers a destructive or unrelated action in the same turn.
         let ordinary_deploy = crate::ship::ordinary_deploy(&self.ship);
-        let place = self.judged.place.as_ref()?;
-        if !self.among.is_empty() {
-            // Another project's place can't say this is its own work, so its yes is for this
-            // exact action from this folder, once, and for the places it named.
-            let folder = self.cwd.to_string_lossy().into_owned();
-            let named = self.among.join("\n");
-            let parts = [
-                self.sends.clone(),
-                work::of(&self.cwd),
-                Some(folder),
-                Some(named),
-            ];
-            let sends = parts.into_iter().flatten().collect::<Vec<_>>().join("\n");
-            return Some(key_of(
-                place,
-                &self.ship,
-                None,
-                Some(sends.as_str()),
-                self.tool,
-            ));
-        }
         let work =
             (!self.merging && !self.rewrites && ordinary_deploy).then(|| work::of(&self.cwd));
-        Some(key_of(
-            place,
+        let (key, once) = key_of(
+            self.judged.place.as_ref()?,
             &self.ship,
             work.flatten().as_deref(),
             self.sends.as_deref(),
             self.tool,
-        ))
+        );
+        if self.among.is_empty() {
+            return Some((key, once));
+        }
+        // Another project's place can't say this is its own work, so its yes is also only for
+        // this command, from this folder, and for the places its call named.
+        let folder = self.cwd.to_string_lossy().into_owned();
+        let places =
+            (self.among.iter()).map(|asker| format!("{}\n{}", asker.project, asker.place.shown.id));
+        let named: Vec<String> = [self.ship.what.clone(), folder]
+            .into_iter()
+            .chain(places)
+            .collect();
+        Some((exactly(&key, &named.join("\n")), once))
     }
 }
 
@@ -892,11 +884,19 @@ pub(super) fn check_call(
                 reason = "a judgement that asks always names its place"
             )]
             let ((key, once), gated) = keyed.zip(judged.place.clone()).expect("a place asks");
-            // A yes given before the person set the place back to ask no longer counts.
-            let set_to_ask = (gated.shown.said_by.as_ref())
-                .filter(|_| gated.shown.level == Level::Mine)
-                .map_or(0, |said| said.at);
-            if let Some(yes) = standing_yes(&key, once, set_to_ask) {
+            // A yes given before the person set a place it covers back to ask no longer counts.
+            let set_to_ask = (among.iter().map(|asker| &asker.place))
+                .chain([&gated])
+                .filter(|place| place.shown.level == Level::Mine)
+                .filter_map(|place| place.shown.said_by.as_ref().map(|said| said.at))
+                .max()
+                .unwrap_or(0);
+            // Nor does one to other projects' places that a later no to the same change followed.
+            let refused_since = (!among.is_empty())
+                .then(|| refused_about(core, &project, &key)?.answer)
+                .flatten()
+                .map_or(0, |no| no.at.saturating_add(1));
+            if let Some(yes) = standing_yes(&key, once, set_to_ask.max(refused_since)) {
                 starts_on_yes(core, agent_id, &yes.id, once, &ship.what)?;
                 return Ok(deploy(Some(yes.id), None));
             }

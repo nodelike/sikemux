@@ -276,6 +276,7 @@ pub async fn check_tool(
                 goes: Goes::Asks,
                 place: None,
                 keep: false,
+                also: Vec::new(),
                 why: Some(why),
             };
             return hold(
