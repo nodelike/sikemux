@@ -773,8 +773,20 @@ fn cow_tail<'a>(owned: Option<Vec<String>>, words: &'a [String], at: usize) -> C
     }
 }
 
-/// A command's words without what runs it, such as `env X=1`, `command -p`, `sudo -u`, `nice -n`, or `time -p`.
+/// A command's words without what runs it, such as `env X=1`, `command -p`, `sudo -u`, `nice -n`,
+/// `time -p`, `timeout 5` or `xargs -n1`, or the shell's own word in front of it, such as `then`,
+/// `do` or `!`.
 pub(crate) fn command_words(words: &[String]) -> Unwrapped<'_> {
+    unwrapped(words, true)
+}
+
+/// [`command_words`] with `timeout` and `xargs` left as the command: what `xargs` runs gets
+/// arguments that are not written in the line.
+pub(crate) fn command_words_as_written(words: &[String]) -> Unwrapped<'_> {
+    unwrapped(words, false)
+}
+
+fn unwrapped(words: &[String], through: bool) -> Unwrapped<'_> {
     let mut owned: Option<Vec<String>> = None;
     let mut at = 0;
     let mut prefix_len = 0;
@@ -796,9 +808,12 @@ pub(crate) fn command_words(words: &[String]) -> Unwrapped<'_> {
             continue;
         }
         let runner = match word.as_str() {
-            "command" | "exec" | "builtin" => Some(word.as_str()),
+            "command" | "exec" | "builtin" | "if" | "then" | "elif" | "else" | "do" | "while"
+            | "until" | "!" => Some(word.as_str()),
             _ => match base_name(word) {
                 name @ ("env" | "sudo" | "time" | "nice" | "nohup") => Some(name),
+                "xargs" if through => Some("xargs"),
+                "timeout" | "gtimeout" if through => Some("timeout"),
                 _ => None,
             },
         };
@@ -1119,6 +1134,102 @@ pub(crate) fn command_words(words: &[String]) -> Unwrapped<'_> {
                     continue;
                 }
                 if consume_short_cluster(arg, "cl", "a", &mut at, current.len()) {
+                    sync_prefix(at, &owned, &mut prefix_len);
+                    continue;
+                }
+                if arg.starts_with('-') {
+                    return Unwrapped::UnknownWrapperFlag {
+                        prefix_len,
+                        rest: cow_tail(owned, words, at),
+                    };
+                }
+                break;
+            },
+            "timeout" => {
+                loop {
+                    let current: &[String] = owned.as_deref().unwrap_or(words);
+                    let Some(arg) = current.get(at) else {
+                        return Unwrapped::None;
+                    };
+                    if arg == "--" {
+                        at += 1;
+                        sync_prefix(at, &owned, &mut prefix_len);
+                        break;
+                    }
+                    if matches!(arg.as_str(), "-s" | "--signal" | "-k" | "--kill-after") {
+                        at = (at + 2).min(current.len());
+                        sync_prefix(at, &owned, &mut prefix_len);
+                        continue;
+                    }
+                    if matches!(
+                        arg.as_str(),
+                        "--foreground" | "--preserve-status" | "--verbose"
+                    ) || arg.starts_with("--signal=")
+                        || arg.starts_with("--kill-after=")
+                    {
+                        at += 1;
+                        sync_prefix(at, &owned, &mut prefix_len);
+                        continue;
+                    }
+                    if consume_short_cluster(arg, "fpv", "sk", &mut at, current.len()) {
+                        sync_prefix(at, &owned, &mut prefix_len);
+                        continue;
+                    }
+                    if arg.starts_with('-') {
+                        return Unwrapped::UnknownWrapperFlag {
+                            prefix_len,
+                            rest: cow_tail(owned, words, at),
+                        };
+                    }
+                    break;
+                }
+                // The word after its flags is how long it waits, not the command.
+                at = (at + 1).min(owned.as_deref().unwrap_or(words).len());
+                sync_prefix(at, &owned, &mut prefix_len);
+            }
+            "xargs" => loop {
+                let current: &[String] = owned.as_deref().unwrap_or(words);
+                let Some(arg) = current.get(at) else {
+                    return Unwrapped::None;
+                };
+                if arg == "--" {
+                    at += 1;
+                    sync_prefix(at, &owned, &mut prefix_len);
+                    break;
+                }
+                const XARGS_VALUED_LONG: &[&str] = &[
+                    "--arg-file",
+                    "--delimiter",
+                    "--max-args",
+                    "--max-chars",
+                    "--max-procs",
+                    "--process-slot-var",
+                ];
+                const XARGS_BOOL_LONG: &[&str] = &[
+                    "--null",
+                    "--no-run-if-empty",
+                    "--verbose",
+                    "--interactive",
+                    "--exit",
+                    "--open-tty",
+                    "--show-limits",
+                    "--replace",
+                    "--max-lines",
+                    "--eof",
+                ];
+                if XARGS_VALUED_LONG.contains(&arg.as_str()) {
+                    at = (at + 2).min(current.len());
+                    sync_prefix(at, &owned, &mut prefix_len);
+                    continue;
+                }
+                if XARGS_BOOL_LONG.contains(&arg.as_str())
+                    || (arg.starts_with("--") && arg.contains('='))
+                {
+                    at += 1;
+                    sync_prefix(at, &owned, &mut prefix_len);
+                    continue;
+                }
+                if consume_short_cluster(arg, "0eiloprtx", "EIJLRSPadns", &mut at, current.len()) {
                     sync_prefix(at, &owned, &mut prefix_len);
                     continue;
                 }

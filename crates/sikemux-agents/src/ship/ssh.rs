@@ -2,7 +2,7 @@
 
 use super::{changes_cluster, flag_value, has_flag, only_queries, CURL_DATA};
 use crate::git_guard::{
-    base_name, command_words, git_args, pieces, shell_script, Piece, Unwrapped,
+    base_name, command_words_as_written, git_args, pieces, shell_script, Piece, Unwrapped,
 };
 
 pub(super) const PROGRAMS: [&str; 4] = ["ssh", "scp", "sftp", "rsync"];
@@ -299,16 +299,7 @@ fn clean_read_script(script: &str) -> Option<String> {
 }
 
 fn command_reads(words: &[String]) -> bool {
-    let starts = (words.iter())
-        .take_while(|word| {
-            matches!(
-                word.as_str(),
-                "do" | "then" | "else" | "elif" | "if" | "while" | "until" | "!"
-            )
-        })
-        .count();
-    let words = words.get(starts..).unwrap_or_default();
-    let words = match command_words(words) {
+    let words = match command_words_as_written(words) {
         Unwrapped::None => return true,
         Unwrapped::UnknownWrapperFlag { .. } => return false,
         Unwrapped::Command { words, .. } => words,
