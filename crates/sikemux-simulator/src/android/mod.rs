@@ -323,6 +323,10 @@ impl Android {
         }
     }
 
+    pub(crate) fn serial_of(&self, udid: &str) -> Option<String> {
+        self.target(udid).serial
+    }
+
     async fn serial(&self, udid: &str) -> SimResult<String> {
         let target = self.target(udid);
         let is_avd = target.avd.is_some();
@@ -431,8 +435,16 @@ impl Android {
         Ok(())
     }
 
-    /// Asks the program on the device, copying it there again once if the device lost it.
-    /// Drains the session on timeout or cancellation so a hung request never wedges later calls.
+    fn reset_session_caches(&self, serial: &str) {
+        self.displays.locked().remove(serial);
+        self.rotations.locked().remove(serial);
+        self.launchers.locked().remove(serial);
+        self.pids.locked().retain(|(s, _), _| s != serial);
+    }
+
+    /// Asks the program on the device, reconnecting once if the helper stopped or its Binder
+    /// connection to `system_server` died. Drains the session on timeout, cancellation, or dead
+    /// Binder errors so a hung or stale reader never wedges later calls.
     async fn device(
         &self,
         serial: &str,
@@ -461,16 +473,19 @@ impl Android {
             .call_within(program.clone(), fields.clone(), limit)
             .await
         {
-            Err(error) if error.contains("helper stopped") => {
+            Err(error) if is_dead_session_error(&error) => {
                 session.drain();
-                self.push_program(serial).await?;
+                self.reset_session_caches(serial);
+                if error.contains("helper stopped") {
+                    self.push_program(serial).await?;
+                }
                 session.call_within(program, fields, limit).await
             }
             answer => answer,
         };
         if !answer
             .as_ref()
-            .is_err_and(|error| error.contains("in time"))
+            .is_err_and(|error| error.contains("in time") || is_dead_session_error(error))
         {
             guard.armed = false;
         }
@@ -830,9 +845,10 @@ impl Android {
 
     async fn read_tree(&self, serial: &str, limit: Duration) -> SimResult<Value> {
         let started = Instant::now();
-        let launcher = self.launcher(serial).await;
+        let mut launcher = self.launcher(serial).await;
         let step = self.empty_tree_step();
         let mut last_tree = None;
+        let mut reconnected = false;
         for attempt in 0..=EMPTY_TREE_RETRIES {
             if attempt > 0 {
                 let left = limit.saturating_sub(started.elapsed());
@@ -867,7 +883,20 @@ impl Android {
                 .get(&(serial.to_owned(), package.to_owned()))
                 .copied();
             let converted = tree(&read, display.scale, launcher.as_deref(), pid);
-            if package.is_empty() || tree_has_elements(&converted) {
+            if tree_has_elements(&converted) {
+                return Ok(converted);
+            }
+            if package.is_empty() {
+                if !reconnected {
+                    reconnected = true;
+                    if let Some(session) = self.sessions.locked().get(serial).cloned() {
+                        session.drain();
+                    }
+                    self.reset_session_caches(serial);
+                    launcher = self.launcher(serial).await;
+                    last_tree = Some(converted);
+                    continue;
+                }
                 return Ok(converted);
             }
             last_tree = Some(converted);
@@ -1018,7 +1047,7 @@ impl Android {
         let packages = self
             .third_party_package_sizes_within(&serial, LOW_WARNING_PACKAGES_TIMEOUT)
             .await;
-        low_storage_warning_for(space, &packages)
+        low_storage_warning_for(space, &packages, Some(&serial))
     }
 
     async fn storage_error(&self, serial: &str, error: &str) -> String {
@@ -1963,23 +1992,54 @@ fn parse_df_k(output: &str) -> Option<DataSpace> {
     None
 }
 
-fn low_storage_warning_for(space: DataSpace, packages: &[(String, u64)]) -> Option<String> {
+fn is_dead_session_error(error: &str) -> bool {
+    error.contains("helper stopped")
+        || error.contains("DeadSystem")
+        || error.contains("DeadObject")
+        || error.contains("Binder has been finalized")
+        || error.contains("UiAutomation not connected")
+}
+
+fn low_storage_warning_for(
+    space: DataSpace,
+    packages: &[(String, u64)],
+    serial: Option<&str>,
+) -> Option<String> {
     if space.available_kb >= LOW_DATA_KB {
         return None;
     }
-    if !packages.is_empty() {
-        return Some(format!(
-            "Low /data storage: {} MB free ({}% used); largest apps: {}. Free space with sim uninstall <bundleId> on unused apps.",
-            space.available_mb(),
-            space.used_percent,
-            format_package_sizes_limit(packages, MAX_WARNING_PACKAGES),
-        ));
-    }
-    Some(format!(
-        "Low /data storage: {} MB free ({}% used); APK installs may fail. Free space with sim uninstall <bundleId> on unused apps.",
+    let trim_cmd = match serial {
+        Some(serial) => format!("adb -s {serial} shell pm trim-caches 1G"),
+        None => "adb shell pm trim-caches 1G".to_owned(),
+    };
+    let small_partition = space.total_kb <= 7 * 1024 * 1024;
+    let third_party_kb: u64 = packages.iter().map(|(_, kb)| *kb).sum();
+    let mostly_system = !packages.is_empty() && third_party_kb.saturating_mul(4) < space.used_kb;
+    let mut message = format!(
+        "Low /data storage: {} MB free ({}% used of {} MB)",
         space.available_mb(),
         space.used_percent,
-    ))
+        space.total_mb(),
+    );
+    if !packages.is_empty() {
+        message.push_str(&format!(
+            "; largest apps: {}",
+            format_package_sizes_limit(packages, MAX_WARNING_PACKAGES),
+        ));
+    } else {
+        message.push_str("; APK installs may fail");
+    }
+    if mostly_system {
+        message.push_str(" (most space is system/caches)");
+    }
+    message.push_str(&format!(
+        ". Free space with sim uninstall <bundleId>, trim caches ({trim_cmd})"
+    ));
+    if small_partition {
+        message.push_str(", or raise disk.dataPartition.size in the AVD config.ini");
+    }
+    message.push('.');
+    Some(message)
 }
 
 fn parse_package_sizes(output: &str) -> Vec<(String, u64)> {
@@ -2815,11 +2875,14 @@ esac
         assert_eq!(wrapped_space.available_mb(), 393);
         assert_eq!(wrapped_space.used_percent, 94);
 
-        let warning = low_storage_warning_for(space, &[]).expect("149 MB free should warn");
+        let warning = low_storage_warning_for(space, &[], Some("emulator-5556"))
+            .expect("149 MB free should warn");
         assert!(
             warning.contains("149 MB free")
                 && warning.contains("98% used")
-                && warning.contains("sim uninstall"),
+                && warning.contains("sim uninstall")
+                && warning.contains("adb -s emulator-5556 shell pm trim-caches 1G")
+                && warning.contains("disk.dataPartition.size"),
             "{warning}"
         );
 
@@ -2831,6 +2894,7 @@ esac
                 ("com.c".into(), 98_144),
                 ("com.d".into(), 15_360),
             ],
+            Some("emulator-5556"),
         )
         .expect("should list top 3 space hogs");
         assert!(
@@ -2838,7 +2902,9 @@ esac
                 && with_apps.contains(
                     "largest apps: com.a (256 MB), com.b (102 MB), com.c (96 MB), +1 more"
                 )
-                && with_apps.contains("sim uninstall <bundleId>"),
+                && with_apps.contains("most space is system/caches")
+                && with_apps.contains("sim uninstall <bundleId>")
+                && with_apps.contains("adb -s emulator-5556 shell pm trim-caches 1G"),
             "{with_apps}"
         );
 
@@ -2848,16 +2914,96 @@ esac
             available_kb: LOW_DATA_KB,
             used_percent: 92,
         };
-        assert_eq!(low_storage_warning_for(at_threshold, &[]), None);
+        assert_eq!(low_storage_warning_for(at_threshold, &[], None), None);
 
         let just_below = DataSpace {
             available_kb: LOW_DATA_KB - 1,
             ..at_threshold
         };
         let below_warning =
-            low_storage_warning_for(just_below, &[]).expect("499 MB free should warn");
+            low_storage_warning_for(just_below, &[], None).expect("499 MB free should warn");
         assert!(below_warning.contains("499 MB free"), "{below_warning}");
         assert_eq!(parse_df_k("Filesystem 1K-blocks Used Available"), None);
+    }
+
+    #[tokio::test]
+    async fn reconnects_stale_reader_on_dead_system_and_empty_system_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let starts = dir.path().join("starts");
+        let script = format!(
+            r#"#!/bin/sh
+case "$*" in
+  *"get-state"*) echo "device" ;;
+  *"wm size"*"wm density"*)
+    echo "Physical size: 1080x2400"
+    echo "---"
+    echo "Physical density: 420"
+    ;;
+  *"resolve-activity"*"HOME"*)
+    echo "com.google.android.apps.nexuslauncher/.NexusLauncherActivity"
+    ;;
+  *"com.sikemux.device.Main"*)
+    count=0
+    if [ -f "{starts}" ]; then
+      count=$(cat "{starts}")
+    fi
+    count=$((count + 1))
+    echo "$count" > "{starts}"
+    echo '{{"type":"ready"}}'
+    while IFS= read -r line; do
+      id=$(printf '%s' "$line" | sed -E 's/.*"id":([0-9]+).*/\1/')
+      case "$line" in
+        *'"type":"screenshot"'*)
+          if [ "$count" -eq 1 ]; then
+            echo "{{\"id\":$id,\"type\":\"error\",\"message\":\"android.os.DeadSystemException\"}}"
+          else
+            echo "{{\"id\":$id,\"type\":\"result\",\"jpeg\":\"ZmFrZQ==\",\"width\":411,\"height\":914}}"
+          fi
+          ;;
+        *'"type":"tree"'*)
+          if [ "$count" -eq 2 ]; then
+            echo "{{\"id\":$id,\"type\":\"result\",\"package\":\"\",\"bounds\":[0,0,1080,2400],\"nodes\":[]}}"
+          else
+            echo "{{\"id\":$id,\"type\":\"result\",\"package\":\"com.swishx.academy\",\"bounds\":[0,0,1080,2400],\"nodes\":[{{\"class\":\"android.widget.Button\",\"text\":\"Open PDF\",\"enabled\":true,\"clickable\":true,\"editable\":false,\"password\":false,\"checkable\":false,\"checked\":false,\"selected\":false,\"focused\":false,\"scrollable\":false,\"bounds\":[60,240,600,360]}}],\"display\":{{\"width\":1080,\"height\":2400,\"density\":420,\"rotation\":0}}}}"
+          fi
+          ;;
+        *) echo "{{\"id\":$id,\"type\":\"result\"}}" ;;
+      esac
+    done
+    ;;
+esac
+"#,
+            starts = starts.display(),
+        );
+        let (_sdk, android) = fake_sdk(&script);
+
+        // Start 1: DeadSystemException on screenshot -> drains & reconnects -> Start 2 succeeds.
+        let shot = android
+            .request(
+                "screenshot",
+                json!({ "udid": "adb:pixel", "format": "jpeg", "pointSize": true })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("screenshot recovers after DeadSystemException");
+        assert_eq!(shot["jpeg"], json!("ZmFrZQ=="));
+
+        // Start 2: stale UiAutomation returns empty package ("System", no elements) -> drains &
+        // reconnects -> Start 3 returns the live app tree.
+        let tree = android
+            .request(
+                "tree",
+                json!({ "udid": "adb:pixel" }).as_object().unwrap().clone(),
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("tree recovers after stale System reader");
+        assert_eq!(tree["elements"][0]["label"], json!("com.swishx.academy"));
+        assert_eq!(tree["elements"][0]["children"].as_array().unwrap().len(), 1);
+        assert_eq!(std::fs::read_to_string(&starts).unwrap().trim(), "3");
     }
 
     #[test]

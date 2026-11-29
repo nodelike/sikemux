@@ -2289,7 +2289,7 @@ esac
 "#;
         let (_dir, manager) = android_manager(adb_script);
 
-        run_now(
+        let attached = run_now(
             &manager,
             "agent-sanemi",
             "/work/academy-mobile",
@@ -2297,6 +2297,7 @@ esac
             &json!({ "device": "avd:Pixel_10_Pro_XL" }),
         )
         .expect("@Sanemi attaches Pixel 10 Pro XL");
+        assert_eq!(attached["serial"], json!("emulator-5554"));
 
         let sanemi_devices = run_now(
             &manager,
@@ -2308,6 +2309,7 @@ esac
         .expect("sanemi sim.devices");
         let pixel_for_sanemi = &sanemi_devices["devices"][0];
         assert_eq!(pixel_for_sanemi["udid"], json!("avd:Pixel_10_Pro_XL"));
+        assert_eq!(pixel_for_sanemi["serial"], json!("emulator-5554"));
         assert_eq!(pixel_for_sanemi["attached"], json!(true));
         assert_eq!(pixel_for_sanemi["inUseBy"], json!(null));
 

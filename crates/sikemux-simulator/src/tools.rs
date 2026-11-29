@@ -171,7 +171,7 @@ pub(super) async fn run(
                         let active_other = holder
                             .filter(|_| !mine)
                             .filter(|claim| !manager.is_expired_lease(claim, agent_id));
-                        json!({
+                        let mut entry = json!({
                             "udid": device.udid,
                             "name": device.name,
                             "os": device.os,
@@ -179,7 +179,11 @@ pub(super) async fn run(
                             "platform": if is_android(&device.udid) { "android" } else { "ios" },
                             "attached": mine,
                             "inUseBy": active_other.map(holder_text),
-                        })
+                        });
+                        if let (Some(serial), Some(map)) = (&device.serial, entry.as_object_mut()) {
+                            map.insert("serial".into(), serial.clone().into());
+                        }
+                        entry
                     })
                     .collect::<Vec<_>>(),
             }))
@@ -986,10 +990,14 @@ async fn attach(
     }
     drop(starting);
     let attach_note = if is_android(&device.udid) {
-        manager
+        let note = manager
             .android()
             .prepare_attach(&device.udid, !already_held)
-            .await?
+            .await?;
+        if device.serial.is_none() {
+            device.serial = manager.android().serial_of(&device.udid);
+        }
+        note
     } else {
         None
     };
@@ -1015,6 +1023,9 @@ async fn attach(
     let mut state = settled_state(manager, agent_id, None, Report::Full).await?;
     if let Some(state) = state.as_object_mut() {
         state.insert("shown".to_owned(), SHOWN_ON_DESK.into());
+        if let Some(serial) = &device.serial {
+            state.insert("serial".to_owned(), serial.clone().into());
+        }
         if let Some(note) = attach_note {
             state.insert("note".to_owned(), note.into());
         }
