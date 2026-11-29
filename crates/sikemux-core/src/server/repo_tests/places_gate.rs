@@ -1608,24 +1608,26 @@ async fn a_retry_that_started_after_an_end_may_have_run() {
     );
 }
 
-/// A deploy another project's place asked about, always allowed there, which then shipped with
-/// the agent's own project telling of it.
-struct AllowedElsewhere {
+/// A deploy whose own place was always allowed, then held by another project's place and
+/// shipped under that call, leaving the level-setting call never marked started.
+struct AlwaysAllowed {
     core: Arc<Core>,
     data: tempfile::TempDir,
     call: PersonCall,
-    other: String,
+    project: String,
     _repos: (tempfile::TempDir, tempfile::TempDir),
 }
 
-async fn allowed_elsewhere() -> AllowedElsewhere {
+fn own_vercel_place() -> Place {
+    let fact = Recognise::VercelTarget { production: true };
+    new_place("ours on Vercel", true, vec![fact], None)
+}
+
+async fn always_allowed_then_shipped_elsewhere() -> AlwaysAllowed {
     let (ours, theirs) = (repo(), repo());
     let data = tempfile::tempdir().unwrap();
     let (cwd, project) = work_of(&ours);
-    let fact = Recognise::VercelTarget { production: true };
-    let mut own = new_place("ours on Vercel", true, vec![fact], None);
-    own.shown.level = Level::TellMe;
-    let core = core_at(Some(data.path()), &project, vec![own]);
+    let core = core_at(Some(data.path()), &project, vec![own_vercel_place()]);
     core.workspaces()
         .project_for(&theirs.path().join("work"))
         .unwrap();
@@ -1642,23 +1644,29 @@ async fn allowed_elsewhere() -> AllowedElsewhere {
 
     assert!(run(&core, deploy("vercel deploy --prod --yes"), &cwd).is_err());
     let call = open_calls(&core).remove(0);
-    assert_eq!(call.project, other);
+    assert_eq!(call.project, project);
     answer(&core, &call.id, ship::ALWAYS).await;
+
+    assert!(run(&core, deploy("vercel deploy --prod --yes"), &cwd).is_err());
+    let elsewhere = open_calls(&core).remove(0);
+    assert_eq!(elsewhere.project, other);
+    answer(&core, &elsewhere.id, "allow").await;
+
     let went = run(&core, deploy("vercel deploy --prod --yes"), &cwd)
         .unwrap()
         .unwrap();
     ship::ended(core.clone(), went, Some(Verdict::Passed)).await;
     let shipped = crate::server::person_calls::shown(&core)
         .into_iter()
-        .find(|told| told.project == project)
+        .find(|told| told.id == elsewhere.id)
         .and_then(|told| told.outcome)
         .map(|outcome| outcome.result);
     assert_eq!(shipped, Some(CallResult::Shipped));
-    AllowedElsewhere {
+    AlwaysAllowed {
         core,
         data,
         call,
-        other,
+        project,
         _repos: (ours, theirs),
     }
 }
@@ -1680,11 +1688,11 @@ async fn left_by_a_restart(data: &Path, id: &str) -> (Option<CallResult>, Option
     )
 }
 
-/// On 2026-11-29 a restart told an agent nothing ran on an always allow that another project's
-/// place had asked for, an hour after the deploy shipped with its own project telling of it.
+/// On 2026-11-29 a restart told an agent nothing ran on an always allow whose retry was judged
+/// at another project's place and shipped under that call.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_restart_says_nothing_of_a_yes_that_set_another_projects_place_to_tell() {
-    let case = allowed_elsewhere().await;
+async fn a_restart_says_nothing_of_a_yes_that_set_a_place_to_tell() {
+    let case = always_allowed_then_shipped_elsewhere().await;
     drop(case.core);
     assert_eq!(
         left_by_a_restart(case.data.path(), &case.call.id).await,
@@ -1696,9 +1704,9 @@ async fn a_restart_says_nothing_of_a_yes_that_set_another_projects_place_to_tell
 /// nothing said of it since.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_restart_closes_a_level_setting_yes_its_place_never_took() {
-    let case = allowed_elsewhere().await;
-    change(&case.core, &case.other, |kept| {
-        kept.places = vec![vercel_place()];
+    let case = always_allowed_then_shipped_elsewhere().await;
+    change(&case.core, &case.project, |kept| {
+        kept.places = vec![own_vercel_place()];
         Ok(())
     })
     .unwrap();
@@ -1713,9 +1721,9 @@ async fn a_restart_closes_a_level_setting_yes_its_place_never_took() {
 /// the call as not shipped and told the agent Sikemux didn't know whether it ran.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_restart_says_nothing_of_a_level_the_person_set_back_to_mine() {
-    let case = allowed_elsewhere().await;
+    let case = always_allowed_then_shipped_elsewhere().await;
     let place = case.call.place.as_ref().unwrap().id.clone();
-    change(&case.core, &case.other, |kept| {
+    change(&case.core, &case.project, |kept| {
         let kept = (kept.places.iter_mut())
             .find(|kept| kept.shown.id == place)
             .unwrap();
