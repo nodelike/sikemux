@@ -4534,6 +4534,81 @@ mod environment_tests {
         }
     }
 
+    /// Typed behind a shell word such as `then` or `do`, or behind `timeout` or `xargs`, a
+    /// command was read as a program of that word's name, so nothing it did was seen.
+    #[test]
+    fn a_command_behind_a_shell_word_or_a_wrapper_is_judged_as_typed_bare() {
+        let folder = tempfile::tempdir().unwrap();
+        let cwd = folder.path();
+        let query = "https://api.supabase.com/v1/projects/abcdefghijklmnopqrst/database/query";
+        std::fs::write(
+            cwd.join("q.sh"),
+            format!("curl -X POST {query} -d \"$1\"\n"),
+        )
+        .unwrap();
+        let seen = |line: &str| of_command(line, &[], Looks::PastTheShim, cwd, &|_| None);
+        let sends = |sql: &str| format!("curl -s -X POST {query} -d '{{\"query\":\"{sql}\"}}'");
+        for write in [
+            sends("delete from orders"),
+            "./q.sh 'delete from orders'".to_owned(),
+        ] {
+            let bare = seen(&write);
+            assert_eq!(bare.len(), 1, "{write}");
+            assert_eq!(bare[0].kind, ShipKind::ProductionWrite, "{write}");
+            for line in [
+                format!("if true; then {write}; fi"),
+                format!("if {write}; then echo done; fi"),
+                format!("if false; then echo no; elif {write}; then echo done; fi"),
+                format!("if false; then echo no; else {write}; fi"),
+                format!("for id in 1 2; do {write}; done"),
+                format!("while {write}; do break; done"),
+                format!("until {write}; do break; done"),
+                format!("! {write}"),
+                format!("if ! {write}; then echo failed; fi"),
+                format!("timeout 5 {write}"),
+                format!("timeout -k 1 --signal=KILL 5s {write}"),
+                format!("gtimeout 5 {write}"),
+                format!("echo x | xargs {write}"),
+                format!("echo x | xargs -0 -n 1 -I % {write}"),
+                format!("{{ {write}; }}"),
+                format!("( {write} )"),
+                format!("case x in x) {write} ;; esac"),
+            ] {
+                assert_eq!(seen(&line), bare, "{line}");
+            }
+        }
+        let read = sends("select 1");
+        for line in [
+            read.clone(),
+            format!("if true; then {read}; fi"),
+            format!("for id in 1 2; do {read}; done"),
+            format!("timeout 5 {read}"),
+        ] {
+            assert_eq!(seen(&line), Vec::new(), "{line}");
+        }
+    }
+
+    /// What `xargs` runs on another computer gets arguments nobody wrote in the line, so it is
+    /// not taken as only reading, and nor is what `timeout` runs there.
+    #[test]
+    fn what_runs_under_xargs_or_timeout_over_ssh_is_not_taken_as_reading() {
+        for line in [
+            "ssh citadel 'echo -delete | xargs find /srv'",
+            "ssh citadel \"echo -delete | env -S 'A=1' xargs find /srv\"",
+            "ssh citadel 'ls /srv | xargs cat'",
+            "ssh citadel 'timeout 5 cat /etc/hosts'",
+        ] {
+            assert!(!over_ssh(line).is_empty(), "{line}");
+        }
+        for line in [
+            "ssh citadel 'echo -delete | find /srv'",
+            "ssh citadel \"echo -delete | env -S 'A=1' find /srv\"",
+            "ssh citadel 'if cat /etc/hosts; then ls /srv; fi'",
+        ] {
+            assert_eq!(over_ssh(line), [], "{line}");
+        }
+    }
+
     #[test]
     fn github_and_vercel_changes_are_seen_however_spelled() {
         let cwd = Path::new("/nowhere");
