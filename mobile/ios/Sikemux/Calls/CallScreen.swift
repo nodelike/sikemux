@@ -84,15 +84,15 @@ struct CallComposer: View {
                 Button(action: send) { SendCircle(busy: draft.sending, dim: !ready) }
                     .buttonStyle(PressFade())
                     .disabled(!ready)
-                    .padding(.bottom, 4)
+                    .padding(.bottom, 2)
                     .accessibilityLabel(String(localized: "Send"))
             }
             if call.secret == true, !draft.typed.isEmpty {
                 Text(CallWords.hidden(draft.typed)).font(Theme.ui(12.5)).foregroundStyle(palette.inkDim)
-                    .padding(.horizontal, 10).padding(.bottom, 4)
+                    .padding(.horizontal, 8).padding(.bottom, 4)
             }
         }
-        .padding(6)
+        .padding(8)
         .background(shape.fill(palette.composer))
         .overlay(shape.strokeBorder(focused ? palette.borderSelected : palette.border, lineWidth: 1))
         .padding(.horizontal, 10)
@@ -111,10 +111,10 @@ struct CallComposer: View {
             )
             .font(Theme.ui(14.5))
             .frame(minHeight: ComposerInput.minHeight)
-            .padding(.horizontal, 10)
+            .padding(.horizontal, 8)
             .overlay(alignment: .leading) {
                 if draft.typed.isEmpty {
-                    Text(hint).font(Theme.ui(14.5)).foregroundStyle(palette.inkFaint).padding(.horizontal, 10)
+                    Text(hint).font(Theme.ui(14.5)).foregroundStyle(palette.inkFaint).padding(.horizontal, 8)
                         .allowsHitTesting(false)
                 }
             }

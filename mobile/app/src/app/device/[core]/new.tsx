@@ -149,6 +149,7 @@ export default function NewChat() {
   const known = devices.find((device) => device.core === core);
   const hostName = known ? deviceName(known, t) : t('the host');
   const [focused, setFocused] = useState(false);
+  const [slotWidth, setSlotWidth] = useState<number>();
   /** Where the caret sits in the draft, where a picked picture's tag goes. */
   const caret = useRef<number | undefined>(undefined);
   const workspace = live.snapshot?.workspace;
@@ -441,6 +442,7 @@ export default function NewChat() {
               <Pressable
                 onPress={() => setSheet('attach')}
                 disabled={starting || room <= 0}
+                hitSlop={4}
                 style={({ pressed }) => [
                   styles.add,
                   pressed && { backgroundColor: colors.active },
@@ -461,21 +463,28 @@ export default function NewChat() {
                   onToggle={setChosenMode}
                 />
               ) : null}
-              {launcher ? (
-                <ModelChip
-                  provider={launcher.provider}
-                  model={routed?.model ?? currentLabel(picked(launcher.model))}
-                  effort={currentLabel(picked(launcher.effort))}
-                  disabled={Boolean(started)}
-                  onPress={() => setSheet('model')}
-                />
-              ) : null}
-              <View style={{ flex: 1 }} />
+              <View
+                style={styles.modelSlot}
+                onLayout={(event) => {
+                  const next = Math.floor(event.nativeEvent.layout.width);
+                  setSlotWidth((prev) => (prev === next ? prev : next));
+                }}>
+                {launcher ? (
+                  <ModelChip
+                    provider={launcher.provider}
+                    model={routed?.model ?? currentLabel(picked(launcher.model))}
+                    effort={currentLabel(picked(launcher.effort))}
+                    availableWidth={slotWidth}
+                    disabled={Boolean(started)}
+                    onPress={() => setSheet('model')}
+                  />
+                ) : null}
+              </View>
               <Pressable
                 onPress={start}
                 onLongPress={stashable ? prompt.stash : undefined}
                 disabled={!sendable && !stashable}
-                hitSlop={5}
+                hitSlop={4}
                 style={[styles.send, !sendable && { opacity: 0.28 }]}
                 accessibilityRole="button"
                 accessibilityLabel={t('Start')}
@@ -604,12 +613,21 @@ const makeStyles = (colors: Palette) => {
     placeProject: { flexDirection: 'row', alignItems: 'center', gap: 6, paddingHorizontal: 4, paddingVertical: 6 },
     placeName: { fontFamily: fonts.uiMedium, fontSize: 12, color: colors.ink },
     slash: { fontFamily: fonts.ui, fontSize: 13, color: colors.borderStrong },
-    composer: { padding: 6, borderRadius: 10, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.composer },
+    composer: { padding: 8, borderRadius: 10, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.composer },
     yoloComposer: { borderColor: yoloEdge(colors) },
-    bar: { flexDirection: 'row', alignItems: 'center', gap: 2, paddingTop: 6 },
-    add: { width: 34, height: 34, borderRadius: 17, alignItems: 'center', justifyContent: 'center' },
+    bar: { flexDirection: 'row', alignItems: 'center', gap: 2, paddingTop: 4 },
+    modelSlot: { flex: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center', marginRight: 4 },
+    add: { width: 32, height: 34, borderRadius: 17, alignItems: 'center', justifyContent: 'center', flexShrink: 0 },
     more: { width: 40, height: 40, borderRadius: 20, alignItems: 'center', justifyContent: 'center' },
-    send: { width: 34, height: 34, borderRadius: 17, backgroundColor: colors.ink, alignItems: 'center', justifyContent: 'center' },
+    send: {
+      width: 34,
+      height: 34,
+      borderRadius: 17,
+      backgroundColor: colors.ink,
+      alignItems: 'center',
+      justifyContent: 'center',
+      flexShrink: 0,
+    },
 
     sheetHead: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: 4 },
     sheetTitle: { fontFamily: fonts.uiSemibold, fontSize: 17, letterSpacing: -0.35, color: colors.ink },

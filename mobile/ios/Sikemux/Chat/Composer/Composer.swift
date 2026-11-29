@@ -140,7 +140,7 @@ struct Composer: View {
             )
             bar(rows: rows, sendable: sendable, uploading: uploading, room: room)
         }
-        .padding(6)
+        .padding(8)
         .background(composerShape.fill(palette.composer))
         .overlay {
             if session.permissionMode == .bypass {
@@ -197,35 +197,40 @@ struct Composer: View {
             Button {
                 adding = .files
             } label: {
-                IconView(icon: Icons.plus, size: 17).foregroundStyle(palette.inkDim).frame(width: 34, height: 34)
+                IconView(icon: Icons.plus, size: 17).foregroundStyle(palette.inkDim).frame(width: 32, height: 34)
                     .contentShape(Circle())
             }
             .buttonStyle(ActiveFill(radius: 17))
             .disabled(uploading || room <= 0)
             .opacity(uploading || room <= 0 ? 0.4 : 1)
             .accessibilityLabel("Add photos or files")
+            .fixedSize()
             StashButton { adding = .stash }
+                .fixedSize()
             YoloToggle(
                 core: core, mode: session.permissionMode, provider: provider,
                 locked: modeLocked, onToggle: session.setPermissionMode, work: rows.sessionMode,
-                onWork: { picker, value in session.setConfig(picker.id, value) })
-            Capped(width: 240) {
+                onWork: { picker, value in session.setConfig(picker.id, value) }
+            )
+            .fixedSize()
+            Capped(width: 260) {
                 ModelChip(provider: provider, model: model, effort: effort) {
                     configuring = true
                     session.readModels()
                 }
             }
-            .layoutPriority(1)
             if let usage = rows.usage {
                 ContextRing(
                     usage: usage, provider: provider,
                     summarising: session.expiredCache.flatMap { $0.summarise ? $0.tokens : nil }
                 ) { configuring = true }
+                .fixedSize()
             }
-            Spacer(minLength: 0)
+            Spacer(minLength: 4)
             sendOrStop(sendable: sendable, uploading: uploading)
+                .fixedSize()
         }
-        .padding(.top, 6)
+        .padding(.top, 4)
     }
 
     @ViewBuilder
@@ -399,7 +404,7 @@ struct Composer: View {
 }
 
 /// Its content at its own width, but never wider than `width`, as a capped flexible box sits in a row.
-private struct Capped: Layout {
+struct Capped: Layout {
     let width: CGFloat
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
@@ -415,8 +420,9 @@ private struct Capped: Layout {
     }
 }
 
-/// The model and its effort in one chip, as on the Mac, such as "Opus 5.5 · ◔ High"; the effort's word shortens
-/// first. With neither said yet it names the agent.
+/// The model and its effort in one chip, as on the Mac, such as "Opus 5.5 · ◔ High"; the effort's word drops
+/// first when tight, then its gauge, then the model's name shortens with ellipsis. With neither said yet it names
+/// the agent.
 struct ModelChip: View {
     @Environment(\.palette) private var palette
     @Environment(\.hostCore) private var core
@@ -428,22 +434,21 @@ struct ModelChip: View {
     var body: some View {
         let named = model ?? (effort == nil ? Catalog.label(provider, core: core) : nil)
         Button(action: action) {
-            HStack(spacing: 5) {
-                if let named {
-                    AgentMark(provider: provider, size: 16)
-                    Text(named).font(Theme.ui(12.5)).foregroundStyle(palette.accent).lineLimit(1).layoutPriority(1)
-                }
+            ViewThatFits(in: .horizontal) {
                 if let effort {
-                    if named != nil { Text(verbatim: "·").font(Theme.ui(12.5)).foregroundStyle(palette.inkFaint) }
-                    IconView(icon: Icons.gauge, size: 13).foregroundStyle(palette.inkDim)
-                    Text(effort).font(Theme.ui(12.5)).foregroundStyle(palette.inkDim).lineLimit(1)
+                    chipRow(named: named, showModel: named != nil, showGauge: true, effort: effort, truncates: false)
                 }
-                IconView(icon: Icons.chevron, size: 10)
-                    .foregroundStyle(named != nil ? palette.accent : palette.inkDim)
-                    .rotationEffect(.degrees(90))
-                    .opacity(0.6)
+                if effort != nil {
+                    chipRow(named: named, showModel: named != nil, showGauge: true, effort: nil, truncates: false)
+                }
+                if named != nil {
+                    chipRow(named: named, showModel: true, showGauge: false, effort: nil, truncates: false)
+                }
+                chipRow(
+                    named: named, showModel: named != nil, showGauge: named == nil && effort != nil, effort: nil,
+                    truncates: true)
             }
-            .padding(.horizontal, 7)
+            .padding(.horizontal, 6)
             .frame(height: 34)
             .contentShape(Rectangle())
         }
@@ -451,6 +456,39 @@ struct ModelChip: View {
         .accessibilityLabel(
             [named.map { String(localized: "Model, \($0)") }, effort.map { String(localized: "Effort, \($0)") }]
                 .compactMap { $0 }.joined(separator: ", "))
+    }
+
+    @ViewBuilder
+    private func chipRow(
+        named: String?, showModel: Bool, showGauge: Bool, effort: String?, truncates: Bool
+    ) -> some View {
+        HStack(spacing: 4) {
+            if let named {
+                AgentMark(provider: provider, size: 16).fixedSize()
+                if showModel {
+                    if truncates {
+                        Text(named).font(Theme.ui(12.5)).foregroundStyle(palette.accent).lineLimit(1)
+                            .truncationMode(.tail)
+                    } else {
+                        Text(named).font(Theme.ui(12.5)).foregroundStyle(palette.accent).lineLimit(1).fixedSize()
+                    }
+                }
+            }
+            if showGauge {
+                if named != nil {
+                    Text(verbatim: "·").font(Theme.ui(12.5)).foregroundStyle(palette.inkFaint).fixedSize()
+                }
+                IconView(icon: Icons.gauge, size: 13).foregroundStyle(palette.inkDim).fixedSize()
+                if let effort {
+                    Text(effort).font(Theme.ui(12.5)).foregroundStyle(palette.inkDim).lineLimit(1).fixedSize()
+                }
+            }
+            IconView(icon: Icons.chevron, size: 10)
+                .foregroundStyle(named != nil ? palette.accent : palette.inkDim)
+                .rotationEffect(.degrees(90))
+                .opacity(0.6)
+                .fixedSize()
+        }
     }
 }
 

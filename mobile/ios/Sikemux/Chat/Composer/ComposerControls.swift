@@ -85,11 +85,12 @@ struct YoloToggle: View {
                 Text(working.label.uppercased())
                     .font(Theme.ui(11, .semibold))
                     .tracking(0.9)
-                    .fixedSize()
+                    .lineLimit(1)
+                    .frame(maxWidth: 64)
                     .foregroundStyle(palette.accent)
             }
         }
-        .padding(.horizontal, 8)
+        .padding(.horizontal, 6)
         .frame(height: 34)
         .contentShape(Rectangle())
     }
@@ -159,7 +160,7 @@ struct ContextRing: View {
     var body: some View {
         let share = ContextFill.share(usage)
         Button(action: onPress) {
-            HStack(spacing: 5) {
+            HStack(spacing: 4) {
                 ZStack {
                     Circle().stroke(palette.border, lineWidth: Self.stroke)
                     Circle()
@@ -173,11 +174,11 @@ struct ContextRing: View {
                 }
                 .frame(width: Self.ring - Self.stroke, height: Self.ring - Self.stroke)
                 if let summarising {
-                    Text(Format.tokens(summarising)).font(Theme.mono(12)).foregroundStyle(palette.accent)
+                    Text(Format.tokens(summarising)).font(Theme.mono(12)).foregroundStyle(palette.accent).lineLimit(1)
                 }
             }
-            .padding(.horizontal, summarising != nil ? 10 : 0)
-            .frame(minWidth: 34, minHeight: 34)
+            .padding(.horizontal, summarising != nil ? 8 : 0)
+            .frame(minWidth: 30, minHeight: 34)
             .contentShape(Capsule())
         }
         .buttonStyle(ActiveFill(radius: 17))

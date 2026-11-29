@@ -82,7 +82,7 @@ private struct ComposerField: UIViewRepresentable {
         let field = PlaceholderTextView()
         field.delegate = context.coordinator
         field.backgroundColor = .clear
-        field.textContainerInset = UIEdgeInsets(top: 9, left: 10, bottom: 4, right: 10)
+        field.textContainerInset = UIEdgeInsets(top: 6, left: 8, bottom: 6, right: 8)
         field.textContainer.lineFragmentPadding = 0
         field.isScrollEnabled = false
         field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)

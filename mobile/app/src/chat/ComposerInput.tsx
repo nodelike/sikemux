@@ -306,21 +306,22 @@ const makeStyles = (colors: Palette) => {
   const fontBase = {
     fontFamily: fonts.ui,
     fontSize: 14.5,
+    lineHeight: 20,
     ...Platform.select({ android: { includeFontPadding: false, textAlignVertical: 'top' as const } }),
   };
   return StyleSheet.create({
     input: {
       minHeight: MIN_HEIGHT,
       maxHeight: MAX_HEIGHT,
-      paddingHorizontal: 10,
-      paddingTop: 9,
-      paddingBottom: 4,
+      paddingHorizontal: 8,
+      paddingTop: 6,
+      paddingBottom: 6,
       color: colors.ink,
       ...fontBase,
     },
     scroll: { maxHeight: MAX_HEIGHT },
-    stage: { minHeight: MIN_HEIGHT, paddingHorizontal: 10, paddingTop: 9, paddingBottom: 4 },
-    inner: { position: 'relative', minHeight: MIN_HEIGHT - 13 },
+    stage: { minHeight: MIN_HEIGHT, paddingHorizontal: 8, paddingTop: 6, paddingBottom: 6 },
+    inner: { position: 'relative', minHeight: MIN_HEIGHT - 12 },
     mirrorText: {
       color: colors.ink,
       ...fontBase,

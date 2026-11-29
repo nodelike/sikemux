@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import MaskedView from '@react-native-masked-view/masked-view';
 import Svg, { Defs, LinearGradient, Rect, Stop } from 'react-native-svg';
 
@@ -75,7 +75,11 @@ export function YoloToggle({
     <>
       <Icon name={on ? 'IconShieldBolt' : 'IconShield'} size={13} color={on ? colors.accent : colors.inkFaint} />
       {on ? <YoloWord /> : <Text style={styles.yoloText}>{t('safe')}</Text>}
-      {working ? <Text style={[styles.yoloText, { color: colors.accent }]}>{working.label}</Text> : null}
+      {working ? (
+        <Text style={[styles.yoloText, styles.workText]} numberOfLines={1}>
+          {working.label}
+        </Text>
+      ) : null}
     </>
   );
   if (!switches) {
@@ -115,6 +119,7 @@ export function YoloToggle({
       <>
         <Pressable
           onPress={() => setMenu(true)}
+          hitSlop={4}
           style={({ pressed }) => [styles.yolo, pressed && { backgroundColor: colors.active }]}
           accessibilityRole="button"
           accessibilityLabel={t('Mode')}
@@ -139,6 +144,7 @@ export function YoloToggle({
         onToggle(on ? 'workspace-write' : 'bypass');
       }}
       disabled={locked}
+      hitSlop={4}
       style={({ pressed }) => [styles.yolo, pressed && { backgroundColor: colors.active }, locked && { opacity: 0.55 }]}
       accessibilityRole="switch"
       accessibilityLabel={t('Run without asking')}
@@ -151,8 +157,17 @@ export function YoloToggle({
 
 const makeStyles = (colors: Palette) => {
   return StyleSheet.create({
-    yolo: { flexDirection: 'row', alignItems: 'center', gap: 4, height: 34, paddingHorizontal: 8, borderRadius: 7 },
-    yoloText: { fontFamily: fonts.uiSemibold, fontSize: 11, letterSpacing: 0.9, textTransform: 'uppercase', color: colors.inkFaint },
+    yolo: { flexDirection: 'row', alignItems: 'center', gap: 4, height: 34, paddingHorizontal: 6, borderRadius: 7, flexShrink: 0 },
+    yoloText: {
+      fontFamily: fonts.uiSemibold,
+      fontSize: 11,
+      lineHeight: 14,
+      letterSpacing: 0.9,
+      textTransform: 'uppercase',
+      color: colors.inkFaint,
+      ...Platform.select({ android: { includeFontPadding: false, textAlignVertical: 'center' as const } }),
+    },
+    workText: { color: colors.accent, maxWidth: 64 },
     option: {
       flexDirection: 'row',
       alignItems: 'center',

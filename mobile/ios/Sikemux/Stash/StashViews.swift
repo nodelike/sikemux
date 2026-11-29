@@ -62,7 +62,7 @@ struct StashButton: View {
     var body: some View {
         let fresh = StashStore.shared.new.count
         Button(action: action) {
-            HStack(spacing: 5) {
+            HStack(spacing: 4) {
                 IconView(icon: Icons.stack, size: 16).foregroundStyle(fresh > 0 ? palette.ink : palette.inkDim)
                 if fresh > 0 {
                     Text(fresh > 99 ? "99+" : "\(fresh)")
@@ -73,8 +73,8 @@ struct StashButton: View {
                         .background(Capsule().fill(palette.accent))
                 }
             }
-            .padding(.horizontal, 8)
-            .frame(minWidth: 34, minHeight: 34)
+            .padding(.horizontal, 6)
+            .frame(minWidth: 32, minHeight: 34)
             .contentShape(Rectangle())
         }
         .buttonStyle(StashPress())

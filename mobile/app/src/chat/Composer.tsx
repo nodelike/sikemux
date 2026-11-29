@@ -150,6 +150,8 @@ export const Composer = memo(function Composer({
   const uploading = attachments.some((attachment) => attachment.upload === 'sending');
   const room = MAX_ATTACHMENTS - attachments.length;
   const [focused, setFocused] = useState(false);
+  const [slotWidth, setSlotWidth] = useState<number>();
+  const [ringWidth, setRingWidth] = useState(30);
   /** Where the caret sits in the draft, where a picked picture's tag goes. */
   const caret = useRef<number | undefined>(undefined);
   const yolo = permissionMode === 'bypass';
@@ -158,6 +160,7 @@ export const Composer = memo(function Composer({
   const [sheet, setSheet] = useState(false);
   const modelLabel =
     currentLabel(model) ?? (modelsUnread ? (modelsUnread.kind === 'signIn' ? t('Signed out') : t('No models')) : undefined);
+  const modelWidth = slotWidth !== undefined ? Math.max(0, slotWidth - (usage ? ringWidth + 2 : 0)) : undefined;
   const openSheet = () => {
     setSheet(true);
     session.readModels();
@@ -305,6 +308,7 @@ export const Composer = memo(function Composer({
           <Pressable
             onPress={() => setAdding('files')}
             disabled={uploading || room <= 0}
+            hitSlop={4}
             style={({ pressed }) => [
               styles.add,
               pressed && { backgroundColor: colors.active },
@@ -325,20 +329,34 @@ export const Composer = memo(function Composer({
             work={sessionMode}
             onWork={(picker, value) => session.setConfig(picker.id, value)}
           />
-          <ModelChip provider={provider} model={modelLabel} effort={effortLabel} onPress={openSheet} />
-          {usage ? (
-            <ContextRing
-              usage={usage}
-              provider={provider}
-              summarising={expiredCache?.summarise ? expiredCache.tokens : undefined}
-              onPress={() => setSheet(true)}
-            />
-          ) : null}
-          <View style={{ flex: 1 }} />
+          <View
+            style={styles.modelSlot}
+            onLayout={(event) => {
+              const next = Math.floor(event.nativeEvent.layout.width);
+              setSlotWidth((prev) => (prev === next ? prev : next));
+            }}>
+            <ModelChip provider={provider} model={modelLabel} effort={effortLabel} availableWidth={modelWidth} onPress={openSheet} />
+            {usage ? (
+              <View
+                style={styles.ringWrap}
+                onLayout={(event) => {
+                  const next = Math.ceil(event.nativeEvent.layout.width);
+                  setRingWidth((prev) => (prev === next ? prev : next));
+                }}>
+                <ContextRing
+                  usage={usage}
+                  provider={provider}
+                  summarising={expiredCache?.summarise ? expiredCache.tokens : undefined}
+                  onPress={() => setSheet(true)}
+                />
+              </View>
+            ) : null}
+          </View>
           {sendable || !running ? (
             <Pressable
               onPress={send}
               onLongPress={sendable ? prompt.stash : undefined}
+              hitSlop={4}
               style={[styles.send, !sendable && { opacity: 0.28 }]}
               disabled={uploading}
               accessibilityRole="button"
@@ -362,7 +380,7 @@ export const Composer = memo(function Composer({
               )}
             </Pressable>
           ) : (
-            <Pressable onPress={session.cancel} style={styles.send} accessibilityRole="button" accessibilityLabel={t('Stop')}>
+            <Pressable onPress={session.cancel} hitSlop={4} style={styles.send} accessibilityRole="button" accessibilityLabel={t('Stop')}>
               <View style={styles.stop} />
             </Pressable>
           )}
@@ -408,11 +426,21 @@ export const Composer = memo(function Composer({
 const makeStyles = (colors: Palette) => {
   return StyleSheet.create({
     wrap: { paddingHorizontal: 10, paddingTop: 8, paddingBottom: 6 },
-    composer: { padding: 6, borderRadius: BOX_RADIUS, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.composer },
+    composer: { padding: 8, borderRadius: BOX_RADIUS, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.composer },
     yoloComposer: { borderColor: yoloEdge(colors) },
-    bar: { flexDirection: 'row', alignItems: 'center', gap: 2, paddingTop: 6 },
-    add: { width: 34, height: 34, borderRadius: 17, alignItems: 'center', justifyContent: 'center' },
-    send: { width: 34, height: 34, borderRadius: 17, backgroundColor: colors.ink, alignItems: 'center', justifyContent: 'center' },
+    bar: { flexDirection: 'row', alignItems: 'center', gap: 2, paddingTop: 4 },
+    modelSlot: { flex: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center', gap: 2, marginRight: 4 },
+    ringWrap: { flexShrink: 0 },
+    add: { width: 32, height: 34, borderRadius: 17, alignItems: 'center', justifyContent: 'center', flexShrink: 0 },
+    send: {
+      width: 34,
+      height: 34,
+      borderRadius: 17,
+      backgroundColor: colors.ink,
+      alignItems: 'center',
+      justifyContent: 'center',
+      flexShrink: 0,
+    },
     stop: { width: 10, height: 10, borderRadius: 2, backgroundColor: colors.ground },
     watch: { flexDirection: 'row', alignItems: 'center', gap: 10, padding: 14 },
     watchText: { flex: 1, fontFamily: fonts.ui, fontSize: 13.5, lineHeight: 19, color: colors.inkDim },

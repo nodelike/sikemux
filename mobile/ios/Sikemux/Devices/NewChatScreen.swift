@@ -276,26 +276,32 @@ private struct NewChatContent: View {
                         sheet = .attach
                     } label: {
                         IconView(icon: Icons.plus, size: 17).foregroundStyle(palette.inkDim).frame(
-                            width: 34, height: 34
+                            width: 32, height: 34
                         ).contentShape(Circle())
                     }
                     .buttonStyle(RowPressStyle())
                     .disabled(starting || room <= 0)
                     .opacity(starting || room <= 0 ? 0.4 : 1)
                     .accessibilityLabel("Add photos or files")
+                    .fixedSize()
                     StashButton { sheet = .stash }
+                        .fixedSize()
                     if let launcher {
                         YoloToggle(
                             core: core, mode: chosenMode ?? launcher.permissionMode, provider: launcher.provider,
                             locked: starting || started != nil
                         ) { chosenMode = $0 }
-                        ModelChip(
-                            provider: launcher.provider, model: routed?.model ?? Composer.label(picked(launcher.model)),
-                            effort: Composer.label(picked(launcher.effort))
-                        ) { sheet = .model }
-                        .disabled(started != nil)
+                        .fixedSize()
+                        Capped(width: 260) {
+                            ModelChip(
+                                provider: launcher.provider,
+                                model: routed?.model ?? Composer.label(picked(launcher.model)),
+                                effort: Composer.label(picked(launcher.effort))
+                            ) { sheet = .model }
+                            .disabled(started != nil)
+                        }
                     }
-                    Spacer()
+                    Spacer(minLength: 4)
                     Button {
                         // A finger lifted after holding Start has already stashed the prompt.
                         if heldStart {
@@ -325,10 +331,11 @@ private struct NewChatContent: View {
                     )
                     .disabled(!sendable && !stashable)
                     .accessibilityLabel("Start")
+                    .fixedSize()
                 }
-                .padding(.top, 6)
+                .padding(.top, 4)
             }
-            .padding(6)
+            .padding(8)
             .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(palette.composer))
             .overlay {
                 let box = RoundedRectangle(cornerRadius: 10, style: .continuous)

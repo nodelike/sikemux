@@ -1,4 +1,4 @@
-import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 
 import { useT } from '@/i18n';
 import { Icon } from '@/ui/Icon';
@@ -14,6 +14,7 @@ export function StashButton({ onPress }: { onPress: () => void }) {
   return (
     <Pressable
       onPress={onPress}
+      hitSlop={4}
       style={({ pressed }) => [styles.button, pressed && { backgroundColor: colors.active }]}
       accessibilityRole="button"
       accessibilityLabel={fresh ? t('Stash, {count} new', { count: fresh }) : t('Stash')}>
@@ -32,12 +33,13 @@ const makeStyles = (colors: Palette) =>
     button: {
       flexDirection: 'row',
       alignItems: 'center',
-      gap: 5,
+      gap: 4,
       height: 34,
-      minWidth: 34,
-      paddingHorizontal: 8,
+      minWidth: 32,
+      paddingHorizontal: 6,
       borderRadius: 7,
       justifyContent: 'center',
+      flexShrink: 0,
     },
     count: {
       minWidth: 17,
@@ -48,5 +50,11 @@ const makeStyles = (colors: Palette) =>
       alignItems: 'center',
       justifyContent: 'center',
     },
-    countText: { fontFamily: fonts.uiSemibold, fontSize: 10.5, color: colors.ground, fontVariant: ['tabular-nums'] },
+    countText: {
+      fontFamily: fonts.uiSemibold,
+      fontSize: 10.5,
+      color: colors.ground,
+      fontVariant: ['tabular-nums'],
+      ...Platform.select({ android: { includeFontPadding: false } }),
+    },
   });

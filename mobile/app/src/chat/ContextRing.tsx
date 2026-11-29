@@ -1,4 +1,4 @@
-import { Pressable, StyleSheet, Text } from 'react-native';
+import { Platform, Pressable, StyleSheet, Text } from 'react-native';
 import Svg, { Circle } from 'react-native-svg';
 
 import { contextShare, contextTone, tokenCount } from '@shared/chat/contextUsage';
@@ -44,6 +44,7 @@ export function ContextRing({
   return (
     <Pressable
       onPress={onPress}
+      hitSlop={4}
       style={({ pressed }) => [styles.ring, summarising !== undefined && styles.wide, pressed && { backgroundColor: colors.active }]}
       accessibilityRole="button"
       accessibilityLabel={t('Context window {percent}% used', { percent: Math.round(share * 100) })}>
@@ -67,8 +68,23 @@ export function ContextRing({
 
 const makeStyles = (colors: Palette) => {
   return StyleSheet.create({
-    ring: { minWidth: 34, height: 34, borderRadius: 17, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 5 },
-    wide: { paddingHorizontal: 10 },
-    tokens: { fontFamily: fonts.mono, fontSize: 12, color: colors.accent },
+    ring: {
+      minWidth: 30,
+      height: 34,
+      borderRadius: 17,
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'center',
+      gap: 4,
+      flexShrink: 0,
+    },
+    wide: { paddingHorizontal: 8 },
+    tokens: {
+      fontFamily: fonts.mono,
+      fontSize: 12,
+      lineHeight: 15,
+      color: colors.accent,
+      ...Platform.select({ android: { includeFontPadding: false, textAlignVertical: 'center' as const } }),
+    },
   });
 };
