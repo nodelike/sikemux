@@ -1608,6 +1608,53 @@ async fn a_retry_that_started_after_an_end_may_have_run() {
     );
 }
 
+/// On 2026-11-29 an agent's deploy was asked about by another project that keeps the same kind
+/// of place. The person chose always allow there, and the deploy ran with the agent's own
+/// project telling of it. A restart an hour later closed that call as not shipped and told the
+/// agent nothing ran and to try again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_leaves_alone_a_yes_that_set_another_projects_place_to_tell() {
+    let (ours, theirs) = (repo(), repo());
+    let data = tempfile::tempdir().unwrap();
+    let (cwd, project) = work_of(&ours);
+    let fact = Recognise::VercelTarget { production: true };
+    let mut own = new_place("ours on Vercel", true, vec![fact], None);
+    own.shown.level = Level::TellMe;
+    let core = core_at(Some(data.path()), &project, vec![own]);
+    core.workspaces()
+        .project_for(&theirs.path().join("work"))
+        .unwrap();
+    let other = (core.workspaces().project_paths().into_iter())
+        .map(|path| path.to_string_lossy().into_owned())
+        .find(|path| *path != project)
+        .unwrap();
+    change(&core, &other, |kept| {
+        kept.places = vec![vercel_place()];
+        kept.confirmed = Some(1);
+        Ok(())
+    })
+    .unwrap();
+
+    assert!(run(&core, deploy("vercel deploy --prod --yes"), &cwd).is_err());
+    let call = open_calls(&core).remove(0);
+    assert_eq!(call.project, other);
+    answer(&core, &call.id, ship::ALWAYS).await;
+    let went = run(&core, deploy("vercel deploy --prod --yes"), &cwd)
+        .unwrap()
+        .unwrap();
+    ship::ended(core.clone(), went, Some(Verdict::Passed)).await;
+    let shipped = crate::server::person_calls::shown(&core)
+        .into_iter()
+        .find(|told| told.project == project)
+        .and_then(|told| told.outcome)
+        .map(|outcome| outcome.result);
+    assert_eq!(shipped, Some(CallResult::Shipped));
+    drop(core);
+
+    let kept = after_a_restart(data.path(), &call.id).await;
+    assert_eq!(kept.outcome.map(|outcome| outcome.result), None);
+}
+
 /// Harmless metadata writes on the project's own repository pass, while unread or sensitive
 /// writes (such as rulesets or repository dispatches) and writes to other repositories ask.
 #[test]
