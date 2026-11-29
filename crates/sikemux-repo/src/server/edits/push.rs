@@ -182,9 +182,9 @@ pub struct Landing<'a> {
 
 /// Pushes the unpushed commits on `dir`'s branch made by any of `agents`, or
 /// by agents they lead. From the project's own checkout, rather than an
-/// agent's, it pushes every one: the land queue or git_commit checked them.
-/// So it does from a checkout on a release line, whose cherry-picks carry no
-/// note of who made them.
+/// agent's, it pushes every one or none: it refuses while one is another
+/// agent's, as git_commit checked them together. From a checkout on a release
+/// line it pushes every one, as its cherry-picks carry no note of who made them.
 /// Where the remote knows agents by an identity of their own, the caller's
 /// changes to CI workflows that can reach secrets wait for the person, who is
 /// asked.
@@ -270,9 +270,10 @@ pub fn force_push(
     })
 }
 
-/// Pushes the project's checkout `dir` as it stands with `landing` on it, and
-/// moves its branch there only once the remote took it, so a push refused for
-/// any reason leaves the branch as it was.
+/// Pushes the project's checkout `dir` as it stands with `landing` on it, every
+/// commit whoever made it, as the land queue checked them, and moves its branch
+/// there only once the remote took it, so a push refused for any reason leaves
+/// the branch as it was.
 pub fn land_and_push(
     core: &Core,
     dir: &Path,
@@ -290,19 +291,23 @@ fn push_from(
     remote: &str,
     landing: Option<&Landing>,
 ) -> Result<Pushed, String> {
-    let whole_branch = is_main_checkout(dir) || on_release_line(dir);
+    let (main_checkout, release) = (is_main_checkout(dir), on_release_line(dir));
+    let all_or_none = main_checkout && !release && landing.is_none();
+    let whole_branch = (main_checkout || release) && !all_or_none;
     let sessions: Vec<String> = (agents.iter())
         .filter_map(|agent| core.names().last_session(agent))
         .collect();
     let whose = |commit: &str| {
         let is_me = |chat: &str, of: Option<&str>| {
+            let leads = core.names().leads_of(chat);
             agents
                 .iter()
-                .any(|agent| chat == agent || core.names().leads(agent, chat))
+                .any(|agent| chat == agent || leads.contains(agent))
                 || of.is_some_and(|of| sessions.iter().any(|session| session == of))
         };
         let agents = verified(core, dir, commit)?;
         let mine = whole_branch
+            || (all_or_none && agents.is_empty())
             || agents
                 .iter()
                 .any(|agent| is_me(&agent.chat, agent.session.as_deref()));
@@ -314,13 +319,23 @@ fn push_from(
     let guarded = workflows::guarded(core, dir, remote).is_some();
     let judge = |commit: &str| guarded && workflows::waits(dir, commit);
     let signing = Signing::of(core);
-    let mut pushed = push_holding(dir, remote, whose, judge, whole_branch, &signing, landing)
-        .map_err(|stuck| match stuck {
-            Attempt::Stuck { why, commits } => {
-                format!("{why} {}", way_out(core, dir, agents, &commits))
-            }
-            stuck => stuck.into(),
-        })?;
+    let drop_clashing = main_checkout || release;
+    let mut pushed = push_holding(
+        dir,
+        remote,
+        whose,
+        judge,
+        drop_clashing,
+        all_or_none,
+        &signing,
+        landing,
+    )
+    .map_err(|stuck| match stuck {
+        Attempt::Stuck { why, commits } => {
+            format!("{why} {}", way_out(core, dir, agents, &commits))
+        }
+        stuck => stuck.into(),
+    })?;
     for blocked in &mut pushed.blocked {
         blocked.owners = (verified(core, dir, &blocked.id)
             .unwrap_or_default()
@@ -364,11 +379,11 @@ fn way_out(core: &Core, dir: &Path, agents: &[String], commits: &[String]) -> St
     let top = land::top(dir).unwrap_or_else(|_| dir.to_owned());
     match lead {
         Some(lead) => format!(
-            "{} leads everyone who made them, so its push sends the branch whole: ask it with agent_send to call git_commit with push: true, no message, and paths: [{:?}].",
+            "{} leads everyone who made them, so its push can send them: ask it with agent_send to call git_commit with push: true, no message, and paths: [{:?}].",
             crate::server::names::called_now(core, &lead),
             top.display().to_string()
         ),
-        None => "No open agent leads everyone who made them, so the person can push the branch whole from its Git view; commits landed on the project's own checkout go with that checkout's push.".to_owned(),
+        None => "No open agent leads everyone who made them, so the person can push the branch whole from its Git view.".to_owned(),
     }
 }
 
@@ -389,19 +404,23 @@ fn push_as(
         whose,
         |_| false,
         false,
+        false,
         signing,
         None,
     )?)
 }
 
 /// [`push_as`], leaving out the caller's commits `judge` says wait for the person, with those
-/// that can't go without them.
+/// that can't go without them. With `all_or_none`, it pushes nothing while any commit is not
+/// the caller's.
+#[allow(clippy::too_many_arguments)]
 fn push_holding(
     dir: &Path,
     remote: &str,
     whose: impl Fn(&str) -> Result<(bool, String), String>,
     judge: impl Fn(&str) -> bool,
     drop_clashing: bool,
+    all_or_none: bool,
     signing: &Signing,
     landing: Option<&Landing>,
 ) -> Result<Pushed, Attempt> {
@@ -433,6 +452,7 @@ fn push_holding(
             &whose,
             &judge,
             drop_clashing,
+            all_or_none,
             signing,
         ) {
             Err(Attempt::Raced) => continue,
@@ -488,6 +508,7 @@ impl From<String> for Attempt {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_once(
     top: &Path,
     remote: &str,
@@ -495,6 +516,7 @@ fn push_once(
     whose: &impl Fn(&str) -> Result<(bool, String), String>,
     judge: &impl Fn(&str) -> bool,
     drop_clashing: bool,
+    all_or_none: bool,
     signing: &Signing,
 ) -> Result<Pushed, Attempt> {
     let (branch, at, head) = (
@@ -539,6 +561,18 @@ fn push_once(
         return Err(Attempt::Failed(MERGES_STAY_OFF.into()));
     }
     let unpushed = unpushed(top, fork.as_deref(), base.as_deref(), &head, whose, judge)?;
+    if all_or_none && unpushed.iter().any(|commit| !commit.mine) {
+        return Err(Attempt::Stuck {
+            why: format!(
+                "Nothing was pushed: a push from the project's own checkout sends all its unpushed commits or none, and some are other agents': {}. Ask their maker or lead to push them, or name a path in your own checkout in paths.",
+                kept(&unpushed).join("; ")
+            ),
+            commits: (unpushed.iter())
+                .filter(|commit| !commit.mine)
+                .map(|commit| commit.id.clone())
+                .collect(),
+        });
+    }
     if !unpushed.iter().any(|commit| commit.mine) {
         let rebased = at == head || rebase_branch(signing, top, branch, &at, &head, true, LANDED)?;
         return Ok(Pushed {
@@ -551,7 +585,7 @@ fn push_once(
             note: Some(match (rebased, unpushed.is_empty()) {
                 (false, _) => not_landed_here(remote, branch),
                 (true, true) => "Every commit here is on the remote already.".to_owned(),
-                (true, false) => "Nothing of yours waits to be pushed here. The rest go out with their makers' pushes, or with git_commit push from the project's own checkout, which pushes all it holds.".to_owned(),
+                (true, false) => "Nothing of yours waits to be pushed here. The rest go out with their makers' pushes, or with the push of an agent that leads their makers.".to_owned(),
             }),
             held: Vec::new(),
             sent_back: Vec::new(),
@@ -1387,6 +1421,7 @@ mod tests {
             unknown,
             |_| false,
             true,
+            false,
             &signing,
             Some(&landing),
         );
@@ -1412,6 +1447,7 @@ mod tests {
             known,
             |_| false,
             true,
+            false,
             &signing,
             Some(&landing),
         );
@@ -1425,6 +1461,7 @@ mod tests {
             known,
             |_| false,
             true,
+            false,
             &signing,
             Some(&landing),
         )
@@ -1502,7 +1539,17 @@ mod tests {
             hosts: Vec::new(),
         };
         let whose = |_: &str| Ok((true, "someone".to_owned()));
-        let pushed = push_holding(&work, "origin", whose, |_| false, true, &signing, None).unwrap();
+        let pushed = push_holding(
+            &work,
+            "origin",
+            whose,
+            |_| false,
+            true,
+            false,
+            &signing,
+            None,
+        )
+        .unwrap();
         let subjects = |dir: &Path, rev: &str| git_in(dir, &["log", "--format=%s", rev]);
         assert_eq!(subjects(&remote, "main"), "fine\nfmt\nbase");
         assert_eq!(subjects(&work, "main"), "fine\nfmt\nbase");
