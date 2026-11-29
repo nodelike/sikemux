@@ -261,7 +261,6 @@ fn renumber(state: &mut super::State, taken: &HashSet<u64>) -> bool {
 
 /// Whether a write to what Sikemux keeps is to the person's own store, which stays on this host.
 pub(crate) fn personal(core: &Core, method: &str, params: &Value) -> bool {
-    let flag = |name: &str| params.get(name).and_then(Value::as_bool) == Some(true);
     let goal = params
         .get("goal")
         .is_some_and(|goal| !goal.is_null() && goal != false);
@@ -276,13 +275,18 @@ pub(crate) fn personal(core: &Core, method: &str, params: &Value) -> bool {
         found
     };
     match method {
-        "memory.add" => flag("yours") && !goal,
+        "memory.add" => params.get("scope").and_then(Value::as_str) == Some("personal") && !goal,
         "memoryAdd" => params.pointer("/entry/store").and_then(Value::as_str) == Some("personal"),
         "memory.update" => !goal && held_here(),
         "memoryUpdate" => store_asked(params).is_none() && !goal && held_here(),
         "promoteRule" => held_here(),
         _ => false,
     }
+}
+
+/// Takes whether the person's own store was saved locally since this was last checked.
+pub(super) fn personal_dirty(core: &Core) -> bool {
+    std::mem::take(&mut core.memory().state.locked().personal_dirty)
 }
 
 /// The number the entry `params` name has now, for choosing which host writes it: a chat line's

@@ -1197,23 +1197,28 @@ said each and when.
 
 `memory_add` keeps one thing, by `kind`:
 
-- `rule`: how agents work here, such as "shadows, never glows". When the
-  person tells you how agents should always or never work here, in the message
-  that started your turn, keep it at once with `person: true`, in their words:
-  it is kept as their rule, and their chat shows one line with Undo. Never ask
-  whether to keep it. `goal: true` keeps it on the goal your task
-  sits under, for that goal's agents only.
+- `rule`: how agents work, such as "shadows, never glows". When the person
+  tells you how agents should always or never work, in the message that started
+  your turn, keep it at once with `person: true`, in their words: it is kept as
+  their rule, and their chat shows one line with a scope toggle and Undo. Never
+  ask whether to keep it. `goal: true` keeps it on the goal your task sits
+  under, for that goal's agents only.
 - `knowledge`: how something is, such as "the service is called ai-service
-  now". `about` names the paths and services it concerns, as whole words; it
+  now", or a personal fact such as their work email, org role, or a `vault:<id>`
+  pointer. Pass `person: true` when the person stated the fact in the message
+  that started your turn so it is kept as their own fact rather than an agent
+  note. `about` names the paths and services it concerns, as whole words; it
   goes only to agents whose task or card names one of them, or to every agent
   when there are none. `check` lets Sikemux test it by itself: `pathExists`
   with a `path`, or `hostAnswers` with a `host` and `port`, which only a
   refused connection fails, never a network that cannot be reached.
 
-`sensitive: true` marks hosts, addresses and the like: agents still read it,
-but it never goes into the repository and only Sikemux's own window shows it.
-`yours: true` keeps it in the person's own store, which every project reads,
-for how they work rather than how this project does.
+`scope: "personal"` keeps a rule or fact in the person's own store (**Yours**),
+which leads every project's brief under **About you (all projects)** and syncs
+end-to-end encrypted across their hosts (default `"project"`).
+`sensitive: true` marks emails, addresses, hosts and the like: agents still
+read it, but it never goes into the repository and stays masked in UI chips and
+Playbook rows until revealed.
 
 Keep what the person told you to keep, or found out and would want kept,
 never what the code or AGENTS.md already says. When something kept turns out

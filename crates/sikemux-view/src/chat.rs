@@ -2076,6 +2076,15 @@ pub struct KeptRule {
     /// It waits on the org's list for an owner or admin to keep it there.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub waiting: bool,
+    /// Which store keeps it: the project's or the person's own (`personal`).
+    #[serde(default, skip_serializing_if = "crate::memory::Store::is_project")]
+    pub store: crate::memory::Store,
+    /// Holds PII or secrets; UI chips keep the raw words masked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sensitive: bool,
+    /// Knowledge of how things are, rather than a rule.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub knowledge: bool,
 }
 
 /// Where a goal began, passed a step or ended in a chat, and how it stood then.

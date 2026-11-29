@@ -1,6 +1,8 @@
 //! The Rules page: the rules kept from the person's own words, and apart from them what agents
 //! noted while working.
 
+use std::collections::HashSet;
+
 use gpui_kit::{
     AnyElement, Context, Entity, InteractiveElement, IntoElement, ParentElement, SharedString,
     Styled,
@@ -17,7 +19,7 @@ use crate::icons::Icon;
 use crate::settings::rows;
 use crate::theme::{self, Tokens, SPACE_1, SPACE_2, SPACE_2H, TEXT_LG, TEXT_XS};
 use crate::toast;
-use crate::ui::{self, Button, Variant};
+use crate::ui::{self, Button, Clicks, Variant};
 use crate::workbench::Workbench;
 
 const RECENT_MS: u64 = 24 * 60 * 60 * 1000;
@@ -25,6 +27,7 @@ const RECENT_MS: u64 = 24 * 60 * 60 * 1000;
 pub(super) fn page(
     playbook: Option<&Playbook>,
     folder: &str,
+    revealed: &HashSet<u64>,
     this: &Entity<Workbench>,
     cx: &mut Context<Workbench>,
 ) -> Vec<AnyElement> {
@@ -44,7 +47,7 @@ pub(super) fn page(
         |rules: Vec<&Entry>, empty: &str, cx: &mut Context<Workbench>| match rules.is_empty() {
             true => vec![rows::note(empty, cx)],
             false => (rules.into_iter())
-                .map(|rule| row(rule, n!("Undo"), folder, &name, this, cx))
+                .map(|rule| row(rule, n!("Undo"), folder, &name, revealed, this, cx))
                 .collect::<Vec<_>>(),
         };
     let (project, yours): (Vec<&Entry>, Vec<&Entry>) =
@@ -80,7 +83,7 @@ pub(super) fn page(
     let noted = match playbook.notes.is_empty() {
         true => vec![rows::note(t!("Nothing yet."), cx)],
         false => (playbook.notes.iter())
-            .map(|note| row(note, n!("Remove"), folder, &name, this, cx))
+            .map(|note| row(note, n!("Remove"), folder, &name, revealed, this, cx))
             .collect(),
     };
     vec![
@@ -189,16 +192,24 @@ fn row(
     undo: &'static str,
     folder: &str,
     project: &str,
+    revealed: &HashSet<u64>,
     this: &Entity<Workbench>,
     cx: &mut Context<Workbench>,
 ) -> AnyElement {
     let t = Tokens::get(cx).clone();
     let (id, store, org) = (entry.id, entry.store, entry.org.as_deref());
+    let is_revealed = !entry.sensitive || revealed.contains(&id);
     let moved = (entry.moved.as_ref()).filter(|moved| recent(moved.at));
     let new = entry.someone.is_some() && moved.is_none() && recent(entry.learned.at);
     let mut words = Vec::new();
     if entry.sensitive {
         words.push(t!("Sensitive").to_owned());
+    }
+    if entry.knowledge && entry.learned.agent.is_none() {
+        words.push(t!("Note").to_owned());
+    }
+    if store == Store::Personal && entry.learned.agent.is_some() {
+        words.push(t!("Yours").to_owned());
     }
     let refused = entry.refused.as_deref().unwrap_or_default();
     match (&entry.dropped, org) {
@@ -360,6 +371,24 @@ fn row(
             .into_any_element(),
         );
     }
+    if entry.sensitive {
+        let (folder, this) = (folder.to_owned(), this.clone());
+        let label = if is_revealed { t!("Hide") } else { t!("Show") };
+        let icon = if is_revealed { Icon::EyeOff } else { Icon::Eye };
+        hover.push(
+            Button::new(
+                SharedString::from(format!("playbook-reveal-{id}")),
+                label,
+                Variant::Ghost,
+            )
+            .icon(icon)
+            .sized(20., 7., theme::TEXT_2XS_H)
+            .on_click(move |_, _, cx| {
+                this.update(cx, |bench, cx| bench.toggle_reveal(&folder, id, cx))
+            })
+            .into_any_element(),
+        );
+    }
     if !new {
         let (folder, this) = (folder.to_owned(), this.clone());
         hover.push(
@@ -411,11 +440,29 @@ fn row(
                 .as_ref()
                 .map(|offer| offer_box(entry, offer, folder, project, this, cx)),
         );
-    rows::row_parts(
-        None,
+    let body = if is_revealed {
         gpui_kit::div()
             .whitespace_normal()
-            .child(entry.text.clone()),
+            .child(entry.text.clone())
+            .into_any_element()
+    } else {
+        let (folder, this) = (folder.to_owned(), this.clone());
+        gpui_kit::div()
+            .id(SharedString::from(format!("playbook-masked-{id}")))
+            .flex()
+            .items_center()
+            .gap(SPACE_1)
+            .text_color(t.text_tertiary)
+            .child(ui::icon(Icon::Eye, 11.).text_color(t.text_tertiary))
+            .child(t!("Private entry — click to reveal"))
+            .clicks(move |_, _, cx| {
+                this.update(cx, |bench, cx| bench.toggle_reveal(&folder, id, cx))
+            })
+            .into_any_element()
+    };
+    rows::row_parts(
+        None,
+        body,
         Some(about.into_any_element()),
         gpui_kit::div(),
         cx,
@@ -607,11 +654,31 @@ fn retire(bench: &mut Workbench, folder: &str, id: u64, cx: &mut Context<Workben
     retire_as(bench, update(folder, id), cx);
 }
 
-/// Retires the rule a chat line says it kept, under whatever number it has now.
+/// Flips a rule or fact kept from a chat line between personal ("Yours") and this project.
+pub(crate) fn flip_kept_scope(bench: &mut Workbench, rule: &KeptRule, cx: &mut Context<Workbench>) {
+    let to = rule.store.other();
+    let asked = bench
+        .target()
+        .request_typed::<call::MemoryUpdate>(MemoryUpdateParams {
+            store: Some(to),
+            kept: true,
+            words: (!rule.words.is_empty()).then(|| rule.words.clone()),
+            ..update(&rule.project, rule.id)
+        });
+    let said = moved_toast(to, &rule.project, None);
+    bench.report(
+        asked,
+        t!("It was not moved"),
+        move |bench, _, cx| bench.notify(toast::success(said), cx),
+        cx,
+    );
+}
+
+/// Retires the rule or fact a chat line says it kept, under whatever number it has now.
 pub(crate) fn undo_kept(bench: &mut Workbench, rule: &KeptRule, cx: &mut Context<Workbench>) {
     let kept = MemoryUpdateParams {
         kept: true,
-        words: Some(rule.words.clone()),
+        words: (!rule.words.is_empty()).then(|| rule.words.clone()),
         ..update(&rule.project, rule.id)
     };
     retire_as(bench, kept, cx);

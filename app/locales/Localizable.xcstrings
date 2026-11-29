@@ -59853,58 +59853,7 @@
         }
       }
     },
-    "Kept as a rule": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Retenu comme règle"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Guardado como regla"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Als Regel behalten"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已存为规则"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ルールとして保存"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "규칙으로 보관됨"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Сохранено как правило"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Guardado como regra"
-          }
-        }
-      }
-    },
+    "Kept as a note, then undone": {},
     "Kept as a rule for {org}": {
       "localizations": {
         "fr": {
@@ -60061,6 +60010,8 @@
         }
       }
     },
+    "Kept for all projects": {},
+    "Kept for {project}": {},
     "Kept from your own words. They follow you to every project.": {
       "localizations": {
         "fr": {
@@ -60425,6 +60376,8 @@
         }
       }
     },
+    "Kept privately for all projects": {},
+    "Kept privately for {project}": {},
     "Kept where it is": {
       "localizations": {
         "fr": {
@@ -81433,6 +81386,7 @@
         }
       }
     },
+    "Only this project": {},
     "Only you": {
       "localizations": {
         "fr": {
@@ -91053,6 +91007,7 @@
         }
       }
     },
+    "Private entry — click to reveal": {},
     "Problems {count}": {
       "localizations": {
         "fr": {

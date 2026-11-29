@@ -2401,9 +2401,12 @@
             "kind"
           ]
         },
-        "yours": {
-          "description": "Kept for the person on every project",
-          "type": "boolean"
+        "scope": {
+          "type": "string",
+          "enum": [
+            "project",
+            "personal"
+          ]
         },
         "pinned": {
           "type": "boolean"

@@ -59,6 +59,12 @@ pub struct MemoryRule {
     /// Newer rule id that replaced this rule; superseded rules stay out of active briefs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub superseded_by: Option<u64>,
+    /// Stable cross-host sync identifier for personal entries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_id: Option<String>,
+    /// Last modification timestamp in Unix milliseconds for cross-host sync.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<u64>,
 }
 
 /// The person moved an entry between their own store and a project's.
@@ -104,6 +110,12 @@ pub struct Knowledge {
     /// Newer rule id that replaced this rule; superseded rules stay out of active briefs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub superseded_by: Option<u64>,
+    /// Stable cross-host sync identifier for personal entries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_id: Option<String>,
+    /// Last modification timestamp in Unix milliseconds for cross-host sync.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<u64>,
 }
 
 /// What the core can test about knowledge by itself.

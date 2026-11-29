@@ -65,6 +65,43 @@ impl Moving {
         }
     }
 
+    fn is_knowledge(&self) -> bool {
+        matches!(self, Moving::Knowledge(_))
+    }
+
+    fn kept_chat(&self) -> Option<String> {
+        let learned = match self {
+            Moving::Rule(rule) => &rule.learned,
+            Moving::Knowledge(known) => &known.learned,
+        };
+        learned.with.as_ref().map(|with| with.agent.clone())
+    }
+
+    fn sync_id(&self) -> Option<&str> {
+        match self {
+            Moving::Rule(rule) => rule.sync_id.as_deref(),
+            Moving::Knowledge(known) => known.sync_id.as_deref(),
+        }
+    }
+
+    fn touch_personal(&mut self, now: u64) -> String {
+        match self {
+            Moving::Rule(rule) => {
+                rule.updated_at = Some(now);
+                rule.sync_id
+                    .get_or_insert_with(|| uuid::Uuid::new_v4().to_string())
+                    .clone()
+            }
+            Moving::Knowledge(known) => {
+                known.updated_at = Some(now);
+                known
+                    .sync_id
+                    .get_or_insert_with(|| uuid::Uuid::new_v4().to_string())
+                    .clone()
+            }
+        }
+    }
+
     fn kept_in(&self, held: &Held) -> bool {
         let text = self.text();
         match self {
@@ -270,6 +307,7 @@ pub(super) fn move_to(
     id: u64,
     to: Store,
     by: Learned,
+    from_chip: bool,
 ) -> Result<(), String> {
     let by = named(core, by);
     let mut state = core.memory().state.locked();
@@ -300,11 +338,12 @@ pub(super) fn move_to(
     if let Some(refused) = refused {
         return Err(refused);
     }
-    let across_org = to == Store::Org
-        || state
-            .held
-            .get(&from_key)
-            .is_some_and(|held| held.store == Store::Org);
+    let from_store = state
+        .held
+        .get(&from_key)
+        .map(|held| held.store)
+        .unwrap_or(Store::Project);
+    let across_org = to == Store::Org || from_store == Store::Org;
     let target = holding(&mut state, &to_key, to)?;
     if target.len() >= MAX_ENTRIES {
         return Err(format!(
@@ -336,9 +375,15 @@ pub(super) fn move_to(
         }
         return Err(refused);
     }
+    let now = sikemux_process::clock::epoch_ms();
     if let Some(from) = state.held.get_mut(&from_key) {
         from.not_now.remove(&id);
         from.refused.remove(&id);
+        if from_store == Store::Personal {
+            if let Some(sid) = entry.sync_id() {
+                from.tombstones.insert(sid.to_owned(), now);
+            }
+        }
     }
     let back = back(&state, entry.moved(), &to_key);
     *entry.moved() = (!back).then(|| Moved {
@@ -346,6 +391,8 @@ pub(super) fn move_to(
         from: from_key.clone(),
     });
     let sensitive = entry.sensitive();
+    let is_knowledge = entry.is_knowledge();
+    let kept_chat = entry.kept_chat();
     let text = entry.text().to_owned();
     let mut touched = vec![from_key.clone(), to_key.clone()];
     match (to, &entry) {
@@ -393,6 +440,12 @@ pub(super) fn move_to(
         }
         _ => {}
     }
+    if to == Store::Personal {
+        let sid = entry.touch_personal(now);
+        if let Some(target) = state.held.get_mut(&to_key) {
+            target.tombstones.remove(&sid);
+        }
+    }
     if let Some(target) = state.held.get_mut(&to_key) {
         put(target, entry);
     }
@@ -401,10 +454,38 @@ pub(super) fn move_to(
     let files = (touched.iter())
         .map(|key| core.memory().save(&mut state, key))
         .collect();
+    let change_scope =
+        (to != Store::Personal && from_store != Store::Personal).then(|| state.key_of(project));
     drop(state);
+    let kind_label = if is_knowledge { "Knowledge" } else { "Rule" };
+    let scope_label = match to {
+        Store::Personal => "personal (all projects)",
+        Store::Project => "project",
+        Store::Org => "org",
+    };
+    core.memory().record_change(
+        change_scope,
+        format!(
+            "{kind_label} #{id} moved to {scope_label}: {}",
+            crate::text::one_line(&text)
+        ),
+    );
     tell_clients(core, false);
     written(files)?;
-    if !sensitive && !across_org {
+    if let Some(agent) = kept_chat {
+        let words = crate::text::one_line(&text);
+        super::say_kept(
+            core,
+            &agent,
+            project,
+            id,
+            &words,
+            to,
+            sensitive,
+            is_knowledge,
+        );
+    }
+    if !sensitive && !across_org && !from_chip {
         tell_moved(core, project, id, &text, to, back);
     }
     Ok(())
@@ -458,6 +539,12 @@ pub(crate) fn take_out(core: &Core, project: &str, id: u64, from: Store) -> Resu
         return Err(refused);
     }
     held.not_now.remove(&id);
+    if from == Store::Personal {
+        if let Some(sid) = was.sync_id() {
+            held.tombstones
+                .insert(sid.to_owned(), sikemux_process::clock::epoch_ms());
+        }
+    }
     let mut going = was.clone();
     let back = back(&state, going.moved(), &to_key);
     *going.moved() = (!back).then(|| Moved {
@@ -510,7 +597,12 @@ pub(crate) fn can_take_in(core: &Core, project: &str, id: u64, to: Store) -> Res
 
 /// Puts `entry` into the store `to` of the project at `project`, as a move from the other store
 /// that another host keeps.
-pub(crate) fn put_in(core: &Core, project: &str, entry: Moving, to: Store) -> Result<(), String> {
+pub(crate) fn put_in(
+    core: &Core,
+    project: &str,
+    mut entry: Moving,
+    to: Store,
+) -> Result<(), String> {
     let mut state = core.memory().state.locked();
     let key = state.key_for(project, to);
     let target = holding(&mut state, &key, to)?;
@@ -521,6 +613,10 @@ pub(crate) fn put_in(core: &Core, project: &str, entry: Moving, to: Store) -> Re
     }
     if entry.kept_in(target) || target.holds(entry.id()) {
         return Err(format!("{} keeps that already", project_name(&state, &key)));
+    }
+    if to == Store::Personal {
+        let sid = entry.touch_personal(sikemux_process::clock::epoch_ms());
+        target.tombstones.remove(&sid);
     }
     put(target, entry);
     let file = core.memory().save(&mut state, &key);

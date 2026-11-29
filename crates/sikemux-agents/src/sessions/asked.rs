@@ -121,6 +121,115 @@ pub fn may_hold_secret(text: &str) -> bool {
     gives_secret(text) || tokens(text).any(|token| known_key(token) || long_key(token))
 }
 
+/// Whether `text` may hold personal contact or location PII (email address, formatted phone
+/// number, or street/postal address) that should stay masked in UI chips and Playbook rows.
+pub fn may_hold_pii(text: &str) -> bool {
+    gives_secret(text) || has_email(text) || has_phone(text) || has_street_address(text)
+}
+
+fn has_email(text: &str) -> bool {
+    text.split(|c: char| c.is_whitespace() || "<>()[]{},;\"'`".contains(c))
+        .any(|raw| {
+            let word = raw.trim_matches(['.', ':', '!', '?']);
+            let word = word.strip_prefix("mailto:").unwrap_or(word);
+            let Some((local, domain)) = word.split_once('@') else {
+                return false;
+            };
+            if local.is_empty()
+                || domain.is_empty()
+                || domain.contains('@')
+                || !local
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "._%+-".contains(c))
+            {
+                return false;
+            }
+            let labels: Vec<&str> = domain.split('.').collect();
+            let Some((tld, rest)) = labels.split_last() else {
+                return false;
+            };
+            !rest.is_empty()
+                && (2..=12).contains(&tld.len())
+                && tld.chars().all(|c| c.is_ascii_alphabetic())
+                && rest.iter().all(|label| {
+                    !label.is_empty()
+                        && !label.starts_with('-')
+                        && !label.ends_with('-')
+                        && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                })
+        })
+}
+
+fn has_phone(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while let Some(&start) = bytes.get(i) {
+        if start == b'+' || start == b'(' || start.is_ascii_digit() {
+            let preceded_by_word = i
+                .checked_sub(1)
+                .and_then(|prev| bytes.get(prev))
+                .is_some_and(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'/');
+            if !preceded_by_word {
+                let mut end = i;
+                let mut last_digit = i;
+                let mut digits = 0usize;
+                let mut has_sep = false;
+                let mut has_plus = start == b'+';
+                while let Some(&b) = bytes.get(end) {
+                    if b.is_ascii_digit() {
+                        digits += 1;
+                        end += 1;
+                        last_digit = end;
+                    } else if matches!(b, b' ' | b'-' | b'(' | b')') || (b == b'+' && end == i) {
+                        if b != b'+' {
+                            has_sep = true;
+                        }
+                        if b == b'+' {
+                            has_plus = true;
+                        }
+                        end += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let followed_by_word = bytes.get(last_digit).is_some_and(u8::is_ascii_alphabetic);
+                let candidate = text.get(i..last_digit).unwrap_or("").trim();
+                let looks_iso_date = candidate.len() == 10
+                    && candidate.as_bytes().get(4) == Some(&b'-')
+                    && candidate.as_bytes().get(7) == Some(&b'-');
+                if !followed_by_word
+                    && !looks_iso_date
+                    && (10..=15).contains(&digits)
+                    && (has_plus || has_sep)
+                {
+                    return true;
+                }
+                i = last_digit.max(i + 1);
+                continue;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn has_street_address(text: &str) -> bool {
+    const MARKERS: [&str; 9] = [
+        "flat no",
+        "apt ",
+        "apartment ",
+        "suite ",
+        "street address",
+        "residential address",
+        "registered address",
+        "business address",
+        "postal code",
+    ];
+    let lower = text.to_lowercase();
+    let has_digits = text.chars().filter(|c| c.is_ascii_digit()).count() >= 3;
+    has_digits && MARKERS.iter().any(|marker| lower.contains(marker))
+}
+
 /// Whether `text` hands over a secret in a way that leaves no word of it safe to keep.
 fn gives_secret(text: &str) -> bool {
     if text.contains("-----BEGIN") || text.contains("://") && text.contains('@') {

@@ -122,6 +122,8 @@ pub(super) fn unnamed(rule: &MemoryRule) -> MemoryRule {
     if let Some(moved) = &mut rule.moved {
         moved.by.person = None;
     }
+    rule.sync_id = None;
+    rule.updated_at = None;
     rule
 }
 
@@ -137,6 +139,8 @@ pub(super) fn as_shared(known: &Knowledge) -> Knowledge {
     if matches!(known.stale, Some(Stale::Failed { .. })) {
         known.stale = None;
     }
+    known.sync_id = None;
+    known.updated_at = None;
     known
 }
 

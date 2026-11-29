@@ -2928,8 +2928,8 @@ impl Fold {
             (self.decided_in_turn).push((index, stamped_at(update), notice));
             return;
         }
-        if let Some(undone) = notice.rule.as_ref().filter(|rule| rule.undone) {
-            if self.kept_rule_undone(undone, &notice.title) {
+        if let Some(updated) = notice.rule.as_ref() {
+            if self.kept_rule_updated(updated, &notice.title) {
                 return;
             }
         }
@@ -3231,14 +3231,14 @@ impl Fold {
         true
     }
 
-    /// The person removed a rule kept from their words: its line in the chat says so, rather
-    /// than a new line. Answers whether the chat held that line.
-    fn kept_rule_undone(&mut self, undone: &KeptRule, title: &str) -> bool {
+    /// The person removed or re-scoped a rule/fact kept from their words: its line in the chat
+    /// updates in place rather than appending a new line. Answers whether the chat held that line.
+    fn kept_rule_updated(&mut self, updated: &KeptRule, title: &str) -> bool {
         let found = (self.main.rows.iter().enumerate().rev()).find_map(|(position, held)| {
             let part = held.msg.parts.iter().position(|part| {
                 matches!(part, ChatPart::AgentNotice { notice, .. }
                 if notice.rule.as_ref().is_some_and(|rule| {
-                    (&rule.project, rule.id) == (&undone.project, undone.id) && !rule.undone
+                    (&rule.project, rule.id) == (&updated.project, updated.id) && !rule.undone
                 }))
             })?;
             Some((position, part))
@@ -3251,7 +3251,11 @@ impl Fold {
         };
         if let Some(ChatPart::AgentNotice { notice, .. }) = held.msg.parts.get_mut(part) {
             if let Some(rule) = notice.rule.as_mut() {
-                rule.undone = true;
+                rule.undone = updated.undone;
+                rule.store = updated.store;
+                rule.org = updated.org.clone();
+                rule.waiting = updated.waiting;
+                rule.sensitive = updated.sensitive;
                 notice.title = title.to_owned();
             }
         }

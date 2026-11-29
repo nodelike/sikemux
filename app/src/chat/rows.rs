@@ -1179,24 +1179,65 @@ fn task_ended(notice: &TaskNotice, looks: &Drawn, cx: &App) -> AnyElement {
 
 /// The line something said beside the reply sits on: a background task that ended, a notice
 /// from the agent, or a move to another account.
-/// The quiet line that says a rule was kept from what the person said, with Undo until the person
-/// removes it again.
+/// The quiet line that says a rule or fact was kept from what the person said, showing its scope
+/// with a 1-tap flip between personal and project plus Undo until removed.
 fn kept_rule(notice: &AgentNotice, looks: &Drawn) -> AnyElement {
     let Some(rule) = notice.rule.clone() else {
         return div().into_any_element();
     };
-    let head = match (rule.undone, &rule.org) {
-        (true, _) => t!("Kept as a rule, then undone").to_owned(),
-        (false, Some(org)) if rule.waiting => {
+    let project = crate::ui::path::file_name(std::path::Path::new(&rule.project));
+    let head = match (
+        rule.undone,
+        &rule.org,
+        rule.store,
+        rule.sensitive,
+        rule.knowledge,
+    ) {
+        (true, _, _, _, true) => t!("Kept as a note, then undone").to_owned(),
+        (true, _, _, _, false) => t!("Kept as a rule, then undone").to_owned(),
+        (false, Some(org), _, _, _) if rule.waiting => {
             t!("Kept as a rule, waiting for {org}'s admins", org = org)
         }
-        (false, Some(org)) => t!("Kept as a rule for {org}", org = org),
-        (false, None) => t!("Kept as a rule").to_owned(),
+        (false, Some(org), _, _, _) => t!("Kept as a rule for {org}", org = org),
+        (false, None, sikemux_view::memory::Store::Personal, true, _) => {
+            t!("Kept privately for all projects").to_owned()
+        }
+        (false, None, sikemux_view::memory::Store::Personal, false, _) => {
+            t!("Kept for all projects").to_owned()
+        }
+        (false, None, _, true, _) => t!("Kept privately for {project}", project = project),
+        (false, None, _, false, _) => t!("Kept for {project}", project = project),
     };
-    let bench = looks.bench.clone();
+    let flip_label = match rule.store {
+        sikemux_view::memory::Store::Personal => t!("Only this project"),
+        _ => t!("All projects"),
+    };
+    let can_flip = !rule.undone && rule.org.is_none();
+    let icon = if rule.sensitive {
+        Icon::Lock
+    } else {
+        Icon::Book
+    };
+    let flip_bench = looks.bench.clone();
+    let flip_rule = rule.clone();
+    let undo_bench = looks.bench.clone();
     notice_box(looks)
-        .child(ui::icon(Icon::Book, 12.).text_color(looks.quiet))
+        .child(ui::icon(icon, 12.).text_color(looks.quiet))
         .child(div().flex_none().child(head))
+        .when(can_flip, |line| {
+            line.child("·").child(
+                div()
+                    .id(SharedString::from(format!("kept-rule-scope-{}", rule.id)))
+                    .text_color(looks.ink)
+                    .child(flip_label)
+                    .clicks(move |_, _, cx| {
+                        let rule = flip_rule.clone();
+                        let _ = flip_bench.update(cx, |bench, cx| {
+                            crate::playbook::flip_rule_scope(bench, &rule, cx)
+                        });
+                    }),
+            )
+        })
         .when(!rule.undone, |line| {
             line.child("·").child(
                 div()
@@ -1205,7 +1246,7 @@ fn kept_rule(notice: &AgentNotice, looks: &Drawn) -> AnyElement {
                     .child(t!("Undo"))
                     .clicks(move |_, _, cx| {
                         let rule = rule.clone();
-                        let _ = bench
+                        let _ = undo_bench
                             .update(cx, |bench, cx| crate::playbook::undo_rule(bench, &rule, cx));
                     }),
             )

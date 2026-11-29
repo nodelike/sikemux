@@ -414,11 +414,18 @@ pub fn sign_in_notice(card: SignInCard) -> Value {
     update
 }
 
-/// The line in a chat that says a rule was kept from what the person said there.
+/// The line in a chat that says a rule or fact was kept from what the person said there.
 pub fn rule_notice(rule: KeptRule) -> Value {
-    let title = match rule.undone {
-        true => "Kept as a rule, then undone",
-        false => "Kept as a rule",
+    let title = match (rule.undone, rule.store, rule.sensitive, rule.knowledge) {
+        (true, _, _, true) => "Kept as a note, then undone",
+        (true, _, _, false) => "Kept as a rule, then undone",
+        (false, sikemux_view::memory::Store::Personal, true, _) => {
+            "Kept privately for all projects"
+        }
+        (false, sikemux_view::memory::Store::Personal, false, _) => "Kept for all projects",
+        (false, _, true, _) => "Kept privately for this project",
+        (false, _, false, true) => "Kept as a note",
+        (false, _, false, false) => "Kept as a rule",
     };
     let mut update = notice("info", title, None);
     set(&mut update, "rule", json!(rule));

@@ -115,6 +115,17 @@ fn carry(
             .or_default();
         writes.extend(files(core, folder, known)?);
     }
+    let memory_collection = crate::server::memory::PERSONAL_SYNC_COLLECTION;
+    let memory_docs = listed(core, memory_collection)?;
+    writes.extend(
+        crate::server::memory::sync_personal(core, memory_docs)
+            .into_iter()
+            .map(|(id, doc)| Write {
+                collection: memory_collection.to_owned(),
+                id,
+                change: Change::Set(doc),
+            }),
+    );
     if !writes.is_empty() {
         (core.mods().data).write(MODULE, writes, &BTreeMap::new(), (host, "person"))?;
     }

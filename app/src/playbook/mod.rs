@@ -13,7 +13,9 @@ mod setup;
 
 use crate::ui::Clicks;
 pub(crate) use decisions::{overrule, reopen_card, undo_overrule};
-pub(crate) use rules::{restore as restore_rule, undo_kept as undo_rule};
+pub(crate) use rules::{
+    flip_kept_scope as flip_rule_scope, restore as restore_rule, undo_kept as undo_rule,
+};
 
 use sikemux_calls::tasks::ProjectConfigRead;
 use sikemux_calls::tasks::ProjectParams;
@@ -111,6 +113,8 @@ pub struct PlaybookTab {
     spaces: SpaceOffer,
     /// The folders of found tasks the person opened.
     opened: HashSet<String>,
+    /// Sensitive rule/fact entry ids the person clicked to reveal in this tab.
+    revealed: HashSet<u64>,
     new_trigger: Option<new_trigger::NewTrigger>,
     _typing: Vec<Subscription>,
 }
@@ -209,6 +213,15 @@ impl Workbench {
 
     fn settings_of(&mut self, folder: &str) -> Option<&mut PlaybookTab> {
         self.project_settings.get_mut(folder)
+    }
+
+    pub(super) fn toggle_reveal(&mut self, folder: &str, id: u64, cx: &mut Context<Self>) {
+        if let Some(settings) = self.project_settings.get_mut(folder) {
+            if !settings.revealed.remove(&id) {
+                settings.revealed.insert(id);
+            }
+        }
+        self.parts.redraw_stage(cx);
     }
 
     fn reload_config(&self, folder: &str, cx: &mut Context<Self>) {
@@ -365,6 +378,7 @@ fn make(bench: &mut Workbench, folder: String, window: &mut Window, cx: &mut Con
             space,
             spaces,
             opened: HashSet::new(),
+            revealed: HashSet::new(),
             new_trigger: None,
             _typing: vec![saving, filtering],
         },
@@ -653,7 +667,7 @@ pub fn pane(
             .on_click(move |_, _, cx| cx.reveal_path(&revealed)),
         );
     let body: Vec<AnyElement> = match settings.page {
-        Page::Rules => rules::page(playbook, folder, &this, cx),
+        Page::Rules => rules::page(playbook, folder, &settings.revealed, &this, cx),
         Page::Places => places::page(settings, playbook, folder, &this, cx),
         Page::Landing => landing::page(playbook, folder, &this, cx),
         Page::Automation => automation::page(settings, playbook, folder, &this, cx),
