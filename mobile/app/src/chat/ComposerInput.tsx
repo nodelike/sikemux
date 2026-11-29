@@ -3,11 +3,11 @@ import { Image, Platform, ScrollView, StyleSheet, Text, TextInput, View, type Te
 
 import { namedAgent, OwnMark, useCrew } from '@/devices/Crew';
 import { Icon } from '@/ui/Icon';
-import { fonts, isLight, type Palette, useColors, useStyles } from '@/ui/theme';
+import { fonts, INVISIBLE_TEXT, isLight, type Palette, useColors, useStyles } from '@/ui/theme';
 import { useHostFile } from './hostFiles';
 import { IMAGE } from './imageTags';
 import { AGENT, type DraftToken } from './mentions';
-import { chipWords, locateTokens, tokenIcon, type LocatedToken } from './pillLayout';
+import { chipWords, locateTokens, pillFitsMark, tokenIcon, type LocatedToken } from './pillLayout';
 import type { Attachment } from './uploads';
 
 type Props = Omit<TextInputProps, 'style' | 'placeholder'> & {
@@ -66,7 +66,7 @@ function ComposerPill({
   const isImage = token.id.startsWith(IMAGE);
   const isAgent = token.id.startsWith(AGENT);
   const { key } = chipWords(token.id, token.label ?? raw);
-  const showMark = isImage ? width >= 46 : isAgent ? width >= 46 : width >= 42;
+  const showMark = pillFitsMark(raw, key, width, isImage);
   const fontSize = isImage ? 12 : showMark ? 11.5 : 12;
 
   let mark: ReactNode = null;
@@ -162,7 +162,7 @@ export function ComposerInput({ placeholder, value, ref, tokens, attachments, on
     });
   }, []);
 
-  if (!pillMode) {
+  if (Platform.OS === 'web') {
     return (
       <View>
         {empty ? (
@@ -193,35 +193,39 @@ export function ComposerInput({ placeholder, value, ref, tokens, attachments, on
 
   const readyPills: { item: LocatedToken; left: number; top: number; width: number; height: number }[] = [];
   const coveredStarts = new Set<number>();
-  for (const item of located) {
-    const rawWidth = widths[item.raw];
-    const combinedWidth = item.prefix ? widths[item.prefix + item.raw] : rawWidth;
-    if (rawWidth === undefined || combinedWidth === undefined || rawWidth <= 0) continue;
-    const prefixWidth = item.prefix ? Math.max(0, combinedWidth - rawWidth) : 0;
-    readyPills.push({
-      item,
-      left: item.line.x + prefixWidth - 2,
-      top: item.line.y,
-      width: rawWidth + 4,
-      height: Math.max(18, Math.round(item.line.height)),
-    });
-    coveredStarts.add(item.token.start);
+  if (pillMode) {
+    for (const item of located) {
+      const rawWidth = widths[item.raw];
+      const combinedWidth = item.prefix ? widths[item.prefix + item.raw] : rawWidth;
+      if (rawWidth === undefined || combinedWidth === undefined || rawWidth <= 0) continue;
+      const prefixWidth = item.prefix ? Math.max(0, combinedWidth - rawWidth) : 0;
+      readyPills.push({
+        item,
+        left: item.line.x + prefixWidth - 1,
+        top: item.line.y,
+        width: rawWidth + 2,
+        height: Math.max(18, Math.round(item.line.height)),
+      });
+      coveredStarts.add(item.token.start);
+    }
   }
 
   const text = value ?? '';
   const mirrorRuns: ReactNode[] = [];
-  let cursor = 0;
-  for (const token of activeTokens) {
-    if (token.start > cursor) mirrorRuns.push(text.slice(cursor, token.start));
-    const covered = coveredStarts.has(token.start);
-    mirrorRuns.push(
-      <Text key={token.start} style={covered ? styles.hiddenToken : styles.fallbackToken}>
-        {text.slice(token.start, token.end)}
-      </Text>,
-    );
-    cursor = token.end;
+  if (pillMode) {
+    let cursor = 0;
+    for (const token of activeTokens) {
+      if (token.start > cursor) mirrorRuns.push(text.slice(cursor, token.start));
+      const covered = coveredStarts.has(token.start);
+      mirrorRuns.push(
+        <Text key={token.start} style={covered ? styles.hiddenToken : styles.fallbackToken}>
+          {text.slice(token.start, token.end)}
+        </Text>,
+      );
+      cursor = token.end;
+    }
+    if (cursor < text.length) mirrorRuns.push(text.slice(cursor));
   }
-  if (cursor < text.length) mirrorRuns.push(text.slice(cursor));
 
   return (
     <ScrollView
@@ -231,31 +235,46 @@ export function ComposerInput({ placeholder, value, ref, tokens, attachments, on
       keyboardShouldPersistTaps="handled"
       showsVerticalScrollIndicator={false}>
       <View style={styles.stage}>
-        <View style={styles.inner}>
-          <Text
-            style={styles.mirrorText}
-            textBreakStrategy="simple"
-            android_hyphenationFrequency="none"
-            onTextLayout={(event) => setLines(event.nativeEvent.lines)}
-            importantForAccessibility="no-hide-descendants"
-            accessibilityElementsHidden>
-            {mirrorRuns}
-            {text.endsWith('\n') ? '\u200B' : null}
-          </Text>
-          {readyPills.map(({ item, left, top, width, height }) => (
-            <ComposerPill
-              key={`${item.token.start}:${item.token.id}`}
-              token={item.token}
-              raw={item.raw}
-              left={left}
-              top={top}
-              width={width}
-              height={height}
-              attachments={attachments}
-            />
-          ))}
-          {measureKeys.length ? (
+        <View style={[styles.inner, empty && { minHeight: Math.max(MIN_HEIGHT - 12, placeholderHeight) }]}>
+          {empty ? (
+            <Text
+              key="placeholder"
+              style={styles.placeholderMeasure}
+              onLayout={(event) => setPlaceholderHeight(event.nativeEvent.layout.height)}
+              importantForAccessibility="no-hide-descendants"
+              accessibilityElementsHidden>
+              {placeholder}
+            </Text>
+          ) : pillMode ? (
+            <Text
+              key="mirror"
+              style={styles.mirrorText}
+              textBreakStrategy="simple"
+              android_hyphenationFrequency="none"
+              onTextLayout={(event) => setLines(event.nativeEvent.lines)}
+              importantForAccessibility="no-hide-descendants"
+              accessibilityElementsHidden>
+              {mirrorRuns}
+              {text.endsWith('\n') ? '\u200B' : null}
+            </Text>
+          ) : null}
+          {pillMode
+            ? readyPills.map(({ item, left, top, width, height }) => (
+                <ComposerPill
+                  key={`${item.token.start}:${item.token.id}`}
+                  token={item.token}
+                  raw={item.raw}
+                  left={left}
+                  top={top}
+                  width={width}
+                  height={height}
+                  attachments={attachments}
+                />
+              ))
+            : null}
+          {pillMode && measureKeys.length ? (
             <View
+              key="measure"
               style={styles.measureHost}
               pointerEvents="none"
               importantForAccessibility="no-hide-descendants"
@@ -272,6 +291,7 @@ export function ComposerInput({ placeholder, value, ref, tokens, attachments, on
             </View>
           ) : null}
           <TextInput
+            key="field"
             ref={ref}
             value={value}
             placeholder={placeholder}
@@ -281,8 +301,9 @@ export function ComposerInput({ placeholder, value, ref, tokens, attachments, on
             textBreakStrategy="simple"
             selectionColor={colors.accent}
             cursorColor={colors.accent}
+            underlineColorAndroid="transparent"
             keyboardAppearance={isLight(colors) ? 'light' : 'dark'}
-            style={styles.mirrorInput}
+            style={[styles.nativeInput, pillMode ? styles.mirrorInput : styles.plainInput]}
             onContentSizeChange={(event) => {
               onContentSizeChange?.(event);
               const nextHeight = event.nativeEvent.contentSize.height;
@@ -320,20 +341,26 @@ const makeStyles = (colors: Palette) => {
       ...fontBase,
     },
     scroll: { maxHeight: MAX_HEIGHT },
-    stage: { minHeight: MIN_HEIGHT, paddingHorizontal: 8, paddingTop: 6, paddingBottom: 6 },
+    stage: { minHeight: MIN_HEIGHT, paddingHorizontal: 8, paddingTop: 6, paddingBottom: 6, overflow: 'hidden' },
     inner: { position: 'relative', minHeight: MIN_HEIGHT - 12 },
     mirrorText: {
       color: colors.ink,
       ...fontBase,
     },
-    mirrorInput: {
-      ...StyleSheet.absoluteFill,
+    nativeInput: {
       padding: 0,
       margin: 0,
-      color: 'transparent',
       ...fontBase,
     },
-    hiddenToken: { color: 'transparent' },
+    plainInput: {
+      minHeight: MIN_HEIGHT - 12,
+      color: colors.ink,
+    },
+    mirrorInput: {
+      ...StyleSheet.absoluteFill,
+      color: INVISIBLE_TEXT,
+    },
+    hiddenToken: { color: INVISIBLE_TEXT },
     fallbackToken: { color: colors.ink, backgroundColor: colors.active },
     pill: {
       position: 'absolute',
@@ -355,7 +382,16 @@ const makeStyles = (colors: Palette) => {
       ...Platform.select({ android: { includeFontPadding: false } }),
     },
     measure: { position: 'absolute', left: 0, right: 0, opacity: 0 },
-    measureHost: { position: 'absolute', left: 0, top: 0, opacity: 0, flexDirection: 'row', flexWrap: 'nowrap' },
+    placeholderMeasure: { position: 'absolute', left: 0, right: 0, opacity: 0, ...fontBase },
+    measureHost: {
+      position: 'absolute',
+      left: 0,
+      top: 0,
+      width: 2000,
+      opacity: 0,
+      flexDirection: 'column',
+      alignItems: 'flex-start',
+    },
     measureSample: { ...fontBase },
   });
 };

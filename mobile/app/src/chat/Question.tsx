@@ -3,7 +3,7 @@ import { StyleSheet, Text, View } from 'react-native';
 
 import { useT } from '@/i18n';
 import { AgentFace } from '@/devices/Buddy';
-import { fonts, type Palette, useStyles } from '@/ui/theme';
+import { fonts, INVISIBLE_TEXT, type Palette, useStyles } from '@/ui/theme';
 
 import { Bubble, makeBubbleStyles, TheirBubble } from './Bubble';
 
@@ -132,7 +132,7 @@ const makeStyles = (colors: Palette) =>
       paddingTop: 10,
       paddingBottom: 10,
       textAlignVertical: 'top',
-      color: 'transparent',
+      color: INVISIBLE_TEXT,
     },
     secretSize: { fontFamily: fonts.ui, fontSize: 12.5, lineHeight: 18, color: colors.inkDim },
     private: { flexDirection: 'row', alignItems: 'flex-start', gap: 6, marginTop: 4, marginBottom: 8 },

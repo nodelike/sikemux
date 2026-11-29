@@ -53,6 +53,15 @@ export function tokenIcon(id: string): IconName {
   return 'IconFile';
 }
 
+/** Whether a token pill of `pillWidth` has room for its leading mark alongside the unclipped `key` label. */
+export function pillFitsMark(raw: string, key: string, pillWidth: number, isImage: boolean): boolean {
+  if (isImage) return pillWidth >= 54;
+  if (!raw.length || !key.length) return false;
+  const rawWidth = Math.max(0, pillWidth - 2);
+  const keyEst = rawWidth * (key.length / raw.length) * 0.84;
+  return pillWidth >= keyEst + 21;
+}
+
 /** Maps each single-line token in `text` to its visual line and the prefix before it on that line. */
 export function locateTokens(text: string, tokens: readonly DraftToken[], lines: readonly MeasuredLine[]): LocatedToken[] {
   if (!tokens.length || !lines.length) return [];
@@ -60,7 +69,11 @@ export function locateTokens(text: string, tokens: readonly DraftToken[], lines:
   let cursor = 0;
   for (const line of lines) {
     while (cursor < text.length && text[cursor] === '\n' && !line.text.startsWith('\n')) cursor += 1;
-    const rawLine = line.text;
+    const rawLine = line.text.endsWith('\u200B') ? line.text.slice(0, -1) : line.text;
+    if (!rawLine) {
+      if (cursor >= text.length) continue;
+      return [];
+    }
     const stripped = rawLine.endsWith('\n') ? rawLine.slice(0, -1) : rawLine;
     let start = cursor;
     let matchedLen = stripped.length;
@@ -71,6 +84,8 @@ export function locateTokens(text: string, tokens: readonly DraftToken[], lines:
     } else if (text[cursor] === ' ' && text.startsWith(stripped, cursor + 1)) {
       start = cursor + 1;
       matchedLen = stripped.length;
+    } else {
+      return [];
     }
     const end = Math.min(text.length, start + matchedLen);
     lineRanges.push({ start, end, line });

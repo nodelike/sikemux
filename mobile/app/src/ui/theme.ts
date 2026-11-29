@@ -3,6 +3,9 @@ import type { AgentType } from '@shared/agents/catalog';
 import type { UiTokens } from '@shared/wire.generated';
 import type { TextStyle } from 'react-native';
 
+/** Zero-alpha white (`0x00ffffff`), never `'transparent'` (`0x00000000`), which Android Fabric conflates with `UndefinedColor`. */
+export const INVISIBLE_TEXT = 'rgba(255, 255, 255, 0)';
+
 /** Aura Noir, the Mac app's default theme, with its neutral ramp mixed the same way (DESIGN.md §3). */
 export const defaultPalette = {
   sunken: '#09090b',

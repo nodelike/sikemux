@@ -17,7 +17,7 @@ import { useT } from '@/i18n';
 import { haptics } from '@/ui/haptics';
 import { Icon } from '@/ui/Icon';
 import { Nav, Screen } from '@/ui/screen';
-import { fonts, type Palette, useColors, useStyles } from '@/ui/theme';
+import { fonts, INVISIBLE_TEXT, type Palette, useColors, useStyles } from '@/ui/theme';
 
 /** One call on a page of its own, as the Mac opens a call in its own tab, with the composer it is answered with. */
 export default function CallScreen() {
@@ -199,7 +199,7 @@ const makeStyles = (colors: Palette) => {
       justifyContent: 'center',
     },
     secret: { minHeight: 44, paddingHorizontal: 8, paddingTop: 6, fontFamily: fonts.ui, fontSize: 14.5, color: colors.ink },
-    hiddenText: { color: 'transparent' },
+    hiddenText: { color: INVISIBLE_TEXT },
     hiddenSize: { fontFamily: fonts.ui, fontSize: 12.5, color: colors.inkDim, paddingHorizontal: 10, paddingBottom: 4 },
   });
 };
