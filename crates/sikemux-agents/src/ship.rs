@@ -4942,6 +4942,9 @@ mod environment_tests {
         ] {
             assert_eq!(seen(&line), [], "{line}");
         }
+        let listed = ["timeout 900 ./deploy.sh".to_owned()];
+        let ships = of_command(&listed[0], &listed, Looks::PastTheShim, cwd, &|_| None);
+        assert!(matches!(ships.as_slice(), [ship] if ship.kind == ShipKind::Deploy));
     }
 
     /// What `xargs` runs on another computer gets arguments nobody wrote in the line, so it is
