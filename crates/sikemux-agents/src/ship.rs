@@ -3423,12 +3423,12 @@ fn with_program_read(words: &[String], set: &dyn Fn(&str) -> Option<String>) -> 
 }
 
 /// Whether a script given `args` from `here` is given only SQL that reads: each of them, apart
-/// from where the shell sends the output, as `2>&1` or `> file`. An argument the shell fills
-/// in, one that names a file or feeds one in with `<`, and no argument at all are not SQL
-/// read here.
+/// from a line break behind a `\` and where the shell sends the output, as `2>&1` or `> file`.
+/// An argument the shell fills in, one that names a file or feeds one in with `<`, and no
+/// argument at all are not SQL read here.
 fn given_only_reads(args: &[String], here: &Path, set: &dyn Fn(&str) -> Option<String>) -> bool {
     let mut given = Vec::new();
-    let mut words = args.iter();
+    let mut words = args.iter().filter(|word| word.as_str() != "\n");
     while let Some(word) = words.next() {
         let operator = word.trim_start_matches(|c: char| c.is_ascii_digit());
         if !operator.starts_with('>') {
@@ -4711,6 +4711,7 @@ mod environment_tests {
             "./q.sh 'select 1'",
             "./q.sh \"select count(*) from orders\" 2>&1 | head -5",
             "./q.sh 'select 1' > out.json",
+            "./q.sh \\\n  'select 1'",
             "timeout 40 renamed 'select 1' 2>/dev/null",
             "bash q.sh 'select 1'",
         ] {
