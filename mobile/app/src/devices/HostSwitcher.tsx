@@ -1,11 +1,12 @@
-import { memo } from 'react';
+import { memo, useCallback } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import type { Device } from '@sikemux/protocol';
 
 import type { Snapshot } from '@/core/protocol';
 import { openCalls } from '@/calls/hostCalls';
-import { useHostStatus, useLive, useQuietReconnect } from '@/devices/hub';
+import { isQuietReconnect, shallowEqual, useHostSlice, type Live } from '@/devices/hub';
 import { deviceName, type PairedDevice } from '@/devices/paired';
+import { hostStatus } from '@/devices/status';
 import { useT } from '@/i18n';
 import { haptics } from '@/ui/haptics';
 import { Icon } from '@/ui/Icon';
@@ -43,12 +44,18 @@ const HostPill = memo(function HostPill({
 }) {
   const styles = useStyles(makeStyles);
   const t = useT();
-  const live = useLive(device.core, watching);
-  const status = useHostStatus(device.core, watching);
-  const quietReconnect = useQuietReconnect(device.core);
-  const showOnline = status.online || (status.stale && quietReconnect);
-  const connecting = !showOnline && status.connecting && !status.problem;
-  const counts = hostActivityCounts(live.snapshot);
+  const selectPill = useCallback(
+    (live: Live) => {
+      const status = hostStatus(live, device, undefined, t);
+      const quiet = isQuietReconnect(device.core);
+      const showOnline = status.online || (status.stale && quiet);
+      const connecting = !showOnline && status.connecting && !status.problem;
+      const counts = hostActivityCounts(live.snapshot);
+      return { showOnline, connecting, asks: counts.asks, working: counts.working };
+    },
+    [device, t],
+  );
+  const { showOnline, connecting, asks, working } = useHostSlice(device.core, selectPill, shallowEqual, watching, !watching);
   const label = accountName || deviceName(device, t);
 
   return (
@@ -69,10 +76,10 @@ const HostPill = memo(function HostPill({
       <Text style={[styles.pillText, selected && styles.pillTextOn]} numberOfLines={1}>
         {label}
       </Text>
-      {counts.asks > 0 ? (
-        <Text style={[styles.count, styles.countAsk]}>{counts.asks}</Text>
-      ) : counts.working > 0 ? (
-        <Text style={[styles.count, styles.countWork]}>{counts.working}</Text>
+      {asks > 0 ? (
+        <Text style={[styles.count, styles.countAsk]}>{asks}</Text>
+      ) : working > 0 ? (
+        <Text style={[styles.count, styles.countWork]}>{working}</Text>
       ) : null}
     </Pressable>
   );

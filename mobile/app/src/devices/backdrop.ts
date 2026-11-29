@@ -1,9 +1,9 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { File, Paths } from 'expo-file-system';
 
 import type { BackdropLook } from '@shared/wire.generated';
 
-import { connectionOf, reloadDevices, useDevices, useLive } from './hub';
+import { connectionOf, reloadDevices, shallowEqual, useDevices, useHostSlice, type Live } from './hub';
 import { updateDevice, type PairedDevice } from './paired';
 import { failures, hostFolder, pathOf } from './savedFiles';
 
@@ -36,22 +36,25 @@ export function forgetBackdrop(core: string, saved: PairedDevice['backdrop']) {
   if (file.exists) file.delete();
 }
 
+const selectBackdrop = (live: Live) => ({
+  published: live.snapshot?.workspace.backdrop,
+  connection: connectionOf(live),
+});
+
 /** What a host draws behind its panes: as it publishes it, or as last seen. Its picture is fetched only when it changes. */
-export function useDeviceBackdrop(core: string): DeviceBackdrop {
-  const live = useLive(core);
+export function useDeviceBackdrop(core: string, paused = false): DeviceBackdrop {
+  const { published, connection } = useHostSlice(core, selectBackdrop, shallowEqual, Boolean(core), paused);
   const { devices } = useDevices();
   const remembered = devices.find((device) => device.core === core)?.backdrop;
-  const published = live.snapshot?.workspace.backdrop;
   const texture = published?.texture;
   const wanted = published ? (published.image ?? null) : undefined;
   const look = published?.look ?? undefined;
   const lookKey = JSON.stringify(look);
-  const connection = connectionOf(live);
 
   const [fetches, setFetches] = useState(0);
 
   useEffect(() => {
-    if (texture === undefined || wanted === undefined) return;
+    if (!core || texture === undefined || wanted === undefined) return;
     if (wanted && wanted !== remembered?.image?.id) {
       const key = `${core}/${wanted}`;
       latest.set(core, wanted);
@@ -92,5 +95,6 @@ export function useDeviceBackdrop(core: string): DeviceBackdrop {
   const shown = texture ?? remembered?.texture ?? false;
   const current = wanted === undefined ? remembered?.image?.id : wanted;
   const image = current && remembered?.image?.id === current ? savedPicture(core, remembered.image).uri : undefined;
-  return { texture: shown, image, look: look ?? remembered?.look };
+  const resolvedLook = look ?? remembered?.look;
+  return useMemo(() => ({ texture: shown, image, look: resolvedLook }), [shown, image, resolvedLook]);
 }

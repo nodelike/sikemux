@@ -137,6 +137,14 @@ function snapshotOf<T>(key: string | null): Snapshot<T> {
   return snap;
 }
 
+export function subscribeCache(key: string, listener: () => void): () => void {
+  return subscribe(key, listener);
+}
+
+export function readCacheSnapshot<T>(key: string | null): Snapshot<T> {
+  return snapshotOf<T>(key);
+}
+
 export function readCache<T>(key: string): T | undefined {
   return (entries.get(key) as Entry<T> | undefined)?.data;
 }

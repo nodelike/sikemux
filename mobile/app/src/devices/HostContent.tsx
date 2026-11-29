@@ -1,5 +1,5 @@
-import { useCallback, useRef, useState } from 'react';
-import { Animated, Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { memo, useCallback, useMemo, useRef, useState } from 'react';
+import { Animated, Platform, Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from 'react-native';
 import MaskedView from '@react-native-masked-view/masked-view';
 import Svg, { Defs, LinearGradient, Rect, Stop } from 'react-native-svg';
 
@@ -14,9 +14,9 @@ import { ChatSearch } from '@/devices/ChatSearch';
 import { Agents, type Tab } from '@/devices/DeviceAgents';
 import { Terminals } from '@/devices/DeviceTerminals';
 import { useForget } from '@/devices/ForgetSheet';
-import { reloadDevices, retry, useDevices, useHostStatus, useLive, useQuietReconnect } from '@/devices/hub';
+import { retry, updatePairedOptimistic, useDevices, useHostStatus, useLive, useQuietReconnect } from '@/devices/hub';
 import { NeedsYouChip, NeedsYouMarks, useNeedsYou } from '@/devices/NeedsYou';
-import { channelLabel, deviceKind, deviceName, type PairedDevice, updateDevice } from '@/devices/paired';
+import { channelLabel, deviceKind, deviceName, type PairedDevice } from '@/devices/paired';
 import { ProjectSheet } from '@/devices/ProjectSheet';
 import { summary } from '@/devices/status';
 import { projectOf } from '@/devices/words';
@@ -196,7 +196,7 @@ const TABS: { tab: Tab; label: string; icon: 'IconAgent' | 'IconTerminal' | 'Ico
 ];
 
 /** Agents, Terminals, Calls and Artifacts as one segmented control, each with its icon in its own colour. */
-export function HostTabs({ tab, calling, onSwitch }: { tab: Tab; calling: number; onSwitch: (tab: Tab) => void }) {
+export const HostTabs = memo(function HostTabs({ tab, calling, onSwitch }: { tab: Tab; calling: number; onSwitch: (tab: Tab) => void }) {
   const colors = useColors();
   const styles = useStyles(makeStyles);
   const t = useT();
@@ -228,7 +228,7 @@ export function HostTabs({ tab, calling, onSwitch }: { tab: Tab; calling: number
       })}
     </View>
   );
-}
+});
 
 function Unpaired({ device }: { device?: PairedDevice }) {
   const styles = useStyles(makeStyles);
@@ -263,6 +263,8 @@ export function HostBody({
   onClosePick,
   scrolled: externalScrolled,
   onHeadHeight,
+  active = true,
+  watching = true,
 }: {
   core: string;
   linkedTab?: Tab;
@@ -273,6 +275,8 @@ export function HostBody({
   onClosePick: () => void;
   scrolled?: Animated.Value;
   onHeadHeight?: (height: number) => void;
+  active?: boolean;
+  watching?: boolean;
 }) {
   const colors = useColors();
   const styles = useStyles(makeStyles);
@@ -280,16 +284,26 @@ export function HostBody({
   const t = useT();
   const { devices } = useDevices();
   const device = devices.find((known) => known.core === core);
-  const live = useLive(core);
-  const status = useHostStatus(core);
-  const quietReconnect = useQuietReconnect(core);
+  const live = useLive(core, watching, !active);
+  const status = useHostStatus(core, watching, !active);
+  const quietReconnect = useQuietReconnect(core, !active);
   const showOnline = status.online || (status.stale && quietReconnect);
   const scrollPause = useScrollPause();
-  const [tab, setTab] = useState<Tab>(linkedTab === 'terminals' || linkedTab === 'calls' || linkedTab === 'pages' ? linkedTab : 'agents');
+  const initialTab: Tab = linkedTab === 'terminals' || linkedTab === 'calls' || linkedTab === 'pages' ? linkedTab : 'agents';
+  const [tab, setTab] = useState<Tab>(initialTab);
+  const [visitedTabs, setVisitedTabs] = useState<Record<Tab, boolean>>(() => ({
+    agents: initialTab === 'agents',
+    terminals: initialTab === 'terminals',
+    calls: initialTab === 'calls',
+    pages: initialTab === 'pages',
+  }));
   const [followedLink, setFollowedLink] = useState(linkedTab);
   if (linkedTab !== followedLink) {
     setFollowedLink(linkedTab);
-    if (linkedTab === 'agents' || linkedTab === 'terminals' || linkedTab === 'calls' || linkedTab === 'pages') setTab(linkedTab);
+    if (linkedTab === 'agents' || linkedTab === 'terminals' || linkedTab === 'calls' || linkedTab === 'pages') {
+      setTab(linkedTab);
+      if (!visitedTabs[linkedTab]) setVisitedTabs((prev) => ({ ...prev, [linkedTab]: true }));
+    }
   }
   const [pagesRefresh, setPagesRefresh] = useState(0);
   const [pagesRefreshing, setPagesRefreshing] = useState(false);
@@ -310,21 +324,27 @@ export function HostBody({
   const scope = snapshot?.workspace.projects.find((project) => project.id === device?.project);
   const calling = scope ? (scope.calls ?? 0) : openCalls(snapshot).length;
   const [filter, setFilter] = useState('all');
-  const providers = [
-    ...new Set([
-      ...(snapshot?.chats.filter((chat) => !scope || projectOf(snapshot, chat.agentId) === scope.id).map((chat) => chat.provider) ?? []),
-      ...(snapshot?.recent.filter((chat) => !scope || chat.project === scope.id).map((chat) => chat.provider) ?? []),
-    ]),
-  ];
+  const providers = useMemo(
+    () => [
+      ...new Set([
+        ...(snapshot?.chats.filter((chat) => !scope || projectOf(snapshot, chat.agentId) === scope.id).map((chat) => chat.provider) ?? []),
+        ...(snapshot?.recent.filter((chat) => !scope || chat.project === scope.id).map((chat) => chat.provider) ?? []),
+      ]),
+    ],
+    [snapshot, scope],
+  );
   const provider = providers.includes(filter) ? filter : 'all';
   const filtering = tab === 'agents' && providers.length > 1;
-  const scopeTo = (project: string | null) => {
-    onClosePick();
-    if (project) noteOpenProject(core, project);
-    updateDevice(core, { project: project ?? undefined })
-      .then(reloadDevices)
-      .catch((error: unknown) => console.warn('sikemux: could not keep the project this host shows', error));
-  };
+  const scopeTo = useCallback(
+    (project: string | null) => {
+      onClosePick();
+      if (project) noteOpenProject(core, project);
+      updatePairedOptimistic(core, { project: project ?? undefined }).catch((error: unknown) =>
+        console.warn('sikemux: could not keep the project this host shows', error),
+      );
+    },
+    [core, onClosePick],
+  );
   const [ownScrolled] = useState(() => new Animated.Value(0));
   const scrolled = externalScrolled ?? ownScrolled;
   const [headHeight, setHeadHeight] = useState(0);
@@ -332,6 +352,11 @@ export function HostBody({
   const unpinned = scrolled.interpolate({
     inputRange: [headHeight - barHeight - FADE, headHeight],
     outputRange: [1, 0],
+    extrapolate: 'clamp',
+  });
+  const pinnedOverlay = scrolled.interpolate({
+    inputRange: [headHeight - barHeight - FADE, headHeight],
+    outputRange: [0, 1],
     extrapolate: 'clamp',
   });
   const barTop = scrolled.interpolate({
@@ -347,10 +372,13 @@ export function HostBody({
   const hostName = device ? deviceName(device, t) : t('Host');
   const projectLabel = scope?.name ?? t('All projects');
   const pickable = !!snapshot && !status.unpaired && (snapshot.workspace.projects.length > 0 || providers.length > 1);
-  const switchTo = (next: Tab) => {
-    if (next !== tab) haptics.select();
-    setTab(next);
-  };
+  const switchTo = useCallback((next: Tab) => {
+    setTab((current) => {
+      if (next !== current) haptics.select();
+      return next;
+    });
+    setVisitedTabs((prev) => (prev[next] ? prev : { ...prev, [next]: true }));
+  }, []);
 
   if (status.unpaired) {
     return (
@@ -414,77 +442,111 @@ export function HostBody({
     );
   }
 
+  const scrollContent = (
+    <Animated.ScrollView
+      ref={list}
+      {...scrollPause}
+      showsVerticalScrollIndicator={false}
+      onScroll={Animated.event([{ nativeEvent: { contentOffset: { y: scrolled } } }], { useNativeDriver: true })}
+      scrollEventThrottle={16}
+      keyboardShouldPersistTaps="handled"
+      keyboardDismissMode="on-drag"
+      refreshControl={
+        tab === 'pages' ? (
+          <RefreshControl
+            refreshing={pagesRefreshing}
+            onRefresh={() => setPagesRefresh((count) => count + 1)}
+            tintColor={colors.accent}
+            colors={[colors.accent]}
+            progressBackgroundColor={colors.raised}
+          />
+        ) : undefined
+      }
+      style={showOnline ? undefined : styles.stale}
+      accessibilityHint={showOnline ? undefined : t('Out of date until the host answers again')}
+      contentContainerStyle={{ paddingBottom: bottom + 24 }}>
+      <View ref={content} collapsable={false}>
+        <View
+          onLayout={(event) => {
+            const h = event.nativeEvent.layout.height;
+            setHeadHeight(h);
+            onHeadHeight?.(h);
+          }}>
+          <ProjectHead
+            title={projectLabel}
+            line={shownFacts}
+            provider={filtering && provider !== 'all' ? provider : undefined}
+            onPick={pickable ? onOpenPick : undefined}
+          />
+        </View>
+        <View style={{ height: barHeight }} />
+        <View style={styles.body}>
+          {visitedTabs.agents ? (
+            <View style={tab === 'agents' ? undefined : styles.hiddenTab}>
+              <NeedsYouMarks value={needs.marks}>
+                <Agents
+                  core={core}
+                  snapshot={snapshot}
+                  scope={scope}
+                  provider={provider}
+                  full={device?.access === 'full'}
+                  hostName={hostName}
+                  onTab={switchTo}
+                />
+              </NeedsYouMarks>
+            </View>
+          ) : null}
+          {visitedTabs.terminals ? (
+            <View style={tab === 'terminals' ? undefined : styles.hiddenTab}>
+              <Terminals snapshot={snapshot} scope={scope} />
+            </View>
+          ) : null}
+          {visitedTabs.calls ? (
+            <View style={tab === 'calls' ? undefined : styles.hiddenTab}>
+              <CallsTab core={core} snapshot={snapshot} scope={scope} />
+            </View>
+          ) : null}
+          {visitedTabs.pages ? (
+            <View style={tab === 'pages' ? undefined : styles.hiddenTab}>
+              <PagesTab
+                core={core}
+                snapshot={snapshot}
+                scope={scope}
+                refreshSignal={pagesRefresh}
+                onRefreshingChange={setPagesRefreshing}
+                active={active && tab === 'pages'}
+              />
+            </View>
+          ) : null}
+        </View>
+      </View>
+    </Animated.ScrollView>
+  );
+
   return (
     <>
       <View style={styles.list} onLayout={(event) => setListHeight(event.nativeEvent.layout.height)}>
-        <MaskedView style={styles.list} maskElement={<UnderBar height={barHeight} open={unpinned} bottom={bottom + 24} />}>
-          <Animated.ScrollView
-            ref={list}
-            {...scrollPause}
-            showsVerticalScrollIndicator={false}
-            onScroll={Animated.event([{ nativeEvent: { contentOffset: { y: scrolled } } }], { useNativeDriver: true })}
-            scrollEventThrottle={16}
-            keyboardShouldPersistTaps="handled"
-            keyboardDismissMode="on-drag"
-            refreshControl={
-              tab === 'pages' ? (
-                <RefreshControl
-                  refreshing={pagesRefreshing}
-                  onRefresh={() => setPagesRefresh((count) => count + 1)}
-                  tintColor={colors.accent}
-                  colors={[colors.accent]}
-                  progressBackgroundColor={colors.raised}
-                />
-              ) : undefined
-            }
-            style={showOnline ? undefined : styles.stale}
-            accessibilityHint={showOnline ? undefined : t('Out of date until the host answers again')}
-            contentContainerStyle={{ paddingBottom: bottom + 24 }}>
-            <View ref={content} collapsable={false}>
-              <View
-                onLayout={(event) => {
-                  const h = event.nativeEvent.layout.height;
-                  setHeadHeight(h);
-                  onHeadHeight?.(h);
-                }}>
-                <ProjectHead
-                  title={projectLabel}
-                  line={shownFacts}
-                  provider={filtering && provider !== 'all' ? provider : undefined}
-                  onPick={pickable ? onOpenPick : undefined}
-                />
-              </View>
-              <View style={{ height: barHeight }} />
-              <View style={styles.body}>
-                {tab === 'agents' ? (
-                  <NeedsYouMarks value={needs.marks}>
-                    <Agents
-                      core={core}
-                      snapshot={snapshot}
-                      scope={scope}
-                      provider={provider}
-                      full={device?.access === 'full'}
-                      hostName={hostName}
-                      onTab={switchTo}
-                    />
-                  </NeedsYouMarks>
-                ) : tab === 'terminals' ? (
-                  <Terminals snapshot={snapshot} scope={scope} />
-                ) : tab === 'calls' ? (
-                  <CallsTab core={core} snapshot={snapshot} scope={scope} />
-                ) : (
-                  <PagesTab
-                    core={core}
-                    snapshot={snapshot}
-                    scope={scope}
-                    refreshSignal={pagesRefresh}
-                    onRefreshingChange={setPagesRefreshing}
-                  />
-                )}
-              </View>
-            </View>
-          </Animated.ScrollView>
-        </MaskedView>
+        {Platform.OS === 'android' ? (
+          <>
+            {scrollContent}
+            <Animated.View pointerEvents="none" style={[styles.topFade, { height: barHeight + FADE, opacity: pinnedOverlay }]}>
+              <View style={{ height: barHeight, backgroundColor: colors.ground }} />
+              <Svg width="100%" height={FADE}>
+                <Defs>
+                  <LinearGradient id="android-under-bar" x1="0" y1="0" x2="0" y2="1">
+                    <Stop offset="0" stopColor={colors.ground} stopOpacity={1} />
+                    <Stop offset="1" stopColor={colors.ground} stopOpacity={0} />
+                  </LinearGradient>
+                </Defs>
+                <Rect x="0" y="0" width="100%" height="100%" fill="url(#android-under-bar)" />
+              </Svg>
+            </Animated.View>
+          </>
+        ) : (
+          <MaskedView style={styles.list} maskElement={<UnderBar height={barHeight} open={unpinned} bottom={bottom + 24} />}>
+            {scrollContent}
+          </MaskedView>
+        )}
         <Animated.View
           onLayout={(event) => setBarHeight(event.nativeEvent.layout.height)}
           style={[styles.barFloat, { transform: [{ translateY: barTop }] }]}>
@@ -589,6 +651,8 @@ const makeStyles = (colors: Palette) => {
     },
     countText: { fontFamily: fonts.uiSemibold, fontSize: 11, color: colors.ground },
     body: { paddingHorizontal: 16 },
+    hiddenTab: { display: 'none' },
+    topFade: { position: 'absolute', top: 0, left: 0, right: 0 },
     tail: { flexDirection: 'row', alignItems: 'center', gap: 8 },
     faces: { flexDirection: 'row' },
     face: { width: 16, height: 16, alignItems: 'center', justifyContent: 'center' },

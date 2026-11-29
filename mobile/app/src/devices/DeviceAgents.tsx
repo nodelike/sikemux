@@ -1,4 +1,4 @@
-import { Fragment, memo, useState, type ReactNode } from 'react';
+import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { LayoutAnimation, Pressable, StyleSheet, View } from 'react-native';
 import { router } from 'expo-router';
 
@@ -140,7 +140,7 @@ function keptStill(teams: Team[], held: string[] | undefined): Team[] {
 }
 
 /** The host's agents: its open agents in one list, each with its own state, then its recent chats. */
-export function Agents({
+export const Agents = memo(function Agents({
   core,
   snapshot,
   scope,
@@ -160,17 +160,37 @@ export function Agents({
   const styles = useStyles(makeStyles);
   const t = useT();
   const minute = useMinute();
-  const { main: open, snoozed } = itemsOf(snapshot, scope, provider);
+  const { main: open, snoozed } = useMemo(() => itemsOf(snapshot, scope, provider), [snapshot, scope, provider]);
   const foldedKeys = useFoldedKeys();
-  const folded = new Set(foldedKeys.flatMap((key) => (key.startsWith(teamFold('')) ? [key.slice(teamFold('').length)] : [])));
-  const needingAbove = above(
-    open,
-    open.filter((item) => item.agent?.group === 'blocked').map((item) => item.id),
+  const folded = useMemo(
+    () => new Set(foldedKeys.flatMap((key) => (key.startsWith(teamFold('')) ? [key.slice(teamFold('').length)] : []))),
+    [foldedKeys],
+  );
+  const needingAbove = useMemo(
+    () =>
+      above(
+        open,
+        open.filter((item) => item.agent?.group === 'blocked').map((item) => item.id),
+      ),
+    [open],
   );
   const animating = useAnimating();
-  // The projects' order while a finger is on the list, so a tap never lands on a row that moved under it.
+  // Hold team order while a finger is down without re-rendering on every touch gesture.
+  const touchingRef = useRef(false);
+  const lastOrderIdsRef = useRef<string[]>([]);
   const [touchOrder, setTouchOrder] = useState<string[]>();
-  const teams = keptStill(teamsOf(snapshot, open, scope, provider), touchOrder);
+  const rawTeams = useMemo(() => teamsOf(snapshot, open, scope, provider), [snapshot, open, scope, provider]);
+  const rawOrder = rawTeams.map((team) => team.id).join('|');
+  useEffect(() => {
+    const ids = rawTeams.map((team) => team.id);
+    if (touchingRef.current && lastOrderIdsRef.current.length > 0 && lastOrderIdsRef.current.join('|') !== rawOrder) {
+      setTouchOrder((current) => current ?? lastOrderIdsRef.current);
+    } else if (!touchingRef.current) {
+      lastOrderIdsRef.current = ids;
+    }
+  }, [rawOrder, rawTeams]);
+
+  const teams = useMemo(() => keptStill(rawTeams, touchOrder), [rawTeams, touchOrder]);
   const order = teams.map((team) => team.id).join('|');
   const [shownOrder, setShownOrder] = useState(order);
   if (shownOrder !== order) {
@@ -179,19 +199,26 @@ export function Agents({
     if (animating) LayoutAnimation.configureNext(LayoutAnimation.create(280, 'easeInEaseOut', 'opacity'));
   }
   const [snoozing, setSnoozing] = useState<string>();
-  const hold = (shown: AgentShown) => setSnoozing(shown.agentId);
+  const hold = useCallback((shown: AgentShown) => setSnoozing(shown.agentId), []);
   const onHold = full ? hold : undefined;
+  const openTerminals = useCallback(() => onTab('terminals'), [onTab]);
   const snoozingShown = snoozing ? snapshot.inbox.agents.find((agent) => agent.agentId === snoozing) : undefined;
-  const nameOf = (id: string | undefined) =>
-    id === undefined
-      ? undefined
-      : ((snapshot.inbox.agents.find((agent) => agent.agentId === id) ?? snapshot.inbox.remoteAgents.find((agent) => agent.agentId === id))
-          ?.name ?? undefined);
+  const namesById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const agent of snapshot.inbox.agents) {
+      if (agent.name) map.set(agent.agentId, agent.name);
+    }
+    for (const worker of snapshot.inbox.remoteAgents) {
+      if (worker.name && !map.has(worker.agentId)) map.set(worker.agentId, worker.name);
+    }
+    return map;
+  }, [snapshot.inbox.agents, snapshot.inbox.remoteAgents]);
+
   const row = (placed: Placed<Item>, folds: boolean) => {
     const { item } = placed;
     const fold = folds && placed.below > 0 ? { count: placed.below, open: !folded.has(item.id) } : undefined;
     const teamNeedsYou = fold != null && !fold.open && needingAbove.has(item.id);
-    const lead = nameOf(placed.leadApart);
+    const lead = placed.leadApart ? namesById.get(placed.leadApart) : undefined;
     return (
       <NeedsYouMark key={item.id} id={item.id} on={item.agent?.group === 'blocked' || teamNeedsYou}>
         <TreeLines depth={placed.depth} lines={placed.lines} open={placed.open}>
@@ -212,7 +239,7 @@ export function Agents({
             <TerminalAgentRow
               shown={item.agent}
               minute={minute}
-              onOpen={() => onTab('terminals')}
+              onOpen={openTerminals}
               onHold={onHold}
               lead={lead}
               foldCount={fold?.count}
@@ -224,16 +251,20 @@ export function Agents({
       </NeedsYouMark>
     );
   };
-  const away = tree(snoozed, leafOf, 0, new Set());
+  const away = useMemo(() => tree(snoozed, leafOf, 0, new Set()), [snoozed]);
+  const handleTouchStart = useCallback(() => {
+    touchingRef.current = true;
+  }, []);
+  const handleTouchRelease = useCallback(() => {
+    touchingRef.current = false;
+    setTouchOrder((current) => (current ? undefined : current));
+  }, []);
 
   return (
     <>
       <AwayNote />
       {teams.some((team) => team.project || team.items.length) ? (
-        <View
-          onTouchStart={() => setTouchOrder((now) => now ?? teams.map((team) => team.id))}
-          onTouchEnd={() => setTouchOrder(undefined)}
-          onTouchCancel={() => setTouchOrder(undefined)}>
+        <View onTouchStart={handleTouchStart} onTouchEnd={handleTouchRelease} onTouchCancel={handleTouchRelease}>
           <Rows style={styles.open}>
             {teams.map((team) => {
               const { led, own } = team.project ? byStarter(team.items) : { led: [], own: team.items };
@@ -275,7 +306,7 @@ export function Agents({
       ) : null}
     </>
   );
-}
+});
 
 /** A project's @Chief row, marked for the list's edge while it needs the person. */
 function ChiefTeamRow({

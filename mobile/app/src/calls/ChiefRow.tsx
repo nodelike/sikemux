@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { router } from 'expo-router';
 
@@ -23,7 +23,7 @@ import { fonts, type Palette, useColors, useStyles } from '@/ui/theme';
  * A chief that lives on another host is tagged with that host and opens there, and while that host is out of reach
  * the row offers to take the chief over on this one.
  */
-export function ChiefRow({
+export const ChiefRow = memo(function ChiefRow({
   core,
   project,
   shown,
@@ -143,7 +143,7 @@ export function ChiefRow({
       onPress={open}
     />
   );
-}
+});
 
 const makeStyles = (colors: Palette) => {
   return StyleSheet.create({

@@ -1,15 +1,18 @@
-import { useCallback, useEffect, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from 'react';
 import type { ConnectionLike } from '@sikemux/native';
 
 import { callHost } from '@/core/hostCalls';
 import {
   fetchQuery,
   forgetCache,
+  hydrateCache,
   invalidateCache,
   patchCache,
   patchMatching,
   primeCache,
   readCache,
+  readCacheSnapshot,
+  subscribeCache,
   useSwr,
   type SwrResult,
 } from '@/core/swr';
@@ -252,6 +255,121 @@ export function recordPageShare(core: string, id: string, nextShare: PageShare |
 export function primePagesList(core: string, listed: ListedPage[], project?: string) {
   rememberPages(core, listed);
   primeCache(pagesListKey(core, project), listed, { diskKey: `pages:${core}:${project ?? 'all'}` });
+}
+
+export function useMultiHostPagesList(
+  hosts: readonly { core: string; connection?: ConnectionLike }[],
+  opts: { words?: string; enabled: boolean; refreshSignal?: number },
+): {
+  byCore: Readonly<Record<string, ListedPage[] | undefined>>;
+  loading: boolean;
+  revalidate: (force?: boolean) => Promise<void>;
+} {
+  const words = opts.words ?? '';
+  const enabled = opts.enabled;
+  const refreshSignal = opts.refreshSignal ?? 0;
+
+  const coresKey = hosts.map((host) => host.core).join('\0');
+  const connectedKey = hosts
+    .filter((host) => Boolean(host.connection))
+    .map((host) => host.core)
+    .join('\0');
+  const stableCores = useMemo(() => (coresKey ? coresKey.split('\0') : []), [coresKey]);
+
+  const hostsRef = useRef(hosts);
+  useEffect(() => {
+    hostsRef.current = hosts;
+  });
+
+  const subscribe = useCallback(
+    (listener: () => void) => {
+      if (!stableCores.length) return () => {};
+      const unsubs = stableCores.map((core) => subscribeCache(pagesListKey(core, undefined, words), listener));
+      return () => unsubs.forEach((off) => off());
+    },
+    [stableCores, words],
+  );
+
+  const snapCache = useRef<{ byCore: Record<string, ListedPage[] | undefined>; anyFetching: boolean; anyData: boolean }>({
+    byCore: {},
+    anyFetching: false,
+    anyData: false,
+  });
+
+  const getSnapshot = useCallback(() => {
+    const prev = snapCache.current;
+    let same = Object.keys(prev.byCore).length === stableCores.length;
+    let anyFetching = false;
+    let anyData = false;
+    const nextByCore: Record<string, ListedPage[] | undefined> = {};
+    for (const core of stableCores) {
+      const entry = readCacheSnapshot<ListedPage[]>(pagesListKey(core, undefined, words));
+      nextByCore[core] = entry.data;
+      if (entry.fetching) anyFetching = true;
+      if (entry.data !== undefined) anyData = true;
+      if (same && prev.byCore[core] !== entry.data) same = false;
+    }
+    if (same && prev.anyFetching === anyFetching && prev.anyData === anyData) return prev;
+    const next = { byCore: nextByCore, anyFetching, anyData };
+    snapCache.current = next;
+    return next;
+  }, [stableCores, words]);
+
+  const snap = useSyncExternalStore(subscribe, getSnapshot);
+
+  const revalidate = useCallback(
+    async (force = false) => {
+      await Promise.allSettled(
+        hostsRef.current.map(async ({ core, connection }) => {
+          const key = pagesListKey(core, undefined, words);
+          const diskKey = words ? undefined : `pages:${core}:all`;
+          if (diskKey) await hydrateCache<ListedPage[]>(key, diskKey, isPageList);
+          if (!connection) return;
+          await fetchQuery(
+            key,
+            async () => {
+              const listed = await listPages(connection, words ? { words } : {});
+              rememberPages(core, listed);
+              return listed;
+            },
+            { staleMs: PAGES_STALE_MS, force, diskKey },
+          );
+        }),
+      );
+    },
+    [words],
+  );
+
+  useEffect(() => {
+    if (words || !stableCores.length) return;
+    for (const core of stableCores) {
+      void hydrateCache<ListedPage[]>(pagesListKey(core, undefined, ''), `pages:${core}:all`, isPageList);
+    }
+  }, [stableCores, words]);
+
+  const lastRefresh = useRef(refreshSignal);
+  useEffect(() => {
+    if (!enabled) return;
+    const forced = refreshSignal !== lastRefresh.current;
+    lastRefresh.current = refreshSignal;
+    void revalidate(forced);
+  }, [enabled, connectedKey, words, refreshSignal, revalidate]);
+
+  useEffect(() => {
+    for (const core of stableCores) {
+      const list = snap.byCore[core];
+      if (list) rememberPages(core, list);
+    }
+  }, [stableCores, snap.byCore]);
+
+  return useMemo(
+    () => ({
+      byCore: snap.byCore,
+      loading: !snap.anyData && snap.anyFetching,
+      revalidate,
+    }),
+    [snap.byCore, snap.anyData, snap.anyFetching, revalidate],
+  );
 }
 
 export function usePagesRevision(core: string): number {

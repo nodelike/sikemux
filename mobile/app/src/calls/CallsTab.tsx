@@ -1,3 +1,4 @@
+import { memo, useMemo } from 'react';
 import { StyleSheet, Text, View } from 'react-native';
 import { router } from 'expo-router';
 
@@ -18,14 +19,17 @@ import { fonts, type Palette, useColors, useStyles } from '@/ui/theme';
  * Open calls a host puts to the person, in the project in view or in every project: each its question with the project
  * and how long it has waited. Tapping opens the call to answer it.
  */
-export function CallsTab({ core, snapshot, scope }: { core: string; snapshot: Snapshot; scope?: ProjectInfo }) {
+export const CallsTab = memo(function CallsTab({ core, snapshot, scope }: { core: string; snapshot: Snapshot; scope?: ProjectInfo }) {
   const colors = useColors();
   const styles = useStyles(makeStyles);
   const minute = useMinute();
   const t = useT();
-  const open = openCalls(snapshot, scope);
-  const projectName = (call: PersonCall) =>
-    snapshot.workspace.projects.find((project) => project.path === call.project)?.name ?? call.project.split('/').pop() ?? call.project;
+  const open = useMemo(() => openCalls(snapshot, scope), [snapshot, scope]);
+  const projectsByPath = useMemo(
+    () => new Map(snapshot.workspace.projects.map((project) => [project.path, project.name])),
+    [snapshot.workspace.projects],
+  );
+  const projectName = (call: PersonCall) => projectsByPath.get(call.project) ?? call.project.split('/').pop() ?? call.project;
 
   if (!open.length) {
     return <EmptyState icon="IconMessage" text={t(NO_CALLS)} />;
@@ -54,7 +58,7 @@ export function CallsTab({ core, snapshot, scope }: { core: string; snapshot: Sn
       ))}
     </Rows>
   );
-}
+});
 
 const makeStyles = (colors: Palette) => {
   return StyleSheet.create({

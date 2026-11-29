@@ -76,24 +76,26 @@ const ArtifactRow = memo(function ArtifactRow({
   );
 });
 
-export function PagesTab({
+export const PagesTab = memo(function PagesTab({
   core,
   snapshot,
   scope,
   refreshSignal,
   onRefreshingChange,
+  active = true,
 }: {
   core: string;
   snapshot: Snapshot;
   scope?: ProjectInfo;
   refreshSignal: number;
   onRefreshingChange?: (refreshing: boolean) => void;
+  active?: boolean;
 }) {
   const colors = useColors();
   const styles = useStyles(makeStyles);
   const type = useType();
   const t = useT();
-  const live = useLive(core);
+  const live = useLive(core, active, !active);
   const connection = connectionOf(live);
   const focused = useIsFocused();
   const minute = useMinute();
@@ -120,7 +122,7 @@ export function PagesTab({
   } = usePagesList(core, connection, {
     project: scope?.path,
     words,
-    enabled: focused,
+    enabled: focused && active,
     refreshSignal: revision,
   });
 
@@ -232,7 +234,7 @@ export function PagesTab({
       )}
     </View>
   );
-}
+});
 
 const makeStyles = (colors: Palette) =>
   StyleSheet.create({

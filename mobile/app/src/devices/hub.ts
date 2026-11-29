@@ -698,12 +698,30 @@ export function isQuietReconnect(core: string): boolean {
   return found.quiet;
 }
 
-export function useQuietReconnect(core: string): boolean {
-  return useHost(core, () => isQuietReconnect(core));
+const NOOP_UNSUB = () => {};
+
+export function useQuietReconnect(core: string, paused = false): boolean {
+  const cached = useRef<{ has: boolean; value: boolean }>({ has: false, value: false });
+  const subscribe = useCallback((listener: () => void) => (paused ? NOOP_UNSUB : subscribeHost(core, listener)), [core, paused]);
+  const read = useCallback(() => {
+    if (paused && cached.current.has) return cached.current.value;
+    const next = isQuietReconnect(core);
+    cached.current = { has: true, value: next };
+    return next;
+  }, [core, paused]);
+  return useSyncExternalStore(subscribe, read);
 }
 
-function useHost<T>(core: string, read: () => T): T {
-  return useSyncExternalStore((listener) => subscribeHost(core, listener), read);
+function useHost<T>(core: string, read: () => T, paused = false): T {
+  const cached = useRef<{ has: boolean; value: T }>({ has: false, value: undefined as T });
+  const subscribe = useCallback((listener: () => void) => (paused ? NOOP_UNSUB : subscribeHost(core, listener)), [core, paused]);
+  const get = useCallback(() => {
+    if (paused && cached.current.has) return cached.current.value;
+    const next = read();
+    cached.current = { has: true, value: next };
+    return next;
+  }, [paused, read]);
+  return useSyncExternalStore(subscribe, get);
 }
 
 /** Shallow equality for plain objects or arrays returned by `useHostSlice`. */
@@ -729,16 +747,23 @@ export function shallowEqual<T>(a: T, b: T): boolean {
  * Subscribes to a narrow slice of one host's live state; unrelated `DeviceView` updates that leave the
  * selected slice equal (by `eq`, default `Object.is`) trigger zero re-renders.
  */
-export function useHostSlice<T>(core: string, selector: (live: Live) => T, eq: (a: T, b: T) => boolean = Object.is, watching = true): T {
+export function useHostSlice<T>(
+  core: string,
+  selector: (live: Live) => T,
+  eq: (a: T, b: T) => boolean = Object.is,
+  watching = true,
+  paused = false,
+): T {
   useEffect(() => (watching ? watch(core) : undefined), [core, watching]);
   const cached = useRef<{ has: boolean; value: T }>({ has: false, value: undefined as T });
-  const subscribe = useCallback((listener: () => void) => subscribeHost(core, listener), [core]);
+  const subscribe = useCallback((listener: () => void) => (paused ? NOOP_UNSUB : subscribeHost(core, listener)), [core, paused]);
   const getSnapshot = useCallback(() => {
+    if (paused && cached.current.has) return cached.current.value;
     const next = selector(liveOf(core));
     if (cached.current.has && eq(cached.current.value, next)) return cached.current.value;
     cached.current = { has: true, value: next };
     return next;
-  }, [core, selector, eq]);
+  }, [core, selector, eq, paused]);
   return useSyncExternalStore(subscribe, getSnapshot);
 }
 
@@ -749,15 +774,16 @@ export function connectionOf(live: Live | undefined): ConnectionLike | undefined
 
 /**
  * One device's live state; the device stays connected while this is mounted and `watching`. Only that host's
- * changes re-render.
+ * changes re-render; pass `paused` while covered by another screen to freeze re-renders until refocused.
  */
-export function useLive(core: string, watching = true): Live {
+export function useLive(core: string, watching = true, paused = false): Live {
   useEffect(() => (watching ? watch(core) : undefined), [core, watching]);
-  return useHost(core, () => liveOf(core));
+  const read = useCallback(() => liveOf(core), [core]);
+  return useHost(core, read, paused);
 }
 
 /** Every listed host's live state, watching each while mounted; only changes on those hosts re-render. */
-export function useAllLive(cores: readonly string[], watching = true): Readonly<Record<string, Live>> {
+export function useAllLive(cores: readonly string[], watching = true, paused = false): Readonly<Record<string, Live>> {
   const key = cores.join('\0');
   const stableCores = useMemo(() => (key ? key.split('\0') : []), [key]);
   useEffect(() => {
@@ -767,16 +793,19 @@ export function useAllLive(cores: readonly string[], watching = true): Readonly<
   }, [stableCores, watching]);
 
   const cache = useRef<Readonly<Record<string, Live>>>({});
+  const hasCache = useRef(false);
   const subscribe = useCallback(
     (listener: () => void) => {
+      if (paused) return NOOP_UNSUB;
       const off = stableCores.map((core) => subscribeHost(core, listener));
       return () => off.forEach((fn) => fn());
     },
-    [stableCores],
+    [stableCores, paused],
   );
   const getSnapshot = useCallback(() => {
+    if (paused && hasCache.current) return cache.current;
     const prev = cache.current;
-    let same = Object.keys(prev).length === stableCores.length;
+    let same = hasCache.current && Object.keys(prev).length === stableCores.length;
     if (same) {
       for (const core of stableCores) {
         if (prev[core] !== liveOf(core)) {
@@ -789,21 +818,23 @@ export function useAllLive(cores: readonly string[], watching = true): Readonly<
     const next: Record<string, Live> = {};
     for (const core of stableCores) next[core] = liveOf(core);
     cache.current = next;
+    hasCache.current = true;
     return next;
-  }, [stableCores]);
+  }, [stableCores, paused]);
 
   return useSyncExternalStore(subscribe, getSnapshot);
 }
 
 /** A host's live state only while `needed`, for a screen already watching it; until then its changes re-render nothing. */
 export function useLiveWhile(core: string, needed: boolean): Live | undefined {
-  return useHost(core, () => (needed ? liveOf(core) : undefined));
+  const read = useCallback(() => (needed ? liveOf(core) : undefined), [core, needed]);
+  return useHost(core, read);
 }
 
 /** How a host is doing, worded as the screens show it; the device stays connected while this is mounted and `watching`. */
-export function useHostStatus(core: string, watching = true): HostStatus {
+export function useHostStatus(core: string, watching = true, paused = false): HostStatus {
   const t = useT();
-  const live = useLive(core, watching);
+  const live = useLive(core, watching, paused);
   const device = useExternalValue(paired, ({ devices }) => devices.find((known) => known.core === core));
   return useMemo(() => hostStatus(live, device, undefined, t), [live, device, t]);
 }

@@ -1,5 +1,5 @@
 import { createContext, memo, type ReactNode, useContext, useEffect, useMemo, useState } from 'react';
-import { Animated, Easing } from 'react-native';
+import { Animated, Easing, Platform } from 'react-native';
 import { SvgXml } from 'react-native-svg';
 
 import { buddyStateOfTurn, type BuddyState } from '@shared/buddies/catalogue';
@@ -28,24 +28,72 @@ const MOTION: Partial<Record<BuddyState, Motion>> = {
   error: { axis: 'translateX', ms: 500, at: [0, 0.25, 0.5, 0.75, 1], by: [0, 0.5, -0.5, 0.3, 0] },
 };
 
-let nextUid = 0;
+// One shared native driver clock per motion state keeps dozens of active buddy rows on 1-3 loops total.
+type SharedClock = { value: Animated.Value; loop: Animated.CompositeAnimation | null; refs: number };
+const clocks = new Map<BuddyState, SharedClock>();
 
-function Moving({ motion, scale, children }: { motion: Motion; scale: number; children: ReactNode }) {
-  const [phase] = useState(() => new Animated.Value(0));
-  useEffect(() => {
+function getClock(state: BuddyState): SharedClock {
+  let clock = clocks.get(state);
+  if (!clock) {
+    clock = { value: new Animated.Value(0), loop: null, refs: 0 };
+    clocks.set(state, clock);
+  }
+  return clock;
+}
+
+function retainClock(state: BuddyState, motion: Motion): Animated.Value {
+  const clock = getClock(state);
+  clock.refs += 1;
+  if (clock.refs === 1) {
+    clock.value.setValue(0);
     const step = (toValue: number) =>
-      Animated.timing(phase, {
+      Animated.timing(clock.value, {
         toValue,
         duration: motion.ms,
         easing: motion.bounce ? Easing.inOut(Easing.ease) : Easing.linear,
         useNativeDriver: true,
       });
-    phase.setValue(0);
-    const loop = Animated.loop(motion.bounce ? Animated.sequence([step(1), step(0)]) : step(1));
-    loop.start();
-    return () => loop.stop();
-  }, [phase, motion]);
-  const offset = phase.interpolate({ inputRange: motion.at, outputRange: motion.by.map((units) => units * scale) });
+    clock.loop = Animated.loop(motion.bounce ? Animated.sequence([step(1), step(0)]) : step(1));
+    clock.loop.start();
+  }
+  return clock.value;
+}
+
+function releaseClock(state: BuddyState) {
+  const clock = clocks.get(state);
+  if (!clock) return;
+  clock.refs = Math.max(0, clock.refs - 1);
+  if (clock.refs === 0) {
+    clock.loop?.stop();
+    clock.loop = null;
+  }
+}
+
+let nextUid = 0;
+const XML_CACHE_LIMIT = 256;
+const xmlCache = new Map<string, string>();
+
+function cachedBuddyXml(look: DrawnFace, state: BuddyState, uid: string, box: string): string {
+  if (Platform.OS === 'web') return buddyMarkup(look.pack, look.shape, look.color, state, uid, box);
+  const key = `${look.pack.id}|${look.shape.id}|${look.color}|${state}|${box}`;
+  const hit = xmlCache.get(key);
+  if (hit) return hit;
+  const xml = buddyMarkup(look.pack, look.shape, look.color, state, 'bd', box);
+  if (xmlCache.size >= XML_CACHE_LIMIT) xmlCache.delete(xmlCache.keys().next().value!);
+  xmlCache.set(key, xml);
+  return xml;
+}
+
+function Moving({ state, motion, scale, children }: { state: BuddyState; motion: Motion; scale: number; children: ReactNode }) {
+  const phase = getClock(state).value;
+  useEffect(() => {
+    retainClock(state, motion);
+    return () => releaseClock(state);
+  }, [state, motion]);
+  const offset = useMemo(
+    () => phase.interpolate({ inputRange: motion.at, outputRange: motion.by.map((units) => units * scale) }),
+    [phase, motion, scale],
+  );
   const transform = motion.axis === 'translateX' ? [{ translateX: offset }] : [{ translateY: offset }];
   return <Animated.View style={{ transform }}>{children}</Animated.View>;
 }
@@ -62,17 +110,16 @@ export const Buddy = memo(function Buddy({
   state: BuddyState;
   size: number;
 }) {
-  const [uid] = useState(() => `bd${++nextUid}`);
-  const { pack, shape, color } = look;
+  const [uid] = useState(() => (Platform.OS === 'web' ? `bd${++nextUid}` : 'bd'));
   const box = look.box ?? FULL_BOX;
-  const xml = useMemo(() => buddyMarkup(pack, shape, color, state, uid, box), [pack, shape, color, state, uid, box]);
+  const xml = useMemo(() => cachedBuddyXml(look, state, uid, box), [look, state, uid, box]);
   const animating = useAnimating();
   const motion = moves && animating ? MOTION[state] : undefined;
   const art = <SvgXml xml={xml} width={size} height={size} />;
   if (!motion) return art;
   const side = Number(box.split(' ')[2]) || 24;
   return (
-    <Moving motion={motion} scale={size / side}>
+    <Moving state={state} motion={motion} scale={size / side}>
       {art}
     </Moving>
   );
@@ -82,7 +129,7 @@ export const Buddy = memo(function Buddy({
  * The face the host gave the agent, otherwise its agent's logo. One the host has not listed, such as a chat about to
  * start, wears the face the host's style gives it while faces are on.
  */
-export function AgentFace({
+export const AgentFace = memo(function AgentFace({
   agentId,
   provider,
   turn,
@@ -123,4 +170,4 @@ export function AgentFace({
   ) : (
     <AgentIcon provider={provider} size={logoSize} />
   );
-}
+});

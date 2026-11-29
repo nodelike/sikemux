@@ -1,4 +1,4 @@
-import { memo } from 'react';
+import { memo, useMemo } from 'react';
 import { StyleSheet, Text, View } from 'react-native';
 
 import { agentLabel } from '@shared/agents/catalog';
@@ -41,21 +41,27 @@ const TerminalRow = memo(function TerminalRow({ session }: { session: SessionInf
   );
 });
 
-export function Terminals({ snapshot, scope }: { snapshot: Snapshot; scope?: ProjectInfo }) {
+export const Terminals = memo(function Terminals({ snapshot, scope }: { snapshot: Snapshot; scope?: ProjectInfo }) {
   const t = useT();
-  const groups = new Map<string, SessionInfo[]>();
-  for (const session of snapshot.sessions) {
-    if (scope && session.project !== scope.id) continue;
-    const project = snapshot.workspace.projects.find((known) => known.id === session.project)?.name ?? t('Other');
-    groups.set(project, [...(groups.get(project) ?? []), session]);
-  }
-  if (!groups.size)
+  const groups = useMemo(() => {
+    const projectById = new Map(snapshot.workspace.projects.map((known) => [known.id, known.name]));
+    const map = new Map<string, SessionInfo[]>();
+    for (const session of snapshot.sessions) {
+      if (scope && session.project !== scope.id) continue;
+      const project = (session.project ? projectById.get(session.project) : undefined) ?? t('Other');
+      const list = map.get(project);
+      if (list) list.push(session);
+      else map.set(project, [session]);
+    }
+    return [...map];
+  }, [snapshot.sessions, snapshot.workspace.projects, scope, t]);
+  if (!groups.length)
     return (
       <EmptyState icon="IconTerminal" text={scope ? t('No terminals in {project}.', { project: scope.name }) : t('No terminals open.')} />
     );
   return (
     <>
-      {[...groups].map(([project, sessions]) => (
+      {groups.map(([project, sessions]) => (
         <View key={project}>
           {scope ? <View style={{ height: 8 }} /> : <SectionLabel>{project}</SectionLabel>}
           <Rows>
@@ -67,7 +73,7 @@ export function Terminals({ snapshot, scope }: { snapshot: Snapshot; scope?: Pro
       ))}
     </>
   );
-}
+});
 
 const makeStyles = (colors: Palette) => {
   return StyleSheet.create({
