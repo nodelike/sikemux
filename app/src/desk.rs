@@ -2481,19 +2481,16 @@ impl Workbench {
                 true
             }
             _ => {
-                let shown = self
+                let Some((owner, page)) = self
                     .desks
                     .read(cx)
-                    .strips
-                    .get(&agent)
-                    .and_then(|strip| strip.active_tab_id.clone());
-                match shown {
-                    Some((owner, page)) => {
-                        self.with_engine(cx, |engine| engine.close_tab_by_person(&owner, &page));
-                        true
-                    }
-                    None => false,
-                }
+                    .displayed_page(&agent)
+                    .map(|page| (page.owner(&agent).to_owned(), page.tab().id.clone()))
+                else {
+                    return false;
+                };
+                self.with_engine(cx, |engine| engine.close_tab_by_person(&owner, &page));
+                true
             }
         }
     }
