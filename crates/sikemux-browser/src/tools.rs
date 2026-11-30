@@ -2936,6 +2936,92 @@ pub(crate) async fn screenshot(
 }
 
 impl BrowserManager {
+    /// Exports tab `tab_id` as a lossless PNG (either full page or visible viewport).
+    pub async fn export_png(
+        &self,
+        agent_id: &str,
+        tab_id: &str,
+        full_page: bool,
+    ) -> Result<Vec<u8>, String> {
+        #[cfg(target_os = "linux")]
+        use crate::linux::page;
+        #[cfg(target_os = "macos")]
+        use crate::macos as page;
+        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+        use crate::no_engine::page;
+        #[cfg(windows)]
+        use crate::windows::page;
+
+        let view = self
+            .loaded_view(agent_id, tab_id)
+            .ok_or_else(|| "the tab is not loaded".to_string())?;
+        let height = if full_page {
+            call(&view, "pageHeight", &[])
+                .await
+                .ok()
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let sender = std::sync::Mutex::new(Some(sender));
+        view.run(move |webview| {
+            let done: Box<dyn FnOnce(Result<Vec<u8>, String>) + Send> = Box::new(move |result| {
+                if let Some(sender) = sender.locked().take() {
+                    let _ = sender.send(result);
+                }
+            });
+            page::snapshot_png(webview, full_page, height, MAX_PAGE_HEIGHT, done);
+        });
+        let limit = if full_page {
+            FULL_PAGE_SHOT_TIMEOUT
+        } else {
+            EVAL_TIMEOUT
+        };
+        match tokio::time::timeout(limit, receiver).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err("PNG export was abandoned".into()),
+            Err(_) => Err("PNG export timed out".into()),
+        }
+    }
+
+    /// Exports tab `tab_id` as a native vector PDF.
+    pub async fn export_pdf(&self, agent_id: &str, tab_id: &str) -> Result<Vec<u8>, String> {
+        #[cfg(target_os = "linux")]
+        use crate::linux::page;
+        #[cfg(target_os = "macos")]
+        use crate::macos as page;
+        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+        use crate::no_engine::page;
+        #[cfg(windows)]
+        use crate::windows::page;
+
+        let view = self
+            .loaded_view(agent_id, tab_id)
+            .ok_or_else(|| "the tab is not loaded".to_string())?;
+        let height = call(&view, "pageHeight", &[])
+            .await
+            .ok()
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let sender = std::sync::Mutex::new(Some(sender));
+        view.run(move |webview| {
+            let done: Box<dyn FnOnce(Result<Vec<u8>, String>) + Send> = Box::new(move |result| {
+                if let Some(sender) = sender.locked().take() {
+                    let _ = sender.send(result);
+                }
+            });
+            page::export_pdf(webview, height, MAX_PAGE_HEIGHT, done);
+        });
+        match tokio::time::timeout(FULL_PAGE_SHOT_TIMEOUT, receiver).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err("PDF export was abandoned".into()),
+            Err(_) => Err("PDF export timed out".into()),
+        }
+    }
+
     /// Captures a card thumbnail of a local artifact offscreen without opening a desk tab.
     pub async fn artifact_picture(&self, agent_id: &str, url: &str) -> Result<Vec<u8>, String> {
         let fixed = crate::viewport::Viewport::sized(1024, 640)?;

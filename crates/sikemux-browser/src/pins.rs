@@ -22,18 +22,30 @@ pub enum PinAnswer {
     LooksRight {
         id: String,
     },
+    /// Removed a queued draft pin before sending.
+    RemoveDraft {
+        agent_id: String,
+        id: String,
+    },
+    /// Updated a queued draft pin's note before sending.
+    UpdateDraft {
+        agent_id: String,
+        id: String,
+        note: String,
+    },
     Nothing,
 }
 
-/// Draws `pins` over the agent's shown page, in the colours and with the words `look` gives.
+/// Draws `pins` and queued `drafts` over the agent's shown page, in the colours and with the words `look` gives.
 pub async fn show(
     manager: &BrowserManager,
     agent_id: &str,
     pins: &Value,
     look: &Value,
+    drafts: &Value,
 ) -> Result<(), String> {
     let (_, view) = active(manager, agent_id)?;
-    call(&view, "pins", &[pins.clone(), look.clone()]).await?;
+    call(&view, "pins", &[pins.clone(), look.clone(), drafts.clone()]).await?;
     Ok(())
 }
 
@@ -57,6 +69,19 @@ pub async fn wait(manager: &BrowserManager, agent_id: &str) -> Result<PinAnswer,
     }
     if let Some(id) = text("/looksRight/id") {
         return Ok(PinAnswer::LooksRight { id });
+    }
+    if let Some(id) = text("/removeDraft/id") {
+        return Ok(PinAnswer::RemoveDraft {
+            agent_id: agent_id.to_owned(),
+            id,
+        });
+    }
+    if let (Some(id), Some(note)) = (text("/updateDraft/id"), text("/updateDraft/note")) {
+        return Ok(PinAnswer::UpdateDraft {
+            agent_id: agent_id.to_owned(),
+            id,
+            note,
+        });
     }
     Ok(PinAnswer::Nothing)
 }

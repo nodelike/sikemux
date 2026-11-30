@@ -79,6 +79,8 @@ pub(crate) struct AgentBrowser {
     /// or that it will not.
     pub(crate) desk_coming: bool,
     pub(crate) viewports: HashMap<String, viewport::Viewport>,
+    /// Per-tab page zoom factor (default 1.0).
+    pub(crate) zooms: HashMap<String, f64>,
     /// The tabs shown with pictures of their page at the other widths beside them.
     pub(crate) all_widths: HashSet<String>,
     /// What each tab's view was last given, so a swipe moving one page every
@@ -1357,6 +1359,7 @@ impl BrowserManager {
             drop(gone);
             let view = agent.views.remove(tab_id);
             agent.viewports.remove(tab_id);
+            agent.zooms.remove(tab_id);
             agent.all_widths.remove(tab_id);
             agent.scroll_y.remove(tab_id);
             self.tabs.locked().remove(tab_id);
@@ -2322,6 +2325,7 @@ impl BrowserManager {
                 Some(fixed) => agent.viewports.insert(tab_id.to_owned(), fixed),
                 None => agent.viewports.remove(tab_id),
             };
+            agent.zooms.remove(tab_id);
             view
         };
         view.set_zoom(1.0);
@@ -2350,6 +2354,44 @@ impl BrowserManager {
             .locked()
             .get(agent_id)
             .and_then(|agent| agent.viewports.get(tab_id).copied())
+    }
+
+    pub fn zoom(&self, agent_id: &str, tab_id: &str) -> f64 {
+        self.agents
+            .locked()
+            .get(agent_id)
+            .and_then(|agent| agent.zooms.get(tab_id).copied())
+            .unwrap_or(1.0)
+    }
+
+    pub fn set_zoom(&self, agent_id: &str, tab_id: &str, zoom: f64) -> f64 {
+        let clamped = (zoom.clamp(0.25, 3.0) * 100.0).round() / 100.0;
+        let view = {
+            let mut agents = self.agents.locked();
+            let Some(agent) = agents.get_mut(agent_id) else {
+                return clamped;
+            };
+            if (clamped - 1.0).abs() < 0.005 {
+                agent.zooms.remove(tab_id);
+            } else {
+                agent.zooms.insert(tab_id.to_owned(), clamped);
+            }
+            agent.views.get(tab_id).cloned()
+        };
+        if let Some(view) = view {
+            view.set_zoom(clamped);
+        }
+        clamped
+    }
+
+    pub async fn fit_zoom(&self, agent_id: &str, tab_id: &str) -> Result<f64, String> {
+        let view = self
+            .loaded_view(agent_id, tab_id)
+            .ok_or_else(|| "the tab is not loaded".to_string())?;
+        let current = self.zoom(agent_id, tab_id);
+        let value = crate::tools::call(&view, "fitZoom", &[serde_json::json!(current)]).await?;
+        let scale = value.as_f64().unwrap_or(1.0).clamp(0.25, 1.0);
+        Ok(self.set_zoom(agent_id, tab_id, scale))
     }
 
     /// Tab `tab_id` of the agent, while its page is loaded.

@@ -160,3 +160,145 @@ fn jpeg_of(bitmap: &NSBitmapImageRep) -> Option<Vec<u8>> {
     }?;
     Some(jpeg.to_vec())
 }
+
+pub(crate) fn png_bytes(image: &[u8]) -> Option<Vec<u8>> {
+    let bitmap = NSBitmapImageRep::imageRepWithData(&NSData::with_bytes(image))?;
+    let properties: Retained<NSDictionary<NSString, AnyObject>> = NSDictionary::new();
+    // SAFETY: NSBitmapImageRep works off the main thread; an empty properties dictionary is valid for PNG.
+    let png = unsafe {
+        bitmap.representationUsingType_properties(NSBitmapImageFileType::PNG, &properties)
+    }?;
+    Some(png.to_vec())
+}
+
+/// Captures the visible viewport or the full document as a lossless PNG.
+pub fn snapshot_png(
+    webview: &WKWebView,
+    full_page: bool,
+    height: f64,
+    most: f64,
+    done: Box<dyn FnOnce(Result<Vec<u8>, String>) + Send>,
+) {
+    let webview = webview.retain();
+    let Some(mtm) = MainThreadMarker::new() else {
+        done(Err("the tab is gone".into()));
+        return;
+    };
+    if full_page {
+        // SAFETY: main thread, as `mtm` proves.
+        let configuration = unsafe { WKPDFConfiguration::new(mtm) };
+        if height > most {
+            let width = webview.bounds().size.width;
+            // SAFETY: `configuration` is ours and not yet handed to WebKit.
+            unsafe {
+                configuration.setRect(NSRect::new(
+                    NSPoint::new(0.0, 0.0),
+                    NSSize::new(width, most),
+                ))
+            };
+        }
+        let done = std::sync::Mutex::new(Some(done));
+        let block = RcBlock::new(move |data: *mut NSData, error: *mut NSError| {
+            let Some(done) = done.locked().take() else {
+                return;
+            };
+            // SAFETY: WebKit passes live data or nil; `retain` takes our own reference.
+            let Some(data) = (unsafe { Retained::retain(data) }) else {
+                // SAFETY: WebKit passes a live NSError or nil; `retain` takes our own reference.
+                done(Err(unsafe { Retained::retain(error) }
+                    .map(|error| error.localizedDescription().to_string())
+                    .unwrap_or_else(|| "the page could not be captured".into())));
+                return;
+            };
+            let pixels = NSImage::initWithData(mtm.alloc::<NSImage>(), &data)
+                .and_then(|image| image.TIFFRepresentation())
+                .map(|tiff| tiff.to_vec());
+            let Some(pixels) = pixels else {
+                done(Err("could not draw the page".into()));
+                return;
+            };
+            std::thread::spawn(move || {
+                done(png_bytes(&pixels).ok_or_else(|| "could not encode PNG".to_string()));
+            });
+        });
+        // SAFETY: main thread; WebKit copies the block and holds `configuration` for the call.
+        unsafe {
+            webview.createPDFWithConfiguration_completionHandler(Some(&configuration), &block)
+        };
+        return;
+    }
+    // SAFETY: main thread, as `mtm` proves.
+    let configuration = unsafe { WKSnapshotConfiguration::new(mtm) };
+    // SAFETY: `configuration` is ours and not yet handed to WebKit.
+    unsafe {
+        configuration.setAfterScreenUpdates(true);
+    }
+    let done = std::sync::Mutex::new(Some(done));
+    let block = RcBlock::new(move |image: *mut NSImage, error: *mut NSError| {
+        let Some(done) = done.locked().take() else {
+            return;
+        };
+        // SAFETY: WebKit passes a live image or nil; `retain` takes our own reference.
+        let Some(image) = (unsafe { Retained::retain(image) }) else {
+            // SAFETY: WebKit passes a live NSError or nil; `retain` takes our own reference.
+            done(Err(unsafe { Retained::retain(error) }
+                .map(|error| error.localizedDescription().to_string())
+                .unwrap_or_else(|| "the page could not be captured".into())));
+            return;
+        };
+        let Some(pixels) = image.TIFFRepresentation().map(|tiff| tiff.to_vec()) else {
+            done(Err("could not encode the page image".into()));
+            return;
+        };
+        std::thread::spawn(move || {
+            done(png_bytes(&pixels).ok_or_else(|| "could not encode PNG".to_string()));
+        });
+    });
+    // SAFETY: main thread; WebKit copies the block and holds `configuration` for the call.
+    unsafe {
+        webview.takeSnapshotWithConfiguration_completionHandler(Some(&configuration), &block)
+    };
+}
+
+/// Exports the full document as a native vector PDF via WebKit.
+pub fn export_pdf(
+    webview: &WKWebView,
+    height: f64,
+    most: f64,
+    done: Box<dyn FnOnce(Result<Vec<u8>, String>) + Send>,
+) {
+    let webview = webview.retain();
+    let Some(mtm) = MainThreadMarker::new() else {
+        done(Err("the tab is gone".into()));
+        return;
+    };
+    // SAFETY: main thread, as `mtm` proves.
+    let configuration = unsafe { WKPDFConfiguration::new(mtm) };
+    if height > most {
+        let width = webview.bounds().size.width;
+        // SAFETY: `configuration` is ours and not yet handed to WebKit.
+        unsafe {
+            configuration.setRect(NSRect::new(
+                NSPoint::new(0.0, 0.0),
+                NSSize::new(width, most),
+            ))
+        };
+    }
+    let done = std::sync::Mutex::new(Some(done));
+    let block = RcBlock::new(move |data: *mut NSData, error: *mut NSError| {
+        let Some(done) = done.locked().take() else {
+            return;
+        };
+        // SAFETY: WebKit passes live data or nil; `retain` takes our own reference.
+        let Some(data) = (unsafe { Retained::retain(data) }) else {
+            // SAFETY: WebKit passes a live NSError or nil; `retain` takes our own reference.
+            done(Err(unsafe { Retained::retain(error) }
+                .map(|error| error.localizedDescription().to_string())
+                .unwrap_or_else(|| "could not export PDF".into())));
+            return;
+        };
+        done(Ok(data.to_vec()));
+    });
+    // SAFETY: main thread; WebKit copies the block and holds `configuration` for the call.
+    unsafe { webview.createPDFWithConfiguration_completionHandler(Some(&configuration), &block) };
+}

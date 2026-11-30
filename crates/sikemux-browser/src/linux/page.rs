@@ -348,6 +348,66 @@ pub fn full_page_jpeg(
     });
 }
 
+pub fn snapshot_png(
+    webview: &WebView,
+    full_page: bool,
+    height: f64,
+    most: f64,
+    done: Box<dyn FnOnce(Result<Vec<u8>, String>) + Send>,
+) {
+    let zoom = webview.zoom_level().max(0.01);
+    let region = if full_page {
+        SnapshotRegion::FullDocument
+    } else {
+        SnapshotRegion::Visible
+    };
+    snapshot(webview, region, move |picture| {
+        let crop = (full_page && height > most).then_some((0.0, 0.0, f64::MAX, most * zoom));
+        let pixbuf = match picture
+            .and_then(|(pixbuf, scale)| cropped(&pixbuf, scale, crop))
+            .map(|pixbuf| pixbuf.copy())
+        {
+            Ok(Some(pixbuf)) => pixbuf,
+            Ok(None) => return done(Err("could not encode PNG".into())),
+            Err(error) => return done(Err(error)),
+        };
+        let (bytes, alpha, width, height, stride) = (
+            pixbuf.read_pixel_bytes(),
+            pixbuf.has_alpha(),
+            pixbuf.width(),
+            pixbuf.height(),
+            pixbuf.rowstride(),
+        );
+        std::thread::spawn(move || {
+            let pixbuf = gdk_pixbuf::Pixbuf::from_bytes(
+                &bytes,
+                gdk_pixbuf::Colorspace::Rgb,
+                alpha,
+                8,
+                width,
+                height,
+                stride,
+            );
+            done(
+                pixbuf
+                    .save_to_bufferv("png", &[])
+                    .map_err(|error| error.message().to_owned()),
+            );
+        });
+    });
+}
+
+pub fn export_pdf(
+    _webview: &WebView,
+    _height: f64,
+    _most: f64,
+    done: Box<dyn FnOnce(Result<Vec<u8>, String>) + Send>,
+) {
+    done(Err(
+        "PDF export is not available on this platform yet".into()
+    ));
+}
+
 /// The page's picture and how many image pixels make one of its own.
 fn snapshot(
     webview: &WebView,

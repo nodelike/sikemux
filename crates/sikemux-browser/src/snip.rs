@@ -32,30 +32,55 @@ impl Snip {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnipMode {
+    Snip,
+    Pin,
+    Edit,
+}
+
+impl SnipMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SnipMode::Snip => "snip",
+            SnipMode::Pin => "pin",
+            SnipMode::Edit => "edit",
+        }
+    }
+}
+
 pub enum Snipped {
     /// The person dragged a box over tab `tab_id`; `page` is what the page said of it.
     Boxed { tab_id: String, page: Value },
-    /// The person clicked an element on tab `tab_id` and wrote a note on it: `pin` is what the
-    /// page said of it.
+    /// The person clicked an element on tab `tab_id` and chose immediate send.
     Pinned { tab_id: String, pin: Value },
+    /// The person added a numbered draft pin to the review batch without sending yet.
+    DraftPinned { tab_id: String, pin: Value },
+    /// The person picked an element to attach as a chip in the chat composer.
+    ElementPicked { tab_id: String, element: Value },
+    /// The person made a direct lightweight DOM edit (inline text or hide) on the preview.
+    DomEdited { tab_id: String, edit: Value },
     /// The person pressed Escape on the page.
     Ended,
     /// The wait ran out, or another took it over.
     Nothing,
 }
 
-/// Puts the agent's shown page in snip mode, its box and cursor drawn in `accent` (`#rrggbb`),
-/// and waits for the person's next box, flashing `taken`, the box taken last, first.
+/// Puts the agent's shown page in `mode` (`snip`, `pin`, or `edit`), drawn in `accent` (`#rrggbb`),
+/// and waits for the person's next interaction, flashing `taken`, the box taken last, first.
 pub async fn wait(
     manager: &BrowserManager,
     agent_id: &str,
+    mode: SnipMode,
     taken: Option<&Value>,
     accent: &str,
 ) -> Result<Snipped, String> {
     let (tab_id, view) = active(manager, agent_id)?;
+    let mode_arg = Value::from(mode.as_str());
     let taken = taken.map_or_else(|| "null".to_owned(), Value::to_string);
     let accent = Value::from(accent);
-    let expr = format!("JSON.stringify(await window.__sikemux.snip(true, {taken}, {accent}))");
+    let expr =
+        format!("JSON.stringify(await window.__sikemux.snip({mode_arg}, {taken}, {accent}))");
     let Some(answer) = wait_page_helper(&view, &expr, WAIT).await? else {
         return Ok(Snipped::Nothing);
     };
@@ -73,7 +98,32 @@ pub async fn wait(
             pin: pin.clone(),
         });
     }
+    if let Some(pin) = page.get("draftPin").filter(|pin| pin.is_object()) {
+        return Ok(Snipped::DraftPinned {
+            tab_id,
+            pin: pin.clone(),
+        });
+    }
+    if let Some(element) = page.get("element").filter(|el| el.is_object()) {
+        return Ok(Snipped::ElementPicked {
+            tab_id,
+            element: element.clone(),
+        });
+    }
+    if let Some(edit) = page.get("domEdit").filter(|ed| ed.is_object()) {
+        return Ok(Snipped::DomEdited {
+            tab_id,
+            edit: edit.clone(),
+        });
+    }
     Ok(Snipped::Boxed { tab_id, page })
+}
+
+/// Restores all temporary direct DOM edits made on the active tab.
+pub async fn reset_edits(manager: &BrowserManager, agent_id: &str) {
+    if let Ok((_, view)) = active(manager, agent_id) {
+        let _ = call(&view, "resetEdits", &[]).await;
+    }
 }
 
 /// The picture of a box [`wait`] brought back.

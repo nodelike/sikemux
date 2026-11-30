@@ -311,6 +311,59 @@ pub fn full_page_jpeg(
     });
 }
 
+pub fn snapshot_png(
+    page: &Page,
+    full_page: bool,
+    height: f64,
+    most: f64,
+    done: Box<dyn FnOnce(Result<Vec<u8>, String>) + Send>,
+) {
+    if !full_page {
+        devtools(
+            page,
+            "Page.captureScreenshot",
+            &json!({ "format": "png" }),
+            move |picture| done(picture.and_then(decoded)),
+        );
+        return;
+    }
+    let page_now = page.clone();
+    devtools(page, "Page.getLayoutMetrics", &json!({}), move |metrics| {
+        let width = match metrics {
+            Ok(metrics) => metrics
+                .pointer("/cssLayoutViewport/clientWidth")
+                .and_then(Value::as_f64)
+                .unwrap_or(1.0),
+            Err(why) => return done(Err(why)),
+        };
+        let params = json!({
+            "format": "png",
+            "captureBeyondViewport": true,
+            "clip": { "x": 0, "y": 0, "width": width, "height": height.min(most), "scale": 1 },
+        });
+        devtools(
+            &page_now,
+            "Page.captureScreenshot",
+            &params,
+            move |picture| done(picture.and_then(decoded)),
+        );
+    });
+}
+
+pub fn export_pdf(
+    page: &Page,
+    _height: f64,
+    _most: f64,
+    done: Box<dyn FnOnce(Result<Vec<u8>, String>) + Send>,
+) {
+    devtools(
+        page,
+        "Page.printToPDF",
+        &json!({ "printBackground": true }),
+        move |pdf| done(pdf.and_then(decoded)),
+    );
+}
+
 fn decoded(picture: Value) -> Result<Vec<u8>, String> {
     let data = picture
         .get("data")
