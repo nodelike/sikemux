@@ -198,7 +198,8 @@ jobs:
         run: |
           ./gradlew help --no-daemon || ./gradlew help --no-daemon --refresh-dependencies ||
             ./gradlew help --no-daemon --refresh-dependencies
-          ./gradlew :app:ktlintCheck :app:detekt :app:checkArchitecture :app:testProdDebugUnitTest :app:testProdPlayUnitTest :app:verifyPlayManifest --no-daemon
+          ./gradlew :app:ktlintCheck :app:detekt :app:checkArchitecture :app:testProdDebugUnitTest :app:verifyPlayManifest --no-daemon
+          ./gradlew :app:testProdPlayUnitTest --no-daemon
           ./gradlew :app:assembleProdRelease -PversionName="$VERSION" -PversionCode="$BUILD" -PabiFilters=arm64-v8a --no-daemon
           ./gradlew :app:bundleProdPlay -PversionName="$VERSION" -PversionCode="$BUILD" -PabiFilters=arm64-v8a,x86_64 --no-daemon
           mkdir -p "$RUNNER_TEMP/unsigned"
