@@ -57,6 +57,7 @@ data class AccountHostsState(
     val loaded: Boolean = false,
     val problem: String? = null,
     val accountLabel: String? = null,
+    val accountImageUrl: String? = null,
 )
 
 @Immutable

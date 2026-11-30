@@ -13,14 +13,16 @@ data class AccountProfile(
     val signsInWithApple: Boolean,
 ) {
     companion object {
-        fun of(user: ClerkUser) =
-            AccountProfile(
-                userId = user.id,
-                name = user.name,
-                imageUrl = user.imageUrl?.takeIf { user.hasImage },
-                providerName = user.providerName,
-                signsInWithApple = user.signsInWithApple,
-            )
+        fun of(
+            user: ClerkUser,
+            signedInWith: String? = null,
+        ) = AccountProfile(
+            userId = user.id,
+            name = user.name,
+            imageUrl = user.bestImageUrl(signedInWith),
+            providerName = user.providerName(signedInWith),
+            signsInWithApple = user.signsInWithApple,
+        )
     }
 }
 

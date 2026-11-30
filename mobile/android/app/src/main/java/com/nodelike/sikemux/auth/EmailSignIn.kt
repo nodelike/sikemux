@@ -148,7 +148,7 @@ class EmailSignIn(
         session: String?,
         client: ClerkClientState?,
     ) {
-        store.activate(session ?: throw unsupported(UNSUPPORTED_SIGN_IN), client)
+        store.activate(session ?: throw unsupported(UNSUPPORTED_SIGN_IN), client, "email")
     }
 
     private fun form(

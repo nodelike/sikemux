@@ -58,6 +58,9 @@ enum Clerk {
         }
         struct External: Codable, Equatable {
             let provider: String
+            var updatedAt: Int? = nil
+            var avatarUrl: String? = nil
+            var imageUrl: String? = nil
         }
         let id: String
         let firstName: String?

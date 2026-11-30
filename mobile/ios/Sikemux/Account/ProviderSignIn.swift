@@ -7,6 +7,15 @@ import UIKit
 enum ProviderSignIn {
     enum Provider: String {
         case apple, google, github, microsoft
+
+        var displayName: String {
+            switch self {
+            case .apple: "Apple"
+            case .google: "Google"
+            case .github: "GitHub"
+            case .microsoft: "Microsoft"
+            }
+        }
     }
 
     struct Cancelled: Error {}
@@ -17,14 +26,15 @@ enum ProviderSignIn {
         #endif
         switch provider {
         case .apple: try await withApple()
-        case .google, .github, .microsoft: try await onTheWeb("oauth_\(provider.rawValue)")
+        case .google, .github, .microsoft: try await onTheWeb(provider)
         }
     }
 
-    private static func onTheWeb(_ strategy: String) async throws {
+    private static func onTheWeb(_ provider: Provider) async throws {
         let redirect = "\(Config.urlScheme)://sso-callback"
         let (started, _) = try await Clerk.call(
-            "POST", "v1/client/sign_ins", ["strategy": strategy, "redirect_url": redirect], as: Clerk.SignIn.self
+            "POST", "v1/client/sign_ins", ["strategy": "oauth_\(provider.rawValue)", "redirect_url": redirect],
+            as: Clerk.SignIn.self
         )
         guard let page = started.firstFactorVerification?.externalVerificationRedirectUrl.flatMap(URL.init(string:))
         else {
@@ -37,7 +47,7 @@ enum ProviderSignIn {
             "GET", "v1/client/sign_ins/\(started.id)", nonce.map { ["rotating_token_nonce": $0] } ?? [:],
             as: Clerk.SignIn.self
         )
-        try await finish(signIn, client)
+        try await finish(signIn, client, provider: provider.displayName)
     }
 
     private static func withApple() async throws {
@@ -48,14 +58,14 @@ enum ProviderSignIn {
         let (signIn, client) = try await Clerk.call(
             "POST", "v1/client/sign_ins", ["strategy": "oauth_token_apple", "token": token], as: Clerk.SignIn.self
         )
-        try await finish(signIn, client)
+        try await finish(signIn, client, provider: Provider.apple.displayName)
     }
 
     /// Someone new to Sikemux comes back from the provider with nothing to sign in to yet, and the sign-in becomes
     /// a new account.
-    private static func finish(_ signIn: Clerk.SignIn, _ client: Clerk.Client?) async throws {
+    private static func finish(_ signIn: Clerk.SignIn, _ client: Clerk.Client?, provider: String) async throws {
         if signIn.status == .complete, let session = signIn.createdSessionId {
-            return try await Account.shared.activate(session: session, client: client)
+            return try await Account.shared.activate(session: session, client: client, provider: provider)
         }
         guard signIn.firstFactorVerification?.status == .transferable else {
             throw Clerk.Problem(
@@ -71,7 +81,7 @@ enum ProviderSignIn {
                 message: String(
                     localized: "The account needs more than this app asks for; finish signing up on the web."))
         }
-        try await Account.shared.activate(session: session, client: made)
+        try await Account.shared.activate(session: session, client: made, provider: provider)
     }
 
     static let appleFailed = String(

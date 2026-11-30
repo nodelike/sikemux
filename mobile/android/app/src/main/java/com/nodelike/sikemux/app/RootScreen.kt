@@ -319,6 +319,7 @@ private fun HomeRoute(
                     loaded = signedIn.hosts.loaded,
                     problem = signedIn.hosts.problem,
                     accountLabel = signedIn.profile.name,
+                    accountImageUrl = signedIn.profile.imageUrl,
                 )
             }
         }

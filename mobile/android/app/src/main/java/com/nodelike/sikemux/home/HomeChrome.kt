@@ -39,6 +39,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.nodelike.sikemux.design.AccountAvatar
 import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.LocalAnimationsActive
 import com.nodelike.sikemux.design.PhoneIcons
@@ -263,16 +264,9 @@ fun DefaultAvatarButton(
     label: String?,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    imageUrl: String? = null,
 ) {
-    val palette = SikemuxTheme.palette
-    val typography = SikemuxTheme.typography
     val haptics = LocalHaptics.current
-    val initial =
-        label
-            ?.trim()
-            ?.firstOrNull { it.isLetterOrDigit() }
-            ?.uppercaseChar()
-            ?.toString()
     Box(
         contentAlignment = Alignment.Center,
         modifier =
@@ -287,24 +281,10 @@ fun DefaultAvatarButton(
                     },
                 ),
     ) {
-        Box(
-            contentAlignment = Alignment.Center,
-            modifier =
-                Modifier
-                    .size(28.dp)
-                    .clip(CircleShape)
-                    .background(palette.active)
-                    .border(1.dp, palette.borderStrong, CircleShape),
-        ) {
-            if (initial != null) {
-                Text(
-                    text = initial,
-                    style = typography.ui(12f, FontWeight.SemiBold),
-                    color = palette.ink,
-                )
-            } else {
-                BrandMark(vector = PhoneIcons.User, size = 15.dp, tint = palette.ink)
-            }
-        }
+        AccountAvatar(
+            name = label,
+            imageUrl = imageUrl,
+            size = 28.dp,
+        )
     }
 }

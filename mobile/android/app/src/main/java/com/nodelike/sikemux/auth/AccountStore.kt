@@ -24,6 +24,7 @@ import kotlin.random.Random
 private data class Saved(
     val sessionId: String,
     val user: ClerkUser,
+    val signedInWith: String? = null,
 )
 
 private fun decodeSaved(raw: String): Saved? =
@@ -79,6 +80,8 @@ class AccountStore(
         private set
 
     @Volatile private var user: ClerkUser? = null
+
+    @Volatile private var signedInWith: String? = null
     private var retry: Job? = null
     private var attempt = 0
     private var inFront = true
@@ -90,20 +93,21 @@ class AccountStore(
             mutableState.value = AccountState.SignedOut(fold.waiting)
             return
         }
-        apply(saved.sessionId, saved.user)
+        apply(saved.sessionId, saved.user, saved.signedInWith)
         scope.launch { refresh() }
     }
 
     suspend fun activate(
         sessionId: String,
         client: ClerkClientState?,
+        provider: String? = null,
     ) {
         val session =
             client?.sessions?.firstOrNull { it.id == sessionId }?.takeIf { it.user != null }
                 ?: clerk.clientState()?.sessions?.firstOrNull { it.id == sessionId }
         val signedIn = session?.user ?: throw AccountProblem.signInAgain()
         session.lastActiveToken?.let { clerk.remember(sessionId, it.jwt) }
-        apply(sessionId, signedIn)
+        apply(sessionId, signedIn, provider)
     }
 
     suspend fun token(fresh: Boolean = false): String? {
@@ -149,6 +153,7 @@ class AccountStore(
             secrets.write(SAVED, null)
             sessionId = null
             user = null
+            signedInWith = null
             mutableState.update { current ->
                 val kept = (current as? AccountState.Farewell)?.reason
                 val keepsHere = kept == FarewellReason.DeletedHere && farewell == FarewellReason.Deleted
@@ -231,10 +236,12 @@ class AccountStore(
     private fun apply(
         session: String,
         signedIn: ClerkUser,
+        provider: String?,
     ) {
         sessionId = session
         user = signedIn
-        secrets.write(SAVED, accountJson.encodeToString(Saved.serializer(), Saved(session, signedIn)))
+        signedInWith = provider
+        secrets.write(SAVED, accountJson.encodeToString(Saved.serializer(), Saved(session, signedIn, provider)))
         scope.launch { follow(signedIn) }
     }
 
@@ -251,11 +258,22 @@ class AccountStore(
         if (active == null || signedIn == null) return signOutHere(confirmed = false)
         sessionId = active.id
         user = signedIn
-        secrets.write(SAVED, accountJson.encodeToString(Saved.serializer(), Saved(active.id, signedIn)))
+        val via = signedInWith
+        secrets.write(SAVED, accountJson.encodeToString(Saved.serializer(), Saved(active.id, signedIn, via)))
+        val refreshed = AccountProfile.of(signedIn, via)
+        mutableState.update { current ->
+            when (current) {
+                is AccountState.SignedIn -> current.copy(profile = refreshed)
+                is AccountState.Confirming -> current.copy(profile = refreshed)
+                is AccountState.Folding -> current.copy(profile = refreshed)
+                is AccountState.Deleted -> current.copy(profile = refreshed)
+                else -> current
+            }
+        }
     }
 
     private suspend fun follow(signedIn: ClerkUser) {
-        val profile = AccountProfile.of(signedIn)
+        val profile = AccountProfile.of(signedIn, signedInWith)
         mutableState.value = AccountState.Confirming(profile)
         when (val decision = fold.check(signedIn.id)) {
             FoldGate.Decision.Open -> open()
@@ -273,7 +291,7 @@ class AccountStore(
 
     private suspend fun register() {
         val current = user ?: return
-        val profile = AccountProfile.of(current)
+        val profile = AccountProfile.of(current, signedInWith)
         mutableState.update { AccountState.SignedIn(profile, Registration.Registering, signedInHosts(it)) }
         try {
             when (val decision = fold.beforeJoining(signer.key)) {

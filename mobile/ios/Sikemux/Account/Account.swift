@@ -19,6 +19,7 @@ final class Account {
     private struct Saved: Codable {
         let session: String
         let user: Clerk.User
+        var signedInWith: String? = nil
     }
 
     static let shared = Account()
@@ -26,6 +27,7 @@ final class Account {
 
     private(set) var state: State = .loading
     private(set) var user: Clerk.User?
+    private(set) var signedInWith: String?
     @ObservationIgnored private var session: String?
     @ObservationIgnored private var cached: (jwt: String, expires: Date)?
     @ObservationIgnored private var fetching: Task<String, Error>?
@@ -65,7 +67,7 @@ final class Account {
             state = .signedOut
             return
         }
-        apply(session: saved.session, user: saved.user)
+        apply(session: saved.session, user: saved.user, signedInWith: saved.signedInWith)
         Task { await refresh() }
     }
 
@@ -90,7 +92,7 @@ final class Account {
                 signedOutHere()
                 return
             }
-            keep(session: active.id, user: user)
+            keep(session: active.id, user: user, signedInWith: signedInWith)
         } catch let problem as Clerk.Problem {
             log.error(
                 "could not read the sign-in from Clerk: \(problem.status ?? 0) \(problem.code ?? "", privacy: .public) \(problem.message, privacy: .private)"
@@ -101,7 +103,7 @@ final class Account {
     }
 
     /// Makes the session a sign-in just created the active one, and the phone signed in.
-    func activate(session id: String, client: Clerk.Client?) async throws {
+    func activate(session id: String, client: Clerk.Client?, provider: String? = nil) async throws {
         let known = client?.sessions.first { $0.id == id }
         let user: Clerk.User
         if let found = known?.user {
@@ -112,7 +114,7 @@ final class Account {
             throw Clerk.Problem(code: nil, message: String(localized: "Something went wrong; try again."))
         }
         if let jwt = known?.lastActiveToken?.jwt, let expires = Self.expiry(of: jwt) { cached = (jwt, expires) }
-        keep(session: id, user: user)
+        keep(session: id, user: user, signedInWith: provider)
     }
 
     /// A session token for the accounts server, good for at least a few more seconds. `fresh` asks past the cache.
@@ -155,23 +157,25 @@ final class Account {
         session = nil
         cached = nil
         user = nil
+        signedInWith = nil
         state = .signedOut
     }
 
-    private func keep(session id: String, user: Clerk.User) {
+    private func keep(session id: String, user: Clerk.User, signedInWith: String?) {
         do {
-            let data = try JSONEncoder().encode(Saved(session: id, user: user))
+            let data = try JSONEncoder().encode(Saved(session: id, user: user, signedInWith: signedInWith))
             try Keychain.app.write(Self.savedItem, String(decoding: data, as: UTF8.self))
         } catch {
             log.error("could not keep the sign-in in the Keychain: \(error, privacy: .public)")
         }
-        apply(session: id, user: user)
+        apply(session: id, user: user, signedInWith: signedInWith)
     }
 
-    private func apply(session id: String, user: Clerk.User) {
+    private func apply(session id: String, user: Clerk.User, signedInWith: String?) {
         if session != id { cached = nil }
         session = id
         if self.user != user { self.user = user }
+        if self.signedInWith != signedInWith { self.signedInWith = signedInWith }
         if state != .signedIn(userId: user.id) { state = .signedIn(userId: user.id) }
     }
 
@@ -198,9 +202,26 @@ extension Clerk.User {
 
     /// The name of the provider the account signs in with, as Clerk calls it ("oauth_google"); none for email.
     var providerName: String? {
-        guard let provider = externalAccounts?.first?.provider else { return nil }
-        let id = provider.replacingOccurrences(of: "oauth_", with: "")
+        guard let accounts = externalAccounts, !accounts.isEmpty else { return nil }
+        let latest = accounts.max { ($0.updatedAt ?? Int.min) < ($1.updatedAt ?? Int.min) }
+        let chosen = (latest?.updatedAt != nil ? latest : accounts.first) ?? accounts[0]
+        let id = chosen.provider.replacingOccurrences(of: "oauth_", with: "")
         return ["google": "Google", "github": "GitHub", "apple": "Apple", "microsoft": "Microsoft"][id] ?? id
+    }
+
+    func bestImageUrl(signedInWith: String? = nil) -> String? {
+        if hasImage == true, let url = imageUrl, !url.isEmpty { return url }
+        let accounts = externalAccounts ?? []
+        let preferred =
+            signedInWith.map { $0.lowercased().replacingOccurrences(of: "oauth_", with: "") }.flatMap { key in
+                accounts.first { $0.provider.replacingOccurrences(of: "oauth_", with: "") == key }
+            }
+        let sorted = accounts.sorted { ($0.updatedAt ?? Int.min) > ($1.updatedAt ?? Int.min) }
+        for account in [preferred].compactMap({ $0 }) + sorted {
+            if let url = account.avatarUrl, !url.isEmpty { return url }
+            if let url = account.imageUrl, !url.isEmpty { return url }
+        }
+        return nil
     }
 
     var signsInWithApple: Bool {

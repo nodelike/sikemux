@@ -77,7 +77,13 @@ fun HomeScreen(
             accountState.hosts.filter { it.key !in pairedSet }
         }
     val renderAccountButton: @Composable () -> Unit =
-        accountButton ?: { DefaultAvatarButton(label = accountState.accountLabel, onClick = callbacks.onOpenAccount) }
+        accountButton ?: {
+            DefaultAvatarButton(
+                label = accountState.accountLabel,
+                imageUrl = accountState.accountImageUrl,
+                onClick = callbacks.onOpenAccount,
+            )
+        }
 
     if (hostEntries.isEmpty()) {
         EmptyHome(

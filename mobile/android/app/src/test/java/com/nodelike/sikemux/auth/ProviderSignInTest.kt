@@ -262,4 +262,72 @@ class ProviderSignInTest {
         assertFalse(isGoogleProviderFailure("activity is cancelled by the user."))
         assertFalse(isGoogleProviderFailure(null))
     }
+
+    @Test
+    fun googleSignInRecordsGoogleProviderEvenWhenAppleIsFirstExternalAccount() =
+        runBlocking {
+            val calls = mutableListOf<RecordedCall>()
+            val http =
+                fakeClient(calls) { recorded ->
+                    when (recorded.path) {
+                        "/v1/client/sign_ins" ->
+                            200 to
+                                """
+                                {
+                                  "response": {"id": "sia_1", "status": "complete", "created_session_id": "sess_1"},
+                                  "client": {
+                                    "last_active_session_id": "sess_1",
+                                    "sessions": [{
+                                      "id": "sess_1",
+                                      "status": "active",
+                                      "user": {
+                                        "id": "user_1",
+                                        "first_name": "Kishore",
+                                        "last_name": "Gunalan",
+                                        "has_image": false,
+                                        "external_accounts": [
+                                          {"provider": "oauth_apple", "updated_at": 1000},
+                                          {"provider": "oauth_google", "updated_at": 2000, "avatar_url": "https://lh3.googleusercontent.com/photo"}
+                                        ]
+                                      },
+                                      "last_active_token": {"jwt": "head.e30.sig"}
+                                    }]
+                                  }
+                                }
+                                """.trimIndent()
+                        else -> 503 to """{"error":{"code":"offline","message":"offline"}}"""
+                    }
+                }
+            val scope = CoroutineScope(SupervisorJob())
+            try {
+                val secrets = MemorySecrets()
+                val store = AccountStore(testConfig, secrets, StubSigner(), StubCleanup(), scope, http)
+                ProviderSignIn(store).signInWithGoogleToken("google-id-token")
+                val user =
+                    ClerkUser(
+                        id = "user_1",
+                        firstName = "Kishore",
+                        lastName = "Gunalan",
+                        hasImage = false,
+                        externalAccounts =
+                            listOf(
+                                ClerkExternalAccount("oauth_apple", updatedAt = 1000L),
+                                ClerkExternalAccount(
+                                    "oauth_google",
+                                    updatedAt = 2000L,
+                                    avatarUrl = "https://lh3.googleusercontent.com/photo",
+                                ),
+                            ),
+                    )
+                val explicit = AccountProfile.of(user, signedInWith = "Google")
+                assertEquals("Google", explicit.providerName)
+                assertEquals("https://lh3.googleusercontent.com/photo", explicit.imageUrl)
+                val inferred = AccountProfile.of(user, signedInWith = null)
+                assertEquals("Google", inferred.providerName)
+                val email = AccountProfile.of(user, signedInWith = "email")
+                assertEquals(null, email.providerName)
+            } finally {
+                scope.cancel()
+            }
+        }
 }

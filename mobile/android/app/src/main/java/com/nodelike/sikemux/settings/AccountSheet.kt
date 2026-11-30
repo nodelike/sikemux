@@ -30,6 +30,7 @@ import androidx.compose.ui.unit.dp
 import com.nodelike.sikemux.BuildConfig
 import com.nodelike.sikemux.auth.AccountProfile
 import com.nodelike.sikemux.auth.Registration
+import com.nodelike.sikemux.design.AccountAvatar
 import com.nodelike.sikemux.design.ActionButton
 import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.ButtonKind
@@ -154,15 +155,22 @@ fun AccountSheet(
 
 @Composable
 private fun Header(profile: AccountProfile) {
-    Column(modifier = Modifier.fillMaxWidth().padding(vertical = SikemuxSpace.s2)) {
-        Text(
-            text = profile.name ?: "Your account",
-            style = SikemuxTheme.typography.heading,
-            color = SikemuxTheme.palette.ink,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-        Meta(profile.providerName?.let { "Signed in with $it" } ?: "Signed in with email")
+    Row(
+        horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s3),
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier.fillMaxWidth().padding(vertical = SikemuxSpace.s2),
+    ) {
+        AccountAvatar(name = profile.name, imageUrl = profile.imageUrl, size = 44.dp)
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = profile.name ?: "Your account",
+                style = SikemuxTheme.typography.heading,
+                color = SikemuxTheme.palette.ink,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Meta(profile.providerName?.let { "Signed in with $it" } ?: "Signed in with email")
+        }
     }
 }
 

@@ -29,7 +29,8 @@ struct Avatar: View {
     }
 
     private func picture(_ user: Clerk.User?) -> URL? {
-        guard let user, user.hasImage == true, let url = user.imageUrl else { return nil }
+        guard let url = user?.bestImageUrl(signedInWith: Account.shared.signedInWith) else { return nil }
+        if !url.contains("img.clerk.com") { return URL(string: url) }
         let pixels = Int(size * scale)
         return URL(
             string: "\(url)\(url.contains("?") ? "&" : "?")width=\(pixels)&height=\(pixels)&fit=scale-down&quality=100")
@@ -118,7 +119,8 @@ struct AccountSheet: View {
             VStack(alignment: .leading, spacing: 0) {
                 Text(user?.name ?? String(localized: "Your account"))
                     .font(Theme.ui(16, .semibold)).tracking(-0.25).foregroundStyle(palette.ink).lineLimit(1)
-                Text("Signed in with \(user?.providerName ?? String(localized: "email"))").metaStyle(palette)
+                Text("Signed in with \(account.signedInWith ?? user?.providerName ?? String(localized: "email"))")
+                    .metaStyle(palette)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }

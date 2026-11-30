@@ -70,6 +70,9 @@ data class ClerkEmailAddress(
 @Serializable
 data class ClerkExternalAccount(
     val provider: String,
+    @SerialName("updated_at") val updatedAt: Long? = null,
+    @SerialName("avatar_url") val avatarUrl: String? = null,
+    @SerialName("image_url") val imageUrl: String? = null,
 )
 
 @Immutable
@@ -94,7 +97,30 @@ data class ClerkUser(
                 ?.emailAddress
 
     val providerName: String?
-        get() = externalAccounts.firstNotNullOfOrNull { PROVIDER_NAMES[it.provider.removePrefix("oauth_")] }
+        get() = providerName(signedInWith = null)
+
+    fun providerName(signedInWith: String?): String? {
+        if (!signedInWith.isNullOrBlank()) {
+            if (signedInWith.equals("email", ignoreCase = true)) return null
+            return PROVIDER_NAMES[signedInWith.lowercase().removePrefix("oauth_")] ?: signedInWith
+        }
+        val latest = externalAccounts.maxByOrNull { it.updatedAt ?: Long.MIN_VALUE }
+        val ordered = if (latest?.updatedAt != null) listOf(latest) + externalAccounts else externalAccounts
+        return ordered.firstNotNullOfOrNull { PROVIDER_NAMES[it.provider.removePrefix("oauth_")] }
+    }
+
+    fun bestImageUrl(signedInWith: String? = null): String? {
+        if (hasImage && !imageUrl.isNullOrBlank()) return imageUrl
+        val preferred =
+            signedInWith?.lowercase()?.removePrefix("oauth_")?.let { key ->
+                externalAccounts.firstOrNull { it.provider.removePrefix("oauth_") == key }
+            }
+        val ordered =
+            listOfNotNull(preferred) + externalAccounts.sortedByDescending { it.updatedAt ?: Long.MIN_VALUE }
+        return ordered.firstNotNullOfOrNull { account ->
+            account.avatarUrl?.takeIf { it.isNotBlank() } ?: account.imageUrl?.takeIf { it.isNotBlank() }
+        }
+    }
 
     val signsInWithApple: Boolean
         get() = externalAccounts.any { it.provider.removePrefix("oauth_") == "apple" }

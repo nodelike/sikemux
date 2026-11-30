@@ -17,11 +17,12 @@ import java.util.UUID
 
 enum class SignInProvider(
     val strategy: String,
+    val displayName: String,
 ) {
-    Google("oauth_google"),
-    GitHub("oauth_github"),
-    Microsoft("oauth_microsoft"),
-    Apple("oauth_apple"),
+    Google("oauth_google", "Google"),
+    GitHub("oauth_github", "GitHub"),
+    Microsoft("oauth_microsoft", "Microsoft"),
+    Apple("oauth_apple", "Apple"),
 }
 
 internal data class GoogleCredentialParams(
@@ -59,7 +60,7 @@ class ProviderSignIn(
             val token = googleToken(activity)
             if (token != null) return signInWithGoogleToken(token)
         }
-        onTheWeb(activity, provider.strategy)
+        onTheWeb(activity, provider)
     }
 
     internal suspend fun signInWithGoogleToken(token: String) {
@@ -68,9 +69,9 @@ class ProviderSignIn(
                 store.clerk.call("POST", SIGN_INS, mapOf("strategy" to GOOGLE_TOKEN, "token" to token))
             } catch (problem: AccountProblem) {
                 if (problem.code != EXTERNAL_ACCOUNT_NOT_FOUND) throw problem
-                return completeSignUp(mapOf("strategy" to GOOGLE_TOKEN, "token" to token))
+                return completeSignUp(mapOf("strategy" to GOOGLE_TOKEN, "token" to token), SignInProvider.Google)
             }
-        finish(reply.decode(ClerkSignIn.serializer()), reply.client)
+        finish(reply.decode(ClerkSignIn.serializer()), reply.client, SignInProvider.Google)
     }
 
     // Called by the activity with every link it opens on; true when the link was a sign-in coming back.
@@ -117,11 +118,15 @@ class ProviderSignIn(
 
     private suspend fun onTheWeb(
         activity: Activity,
-        strategy: String,
+        provider: SignInProvider,
     ) {
         val started =
             store.clerk
-                .call("POST", SIGN_INS, mapOf("strategy" to strategy, "redirect_url" to store.config.ssoCallback))
+                .call(
+                    "POST",
+                    SIGN_INS,
+                    mapOf("strategy" to provider.strategy, "redirect_url" to store.config.ssoCallback),
+                )
                 .decode(ClerkSignIn.serializer())
         val page =
             started.firstFactorVerification?.externalVerificationRedirectUrl
@@ -137,7 +142,7 @@ class ProviderSignIn(
             }
         val nonce = link.getQueryParameter("rotating_token_nonce")
         val reply = store.clerk.call("GET", "$SIGN_INS/${started.id}", nonce?.let { mapOf(NONCE to it) }.orEmpty())
-        finish(reply.decode(ClerkSignIn.serializer()), reply.client)
+        finish(reply.decode(ClerkSignIn.serializer()), reply.client, provider)
     }
 
     // Someone new to Sikemux comes back from the provider with nothing to sign in to yet, and the sign-in
@@ -145,21 +150,27 @@ class ProviderSignIn(
     private suspend fun finish(
         signIn: ClerkSignIn,
         client: ClerkClientState?,
+        provider: SignInProvider,
     ) {
         val session = signIn.createdSessionId
-        if (signIn.status == ClerkStatus.Complete && session != null) return store.activate(session, client)
+        if (signIn.status == ClerkStatus.Complete && session != null) {
+            return store.activate(session, client, provider.displayName)
+        }
         if (signIn.firstFactorVerification?.status != ClerkStatus.Transferable) {
             throw AccountProblem(null, null, UNSUPPORTED_SIGN_IN)
         }
-        completeSignUp(mapOf("transfer" to "true"))
+        completeSignUp(mapOf("transfer" to "true"), provider)
     }
 
-    private suspend fun completeSignUp(form: Map<String, String>) {
+    private suspend fun completeSignUp(
+        form: Map<String, String>,
+        provider: SignInProvider,
+    ) {
         val made = store.clerk.call("POST", SIGN_UPS, form)
         val created =
             made.decode(ClerkSignUp.serializer()).createdSessionId
                 ?: throw AccountProblem(null, null, UNSUPPORTED_SIGN_UP)
-        store.activate(created, made.client)
+        store.activate(created, made.client, provider.displayName)
     }
 
     private companion object {
