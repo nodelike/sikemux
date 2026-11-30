@@ -106,6 +106,14 @@ pub(crate) fn relayed_here(core: &Core, host: &str, params: Value) -> Result<Val
     question.relay_taken = false;
     question.undelivered = None;
     question.from_host = Some(host.to_owned());
+    question.from_person = question
+        .from_person
+        .take()
+        .map(|person| sikemux_view::teammates::Teammate {
+            you: false,
+            ..person
+        })
+        .or_else(|| crate::server::peer::teammate_of_host(core, host));
     question.stage = match question.stage {
         Stage::Person { lead } => Stage::Person { lead },
         Stage::Lead { .. } => Stage::Person { lead: None },

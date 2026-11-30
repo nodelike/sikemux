@@ -295,6 +295,7 @@ fn open(
             relay_taken: false,
             undelivered: None,
             from_host: None,
+            from_person: None,
             approval: asked.approval,
             dialog: asked.dialog,
             holds: Vec::new(),

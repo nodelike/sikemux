@@ -639,6 +639,26 @@ fn copies_of(core: &Core, folder: &str) -> Vec<Copy> {
     found
 }
 
+/// The teammate who owns `host` among the Team plan shares this host reads, if any.
+pub(crate) fn teammate_of_host(core: &Core, host: &str) -> Option<Teammate> {
+    let (org, member) = {
+        let reading = core.peer().reading.locked();
+        reading
+            .iter()
+            .find(|(open, _)| open.host == host)
+            .map(|(open, session)| (open.org.clone(), session.member.clone()))?
+    };
+    let copies = core.peer().copies.locked();
+    copies
+        .boards
+        .iter()
+        .find(|copy| copy.org == org && copy.person.member == member)
+        .map(|copy| Teammate {
+            you: false,
+            ..copy.person.clone()
+        })
+}
+
 /// The tasks on teammates' boards for the repository of the project at `folder`, in the order
 /// of the person's own list.
 pub(crate) fn tasks(core: &Core, folder: &str) -> Vec<TeammateTask> {

@@ -74,6 +74,9 @@ pub(super) struct Question {
     /// for an agent there.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) from_host: Option<String>,
+    /// The teammate on the Team plan who escalated this ask, when it comes from another member.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) from_person: Option<sikemux_view::teammates::Teammate>,
     /// The plugin tool call the person approves or turns down with their
     /// answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -166,6 +169,7 @@ impl Question {
             },
             joined: Vec::new(),
             about: self.about.clone(),
+            from_person: self.from_person.clone(),
             page: self.page.clone(),
             more_pages: self.more_pages.clone(),
             shown_in: Vec::new(),

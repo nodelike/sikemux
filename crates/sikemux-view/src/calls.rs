@@ -282,6 +282,9 @@ pub struct PersonCall {
     /// The agent whose work the call is about, when that is not the asker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub about: Option<CallAsker>,
+    /// The teammate on the Team plan whose escalation brought this ask to you, when not yours.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_person: Option<crate::teammates::Teammate>,
     /// The page that shows what the call is about, such as the mockup of its choices.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page: Option<CallPage>,

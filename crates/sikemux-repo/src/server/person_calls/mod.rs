@@ -191,6 +191,7 @@ impl Raise {
             asker: self.asker,
             joined: Vec::new(),
             about: None,
+            from_person: None,
             page: None,
             more_pages: Vec::new(),
             shown_in: Vec::new(),
