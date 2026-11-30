@@ -25,6 +25,7 @@ import com.nodelike.sikemux.core.AgentShown
 import com.nodelike.sikemux.core.HostJoins
 import com.nodelike.sikemux.core.Hub
 import com.nodelike.sikemux.core.problemOf
+import com.nodelike.sikemux.design.PauseBackdropEffect
 import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.haptics.LocalHaptics
 import kotlinx.coroutines.launch
@@ -53,6 +54,7 @@ internal fun AgentFeedList(
     val haptics = LocalHaptics.current
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
+    PauseBackdropEffect(active = listState.isScrollInProgress)
 
     val foldedKeys by foldedStore.folded.collectAsState()
     val teamFolded = remember(foldedKeys) { foldedStore.teamFoldedIds() }

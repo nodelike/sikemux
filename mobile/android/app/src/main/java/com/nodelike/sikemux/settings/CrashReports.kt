@@ -1,6 +1,7 @@
 package com.nodelike.sikemux.settings
 
 import android.content.Context
+import androidx.compose.runtime.Stable
 import com.nodelike.sikemux.BuildConfig
 import io.sentry.Breadcrumb
 import io.sentry.Sentry
@@ -17,6 +18,7 @@ import java.security.MessageDigest
  * Crash reports to Sentry, only from builds the release workflows make and only while the person has not turned them
  * off. Nothing in a report names the person: no address, no account id, nothing they typed.
  */
+@Stable
 class CrashReports(private val context: Context) {
     private val declined = File(context.filesDir, "crash-reports-off")
     private val mutableShared = MutableStateFlow(!declined.exists())

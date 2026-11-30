@@ -312,7 +312,16 @@ android {
             excludes +=
                 listOf(
                     "/META-INF/{AL2.0,LGPL2.1}",
+                    "/META-INF/LICENSE*",
+                    "/META-INF/**/LICENSE*",
+                    "/META-INF/NOTICE*",
+                    "/META-INF/DEPENDENCIES",
+                    "/META-INF/*.version",
+                    "/META-INF/*.kotlin_module",
                     "/META-INF/versions/9/previous-compilation-data.bin",
+                    "/DebugProbesKt.bin",
+                    "/kotlin-tooling-metadata.json",
+                    "/*.proto",
                 )
         }
     }
@@ -352,7 +361,11 @@ kotlin {
 }
 
 composeCompiler {
-    if (project.findProperty("enableComposeCompilerReports") == "true") {
+    stabilityConfigurationFiles.add(layout.projectDirectory.file("compose-stability.conf"))
+    val reportsRequested =
+        project.findProperty("enableComposeCompilerReports") == "true" ||
+            project.findProperty("composeCompilerReports") == "true"
+    if (reportsRequested) {
         reportsDestination.set(layout.buildDirectory.dir("compose_compiler"))
         metricsDestination.set(layout.buildDirectory.dir("compose_compiler"))
     }
@@ -437,7 +450,6 @@ dependencies {
     implementation(libs.okhttp)
     implementation(libs.play.app.update.ktx)
     implementation(libs.firebase.messaging)
-    implementation(libs.androidx.work.runtime.ktx)
     implementation(libs.sentry.android.core)
 
     implementation(libs.jna) {

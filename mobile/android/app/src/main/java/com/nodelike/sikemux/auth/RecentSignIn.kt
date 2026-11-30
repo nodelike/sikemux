@@ -1,11 +1,14 @@
 package com.nodelike.sikemux.auth
 
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.Stable
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 
+@Immutable
 sealed interface ReverifyFactor {
     data object Password : ReverifyFactor
 
@@ -14,6 +17,7 @@ sealed interface ReverifyFactor {
     ) : ReverifyFactor
 }
 
+@Immutable
 data class Reverify(
     val factor: ReverifyFactor,
     val entry: String = "",
@@ -24,6 +28,7 @@ data class Reverify(
 // Runs requests the server takes only after a sign-in from the last ten minutes. When it asks for one, `verify`
 // holds what the person must prove, and the request carries on by itself once they have. `elsewhere` says where
 // else to do it, for an account the app can't verify.
+@Stable
 class RecentSignIn(
     private val store: AccountStore,
     private val elsewhere: String,

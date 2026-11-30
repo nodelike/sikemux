@@ -12,7 +12,6 @@
         android:allowBackup="true"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:enableOnBackInvokedCallback="true"
-        android:extractNativeLibs="false"
         android:fullBackupContent="@xml/backup_rules"
         android:icon="@mipmap/ic_launcher"
         android:label="${appName}"
@@ -106,6 +105,10 @@
 
         <receiver
             android:name=".notify.AnswerReceiver"
+            android:exported="false" />
+
+        <service
+            android:name=".notify.AnswerWorker"
             android:exported="false" />
 
         <receiver

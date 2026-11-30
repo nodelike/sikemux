@@ -35,6 +35,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.nodelike.sikemux.design.BrandMark
+import com.nodelike.sikemux.design.LocalAnimationsActive
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxMotion
 import com.nodelike.sikemux.design.SikemuxRadius
@@ -45,8 +46,11 @@ import kotlinx.coroutines.delay
 
 @Composable
 fun rememberMinuteClockMs(): Long {
+    val active = LocalAnimationsActive.current
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(Unit) {
+    LaunchedEffect(active) {
+        if (!active) return@LaunchedEffect
+        nowMs = System.currentTimeMillis()
         while (true) {
             val current = System.currentTimeMillis()
             val remainder = 60_000L - (current % 60_000L)
@@ -56,6 +60,9 @@ fun rememberMinuteClockMs(): Long {
     }
     return nowMs
 }
+
+private val TABS_OUTER_SHAPE = RoundedCornerShape(SikemuxRadius.control)
+private val TABS_ITEM_SHAPE = RoundedCornerShape(SikemuxRadius.trackItem)
 
 @Composable
 fun HostTabs(
@@ -68,17 +75,15 @@ fun HostTabs(
     val typography = SikemuxTheme.typography
     val reduced = SikemuxTheme.reducedMotion
     val haptics = LocalHaptics.current
-    val outerShape = RoundedCornerShape(SikemuxRadius.control)
-    val itemShape = RoundedCornerShape(SikemuxRadius.trackItem)
 
     Row(
         modifier =
             modifier
                 .fillMaxWidth()
                 .height(38.dp)
-                .clip(outerShape)
+                .clip(TABS_OUTER_SHAPE)
                 .background(palette.raised.copy(alpha = 0.82f))
-                .border(1.dp, palette.border, outerShape)
+                .border(1.dp, palette.border, TABS_OUTER_SHAPE)
                 .padding(3.dp),
     ) {
         HomeTab.entries.forEach { tab ->
@@ -110,7 +115,7 @@ fun HostTabs(
                     Modifier
                         .weight(1f)
                         .height(32.dp)
-                        .clip(itemShape)
+                        .clip(TABS_ITEM_SHAPE)
                         .background(bgColor)
                         .clickable(
                             role = Role.Tab,

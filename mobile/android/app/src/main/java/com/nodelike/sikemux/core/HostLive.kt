@@ -1,5 +1,6 @@
 package com.nodelike.sikemux.core
 
+import androidx.compose.runtime.Stable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -19,6 +20,7 @@ import java.io.Closeable
 import java.util.UUID
 import kotlin.random.Random
 
+@Stable
 class HostLive internal constructor(
     val core: String,
     private val scope: CoroutineScope,

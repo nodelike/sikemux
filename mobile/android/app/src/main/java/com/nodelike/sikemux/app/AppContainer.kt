@@ -1,6 +1,7 @@
 package com.nodelike.sikemux.app
 
 import android.content.Context
+import androidx.compose.runtime.Stable
 import com.nodelike.sikemux.BuildConfig
 import com.nodelike.sikemux.artifacts.ArtifactStore
 import com.nodelike.sikemux.artifacts.HubArtifactSource
@@ -59,6 +60,7 @@ import uniffi.sikemux_mobile.ConnectionInterface
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 
+@Stable
 internal class AppContainer(
     private val context: Context,
 ) {
@@ -282,6 +284,11 @@ internal class AppContainer(
 
     private fun observeAccountLifecycle() {
         appScope.launch {
+            accountStore.phoneRegistered.collect { createdAtMs ->
+                if (!_showcaseMode.value) pushTokens.phoneAdded(createdAtMs)
+            }
+        }
+        appScope.launch {
             accountStore.state.collect { state ->
                 if (_showcaseMode.value) return@collect
                 val signedIn = state as? AccountState.SignedIn
@@ -329,6 +336,7 @@ internal class AppContainer(
         pushTokens.forget()
         answerFailures.clearAll()
         stashStore.forget()
+        hostFiles.trimMemory()
         limitsWidgetStore.forget()
         crashReports.account(null)
         crashReports.forget()

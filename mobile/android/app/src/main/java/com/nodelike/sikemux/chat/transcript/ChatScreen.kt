@@ -327,23 +327,37 @@ private fun buildRowContext(
 ): TranscriptRowContext {
     val subagentLookup: (String) -> SubagentCard? =
         remember(state.rows) { { sessionId -> findSubagentCard(state.rows, sessionId) } }
-    return TranscriptRowContext(
-        core = session.core,
-        agentId = session.agentId,
-        provider = header.provider,
-        chief = header.isChief,
-        crew = header.crew,
-        finding = finding,
-        subagentRows = state.rows.subagentRows,
-        subagentLookup = subagentLookup,
-        leftOutRestored = state.leftOut,
-        watchedParts = state.watchedParts,
-        isFoldOpen = state::isFoldOpen,
-        setFold = session::setFold,
-        markWatched = session::markWatched,
-        loadToolDetail = session::toolDetail,
-        fileCache = fileCache,
-    )
+    return remember(
+        session,
+        header.provider,
+        header.isChief,
+        header.crew,
+        finding,
+        state.rows.subagentRows,
+        subagentLookup,
+        state.leftOut,
+        state.watchedParts,
+        state.folds,
+        fileCache,
+    ) {
+        TranscriptRowContext(
+            core = session.core,
+            agentId = session.agentId,
+            provider = header.provider,
+            chief = header.isChief,
+            crew = header.crew,
+            finding = finding,
+            subagentRows = state.rows.subagentRows,
+            subagentLookup = subagentLookup,
+            leftOutRestored = state.leftOut,
+            watchedParts = state.watchedParts,
+            isFoldOpen = state::isFoldOpen,
+            setFold = session::setFold,
+            markWatched = session::markWatched,
+            loadToolDetail = session::toolDetail,
+            fileCache = fileCache,
+        )
+    }
 }
 
 @Composable

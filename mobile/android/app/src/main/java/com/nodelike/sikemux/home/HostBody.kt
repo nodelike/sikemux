@@ -9,6 +9,7 @@ import androidx.compose.foundation.pager.PagerState
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -25,6 +26,7 @@ import com.nodelike.sikemux.core.problemOf
 import com.nodelike.sikemux.design.ActionButton
 import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.ButtonKind
+import com.nodelike.sikemux.design.LocalAnimationsActive
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
@@ -224,54 +226,58 @@ private fun HostBodyPager(
     modifier: Modifier = Modifier,
 ) {
     val scope = rememberCoroutineScope()
+    val parentActive = LocalAnimationsActive.current
     val emptyAgents = if (projectScope != null) "No agents in ${projectScope.name}." else "No agents running."
     HorizontalPager(
         state = pagerState,
         beyondViewportPageCount = HomeTab.entries.size - 1,
         modifier = modifier,
     ) { page ->
-        when (HomeTab.entries[page]) {
-            HomeTab.Agents ->
-                AgentFeedList(
-                    treeResult = treeResult,
-                    hostCount = 1,
-                    mixedProjects = projectScope == null,
-                    unpaired = emptyList(),
-                    recentItems = recentItems,
-                    uncachedHosts = emptyList(),
-                    emptyText = emptyAgents,
-                    hub = hub,
-                    hostJoins = hostJoins,
-                    foldedStore = foldedStore,
-                    toast = toast,
-                    nowMs = nowMs,
-                    refreshing = refreshing,
-                    onRefresh = onRefresh,
-                    onOpenChat = { c, a -> callbacks.onOpenChat(c, a, null) },
-                    onOpenTerminals = { scope.launch { pagerState.scrollToPage(HomeTab.Terminals.ordinal) } },
-                )
-            HomeTab.Terminals ->
-                SingleHostTerminalsTab(
-                    core = entry.core,
-                    hostName = entry.name,
-                    view = view,
-                    scope = projectScope,
-                    refreshing = refreshing,
-                    onRefresh = onRefresh,
-                    stale = entry.stale,
-                )
-            HomeTab.Asks ->
-                if (asksTabContent != null) {
-                    asksTabContent(entry.core, projectScope)
-                } else {
-                    DefaultSingleHostAsksTab(entry, view, projectScope, nowMs, callbacks.onOpenAsk)
-                }
-            HomeTab.Artifacts ->
-                if (artifactsTabContent != null) {
-                    artifactsTabContent(entry.core, projectScope)
-                } else {
-                    HomeEmptyState(icon = PhoneIcons.Presentation, text = "No artifacts yet.")
-                }
+        val pageActive = parentActive && (pagerState.currentPage == page || pagerState.isScrollInProgress)
+        CompositionLocalProvider(LocalAnimationsActive provides pageActive) {
+            when (HomeTab.entries[page]) {
+                HomeTab.Agents ->
+                    AgentFeedList(
+                        treeResult = treeResult,
+                        hostCount = 1,
+                        mixedProjects = projectScope == null,
+                        unpaired = emptyList(),
+                        recentItems = recentItems,
+                        uncachedHosts = emptyList(),
+                        emptyText = emptyAgents,
+                        hub = hub,
+                        hostJoins = hostJoins,
+                        foldedStore = foldedStore,
+                        toast = toast,
+                        nowMs = nowMs,
+                        refreshing = refreshing,
+                        onRefresh = onRefresh,
+                        onOpenChat = { c, a -> callbacks.onOpenChat(c, a, null) },
+                        onOpenTerminals = { scope.launch { pagerState.scrollToPage(HomeTab.Terminals.ordinal) } },
+                    )
+                HomeTab.Terminals ->
+                    SingleHostTerminalsTab(
+                        core = entry.core,
+                        hostName = entry.name,
+                        view = view,
+                        scope = projectScope,
+                        refreshing = refreshing,
+                        onRefresh = onRefresh,
+                        stale = entry.stale,
+                    )
+                HomeTab.Asks ->
+                    if (asksTabContent != null) {
+                        asksTabContent(entry.core, projectScope)
+                    } else {
+                        DefaultSingleHostAsksTab(entry, view, projectScope, nowMs, callbacks.onOpenAsk)
+                    }
+                HomeTab.Artifacts ->
+                    if (artifactsTabContent != null) {
+                        artifactsTabContent(entry.core, projectScope)
+                    } else {
+                        HomeEmptyState(icon = PhoneIcons.Presentation, text = "No artifacts yet.")
+                    }
+            }
         }
     }
 }

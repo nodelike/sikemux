@@ -44,6 +44,8 @@ import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.haptics.LocalHaptics
 
+private val HOST_PILL_SHAPE = RoundedCornerShape(SikemuxRadius.rowPress)
+
 @Composable
 fun HostSwitcher(
     hosts: List<UnifiedHostEntry>,
@@ -66,7 +68,7 @@ fun HostSwitcher(
             contentPadding = PaddingValues(start = SikemuxSpace.s4, end = SikemuxSpace.s2),
             modifier = Modifier.weight(1f),
         ) {
-            item(key = "all") {
+            item(key = "all", contentType = "all") {
                 HostSwitcherPill(
                     label = "All",
                     selected = selectedCore == null,
@@ -79,7 +81,7 @@ fun HostSwitcher(
                     onLongClick = null,
                 )
             }
-            items(items = hosts, key = { it.core }) { entry ->
+            items(items = hosts, key = { it.core }, contentType = { "host" }) { entry ->
                 val counts = remember(entry.view) { hostActivityCounts(entry.view) }
                 val dotState =
                     when {
@@ -104,16 +106,15 @@ fun HostSwitcher(
             }
         }
 
-        val manageShape = RoundedCornerShape(SikemuxRadius.rowPress)
         Box(
             contentAlignment = Alignment.Center,
             modifier =
                 Modifier
                     .padding(start = SikemuxSpace.s1, end = SikemuxSpace.s4)
                     .size(32.dp)
-                    .clip(manageShape)
+                    .clip(HOST_PILL_SHAPE)
                     .background(palette.raised.copy(alpha = 0.72f))
-                    .border(1.dp, palette.border, manageShape)
+                    .border(1.dp, palette.border, HOST_PILL_SHAPE)
                     .clickable(
                         role = Role.Button,
                         onClick = {
@@ -149,12 +150,12 @@ private fun HostSwitcherPill(
     val reduced = SikemuxTheme.reducedMotion
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
-    val scale by animateFloatAsState(
-        targetValue = if (pressed && !reduced) 0.96f else 1f,
-        animationSpec = SikemuxMotion.tactile(reduced),
-        label = "hostPillScale",
-    )
-    val shape = RoundedCornerShape(SikemuxRadius.rowPress)
+    val scaleState =
+        animateFloatAsState(
+            targetValue = if (pressed && !reduced) 0.96f else 1f,
+            animationSpec = SikemuxMotion.tactile(reduced),
+            label = "hostPillScale",
+        )
 
     Row(
         horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s1h),
@@ -163,12 +164,13 @@ private fun HostSwitcherPill(
             Modifier
                 .defaultMinSize(minHeight = 32.dp)
                 .graphicsLayer {
-                    scaleX = scale
-                    scaleY = scale
+                    val s = scaleState.value
+                    scaleX = s
+                    scaleY = s
                 }
-                .clip(shape)
+                .clip(HOST_PILL_SHAPE)
                 .background(if (selected) palette.active else palette.raised.copy(alpha = 0.72f))
-                .border(1.dp, if (selected) palette.borderStrong else palette.border, shape)
+                .border(1.dp, if (selected) palette.borderStrong else palette.border, HOST_PILL_SHAPE)
                 .combinedClickable(
                     role = Role.Tab,
                     interactionSource = interaction,

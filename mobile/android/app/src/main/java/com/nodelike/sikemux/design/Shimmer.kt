@@ -17,6 +17,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -35,8 +36,8 @@ fun ShimmerText(
     highlightColor: Color = SikemuxTheme.palette.ink,
     maxLines: Int = 1,
 ) {
-    val reducedMotion = SikemuxTheme.reducedMotion
-    if (reducedMotion) {
+    val animate = LocalAnimationsActive.current && !SikemuxTheme.reducedMotion
+    if (!animate) {
         Text(
             text = text,
             style = style,
@@ -49,6 +50,7 @@ fun ShimmerText(
     }
 
     var widthPx by remember { mutableFloatStateOf(0f) }
+    val colors = remember(baseColor, highlightColor) { listOf(baseColor, highlightColor, baseColor) }
     val transition = rememberInfiniteTransition(label = "shimmerText")
     val progress by transition.animateFloat(
         initialValue = 0f,
@@ -65,7 +67,7 @@ fun ShimmerText(
     val startX = -band + (widthPx + band * 2f) * progress
     val brush =
         Brush.linearGradient(
-            colors = listOf(baseColor, highlightColor, baseColor),
+            colors = colors,
             start = Offset(startX - band * 0.5f, 0f),
             end = Offset(startX + band * 0.5f, 0f),
         )
@@ -85,41 +87,43 @@ fun ShimmerBlock(
     cornerRadius: Dp = SikemuxRadius.control,
 ) {
     val palette = SikemuxTheme.palette
-    val reducedMotion = SikemuxTheme.reducedMotion
-    val shape = RoundedCornerShape(cornerRadius)
+    val animate = LocalAnimationsActive.current && !SikemuxTheme.reducedMotion
+    val shape = remember(cornerRadius) { RoundedCornerShape(cornerRadius) }
 
-    if (reducedMotion) {
+    if (!animate) {
         Box(modifier = modifier.clip(shape).background(palette.raised))
         return
     }
 
-    var widthPx by remember { mutableFloatStateOf(0f) }
+    val colors = remember(palette.raised, palette.overlay) { listOf(palette.raised, palette.overlay, palette.raised) }
     val transition = rememberInfiniteTransition(label = "shimmerBlock")
-    val progress by transition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec =
-            infiniteRepeatable(
-                animation = tween(durationMillis = SikemuxMotion.SHIMMER_SWEEP_MS, easing = LinearEasing),
-                repeatMode = RepeatMode.Restart,
-            ),
-        label = "shimmerBlockProgress",
-    )
-
-    val band = max(120f, widthPx * 0.45f)
-    val startX = -band + (widthPx + band * 2f) * progress
-    val brush =
-        Brush.linearGradient(
-            colors = listOf(palette.raised, palette.overlay, palette.raised),
-            start = Offset(startX - band * 0.5f, 0f),
-            end = Offset(startX + band * 0.5f, 0f),
+    val progressState =
+        transition.animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec =
+                infiniteRepeatable(
+                    animation = tween(durationMillis = SikemuxMotion.SHIMMER_SWEEP_MS, easing = LinearEasing),
+                    repeatMode = RepeatMode.Restart,
+                ),
+            label = "shimmerBlockProgress",
         )
 
     Box(
         modifier =
             modifier
-                .onSizeChanged { widthPx = it.width.toFloat() }
                 .clip(shape)
-                .background(brush),
+                .drawBehind {
+                    val band = max(120f, size.width * 0.45f)
+                    val startX = -band + (size.width + band * 2f) * progressState.value
+                    drawRect(
+                        brush =
+                            Brush.linearGradient(
+                                colors = colors,
+                                start = Offset(startX - band * 0.5f, 0f),
+                                end = Offset(startX + band * 0.5f, 0f),
+                            ),
+                    )
+                },
     )
 }

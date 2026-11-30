@@ -340,7 +340,7 @@ class MentionSearch(
         if (listed is Listed.Failed) return MentionRows(emptyList(), listed.why)
         val query = typed.needle.trim().lowercase()
         val digits = query.isNotEmpty() && query.all { it.isDigit() }
-        val words = query.split(Regex("\\s+")).filter { it.isNotEmpty() }
+        val words = query.split(QUERY_WHITESPACE).filter { it.isNotEmpty() }
         val kind = if (pulls) TrackedKind.PULL else TrackedKind.ISSUE
         val sign = if (pulls) "!" else "#"
         val rows =
@@ -387,5 +387,6 @@ class MentionSearch(
         const val EARLIER_SHOWN = 4
         const val EARLIER_BUDGET_MS = 600L
         const val SETTLE_MS = 150L
+        val QUERY_WHITESPACE = Regex("\\s+")
     }
 }

@@ -1,6 +1,7 @@
 package com.nodelike.sikemux.app
 
 import android.app.Application
+import android.content.ComponentCallbacks2
 import com.nodelike.sikemux.core.DeviceIdentityStore
 import com.nodelike.sikemux.core.Hub
 import com.nodelike.sikemux.haptics.Haptics
@@ -28,5 +29,12 @@ class SikemuxApp : Application(), NotifyGraph, StashGraph {
         Haptics.init(this) { container.hapticsPref.on.value }
         container.crashReports.start()
         container.start()
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN && ::container.isInitialized) {
+            container.hostFiles.trimMemory()
+        }
     }
 }

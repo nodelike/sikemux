@@ -16,9 +16,9 @@ import com.nodelike.sikemux.design.BackdropCoverage
 import com.nodelike.sikemux.design.BackdropLook
 import com.nodelike.sikemux.design.BackdropPattern
 import com.nodelike.sikemux.design.parsePaletteColor
-import java.text.SimpleDateFormat
-import java.util.Calendar
-import java.util.Date
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 import com.nodelike.sikemux.core.BackdropLook as WireBackdropLook
 
@@ -140,19 +140,19 @@ fun providerLabel(provider: String): String =
         else -> provider.replaceFirstChar { if (it.isLowerCase()) it.titlecase(Locale.US) else it.toString() }
     }
 
+private val CLOCK_SHORT_FMT = DateTimeFormatter.ofPattern("h:mm a")
+private val DAY_SHORT_FMT = DateTimeFormatter.ofPattern("EEE")
+
 fun formatClockShort(
     atMs: Long,
     nowMs: Long = System.currentTimeMillis(),
 ): String {
-    val whenCal = Calendar.getInstance().apply { timeInMillis = atMs }
-    val nowCal = Calendar.getInstance().apply { timeInMillis = nowMs }
-    val timeText = SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date(atMs))
-    val sameDay =
-        whenCal.get(Calendar.YEAR) == nowCal.get(Calendar.YEAR) &&
-            whenCal.get(Calendar.DAY_OF_YEAR) == nowCal.get(Calendar.DAY_OF_YEAR)
-    if (sameDay) return timeText
-    val dayText = SimpleDateFormat("EEE", Locale.getDefault()).format(Date(atMs))
-    return "$dayText $timeText"
+    val zone = ZoneId.systemDefault()
+    val at = Instant.ofEpochMilli(atMs).atZone(zone)
+    val now = Instant.ofEpochMilli(nowMs).atZone(zone)
+    val timeText = at.format(CLOCK_SHORT_FMT)
+    if (at.toLocalDate() == now.toLocalDate()) return timeText
+    return "${at.format(DAY_SHORT_FMT)} $timeText"
 }
 
 fun resolveBackdropLook(wire: WireBackdropLook?): BackdropLook {

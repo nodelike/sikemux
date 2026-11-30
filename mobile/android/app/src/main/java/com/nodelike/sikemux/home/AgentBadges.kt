@@ -29,8 +29,9 @@ import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxMark
 import com.nodelike.sikemux.design.SikemuxRadius
 import com.nodelike.sikemux.design.SikemuxTheme
-import java.text.SimpleDateFormat
-import java.util.Date
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 import kotlin.math.ceil
 import kotlin.math.max
@@ -38,6 +39,7 @@ import kotlin.math.roundToInt
 
 private const val BADGE_MINUTE_MS = 60_000L
 private const val BADGE_HOUR_MS = 3_600_000L
+private val WAKE_DAY_FMT = DateTimeFormatter.ofPattern("EEE")
 
 @Composable
 fun SubagentCount(
@@ -126,7 +128,7 @@ fun WakeTime(
         when {
             left < BADGE_HOUR_MS -> "${max(1L, ceil(left.toDouble() / BADGE_MINUTE_MS).toLong())}m"
             left < 24L * BADGE_HOUR_MS -> "${max(1, (left.toDouble() / BADGE_HOUR_MS).roundToInt())}h"
-            else -> SimpleDateFormat("EEE", Locale.getDefault()).format(Date(atMs))
+            else -> Instant.ofEpochMilli(atMs).atZone(ZoneId.systemDefault()).format(WAKE_DAY_FMT)
         }
     Row(
         horizontalArrangement = Arrangement.spacedBy(3.dp),

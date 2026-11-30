@@ -19,20 +19,26 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.ShaderBrush
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.layer.CompositingStrategy
+import androidx.compose.ui.graphics.layer.drawLayer
+import androidx.compose.ui.graphics.rememberGraphicsLayer
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -40,6 +46,7 @@ import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 @Stable
 object BackdropPause {
@@ -144,11 +151,12 @@ fun PaneBackdrop(
             revealed = true
         }
     }
-    val revealAlpha by animateFloatAsState(
-        targetValue = if (revealed) 1f else 0f,
-        animationSpec = if (reducedMotion) SikemuxMotion.snappy(true) else tween(durationMillis = 400),
-        label = "backdropReveal",
-    )
+    val revealAlphaState =
+        animateFloatAsState(
+            targetValue = if (revealed) 1f else 0f,
+            animationSpec = if (reducedMotion) SikemuxMotion.snappy(true) else tween(durationMillis = 400),
+            label = "backdropReveal",
+        )
 
     val bandFraction =
         when {
@@ -158,91 +166,107 @@ fun PaneBackdrop(
         }
 
     Box(modifier = modifier.fillMaxWidth().fillMaxHeight(bandFraction)) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            val activePicture = picture
-            if (activePicture != null) {
-                PictureShaderLayer(
-                    picture = activePicture,
-                    look = look,
-                    palette = palette,
-                    modifier = Modifier.fillMaxSize().alpha(revealAlpha),
-                )
-            } else {
-                val grainAlpha = min(BackdropClock.GRAIN_OPACITY * look.strength, 1f) * revealAlpha
-                GrainShaderLayer(
-                    palette = palette,
-                    reducedMotion = reducedMotion,
-                    modifier = Modifier.fillMaxSize().alpha(grainAlpha),
-                )
-                GrainFadeOverlay(palette = palette, modifier = Modifier.fillMaxSize())
-            }
-        } else {
-            StaticFallbackBackdrop(
+        val activePicture = picture
+        if (activePicture != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            PictureShaderLayer(
+                picture = activePicture,
+                look = look,
                 palette = palette,
-                strength = look.strength,
-                modifier = Modifier.fillMaxSize().alpha(revealAlpha),
+                modifier =
+                    Modifier
+                        .fillMaxSize()
+                        .graphicsLayer { alpha = revealAlphaState.value },
+            )
+        } else {
+            val strengthOpacity = min(BackdropClock.GRAIN_OPACITY * look.strength, 1f)
+            GrainBitmapLayer(
+                palette = palette,
+                reducedMotion = reducedMotion,
+                grainAlphaProvider = { strengthOpacity * revealAlphaState.value },
+                modifier = Modifier.fillMaxSize(),
             )
         }
     }
 }
 
-@RequiresApi(Build.VERSION_CODES.TIRAMISU)
 @Composable
-private fun GrainShaderLayer(
+private fun GrainBitmapLayer(
     palette: SikemuxPalette,
     reducedMotion: Boolean,
+    grainAlphaProvider: () -> Float,
     modifier: Modifier = Modifier,
 ) {
     val density = LocalDensity.current.density
-    val shader = remember { runCatching { RuntimeShader(BACKDROP_GRAIN_AGSL) }.getOrNull() }
-    if (shader == null) {
-        StaticFallbackBackdrop(palette = palette, strength = 1f, modifier = modifier)
-        return
-    }
-    val brush = remember(shader) { ShaderBrush(shader) }
-    val lifecycleOwner = LocalLifecycleOwner.current
-    var resumed by remember {
-        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
-    }
+    val rasterizer = remember { GrainRasterizer() }
+    val resumed = rememberLifecycleResumed()
+    val surfaceActive = LocalAnimationsActive.current
+    var boxSize by remember { mutableStateOf(IntSize.Zero) }
+    var frame by remember { mutableStateOf<ImageBitmap?>(null) }
 
-    DisposableEffect(lifecycleOwner) {
-        val observer =
-            LifecycleEventObserver { _, event ->
-                resumed =
-                    when (event) {
-                        Lifecycle.Event.ON_RESUME -> true
-                        Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> false
-                        else -> resumed
-                    }
-            }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
-    }
+    val fadeBrush =
+        remember(palette.ground) {
+            Brush.verticalGradient(
+                0f to palette.ground.copy(alpha = 0f),
+                0.4f to palette.ground.copy(alpha = 0.55f),
+                0.76f to palette.ground.copy(alpha = 0.92f),
+                1f to palette.ground,
+            )
+        }
 
-    var shaderTime by remember { mutableFloatStateOf(BackdropClock.STILL_AT) }
-    val moving = resumed && !reducedMotion && !BackdropPause.paused
+    val moving = surfaceActive && resumed && !reducedMotion && !BackdropPause.paused
+    val dotColor = palette.shaderDot
+    var renderedSpec by remember { mutableStateOf<Triple<IntSize, Color, Boolean>?>(null) }
 
-    LaunchedEffect(moving, reducedMotion) {
-        if (reducedMotion) {
-            shaderTime = BackdropClock.STILL_AT
-            return@LaunchedEffect
+    LaunchedEffect(boxSize, dotColor, moving, reducedMotion) {
+        if (boxSize.width <= 0 || boxSize.height <= 0) return@LaunchedEffect
+        val widthDp = boxSize.width / density
+        val heightDp = boxSize.height / density
+        val spec = Triple(boxSize, dotColor, reducedMotion)
+        if (renderedSpec != spec || frame == null) {
+            val firstTime = if (reducedMotion) BackdropClock.STILL_AT else elapsedShaderTime()
+            frame =
+                withContext(Dispatchers.Default) {
+                    rasterizer.render(widthDp, heightDp, firstTime, dotColor)?.asImageBitmap()
+                }
+            renderedSpec = spec
         }
         shaderTime = elapsedShaderTime()
         while (moving) {
             delay(BackdropClock.TICK_MS)
-            shaderTime = elapsedShaderTime()
+            val t = elapsedShaderTime()
+            frame =
+                withContext(Dispatchers.Default) {
+                    rasterizer.render(widthDp, heightDp, t, dotColor)?.asImageBitmap()
+                }
         }
     }
 
-    Canvas(modifier = modifier) {
-        shader.setFloatUniform("uSize", size.width / density, size.height / density)
-        shader.setFloatUniform("uDensity", density)
-        shader.setFloatUniform("uTime", shaderTime)
-        val dot = palette.shaderDot
-        shader.setFloatUniform("uInk", dot.red, dot.green, dot.blue, dot.alpha)
-        drawRect(brush = brush)
+    Canvas(
+        modifier =
+            modifier.onSizeChanged { next ->
+                if (next != boxSize) boxSize = next
+            },
+    ) {
+        val current = frame
+        if (current != null) {
+            drawImage(
+                image = current,
+                dstOffset = IntOffset.Zero,
+                dstSize = IntSize(max(size.width.roundToInt(), 1), max(size.height.roundToInt(), 1)),
+                alpha = grainAlphaProvider().coerceIn(0f, 1f),
+                filterQuality = FilterQuality.None,
+            )
+        }
+        drawRect(brush = fadeBrush)
     }
 }
+
+private data class PictureCacheKey(
+    val picture: BakedPicture,
+    val look: BackdropLook,
+    val palette: SikemuxPalette,
+    val size: IntSize,
+)
 
 @RequiresApi(Build.VERSION_CODES.TIRAMISU)
 @Composable
@@ -267,48 +291,63 @@ private fun PictureShaderLayer(
             shader.setInputShader("uAtlas", atlasShader)
             ShaderBrush(shader)
         }
-
+    val layer = rememberGraphicsLayer()
     val dark = if (look.hasCustomInks) look.inkDark ?: Color.Transparent else Color.Transparent
     val middle = if (look.hasCustomInks) look.inkMiddle ?: Color.Transparent else palette.accent
     val light = if (look.hasCustomInks) look.inkLight ?: Color.Transparent else palette.ink
+    var recordedKey by remember { mutableStateOf<PictureCacheKey?>(null) }
+    var bakedBitmap by remember { mutableStateOf<ImageBitmap?>(null) }
 
-    Canvas(modifier = modifier) {
-        shader.setFloatUniform("uSize", size.width / density, size.height / density)
-        shader.setFloatUniform("uDensity", density)
-        shader.setFloatUniform("uAtlasSize", picture.atlas.width.toFloat(), picture.atlas.height.toFloat())
-        shader.setFloatUniform("uAspect", picture.aspect)
-        shader.setFloatUniform("uDotSize", look.dotSize)
-        shader.setFloatUniform("uPattern", look.pattern.shaderValue)
-        shader.setFloatUniform("uContrast", look.contrast)
-        shader.setFloatUniform("uBrightness", look.brightness)
-        shader.setFloatUniform("uGlow", look.glow)
-        shader.setFloatUniform("uOwnColours", if (look.ownColours) 1f else 0f)
-        shader.setFloatUniform("uFull", if (look.coverage == BackdropCoverage.Full) 1f else 0f)
-        shader.setFloatUniform("uStrength", min(BackdropClock.PICTURE_OPACITY * look.strength, 1f))
-        shader.setFloatUniform("uDark", dark.red, dark.green, dark.blue, dark.alpha)
-        shader.setFloatUniform("uMiddle", middle.red, middle.green, middle.blue, middle.alpha)
-        shader.setFloatUniform("uLight", light.red, light.green, light.blue, light.alpha)
-        drawRect(brush = brush)
-    }
-}
-
-@Composable
-private fun GrainFadeOverlay(
-    palette: SikemuxPalette,
-    modifier: Modifier = Modifier,
-) {
-    val brush =
-        remember(palette.ground) {
-            Brush.verticalGradient(
-                0f to palette.ground.copy(alpha = 0f),
-                0.4f to palette.ground.copy(alpha = 0.55f),
-                0.76f to palette.ground.copy(alpha = 0.92f),
-                1f to palette.ground,
-            )
+    LaunchedEffect(recordedKey) {
+        if (recordedKey != null) {
+            bakedBitmap = runCatching { layer.toImageBitmap() }.getOrNull()
         }
     Canvas(modifier = modifier) {
         drawRect(brush = brush)
     }
+
+    Box(
+        modifier =
+            modifier.drawWithCache {
+                val targetSize = IntSize(max(size.width.roundToInt(), 1), max(size.height.roundToInt(), 1))
+                layer.compositingStrategy = CompositingStrategy.Offscreen
+                onDrawBehind {
+                    val key = PictureCacheKey(picture, look, palette, targetSize)
+                    if (recordedKey != key) {
+                        recordedKey = key
+                        bakedBitmap = null
+                        layer.record(size = targetSize) {
+                            shader.setFloatUniform("uSize", size.width / density, size.height / density)
+                            shader.setFloatUniform("uDensity", density)
+                            shader.setFloatUniform(
+                                "uAtlasSize",
+                                picture.atlas.width.toFloat(),
+                                picture.atlas.height.toFloat(),
+                            )
+                            shader.setFloatUniform("uAspect", picture.aspect)
+                            shader.setFloatUniform("uDotSize", look.dotSize)
+                            shader.setFloatUniform("uPattern", look.pattern.shaderValue)
+                            shader.setFloatUniform("uContrast", look.contrast)
+                            shader.setFloatUniform("uBrightness", look.brightness)
+                            shader.setFloatUniform("uGlow", look.glow)
+                            shader.setFloatUniform("uOwnColours", if (look.ownColours) 1f else 0f)
+                            shader.setFloatUniform("uFull", if (look.coverage == BackdropCoverage.Full) 1f else 0f)
+                            shader.setFloatUniform("uStrength", min(BackdropClock.PICTURE_OPACITY * look.strength, 1f))
+                            shader.setFloatUniform("uDark", dark.red, dark.green, dark.blue, dark.alpha)
+                            shader.setFloatUniform("uMiddle", middle.red, middle.green, middle.blue, middle.alpha)
+                            shader.setFloatUniform("uLight", light.red, light.green, light.blue, light.alpha)
+                            drawRect(brush = brush)
+                        }
+                    }
+                    val cached = bakedBitmap
+                    if (cached != null) {
+                        drawImage(image = cached, dstOffset = IntOffset.Zero, dstSize = targetSize)
+                    } else {
+                        drawLayer(layer)
+                    }
+                }
+            },
+    )
 }
 
 @Composable

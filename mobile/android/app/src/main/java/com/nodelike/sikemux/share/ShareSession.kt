@@ -1,6 +1,7 @@
 package com.nodelike.sikemux.share
 
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.Stable
 import com.nodelike.sikemux.chat.transcript.ChatRows
 import com.nodelike.sikemux.chat.transcript.EarlierState
 import com.nodelike.sikemux.core.AppConfig
@@ -69,12 +70,8 @@ data class ShareSessionState(
             val firstUser = rows.messages.firstOrNull { it.role == ChatRole.USER }
             val words =
                 firstUser?.parts?.filterIsInstance<ChatPart.Text>()
-                    ?.firstOrNull()?.text.orEmpty()
-                    .trim()
-                    .replace(Regex("""\s+"""), " ")
-            if (words.isNotEmpty()) {
-                return if (words.length > 80) "${words.take(79)}…" else words
-            }
+                    ?.firstOrNull()?.text.orEmpty().trim().replace(ShareSession.WHITESPACE_REGEX, " ")
+            if (words.isNotEmpty()) return if (words.length > 80) "${words.take(79)}…" else words
             return "$provider chat"
         }
 
@@ -84,6 +81,7 @@ data class ShareSessionState(
     ): Boolean = folds[key] ?: defaultOpen
 }
 
+@Stable
 class ShareSession(
     private val link: SharedChatLink,
     private val tokenProvider: suspend (fresh: Boolean) -> String?,
@@ -394,5 +392,6 @@ class ShareSession(
     companion object {
         private const val ANSWER_TIMEOUT_MS = 30_000L
         private const val AUTH_RENEW_MARGIN_MS = 15_000L
+        internal val WHITESPACE_REGEX = Regex("""\s+""")
     }
 }

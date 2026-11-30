@@ -1,6 +1,7 @@
 package com.nodelike.sikemux.stash
 
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.Stable
 import com.nodelike.sikemux.auth.AccountProblem
 import com.nodelike.sikemux.auth.accountJson
 import kotlinx.coroutines.CoroutineScope
@@ -58,6 +59,7 @@ private data class Kept(
  * The account's untaken stash, kept in `file` so the last read shows at once and while offline. Files brought down
  * for items no longer in the stash are cleared from `downloads` after each read.
  */
+@Stable
 class StashStore(
     private val server: StashServer,
     private val file: File,

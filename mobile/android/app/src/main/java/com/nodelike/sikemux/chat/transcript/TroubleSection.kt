@@ -30,6 +30,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -40,6 +41,7 @@ import com.nodelike.sikemux.core.ChatFailure
 import com.nodelike.sikemux.core.FailureKind
 import com.nodelike.sikemux.core.QueuedMessage
 import com.nodelike.sikemux.design.BrandMark
+import com.nodelike.sikemux.design.LocalAnimationsActive
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.ShimmerText
 import com.nodelike.sikemux.design.SikemuxTheme
@@ -55,18 +57,18 @@ fun ActivityStatusLine(
 ) {
     val palette = SikemuxTheme.palette
     val typography = SikemuxTheme.typography
-    val reduced = SikemuxTheme.reducedMotion
-    val alpha =
-        if (reduced) {
-            1f
-        } else {
+    val animate = LocalAnimationsActive.current && !SikemuxTheme.reducedMotion
+    val breathState =
+        if (animate) {
             val anim = rememberInfiniteTransition(label = "activityBreath")
             anim.animateFloat(
                 initialValue = 1f,
                 targetValue = 0.5f,
                 animationSpec = infiniteRepeatable(tween(750), RepeatMode.Reverse),
                 label = "breathAlpha",
-            ).value
+            )
+        } else {
+            null
         }
 
     Row(
@@ -74,7 +76,12 @@ fun ActivityStatusLine(
         verticalAlignment = Alignment.CenterVertically,
         modifier = modifier.fillMaxWidth().padding(top = 14.dp, bottom = 6.dp),
     ) {
-        AgentMarkIcon(provider = provider, chief = chief, sizeDp = 20f, modifier = Modifier.alpha(alpha))
+        AgentMarkIcon(
+            provider = provider,
+            chief = chief,
+            sizeDp = 20f,
+            modifier = Modifier.graphicsLayer { alpha = breathState?.value ?: 1f },
+        )
         ShimmerText(
             text = doing.verb,
             style = typography.ui(13f, FontWeight.Medium),

@@ -5,6 +5,7 @@ import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.view.ViewGroup
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
@@ -37,8 +38,10 @@ fun ArtifactWebView(
         },
         onRelease = { view ->
             view.stopLoading()
+            view.onPause()
             view.webViewClient = WebViewClient()
-            view.loadUrl("about:blank")
+            (view.parent as? ViewGroup)?.removeView(view)
+            view.removeAllViews()
             view.destroy()
         },
     )

@@ -49,6 +49,7 @@ import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxRadius
 import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
+import com.nodelike.sikemux.design.WorkingSquares
 import com.nodelike.sikemux.haptics.LocalHaptics
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -202,7 +203,11 @@ private fun ChatSearchResults(
         modifier = modifier,
     ) {
         groups.forEachIndexed { groupIdx, group ->
-            items(items = group, key = { "$groupIdx:${foundKey(it.found)}" }) { hit ->
+            items(
+                items = group,
+                key = { "$groupIdx:${foundKey(it.found)}" },
+                contentType = { if (it.agent != null) "agent" else "chat" },
+            ) { hit ->
                 SearchHitRow(
                     hit = hit,
                     foundLine = hit.found.chat?.let(said::get),
@@ -214,7 +219,7 @@ private fun ChatSearchResults(
             }
         }
         if (note != null) {
-            item(key = "note") {
+            item(key = "note", contentType = "note") {
                 Text(
                     text = note.first,
                     style = typography.ui(12.5f),
@@ -224,7 +229,9 @@ private fun ChatSearchResults(
             }
         }
         if (showEmpty) {
-            item(key = "empty") { HomeEmptyState(icon = PhoneIcons.Search, text = "No chats match.") }
+            item(key = "empty", contentType = "empty") {
+                HomeEmptyState(icon = PhoneIcons.Search, text = "No chats match.")
+            }
         }
     }
 }

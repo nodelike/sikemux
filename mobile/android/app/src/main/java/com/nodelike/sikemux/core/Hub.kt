@@ -1,5 +1,6 @@
 package com.nodelike.sikemux.core
 
+import androidx.compose.runtime.Stable
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -15,6 +16,7 @@ import uniffi.sikemux_mobile.CoreListener
 import java.io.Closeable
 import java.util.UUID
 
+@Stable
 class Hub(
     private val identityStore: DeviceIdentityStore,
     private val pairedStore: PairedStore,

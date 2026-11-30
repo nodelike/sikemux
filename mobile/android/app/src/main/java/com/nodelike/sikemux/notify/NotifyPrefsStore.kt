@@ -1,6 +1,7 @@
 package com.nodelike.sikemux.notify
 
 import android.content.Context
+import androidx.compose.runtime.Stable
 import androidx.core.content.edit
 import com.nodelike.sikemux.core.NotifyMute
 import com.nodelike.sikemux.core.NotifyPrefs
@@ -15,6 +16,7 @@ import kotlinx.serialization.SerializationException
 enum class NotifyChoice { ON, OFF, UNSET }
 
 /** The person's notification choice and what they ask every host to notify them about. */
+@Stable
 class NotifyPrefsStore(context: Context) {
     private val stored = context.getSharedPreferences(FILE, Context.MODE_PRIVATE)
     private val choiceState = MutableStateFlow(readChoice())

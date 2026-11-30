@@ -1,12 +1,5 @@
 package com.nodelike.sikemux.terminals
 
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -19,14 +12,10 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -39,12 +28,8 @@ import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxRadius
 import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
+import com.nodelike.sikemux.design.WorkingSquares
 import java.util.Locale
-import kotlin.math.PI
-import kotlin.math.cos
-
-private const val TERMINAL_TWINKLE_MS = 1280
-private val TERMINAL_TWINKLE_PHASES = floatArrayOf(0f, 0.35f, 0.68f, 0.2f, 0.52f, 0.84f, 0.42f, 0.76f, 0.12f)
 
 fun terminalTitle(session: SessionInfo): String {
     val task = session.task
@@ -110,7 +95,7 @@ fun TerminalRow(
                 }
                 if (session.running) {
                     if (session.task != null) {
-                        TerminalWorkingSquares()
+                        WorkingSquares()
                     } else {
                         Box(
                             modifier =
@@ -151,55 +136,5 @@ internal fun TerminalHostChip(
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
-    }
-}
-
-@Composable
-private fun TerminalWorkingSquares() {
-    val palette = SikemuxTheme.palette
-    val reduced = SikemuxTheme.reducedMotion
-    val phase =
-        if (reduced) {
-            0f
-        } else {
-            val transition = rememberInfiniteTransition(label = "terminalTaskWorking")
-            val animated by transition.animateFloat(
-                initialValue = 0f,
-                targetValue = 1f,
-                animationSpec =
-                    infiniteRepeatable(
-                        animation = tween(durationMillis = TERMINAL_TWINKLE_MS, easing = LinearEasing),
-                        repeatMode = RepeatMode.Restart,
-                    ),
-                label = "terminalWorkingPhase",
-            )
-            animated
-        }
-
-    Canvas(
-        modifier =
-            Modifier
-                .size(14.dp)
-                .semantics { contentDescription = "Working" },
-    ) {
-        val gap = 1.5.dp.toPx()
-        val cell = (size.width - gap * 2f) / 3f
-        val radius = 0.75.dp.toPx()
-        for (index in 0 until 9) {
-            val col = index % 3
-            val row = index / 3
-            val cellAlpha =
-                if (reduced) {
-                    0.65f
-                } else {
-                    (0.6 + 0.4 * cos(2.0 * PI * (phase - TERMINAL_TWINKLE_PHASES[index]))).toFloat().coerceIn(0.2f, 1f)
-                }
-            drawRoundRect(
-                color = palette.live.copy(alpha = cellAlpha),
-                topLeft = Offset(col * (cell + gap), row * (cell + gap)),
-                size = Size(cell, cell),
-                cornerRadius = CornerRadius(radius, radius),
-            )
-        }
     }
 }

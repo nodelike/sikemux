@@ -1,6 +1,7 @@
 package com.nodelike.sikemux.core
 
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.Stable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -44,6 +45,7 @@ private data class HeldHostsRecord(
     val hosts: Map<String, JoinFailure> = emptyMap(),
 )
 
+@Stable
 class HostJoins(
     private val heldFile: File,
     private val identityStore: DeviceIdentityStore,

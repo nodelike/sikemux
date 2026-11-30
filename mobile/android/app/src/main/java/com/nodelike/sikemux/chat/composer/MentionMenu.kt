@@ -101,7 +101,11 @@ fun MentionMenu(
             }
         } else {
             LazyColumn(Modifier.heightIn(max = 232.dp).padding(vertical = 3.dp)) {
-                items(found.rows, key = { it.id }) { row -> MentionRowView(row) }
+                items(
+                    items = found.rows,
+                    key = { it.id },
+                    contentType = { if (it.group != null) "grouped" else "row" },
+                ) { row -> MentionRowView(row) }
             }
         }
     }

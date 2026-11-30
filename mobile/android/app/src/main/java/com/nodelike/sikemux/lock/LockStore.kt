@@ -1,6 +1,7 @@
 package com.nodelike.sikemux.lock
 
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.Stable
 import com.nodelike.sikemux.core.KeyValueVault
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -43,6 +44,7 @@ sealed interface PasscodeVerifyResult {
     data class LockedOut(val retryAfterMs: Long) : PasscodeVerifyResult
 }
 
+@Stable
 class LockStore(
     private val vault: KeyValueVault,
     private val gracePeriodMs: Long = DEFAULT_GRACE_MS,

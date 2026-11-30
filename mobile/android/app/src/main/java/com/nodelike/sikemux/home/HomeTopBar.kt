@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -21,6 +22,7 @@ import com.nodelike.sikemux.core.Hub
 import com.nodelike.sikemux.core.ProjectInfo
 import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.IconActionButton
+import com.nodelike.sikemux.design.LocalAnimationsActive
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
@@ -227,7 +229,10 @@ private fun KeptPaneSlot(
             .alpha(if (active) 1f else 0f)
             .background(if (active) ground else ground.copy(alpha = 0f))
             .then(if (!active) Modifier.clearAndSetSemantics {} else Modifier)
+    val parentActive = LocalAnimationsActive.current
     Box(modifier = slotModifier) {
-        content()
+        CompositionLocalProvider(LocalAnimationsActive provides (parentActive && active)) {
+            content()
+        }
     }
 }

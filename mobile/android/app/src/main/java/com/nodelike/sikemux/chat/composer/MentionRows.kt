@@ -1,17 +1,20 @@
 package com.nodelike.sikemux.chat.composer
 
+import androidx.compose.runtime.Immutable
 import androidx.compose.ui.graphics.vector.ImageVector
 import com.nodelike.sikemux.core.ChatContext
 import com.nodelike.sikemux.core.Skill
 import com.nodelike.sikemux.core.TurnState
 import com.nodelike.sikemux.design.PhoneIcons
 
+@Immutable
 sealed interface MentionMark {
     data class Agent(val provider: String) : MentionMark
 
     data class Icon(val vector: ImageVector) : MentionMark
 }
 
+@Immutable
 data class MentionRow(
     val id: String,
     val title: String,
@@ -24,6 +27,7 @@ data class MentionRow(
     val take: () -> Unit,
 )
 
+@Immutable
 data class MentionRows(
     val rows: List<MentionRow>,
     val empty: String?,

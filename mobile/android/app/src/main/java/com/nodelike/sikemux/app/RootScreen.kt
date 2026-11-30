@@ -5,6 +5,7 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -33,6 +34,9 @@ import com.nodelike.sikemux.auth.SignInScreen
 import com.nodelike.sikemux.auth.WelcomeScreen
 import com.nodelike.sikemux.auth.WireDevice
 import com.nodelike.sikemux.core.problemOf
+import com.nodelike.sikemux.design.LocalAnimationsActive
+import com.nodelike.sikemux.design.PauseBackdropEffect
+import com.nodelike.sikemux.design.rememberLifecycleResumed
 import com.nodelike.sikemux.home.AccountHostInfo
 import com.nodelike.sikemux.home.AccountHostsState
 import com.nodelike.sikemux.home.HomeCallbacks
@@ -42,6 +46,8 @@ import com.nodelike.sikemux.lock.LockCover
 import com.nodelike.sikemux.notify.NotifySettingsSheet
 import com.nodelike.sikemux.settings.AccountSheet
 import com.nodelike.sikemux.share.ShareChatScreen
+import com.nodelike.sikemux.stash.StashAdd
+import com.nodelike.sikemux.stash.StashKind
 import com.nodelike.sikemux.stash.StashPicker
 import com.nodelike.sikemux.updates.UpdateState
 import kotlinx.coroutines.launch
@@ -57,23 +63,26 @@ internal fun RootScreen(
     val showcaseMode by container.showcaseMode.collectAsState()
     val stack by container.router.stack.collectAsState()
     val currentRoute = stack.lastOrNull() ?: Route.Home
+    val resumed = rememberLifecycleResumed()
 
-    when {
-        updateRequired != null && !showcaseMode ->
-            UpdateRequiredScreen(updateRequired!!) { container.updateController.startDownloadOrInstall(activity) }
-        currentRoute is Route.ShareChat -> ShareChatRoute(currentRoute, container)
-        !showcaseMode && accountState !is AccountState.SignedIn -> AccountGate(accountState, container)
-        else ->
-            LockCover(store = container.lockStore) {
-                AuthenticatedApp(
-                    container = container,
-                    activity = activity,
-                    signedIn = accountState as? AccountState.SignedIn,
-                    showcaseMode = showcaseMode,
-                    currentRoute = currentRoute,
-                    onCallSecure = onCallSecure,
-                )
-            }
+    CompositionLocalProvider(LocalAnimationsActive provides resumed) {
+        when {
+            updateRequired != null && !showcaseMode ->
+                UpdateRequiredScreen(updateRequired!!) { container.updateController.startDownloadOrInstall(activity) }
+            currentRoute is Route.ShareChat -> ShareChatRoute(currentRoute, container)
+            !showcaseMode && accountState !is AccountState.SignedIn -> AccountGate(accountState, container)
+            else ->
+                LockCover(store = container.lockStore) {
+                    AuthenticatedApp(
+                        container = container,
+                        activity = activity,
+                        signedIn = accountState as? AccountState.SignedIn,
+                        showcaseMode = showcaseMode,
+                        currentRoute = currentRoute,
+                        onCallSecure = onCallSecure,
+                    )
+                }
+        }
     }
 }
 
@@ -192,11 +201,15 @@ private fun RouteContent(
     updateState: UpdateState,
     onCallSecure: (Boolean) -> Unit,
 ) {
-    val goBack: () -> Unit = { container.router.pop() }
+    val goBack: () -> Unit = remember(container) { { container.router.pop() } }
     val overlay = currentRoute != Route.Home && currentRoute != Route.SignIn
+    val parentAnimations = LocalAnimationsActive.current
+    PauseBackdropEffect(active = overlay)
     Box(Modifier.fillMaxSize()) {
         Box(if (overlay) Modifier.fillMaxSize().clearAndSetSemantics {} else Modifier.fillMaxSize()) {
-            HomeRoute(container, activity, signedIn, showcaseMode, activeTab, updateState)
+            CompositionLocalProvider(LocalAnimationsActive provides (parentAnimations && !overlay)) {
+                HomeRoute(container, activity, signedIn, showcaseMode, activeTab, updateState)
+            }
         }
         if (overlay) {
             Box(Modifier.fillMaxSize().pointerInput(Unit) {}) {
@@ -252,12 +265,21 @@ private fun AppOverlays(
         )
     }
     if (stashSheetOpen) {
+        val context = LocalContext.current
         StashPicker(
             store = container.stashStore,
             chosen = emptyList(),
-            onToggle = { container.router.closeStashSheet() },
-            onAddNew = { container.router.closeStashSheet() },
+            onToggle = {},
+            onAddNew = null,
             onClose = container.router::closeStashSheet,
+            manageOnly = true,
+            onOpenUrl = { url -> openExternalUrl(context, url) },
+            onAddQuickText = { entry ->
+                val link = entry.startsWith("http://", true) || entry.startsWith("https://", true)
+                val add = if (link) StashAdd(StashKind.LINK, url = entry) else StashAdd(StashKind.TEXT, text = entry)
+                container.stashApi.add(add)
+                container.stashStore.refresh()
+            },
         )
     }
     pendingNewDevice?.let { device ->
@@ -330,15 +352,19 @@ private fun HomeRoute(
             )
         },
         artifactsTabContent = { hosts, singleCore, project ->
-            val names =
-                if (singleCore != null) {
-                    mapOf(singleCore to (hosts.firstOrNull { it.core == singleCore }?.name ?: "Host"))
-                } else {
-                    hosts.associate { it.core to it.name }
+            val artifactHosts =
+                remember(hosts, singleCore, project) {
+                    val names =
+                        if (singleCore != null) {
+                            mapOf(singleCore to (hosts.firstOrNull { it.core == singleCore }?.name ?: "Host"))
+                        } else {
+                            hosts.associate { it.core to it.name }
+                        }
+                    ArtifactHosts(names, project?.path, project?.name)
                 }
             ArtifactsTab(
                 store = container.artifactStore,
-                hosts = ArtifactHosts(names, project?.path, project?.name),
+                hosts = artifactHosts,
                 onOpen = { item -> container.router.push(Route.Artifact(item.core, item.id, item.title)) },
             )
         },

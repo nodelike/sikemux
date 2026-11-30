@@ -35,6 +35,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.nodelike.sikemux.core.formatAgeShort
 import com.nodelike.sikemux.design.InlinePill
 import com.nodelike.sikemux.design.ListRow
+import com.nodelike.sikemux.design.LocalAnimationsActive
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SectionLabel
 import com.nodelike.sikemux.design.SikemuxRadius
@@ -103,8 +104,11 @@ fun ArtifactsTab(
         query = typed
     }
     LaunchedEffect(hosts.keys) { hosts.keys.forEach { key -> launch { store.load(key) } } }
+    val active = LocalAnimationsActive.current
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(Unit) {
+    LaunchedEffect(active) {
+        if (!active) return@LaunchedEffect
+        nowMs = System.currentTimeMillis()
         while (true) {
             delay(AGE_TICK_MS)
             nowMs = System.currentTimeMillis()

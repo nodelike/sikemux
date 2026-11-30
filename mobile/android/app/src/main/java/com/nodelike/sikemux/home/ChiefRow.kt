@@ -47,6 +47,7 @@ import com.nodelike.sikemux.design.ShimmerText
 import com.nodelike.sikemux.design.SikemuxRadius
 import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
+import com.nodelike.sikemux.design.WorkingSquares
 import com.nodelike.sikemux.haptics.LocalHaptics
 import kotlinx.coroutines.launch
 

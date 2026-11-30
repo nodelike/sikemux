@@ -88,7 +88,7 @@ uniffi_out="$android/app/build/generated/uniffi"
 mkdir -p "$jni_libs" "$uniffi_out"
 
 android_rustflags="${RUSTFLAGS:-}"
-android_rustflags="${android_rustflags:+$android_rustflags }-C link-arg=-Wl,--gc-sections -C link-arg=-Wl,--undefined-version -C link-arg=-Wl,--version-script=$exports_map -C link-arg=-Wl,-z,max-page-size=16384"
+android_rustflags="${android_rustflags:+$android_rustflags }-C link-arg=-Wl,--gc-sections -C link-arg=-Wl,--icf=safe -C link-arg=-Wl,--pack-dyn-relocs=android -C link-arg=-Wl,--undefined-version -C link-arg=-Wl,--version-script=$exports_map -C link-arg=-Wl,-z,max-page-size=16384"
 
 ndk_args=()
 for abi in "${abis[@]}"; do

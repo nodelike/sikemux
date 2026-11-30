@@ -50,6 +50,7 @@ import androidx.compose.ui.unit.sp
 import com.nodelike.sikemux.design.ActionButton
 import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.BrandMarks
+import com.nodelike.sikemux.design.LocalAnimationsActive
 import com.nodelike.sikemux.design.PaneBackdrop
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxMark
@@ -212,21 +213,20 @@ private const val REEL_PERIOD_MS = 26_000
 // The rail drifting past, showing what the app is for before there is anything of the person's to show.
 @Composable
 private fun Reel() {
-    val still = SikemuxTheme.reducedMotion
+    val animate = LocalAnimationsActive.current && !SikemuxTheme.reducedMotion
     val palette = SikemuxTheme.palette
-    val progress =
-        if (still) {
-            0f
-        } else {
+    val progressState =
+        if (animate) {
             val drift = rememberInfiniteTransition(label = "reel")
-            drift
-                .animateFloat(
-                    initialValue = 0f,
-                    targetValue = 1f,
-                    animationSpec =
-                        infiniteRepeatable(tween(REEL_PERIOD_MS, easing = LinearEasing), RepeatMode.Restart),
-                    label = "reelDrift",
-                ).value
+            drift.animateFloat(
+                initialValue = 0f,
+                targetValue = 1f,
+                animationSpec =
+                    infiniteRepeatable(tween(REEL_PERIOD_MS, easing = LinearEasing), RepeatMode.Restart),
+                label = "reelDrift",
+            )
+        } else {
+            null
         }
     Box(
         modifier =
@@ -238,7 +238,11 @@ private fun Reel() {
                 .clipToBounds()
                 .clearAndSetSemantics {},
     ) {
-        Column(Modifier.graphicsLayer { translationY = -progress * REEL_ROW.toPx() * reelLines.size }) {
+        Column(
+            Modifier.graphicsLayer {
+                translationY = -(progressState?.value ?: 0f) * REEL_ROW.toPx() * reelLines.size
+            },
+        ) {
             repeat(2) { reelLines.forEach { ReelRow(it) } }
         }
         Fade(top = true, palette.ground)

@@ -1,5 +1,6 @@
 package com.nodelike.sikemux.chat.transcript
 
+import androidx.compose.runtime.Stable
 import com.nodelike.sikemux.core.ChatChange
 import com.nodelike.sikemux.core.ChatDelivery
 import com.nodelike.sikemux.core.ChatInfo
@@ -32,6 +33,7 @@ import uniffi.sikemux_mobile.ChatMark
 import uniffi.sikemux_mobile.ConnectionInterface
 import java.io.Closeable
 
+@Stable
 class ChatSession(
     val core: String,
     val agentId: String,
@@ -120,7 +122,9 @@ class ChatSession(
 
     override fun close() {
         restoringJob?.cancel()
+        restoringJob = null
         stopAttach()
+        feed.close()
         connection = null
     }
 

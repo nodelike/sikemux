@@ -61,9 +61,9 @@ class AccountApi(
 
     suspend fun challenge(): Challenge = send("POST", "/v1/devices/challenge", Challenge.serializer())
 
-    suspend fun register(registration: DeviceRegistration) {
+    suspend fun register(registration: DeviceRegistration): WireDevice =
         try {
-            send("POST", "/v1/devices", encode(DeviceRegistration.serializer(), registration))
+            send("POST", "/v1/devices", WireDevice.serializer(), encode(DeviceRegistration.serializer(), registration))
         } catch (problem: AccountProblem) {
             val deletesAt =
                 if (problem.status == AccountProblem.UNAUTHORIZED) {
@@ -73,7 +73,6 @@ class AccountApi(
                 }
             throw if (deletesAt != null) AccountDeleting(deletesAt) else problem
         }
-    }
 
     suspend fun removeDevice(key: String) {
         try {

@@ -56,15 +56,17 @@ fun RichProseText(
             InlineMarkdownBuilder(crew, whyChips, marks, palette, callbacks).build(nodes)
         }
     val textStyle =
-        TextStyle(
-            fontFamily = typography.body.fontFamily,
-            fontWeight = fontWeight,
-            fontStyle = if (style.italic) FontStyle.Italic else FontStyle.Normal,
-            fontSize = style.sizeSp.sp,
-            lineHeight = style.lineHeightSp.sp,
-            letterSpacing = letterSpacingSp.sp,
-            color = style.color,
-        )
+        remember(typography.body.fontFamily, fontWeight, style, letterSpacingSp) {
+            TextStyle(
+                fontFamily = typography.body.fontFamily,
+                fontWeight = fontWeight,
+                fontStyle = if (style.italic) FontStyle.Italic else FontStyle.Normal,
+                fontSize = style.sizeSp.sp,
+                lineHeight = style.lineHeightSp.sp,
+                letterSpacing = letterSpacingSp.sp,
+                color = style.color,
+            )
+        }
     Text(
         text = built.annotated,
         inlineContent = built.inlines,

@@ -1,10 +1,12 @@
 package com.nodelike.sikemux.notify
 
 import android.content.Context
+import androidx.compose.runtime.Stable
 import com.nodelike.sikemux.auth.AccountProblem
 import com.nodelike.sikemux.core.Hub
 
 /** Turns notifications on and off across the system, every connected host and the account server. */
+@Stable
 class NotifySwitch(
     private val context: Context,
     private val hub: Hub,

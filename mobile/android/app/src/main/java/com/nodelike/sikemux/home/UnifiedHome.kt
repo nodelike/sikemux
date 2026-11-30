@@ -8,6 +8,7 @@ import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -19,6 +20,7 @@ import com.nodelike.sikemux.core.HostJoins
 import com.nodelike.sikemux.core.Hub
 import com.nodelike.sikemux.core.formatAgeShort
 import com.nodelike.sikemux.design.ListRow
+import com.nodelike.sikemux.design.LocalAnimationsActive
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
@@ -54,32 +56,7 @@ fun UnifiedHome(
     val totalOpenAsks = remember(hosts) { hosts.sumOf { openCallsOf(it.view).size } }
     val treeResult = remember(hosts) { buildUnifiedTeams(hosts) }
 
-    val recentAndUncached =
-        remember(hosts) {
-            val recent = mutableListOf<RecentFeedItem>()
-            val uncached = mutableListOf<UnifiedHostEntry>()
-            for (host in hosts) {
-                val view = host.view
-                if (view == null) {
-                    uncached.add(host)
-                    continue
-                }
-                val projectById = view.workspace.projects.associate { it.id to it.name }
-                for (chat in view.recent) {
-                    if (chat.agentId != null) continue
-                    recent.add(
-                        RecentFeedItem(
-                            key = "rec:${host.core}:${chat.id}",
-                            host = host,
-                            chat = chat,
-                            projectName = projectById[chat.project],
-                        ),
-                    )
-                }
-            }
-            recent.sortByDescending { it.chat.activeAt }
-            recent to uncached
-        }
+    val recentAndUncached = remember(hosts) { collectUnifiedRecentAndUncached(hosts) }
 
     val terminalInputs =
         remember(hosts) {
@@ -106,57 +83,61 @@ fun UnifiedHome(
             modifier = Modifier.padding(horizontal = SikemuxSpace.s4, vertical = SikemuxSpace.s1),
         )
 
+        val parentActive = LocalAnimationsActive.current
         HorizontalPager(
             state = pagerState,
             beyondViewportPageCount = HomeTab.entries.size - 1,
             modifier = Modifier.weight(1f).fillMaxWidth(),
         ) { page ->
-            when (HomeTab.entries[page]) {
-                HomeTab.Agents -> {
-                    AgentFeedList(
-                        treeResult = treeResult,
-                        hostCount = hosts.size,
-                        mixedProjects = true,
-                        unpaired = unpaired,
-                        recentItems = recentAndUncached.first,
-                        uncachedHosts = recentAndUncached.second,
-                        emptyText = "No agents running.",
-                        hub = hub,
-                        hostJoins = hostJoins,
-                        foldedStore = foldedStore,
-                        toast = toast,
-                        nowMs = nowMs,
-                        refreshing = refreshing,
-                        onRefresh = ::triggerRefresh,
-                        onOpenChat = { c, a -> callbacks.onOpenChat(c, a, null) },
-                        onOpenTerminals = { scope.launch { pagerState.scrollToPage(HomeTab.Terminals.ordinal) } },
-                    )
-                }
-                HomeTab.Terminals -> {
-                    UnifiedTerminalsTab(
-                        hosts = terminalInputs,
-                        showHostTags = showHostTags,
-                        refreshing = refreshing,
-                        onRefresh = ::triggerRefresh,
-                    )
-                }
-                HomeTab.Asks -> {
-                    if (asksTabContent != null) {
-                        asksTabContent(hosts)
-                    } else {
-                        DefaultUnifiedAsksTab(
-                            hosts = hosts,
-                            showHostTags = showHostTags,
+            val pageActive = parentActive && (pagerState.currentPage == page || pagerState.isScrollInProgress)
+            CompositionLocalProvider(LocalAnimationsActive provides pageActive) {
+                when (HomeTab.entries[page]) {
+                    HomeTab.Agents -> {
+                        AgentFeedList(
+                            treeResult = treeResult,
+                            hostCount = hosts.size,
+                            mixedProjects = true,
+                            unpaired = unpaired,
+                            recentItems = recentAndUncached.first,
+                            uncachedHosts = recentAndUncached.second,
+                            emptyText = "No agents running.",
+                            hub = hub,
+                            hostJoins = hostJoins,
+                            foldedStore = foldedStore,
+                            toast = toast,
                             nowMs = nowMs,
-                            onOpenAsk = callbacks.onOpenAsk,
+                            refreshing = refreshing,
+                            onRefresh = ::triggerRefresh,
+                            onOpenChat = { c, a -> callbacks.onOpenChat(c, a, null) },
+                            onOpenTerminals = { scope.launch { pagerState.scrollToPage(HomeTab.Terminals.ordinal) } },
                         )
                     }
-                }
-                HomeTab.Artifacts -> {
-                    if (artifactsTabContent != null) {
-                        artifactsTabContent(hosts)
-                    } else {
-                        HomeEmptyState(icon = PhoneIcons.Presentation, text = "No artifacts yet.")
+                    HomeTab.Terminals -> {
+                        UnifiedTerminalsTab(
+                            hosts = terminalInputs,
+                            showHostTags = showHostTags,
+                            refreshing = refreshing,
+                            onRefresh = ::triggerRefresh,
+                        )
+                    }
+                    HomeTab.Asks -> {
+                        if (asksTabContent != null) {
+                            asksTabContent(hosts)
+                        } else {
+                            DefaultUnifiedAsksTab(
+                                hosts = hosts,
+                                showHostTags = showHostTags,
+                                nowMs = nowMs,
+                                onOpenAsk = callbacks.onOpenAsk,
+                            )
+                        }
+                    }
+                    HomeTab.Artifacts -> {
+                        if (artifactsTabContent != null) {
+                            artifactsTabContent(hosts)
+                        } else {
+                            HomeEmptyState(icon = PhoneIcons.Presentation, text = "No artifacts yet.")
+                        }
                     }
                 }
             }
@@ -205,4 +186,32 @@ private fun DefaultUnifiedAsksTab(
             )
         }
     }
+}
+
+private fun collectUnifiedRecentAndUncached(
+    hosts: List<UnifiedHostEntry>,
+): Pair<List<RecentFeedItem>, List<UnifiedHostEntry>> {
+    val recent = mutableListOf<RecentFeedItem>()
+    val uncached = mutableListOf<UnifiedHostEntry>()
+    for (host in hosts) {
+        val view = host.view
+        if (view == null) {
+            uncached.add(host)
+            continue
+        }
+        val projectById = view.workspace.projects.associate { it.id to it.name }
+        for (chat in view.recent) {
+            if (chat.agentId != null) continue
+            recent.add(
+                RecentFeedItem(
+                    key = "rec:${host.core}:${chat.id}",
+                    host = host,
+                    chat = chat,
+                    projectName = projectById[chat.project],
+                ),
+            )
+        }
+    }
+    recent.sortByDescending { it.chat.activeAt }
+    return recent to uncached
 }

@@ -8,9 +8,10 @@ import com.nodelike.sikemux.core.ToolFamily
 import com.nodelike.sikemux.core.ToolIntent
 import com.nodelike.sikemux.core.ToolRow
 import com.nodelike.sikemux.core.ToolStatus
-import java.text.SimpleDateFormat
-import java.util.Calendar
-import java.util.Date
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.time.temporal.ChronoUnit
 import java.util.Locale
 import kotlin.math.max
 import kotlin.math.roundToInt
@@ -132,44 +133,24 @@ object ChatWords {
         nowMs: Long = System.currentTimeMillis(),
     ): String = formatRelativeDate(atMs, nowMs) { clock -> clock }
 
+    private val clockFmt = DateTimeFormatter.ofPattern("HH:mm", Locale.US)
+    private val sameYearFmt = DateTimeFormatter.ofPattern("d MMM")
+    private val otherYearFmt = DateTimeFormatter.ofPattern("d MMM yyyy")
+
     private fun formatRelativeDate(
         atMs: Long,
         nowMs: Long,
         today: (String) -> String,
     ): String {
-        val date = Date(atMs)
-        val now = Date(nowMs)
-        val clock = SimpleDateFormat("HH:mm", Locale.getDefault()).format(date)
-        val days = daysBetween(date, now)
-        if (days == 0) return today(clock)
-        if (days == 1) return "Yesterday, $clock"
-        val calDate = Calendar.getInstance().apply { time = date }
-        val calNow = Calendar.getInstance().apply { time = now }
-        val pattern = if (calDate.get(Calendar.YEAR) == calNow.get(Calendar.YEAR)) "d MMM" else "d MMM yyyy"
-        return "${SimpleDateFormat(pattern, Locale.getDefault()).format(date)}, $clock"
-    }
-
-    private fun daysBetween(
-        earlier: Date,
-        later: Date,
-    ): Int {
-        val startA =
-            Calendar.getInstance().apply {
-                time = earlier
-                set(Calendar.HOUR_OF_DAY, 0)
-                set(Calendar.MINUTE, 0)
-                set(Calendar.SECOND, 0)
-                set(Calendar.MILLISECOND, 0)
-            }
-        val startB =
-            Calendar.getInstance().apply {
-                time = later
-                set(Calendar.HOUR_OF_DAY, 0)
-                set(Calendar.MINUTE, 0)
-                set(Calendar.SECOND, 0)
-                set(Calendar.MILLISECOND, 0)
-            }
-        return ((startB.timeInMillis - startA.timeInMillis) / 86_400_000L).toInt()
+        val zone = ZoneId.systemDefault()
+        val at = Instant.ofEpochMilli(atMs).atZone(zone)
+        val now = Instant.ofEpochMilli(nowMs).atZone(zone)
+        val clock = at.format(clockFmt)
+        val days = ChronoUnit.DAYS.between(at.toLocalDate(), now.toLocalDate())
+        if (days == 0L) return today(clock)
+        if (days == 1L) return "Yesterday, $clock"
+        val day = at.format(if (at.year == now.year) sameYearFmt else otherYearFmt)
+        return "$day, $clock"
     }
 
     fun toolKind(tool: ToolCall): String = tool.row.verb ?: tool.row.server ?: actionWords[tool.row.action] ?: "tool"

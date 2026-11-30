@@ -4,7 +4,9 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.Base64
 import android.util.LruCache
+import androidx.compose.runtime.Stable
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -17,7 +19,10 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.security.MessageDigest
+import kotlin.math.max
+import kotlin.math.min
 
+@Stable
 class HostFiles(
     private val cacheRoot: File,
     private val hub: Hub,
@@ -30,7 +35,12 @@ class HostFiles(
     private val inflight = HashMap<String, Deferred<File?>>()
     private val failedAt = HashMap<String, Long>()
     private val memoryImages =
-        object : LruCache<String, ImageBitmap>(MEMORY_IMAGE_SLOTS) {}
+        object : LruCache<String, ImageBitmap>(computeMemoryCacheKib()) {
+            override fun sizeOf(
+                key: String,
+                value: ImageBitmap,
+            ): Int = max(1, value.asAndroidBitmap().allocationByteCount / 1024)
+        }
 
     suspend fun read(
         core: String,
@@ -100,9 +110,14 @@ class HostFiles(
             mutex.withLock {
                 failedAt.keys.removeAll { it.startsWith("$core/") }
             }
-            memoryImages.evictAll()
+            val prefix = "$core|"
+            memoryImages.snapshot().keys.filter { it.startsWith(prefix) }.forEach { memoryImages.remove(it) }
             File(cacheRoot, "chat-files/${core.take(16)}").deleteRecursively()
         }
+    }
+
+    fun trimMemory() {
+        memoryImages.evictAll()
     }
 
     private fun savedFile(
@@ -130,9 +145,15 @@ class HostFiles(
 
     companion object {
         private const val RETRY_AFTER_MS = 60_000L
-        private const val MEMORY_IMAGE_SLOTS = 24
+        private const val MAX_MEMORY_CACHE_KIB = 16 * 1024
+        private const val MIN_MEMORY_CACHE_KIB = 2 * 1024
         private const val DEFAULT_MAX_IMAGE_PX = 1_600
         private const val DEFAULT_MAX_DISK_BYTES = 32L * 1024L * 1024L
+
+        private fun computeMemoryCacheKib(): Int {
+            val heapShare = (Runtime.getRuntime().maxMemory() / 1024L / 12L).toInt()
+            return min(MAX_MEMORY_CACHE_KIB, max(MIN_MEMORY_CACHE_KIB, heapShare))
+        }
     }
 }
 

@@ -378,9 +378,10 @@ private fun SubagentPartItem(
         onToggle = { ctx.setFold(key, !open) },
         onOpenSubagentChat = callbacks.onOpenSubagent,
         expandedContent = { rows ->
+            val flattened = remember(rows) { rows.flatMap { it.parts } }
             MessagePartsColumn(
                 id = "subagent/${card.sessionId}",
-                parts = rows.flatMap { it.parts },
+                parts = flattened,
                 apart = emptySet(),
                 live = card.state == SubagentState.RUNNING,
                 restored = null,

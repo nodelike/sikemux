@@ -1,5 +1,6 @@
 package com.nodelike.sikemux.auth
 
+import androidx.compose.runtime.Stable
 import com.nodelike.sikemux.core.RevokeReason
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -15,6 +16,8 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
 import okhttp3.OkHttpClient
+import java.time.Instant
+import java.time.format.DateTimeParseException
 import kotlin.random.Random
 
 @Serializable
@@ -41,6 +44,7 @@ private fun caughtState(
         AccountState.Deleted(profile, it)
     } ?: AccountState.Folding(profile, FoldStep.Caught(caught))
 
+@Stable
 class AccountStore(
     val config: AccountConfig,
     private val secrets: SecretStore,
@@ -65,6 +69,9 @@ class AccountStore(
 
     private val mutableNewDevices = MutableSharedFlow<WireDevice>(extraBufferCapacity = 4)
     val newDevices: SharedFlow<WireDevice> = mutableNewDevices
+
+    private val mutablePhoneRegistered = MutableSharedFlow<Long>(extraBufferCapacity = 1)
+    val phoneRegistered: SharedFlow<Long> = mutablePhoneRegistered
 
     val tokenProvider: suspend () -> String? = { token(false) }
 
@@ -279,18 +286,20 @@ class AccountStore(
             }
             val challenge = api.challenge()
             val signature = signer.signRegistration(challenge.nonce, current.id)
-            api.register(
-                DeviceRegistration(
-                    key = signer.key,
-                    role = DeviceRole.Client,
-                    name = signer.name.take(MAX_NAME),
-                    platform = DevicePlatform.Android,
-                    nonce = challenge.nonce,
-                    signature = signature,
-                ),
-            )
+            val phone =
+                api.register(
+                    DeviceRegistration(
+                        key = signer.key,
+                        role = DeviceRole.Client,
+                        name = signer.name.take(MAX_NAME),
+                        platform = DevicePlatform.Android,
+                        nonce = challenge.nonce,
+                        signature = signature,
+                    ),
+                )
             attempt = 0
             mutableState.update { AccountState.SignedIn(profile, Registration.Registered, signedInHosts(it)) }
+            parseIsoEpochMs(phone.createdAt)?.let(mutablePhoneRegistered::tryEmit)
             hosts.read()
             if (inFront) live.start()
         } catch (deleting: AccountDeleting) {
@@ -345,5 +354,12 @@ class AccountStore(
     private companion object {
         const val SAVED = "sikemux.account"
         const val MAX_NAME = 64
+
+        fun parseIsoEpochMs(text: String): Long? =
+            try {
+                Instant.parse(text).toEpochMilli()
+            } catch (_: DateTimeParseException) {
+                null
+            }
     }
 }

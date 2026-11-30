@@ -16,11 +16,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
@@ -36,67 +34,15 @@ import com.nodelike.sikemux.core.TurnWait
 import com.nodelike.sikemux.core.TurnWaitKind
 import com.nodelike.sikemux.core.formatAgeShort
 import com.nodelike.sikemux.design.BrandMark
+import com.nodelike.sikemux.design.LocalAnimationsActive
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxTheme
-import kotlin.math.PI
+import com.nodelike.sikemux.design.WorkingSquares
 import kotlin.math.ceil
-import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
 
-private const val TWINKLE_PERIOD_MS = 1280
 private const val MINUTE_MS = 60_000L
-private val TWINKLE_PHASES = floatArrayOf(0f, 0.35f, 0.68f, 0.2f, 0.52f, 0.84f, 0.42f, 0.76f, 0.12f)
-
-@Composable
-fun WorkingSquares(modifier: Modifier = Modifier) {
-    val palette = SikemuxTheme.palette
-    val reduced = SikemuxTheme.reducedMotion
-    val phase =
-        if (reduced) {
-            0f
-        } else {
-            val transition = rememberInfiniteTransition(label = "workingSquares")
-            val animated by transition.animateFloat(
-                initialValue = 0f,
-                targetValue = 1f,
-                animationSpec =
-                    infiniteRepeatable(
-                        animation = tween(durationMillis = TWINKLE_PERIOD_MS, easing = LinearEasing),
-                        repeatMode = RepeatMode.Restart,
-                    ),
-                label = "workingPhase",
-            )
-            animated
-        }
-
-    Canvas(
-        modifier =
-            modifier
-                .size(14.dp)
-                .semantics { contentDescription = "Working" },
-    ) {
-        val gap = 1.5.dp.toPx()
-        val cell = (size.width - gap * 2f) / 3f
-        val radius = 0.75.dp.toPx()
-        for (index in 0 until 9) {
-            val col = index % 3
-            val row = index / 3
-            val cellAlpha =
-                if (reduced) {
-                    0.65f
-                } else {
-                    (0.6 + 0.4 * cos(2.0 * PI * (phase - TWINKLE_PHASES[index]))).toFloat().coerceIn(0.2f, 1f)
-                }
-            drawRoundRect(
-                color = palette.live.copy(alpha = cellAlpha),
-                topLeft = Offset(col * (cell + gap), row * (cell + gap)),
-                size = Size(cell, cell),
-                cornerRadius = CornerRadius(radius, radius),
-            )
-        }
-    }
-}
 
 @Composable
 fun StatusDot(
@@ -118,13 +64,11 @@ fun StatusDot(
 @Composable
 fun NeedsYouDot(modifier: Modifier = Modifier) {
     val palette = SikemuxTheme.palette
-    val reduced = SikemuxTheme.reducedMotion
-    val pulse =
-        if (reduced) {
-            0f
-        } else {
+    val animate = LocalAnimationsActive.current && !SikemuxTheme.reducedMotion
+    val pulseState =
+        if (animate) {
             val transition = rememberInfiniteTransition(label = "needsYouPing")
-            val animated by transition.animateFloat(
+            transition.animateFloat(
                 initialValue = 0f,
                 targetValue = 1f,
                 animationSpec =
@@ -134,7 +78,8 @@ fun NeedsYouDot(modifier: Modifier = Modifier) {
                     ),
                 label = "needsYouPhase",
             )
-            animated
+        } else {
+            null
         }
 
     Box(
@@ -144,8 +89,9 @@ fun NeedsYouDot(modifier: Modifier = Modifier) {
                 .size(16.dp)
                 .semantics { contentDescription = "Needs input" },
     ) {
-        if (!reduced) {
+        if (pulseState != null) {
             Canvas(modifier = Modifier.size(16.dp)) {
+                val pulse = pulseState.value
                 val baseRadius = 3.5.dp.toPx()
                 val ringRadius = baseRadius * (0.8f + 1.4f * pulse)
                 val ringAlpha = (1f - pulse).coerceIn(0f, 1f) * 0.7f

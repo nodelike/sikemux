@@ -23,7 +23,6 @@ rustlsPlatformVerifier = "0.2.0"
 firebaseMessaging = "24.1.1"
 playAppUpdate = "2.1.0"
 sentry = "8.11.1"
-work = "2.10.1"
 junit5 = "5.12.2"
 
 [libraries]
@@ -54,7 +53,6 @@ jna = { group = "net.java.dev.jna", name = "jna", version.ref = "jna" }
 rustls-platform-verifier = { group = "org.rustls", name = "rustls-platform-verifier", version.ref = "rustlsPlatformVerifier" }
 firebase-messaging = { group = "com.google.firebase", name = "firebase-messaging", version.ref = "firebaseMessaging" }
 play-app-update-ktx = { group = "com.google.android.play", name = "app-update-ktx", version.ref = "playAppUpdate" }
-androidx-work-runtime-ktx = { group = "androidx.work", name = "work-runtime-ktx", version.ref = "work" }
 sentry-android-core = { group = "io.sentry", name = "sentry-android-core", version.ref = "sentry" }
 junit-jupiter-api = { group = "org.junit.jupiter", name = "junit-jupiter-api", version.ref = "junit5" }
 junit-jupiter-engine = { group = "org.junit.jupiter", name = "junit-jupiter-engine", version.ref = "junit5" }

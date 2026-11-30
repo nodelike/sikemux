@@ -3,6 +3,7 @@ package com.nodelike.sikemux.auth
 import android.app.Activity
 import android.net.Uri
 import androidx.browser.customtabs.CustomTabsIntent
+import androidx.compose.runtime.Stable
 import androidx.credentials.CredentialManager
 import androidx.credentials.CustomCredential
 import androidx.credentials.GetCredentialRequest
@@ -24,6 +25,7 @@ enum class SignInProvider(
 
 // Google signs in with the phone's own account sheet when it can; every other provider, and Google without
 // the sheet, opens its page in a Custom Tab that hands back to `{scheme}://sso-callback`.
+@Stable
 class ProviderSignIn(
     private val store: AccountStore,
 ) {

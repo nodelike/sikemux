@@ -10,8 +10,9 @@ import com.nodelike.sikemux.core.WhyChip
 import com.nodelike.sikemux.core.WhyKind
 import com.nodelike.sikemux.core.WhyOpen
 import java.net.URI
-import java.text.SimpleDateFormat
-import java.util.Date
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 @Immutable
@@ -244,19 +245,21 @@ object WhyLink {
         }
     }
 
+    private val clockFmt = DateTimeFormatter.ofPattern("HH:mm", Locale.US)
+    private val weekdayFmt = DateTimeFormatter.ofPattern("EEE")
+    private val monthDayFmt = DateTimeFormatter.ofPattern("MMM d")
+
     private fun said(
         atMs: Long,
         withTime: Boolean,
         nowMs: Long,
     ): String {
-        val date = Date(atMs)
+        val at = Instant.ofEpochMilli(atMs).atZone(ZoneId.systemDefault())
         val diffDays = ((nowMs - atMs) / 86_400_000L).toInt()
-        val clock = SimpleDateFormat("HH:mm", Locale.getDefault()).format(date)
-        val weekday = SimpleDateFormat("EEE", Locale.getDefault()).format(date)
         return when {
-            diffDays <= 0 -> if (withTime) clock else "today"
-            diffDays <= 6 -> if (withTime) "$weekday $clock" else weekday
-            else -> SimpleDateFormat("MMM d", Locale.getDefault()).format(date)
+            diffDays <= 0 -> if (withTime) at.format(clockFmt) else "today"
+            diffDays <= 6 -> if (withTime) "${at.format(weekdayFmt)} ${at.format(clockFmt)}" else at.format(weekdayFmt)
+            else -> at.format(monthDayFmt)
         }
     }
 }

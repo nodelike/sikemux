@@ -89,6 +89,19 @@ class Feed(
         paging = null
     }
 
+    fun close() {
+        frameJob?.cancel()
+        frameJob = null
+        cut()
+        pending.clear()
+        details.values.forEach { it.cancel() }
+        details.clear()
+        keptChat = null
+        onApplied = {}
+        onEmit = {}
+        onFellBehind = {}
+    }
+
     fun takeTouched(): Touched {
         val current = touched
         touched = Touched()

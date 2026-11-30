@@ -1,5 +1,7 @@
 package com.nodelike.sikemux.settings
 
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.Stable
 import com.nodelike.sikemux.auth.AccountProblem
 import com.nodelike.sikemux.auth.AccountStore
 import com.nodelike.sikemux.core.CoreId
@@ -8,6 +10,7 @@ import com.nodelike.sikemux.notify.PushTokens
 import kotlinx.serialization.Serializable
 
 /** This phone as the account sees it. */
+@Immutable
 data class ThisPhone(
     val name: String,
     val shortKey: String,
@@ -19,6 +22,7 @@ private data class StaffOnly(
 )
 
 /** What the account sheet does beyond drawing: reads this phone and the staff badge, and signs out. */
+@Stable
 class AccountActions(
     private val account: AccountStore,
     private val identity: DeviceIdentityStore,

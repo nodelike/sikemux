@@ -112,7 +112,10 @@ class PushTokens(
     /** The server drops a phone's token when the phone leaves the account, so one sent before it was added goes again. */
     fun phoneAdded(createdAtMs: Long) {
         val sent = readSent() ?: return
-        if (sent.at < createdAtMs) stored.edit { remove(SENT) }
+        if (sent.at < createdAtMs) {
+            stored.edit { remove(SENT) }
+            syncSoon()
+        }
     }
 
     private fun readSent(): SentToken? =
