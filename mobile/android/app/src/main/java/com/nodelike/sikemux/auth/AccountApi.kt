@@ -25,7 +25,7 @@ class AccountApi(
             Request
                 .Builder()
                 .url(config.apiUrl + path)
-                .method(method, body?.toString()?.toRequestBody(JSON))
+                .method(method, body?.toString()?.toRequestBody(JSON) ?: EMPTY.takeIf { method != "GET" })
                 .apply { bearer?.let { header("Authorization", "Bearer $it") } }
                 .build()
         val (status, text) =
@@ -146,6 +146,7 @@ class AccountApi(
 
     companion object {
         private val JSON = "application/json".toMediaType()
+        private val EMPTY = ByteArray(0).toRequestBody()
         private const val HTTP_OK_FIRST = 200
         private const val HTTP_OK_LAST = 299
 
