@@ -21,7 +21,17 @@ pub(super) async fn confirmed(what: &str) -> CoreResult<()> {
     if !asks_in_window() {
         return Ok(());
     }
-    said(answered(format!("{what}\n\nDo you want to allow this?")).await?)
+    said(
+        answered(
+            "Confirm in Sikemux",
+            what,
+            None,
+            "Do you want to allow this?",
+            "Allow",
+            "No",
+        )
+        .await?,
+    )
 }
 
 pub(super) fn said(yes: bool) -> CoreResult<()> {
@@ -39,11 +49,26 @@ pub async fn secret_kept(what: &str, secret: &str) -> CoreResult<bool> {
             "this computer has no window of the core's own to show it in",
         ));
     }
-    answered(format!("{what}\n\n{secret}\n\nHave you saved it?")).await
+    answered(
+        "Vault recovery key",
+        what,
+        Some(secret),
+        "Have you saved it?",
+        "Yes, saved",
+        "Not yet",
+    )
+    .await
 }
 
 #[cfg(windows)]
-async fn answered(text: String) -> CoreResult<bool> {
+async fn answered(
+    title: &str,
+    body: &str,
+    secret: Option<&str>,
+    question: &str,
+    yes: &str,
+    no: &str,
+) -> CoreResult<bool> {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::{blocking, CoreError};
@@ -54,8 +79,22 @@ async fn answered(text: String) -> CoreResult<bool> {
             "another request is waiting for your answer in Sikemux's window",
         ));
     }
+    let title = title.to_owned();
+    let body = body.to_owned();
+    let secret = secret.map(str::to_owned);
+    let question = question.to_owned();
+    let yes = yes.to_owned();
+    let no = no.to_owned();
     let answered = blocking(move || {
-        sikemux_trust::confirm(&text).map_err(|error| CoreError::from(error.to_string()))
+        sikemux_trust::confirm(&sikemux_trust::Prompt {
+            title: &title,
+            body: &body,
+            secret: secret.as_deref(),
+            question: &question,
+            yes: &yes,
+            no: &no,
+        })
+        .map_err(|error| CoreError::from(error.to_string()))
     })
     .await;
     OPEN.store(false, Ordering::Release);
@@ -63,7 +102,14 @@ async fn answered(text: String) -> CoreResult<bool> {
 }
 
 #[cfg(not(windows))]
-async fn answered(_text: String) -> CoreResult<bool> {
+async fn answered(
+    _title: &str,
+    _body: &str,
+    _secret: Option<&str>,
+    _question: &str,
+    _yes: &str,
+    _no: &str,
+) -> CoreResult<bool> {
     Err(super::CoreError::from(
         "this computer has no window of the core's own to ask in",
     ))
