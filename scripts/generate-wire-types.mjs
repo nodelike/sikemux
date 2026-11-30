@@ -2082,7 +2082,8 @@ const KOTLIN_KEYWORDS = new Set(
 const kotlinIdent = (name) =>
   KOTLIN_KEYWORDS.has(name) ? `\`${name}\`` : name;
 
-const kotlinSafeDoc = (line) => line.replaceAll("*/", "* /");
+const kotlinSafeDoc = (line) =>
+  line.replaceAll("/*", "/ *").replaceAll("*/", "* /");
 
 const kotlinKDoc = (lines, indent = "") => {
   if (lines.length === 0) return "";
