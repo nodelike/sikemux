@@ -2113,7 +2113,7 @@
       "name": "sign_in",
       "row": {"verb": "sign in", "kind": "think", "icon": "user", "target": ["{connectors}"]},
       "method": "plugins.signin",
-      "description": "Show a connector sign-in card in your chat. Use it, not prose, even if another agent already asked.",
+      "description": "Show a sign-in card here.",
       "properties": {
         "connectors": {
           "type": "array",
