@@ -109,15 +109,30 @@ impl StoredSnapshot {
     }
 }
 
-/// Stable semantic key used to align nodes across consecutive snapshots for incremental diffs.
-fn semantic_key(node: &AxNode) -> String {
-    let path_str = node
-        .path
-        .iter()
-        .map(usize::to_string)
-        .collect::<Vec<_>>()
-        .join(".");
-    format!("{}|{}|{}", node.depth, node.role, path_str)
+/// Computes stable semantic keys keyed by `(parent_key, role, name)` + occurrence index
+/// so sibling insertions do not cascade diffs across unchanged trailing siblings.
+fn build_semantic_keys(nodes: &[AxNode]) -> HashMap<u32, String> {
+    let mut keys: HashMap<u32, String> = HashMap::with_capacity(nodes.len());
+    let mut sibling_counts: HashMap<(Option<u32>, String, String), usize> = HashMap::new();
+    for node in nodes {
+        let parent_key = node
+            .parent
+            .and_then(|pid| keys.get(&pid).cloned())
+            .unwrap_or_default();
+        let norm_name = node
+            .name
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_owned();
+        let count_key = (node.parent, node.role.clone(), norm_name.clone());
+        let occ = sibling_counts.entry(count_key).or_insert(0);
+        let idx = *occ;
+        *occ += 1;
+        let key = format!("{parent_key}/{}[{norm_name}]#{idx}", node.role);
+        keys.insert(node.id, key);
+    }
+    keys
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -192,14 +207,19 @@ fn escape_inline(s: &str) -> String {
 }
 
 /// Computes an incremental semantic diff (`+` added, `~` changed, `-` removed, `>` focus moved)
-/// between `previous` and `current`, returning compact lines and change counts.
+/// between `previous` and `current`, falling back to a fresh outline when delta exceeds 40%.
 pub fn diff_snapshots(previous: &StoredSnapshot, current: &StoredSnapshot) -> Value {
-    let mut prev_by_key: HashMap<String, &AxNode> = HashMap::new();
+    let prev_keys = build_semantic_keys(&previous.snapshot.nodes);
+    let curr_key_map = build_semantic_keys(&current.snapshot.nodes);
+
+    let mut prev_by_key: HashMap<&str, &AxNode> = HashMap::new();
     for node in &previous.snapshot.nodes {
-        prev_by_key.insert(semantic_key(node), node);
+        if let Some(key) = prev_keys.get(&node.id) {
+            prev_by_key.insert(key.as_str(), node);
+        }
     }
 
-    let mut curr_keys: HashSet<String> = HashSet::new();
+    let mut curr_keys: HashSet<&str> = HashSet::new();
     let mut patch_lines = Vec::new();
     let mut added = 0usize;
     let mut changed = 0usize;
@@ -211,16 +231,20 @@ pub fn diff_snapshots(previous: &StoredSnapshot, current: &StoredSnapshot) -> Va
         .nodes
         .iter()
         .find(|n| n.focused)
-        .map(semantic_key);
+        .and_then(|n| prev_keys.get(&n.id).map(String::as_str));
     let curr_focused = current
         .snapshot
         .nodes
         .iter()
         .find(|n| n.focused)
-        .map(|n| (semantic_key(n), current.token_for(n.id), n));
+        .and_then(|n| {
+            curr_key_map
+                .get(&n.id)
+                .map(|k| (k.as_str(), current.token_for(n.id), n))
+        });
 
-    if let Some((ref fk, ref ftok, fnode)) = curr_focused {
-        if prev_focused.as_deref() != Some(fk.as_str()) {
+    if let Some((fk, ref ftok, fnode)) = curr_focused {
+        if prev_focused != Some(fk) {
             focus_changed = true;
             patch_lines.push(format!(
                 ">{ftok} {} {}",
@@ -231,9 +255,11 @@ pub fn diff_snapshots(previous: &StoredSnapshot, current: &StoredSnapshot) -> Va
     }
 
     for node in &current.snapshot.nodes {
-        let key = semantic_key(node);
-        curr_keys.insert(key.clone());
-        match prev_by_key.get(&key) {
+        let Some(key) = curr_key_map.get(&node.id).map(String::as_str) else {
+            continue;
+        };
+        curr_keys.insert(key);
+        match prev_by_key.get(key) {
             None => {
                 added += 1;
                 patch_lines.push(format!("+{}", format_node_line(current, node)));
@@ -280,17 +306,35 @@ pub fn diff_snapshots(previous: &StoredSnapshot, current: &StoredSnapshot) -> Va
         }
     }
 
-    for node in &previous.snapshot.nodes {
-        let key = semantic_key(node);
-        if !curr_keys.contains(&key) {
-            removed += 1;
-            patch_lines.push(format!(
-                "-[{}] {} {}",
-                previous.token_for(node.id),
-                node.role,
-                node.name.as_deref().unwrap_or_default()
-            ));
+    // Suppress `-` removals when the current traversal truncated early so unvisited nodes
+    // are not falsely reported as deleted.
+    if !current.snapshot.truncated {
+        for node in &previous.snapshot.nodes {
+            if let Some(key) = prev_keys.get(&node.id).map(String::as_str) {
+                if !curr_keys.contains(key) {
+                    removed += 1;
+                    patch_lines.push(format!(
+                        "-[{}] {} {}",
+                        previous.token_for(node.id),
+                        node.role,
+                        node.name.as_deref().unwrap_or_default()
+                    ));
+                }
+            }
         }
+    }
+
+    let total = current.snapshot.nodes.len();
+    let churn = added + changed + removed;
+    if total >= 10 && churn * 10 > total * 4 {
+        return json!({
+            "diff": false,
+            "fallbackReason": "delta_exceeded_40_percent",
+            "baseGeneration": format!("s{}", previous.generation),
+            "generation": format!("s{}", current.generation),
+            "nodeCount": total,
+            "tree": format_tree_text(current),
+        });
     }
 
     let unchanged = added == 0 && changed == 0 && removed == 0 && !focus_changed;
@@ -304,7 +348,7 @@ pub fn diff_snapshots(previous: &StoredSnapshot, current: &StoredSnapshot) -> Va
             "changed": changed,
             "removed": removed,
             "focusChanged": focus_changed,
-            "totalNodes": current.snapshot.nodes.len(),
+            "totalNodes": total,
         },
         "patch": patch_lines.join("\n"),
     })

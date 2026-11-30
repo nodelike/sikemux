@@ -1194,3 +1194,32 @@ pub async fn check_web_write(
         Err(said) => Some(said),
     })
 }
+
+/// Fail-closed gate for foreground or focus-stealing desktop automation actions:
+/// always holds for the person unless they explicitly allowed this exact action.
+pub async fn check_desktop_action(
+    core: &Arc<Core>,
+    params: WebWriteParams,
+) -> CoreResult<Option<String>> {
+    let ship = Ship {
+        kind: ShipKind::Publish,
+        what: params.what,
+        target: Some(Target::Site {
+            origin: params.origin,
+        }),
+    };
+    let checking = core.clone();
+    let checked = tokio::task::spawn_blocking(move || {
+        let cwd = Path::new(&params.project);
+        let project = (checking
+            .names()
+            .get(&params.agent)
+            .map(|named| named.project))
+        .filter(|project| !project.is_empty())
+        .unwrap_or_else(|| checking.workspaces().project_of(cwd));
+        hold(&checking, &params.agent, &project, ship, cwd, None, None)
+    })
+    .await
+    .map_err(|error| error.to_string())?;
+    Ok(checked.err())
+}

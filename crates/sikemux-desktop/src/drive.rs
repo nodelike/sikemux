@@ -2,8 +2,8 @@
 //!
 //! Mirrors `browser_drive`: runs an agent-supplied async JS script inside an isolated
 //! QuickJS runtime (32 MiB RAM, 512 KiB stack, 200-step cap, 45s default timeout).
-//! Every desktop call routes through Rust's gated `tools::run` so safety blocklists,
-//! Playbook production write gates, Vault blind-fill, kill-switch cancellation, and
+//! Every desktop call routes through Rust's gated `tools::run_primitive` so safety blocklists,
+//! fail-closed foreground approval gates, Vault blind-fill, kill-switch cancellation, and
 //! secret redaction are enforced uniformly with zero bypasses.
 
 use std::future::Future;
@@ -17,7 +17,7 @@ use rquickjs::function::Async;
 use rquickjs::{AsyncContext, AsyncRuntime, CatchResultExt, CaughtError, Function, Promise};
 use serde_json::{json, Value};
 use sikemux_process::sync::Locked;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Notify};
 
 use crate::safety::{CheckWrite, ResolveVault};
 use crate::tree::{redact_text, redact_value};
@@ -28,9 +28,19 @@ const MAX_DRIVE_TIMEOUT_MS: u64 = 60_000;
 const DRIVE_MEMORY_LIMIT: usize = 32 * 1024 * 1024;
 const DRIVE_STACK_LIMIT: usize = 512 * 1024;
 const MAX_DRIVE_STEPS: usize = 200;
+const MAX_TIMERS: usize = 64;
 
 const DESKTOP_SDK_JS: &str = r##"
 (() => {
+    const __invokeNative = globalThis.__sikemuxInvoke;
+    const __sleepNative = globalThis.__sikemuxSleep;
+    const __waitTimerNative = globalThis.__sikemuxWaitTimer;
+    const __cancelTimerNative = globalThis.__sikemuxCancelTimer;
+    delete globalThis.__sikemuxInvoke;
+    delete globalThis.__sikemuxSleep;
+    delete globalThis.__sikemuxWaitTimer;
+    delete globalThis.__sikemuxCancelTimer;
+
     let __nextTimerId = 1;
     const __activeTimers = new Set();
     const MAX_TIMERS = 64;
@@ -40,40 +50,72 @@ const DESKTOP_SDK_JS: &str = r##"
         const id = __nextTimerId++;
         const delay = Math.max(0, Number(ms) || 0);
         __activeTimers.add(id);
-        __sikemuxWaitTimer(id, delay).then((fire) => {
+        __waitTimerNative(id, delay).then((fire) => {
             if (!__activeTimers.delete(id) || !fire) return;
             fn(...args);
         });
         return id;
     };
     globalThis.clearTimeout = (id) => {
-        if (__activeTimers.delete(id)) __sikemuxCancelTimer(id);
+        if (__activeTimers.delete(id)) __cancelTimerNative(id);
     };
-    globalThis.sleep = (ms) => __sikemuxSleep(Math.max(0, Number(ms) || 0));
+    globalThis.sleep = (ms) => __sleepNative(Math.max(0, Number(ms) || 0));
 
-    const isGateError = (msg) => typeof msg === "string" && msg.startsWith("Waits for the person");
+    const isAbortError = (msg) =>
+        typeof msg === "string" && (
+            msg.startsWith("Waits for the person") ||
+            msg.startsWith("Held for the person") ||
+            msg.includes("[human_takeover]")
+        );
+
+    const requireText = (text, fnName) => {
+        if (text === undefined || text === null) {
+            throw new TypeError(`${fnName} requires a string text argument`);
+        }
+        return String(text);
+    };
+
+    const resolvePointArg = (arg, name) => {
+        if (arg && typeof arg === "object") {
+            if (typeof arg.x === "number" && typeof arg.y === "number") {
+                return { x: arg.x, y: arg.y };
+            }
+            if (arg.bounds && typeof arg.bounds === "object") {
+                const b = arg.bounds;
+                if (typeof b.x === "number" && typeof b.y === "number" && typeof b.w === "number" && typeof b.h === "number") {
+                    return { x: b.x + b.w * 0.5, y: b.y + b.h * 0.5 };
+                }
+            }
+        }
+        throw new TypeError(`win.drag requires ${name} with numeric { x, y } or element .bounds`);
+    };
 
     const invoke = async (method, params) => {
         const optional = Boolean(params && params.optional === true);
         const clean = params ? { ...params } : {};
         delete clean.optional;
         try {
-            const raw = await __sikemuxInvoke(method, JSON.stringify(clean));
+            const raw = await __invokeNative(method, JSON.stringify(clean));
             const env = JSON.parse(raw);
             if (env && env.error !== undefined) throw new Error(env.error);
             return env.ok;
         } catch (err) {
             const msg = String((err && err.message) || err);
-            if (optional && !isGateError(msg)) return { skipped: true, error: msg };
+            if (optional && !isAbortError(msg)) return { skipped: true, error: msg };
             throw err;
         }
     };
 
-    const makeWindow = (meta) => {
+    const makeWindow = (meta, sessionId) => {
         const windowId = meta.windowId;
         const pid = meta.pid;
 
-        const base = (extra) => ({ windowId, pid, ...(extra || {}) });
+        const base = (extra) => ({
+            windowId,
+            pid,
+            ...(sessionId ? { sessionId } : {}),
+            ...(extra || {}),
+        });
 
         const targetParams = (target, opts) => {
             if (typeof target === "string") return { token: target, ...(opts || {}) };
@@ -95,12 +137,14 @@ const DESKTOP_SDK_JS: &str = r##"
             get elevated() { return Boolean(meta.elevated); },
 
             async tree(opts) {
-                const p = base({ includeNodes: true, ...(opts || {}) });
+                const userOpts = opts || {};
+                const defaultNodes = userOpts.diff === true ? false : true;
+                const p = base({ includeNodes: defaultNodes, ...userOpts });
                 const res = await invoke("desktop.state", p);
                 const nodes = Array.isArray(res.nodes) ? res.nodes : [];
                 return {
                     ...res,
-                    nodes,
+                    ...(Array.isArray(res.nodes) ? { nodes } : {}),
                     find(predOrQuery, role) {
                         if (typeof predOrQuery === "function") return nodes.find(predOrQuery) || null;
                         const q = String(predOrQuery || "").toLowerCase();
@@ -137,13 +181,16 @@ const DESKTOP_SDK_JS: &str = r##"
                 return invoke("desktop.act", base({ kind: "right_click", ...targetParams(target, opts) }));
             },
             setValue(target, text, opts) {
-                return invoke("desktop.act", base({ kind: "set_value", ...targetParams(target, opts), text: String(text) }));
+                const value = requireText(text, "win.setValue");
+                return invoke("desktop.act", base({ kind: "set_value", ...targetParams(target, opts), text: value }));
             },
             fill(target, text, opts) {
-                return invoke("desktop.act", base({ kind: "fill", replace: true, ...targetParams(target, opts), text: String(text) }));
+                const value = requireText(text, "win.fill");
+                return invoke("desktop.act", base({ kind: "fill", replace: true, ...targetParams(target, opts), text: value }));
             },
             type(text, opts) {
-                return invoke("desktop.act", base({ kind: "type", text: String(text), ...(opts || {}) }));
+                const value = requireText(text, "win.type");
+                return invoke("desktop.act", base({ kind: "type", text: value, ...(opts || {}) }));
             },
             key(key, modifiers, opts) {
                 const mods = Array.isArray(modifiers) ? modifiers : [];
@@ -155,12 +202,14 @@ const DESKTOP_SDK_JS: &str = r##"
                 return invoke("desktop.act", base({ kind: "scroll", ...p }));
             },
             drag(from, to, opts) {
+                const p0 = resolvePointArg(from, "from");
+                const p1 = resolvePointArg(to, "to");
                 return invoke("desktop.act", base({
                     kind: "drag",
-                    x: from.x,
-                    y: from.y,
-                    toX: to.x,
-                    toY: to.y,
+                    x: p0.x,
+                    y: p0.y,
+                    toX: p1.x,
+                    toY: p1.y,
                     ...(opts || {}),
                 }));
             },
@@ -210,37 +259,40 @@ const DESKTOP_SDK_JS: &str = r##"
         capabilities() {
             return invoke("desktop.capabilities", {});
         },
-        async apps() {
-            const res = await invoke("desktop.apps", {});
+        async apps(opts) {
+            const res = await invoke("desktop.apps", opts || {});
             return (res && res.apps) || [];
         },
         async windows(opts) {
+            const sid = opts && opts.sessionId;
             const res = await invoke("desktop.windows", opts || {});
             const list = (res && res.windows) || [];
-            return list.map(makeWindow);
+            return list.map((w) => makeWindow(w, sid));
         },
-        async app(nameOrBundleId) {
+        async app(nameOrBundleId, opts) {
             const query = String(nameOrBundleId || "").trim();
             if (!query) throw new Error("desktop.app requires an app name or bundleId");
-            const res = await invoke("desktop.windows", { app: query });
+            const sid = opts && opts.sessionId;
+            const res = await invoke("desktop.windows", { app: query, ...(sid ? { sessionId: sid } : {}) });
             const list = (res && res.windows) || [];
             return {
                 query,
                 async windows() {
-                    const fresh = await invoke("desktop.windows", { app: query });
-                    return ((fresh && fresh.windows) || []).map(makeWindow);
+                    const fresh = await invoke("desktop.windows", { app: query, ...(sid ? { sessionId: sid } : {}) });
+                    return ((fresh && fresh.windows) || []).map((w) => makeWindow(w, sid));
                 },
                 first() {
                     if (list.length === 0) throw new Error(`no open window found for '${query}'`);
-                    return makeWindow(list[0]);
+                    return makeWindow(list[0], sid);
                 },
             };
         },
-        async window(windowId) {
-            const res = await invoke("desktop.windows", {});
+        async window(windowId, opts) {
+            const sid = opts && opts.sessionId;
+            const res = await invoke("desktop.windows", sid ? { sessionId: sid } : {});
             const found = ((res && res.windows) || []).find((w) => w.windowId === windowId);
             if (!found) throw new Error(`window ${windowId} not found`);
-            return makeWindow(found);
+            return makeWindow(found, sid);
         },
         isolated(opts) {
             return invoke("desktop.isolated", opts || { operation: "list" });
@@ -282,6 +334,7 @@ pub(crate) trait DriveBackend {
 struct LiveBackend<'a> {
     manager: &'a DesktopManager,
     agent_id: &'a str,
+    escape_gen: Option<u64>,
     check: &'a CheckWrite,
     vault: Option<&'a ResolveVault>,
 }
@@ -297,6 +350,7 @@ impl DriveBackend for LiveBackend<'_> {
             let mut outcome = Box::pin(crate::tools::run_primitive(
                 self.manager,
                 self.agent_id,
+                self.escape_gen,
                 self.check,
                 self.vault,
                 op,
@@ -312,6 +366,17 @@ impl DriveBackend for LiveBackend<'_> {
             }
             outcome
         })
+    }
+}
+
+struct LeaseGuard<'a> {
+    manager: &'a DesktopManager,
+    lease_id: u64,
+}
+
+impl Drop for LeaseGuard<'_> {
+    fn drop(&mut self) {
+        self.manager.end_lease(self.lease_id);
     }
 }
 
@@ -334,17 +399,34 @@ pub(crate) async fn run_tool(
         .unwrap_or(DEFAULT_DRIVE_TIMEOUT_MS)
         .clamp(100, MAX_DRIVE_TIMEOUT_MS);
 
+    let cancel_flag = manager.begin_agent_run(agent_id);
+    let (lease_id, escape_gen) = manager.start_lease().await?;
+    let _lease = LeaseGuard { manager, lease_id };
+
     let backend = LiveBackend {
         manager,
         agent_id,
+        escape_gen: Some(escape_gen),
         check,
         vault,
     };
-    Ok(run_drive(&backend, script, Duration::from_millis(timeout_ms)).await)
+    let on_abort_agent = agent_id.to_owned();
+    let on_abort: Box<dyn Fn() + Send + Sync + '_> =
+        Box::new(move || manager.cancel(&on_abort_agent));
+    Ok(run_drive(
+        &backend,
+        script,
+        Duration::from_millis(timeout_ms),
+        cancel_flag,
+        Some(on_abort),
+    )
+    .await)
 }
 
-fn is_held_write_error(error: &str) -> bool {
+fn is_abort_error(error: &str) -> bool {
     error.starts_with("Waits for the person")
+        || error.starts_with("Held for the person")
+        || error.contains("[human_takeover]")
 }
 
 fn step_summary(method: &str, params: &Value) -> String {
@@ -391,10 +473,27 @@ struct InFlight<'a> {
     future: Pin<Box<dyn Future<Output = Result<Value, String>> + 'a>>,
 }
 
-pub(crate) async fn run_drive(
-    backend: &dyn DriveBackend,
+struct CancelOnDrop<'a> {
+    armed: bool,
+    on_abort: Option<Box<dyn Fn() + Send + Sync + 'a>>,
+}
+
+impl Drop for CancelOnDrop<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            if let Some(cb) = self.on_abort.take() {
+                cb();
+            }
+        }
+    }
+}
+
+pub(crate) async fn run_drive<'a>(
+    backend: &'a dyn DriveBackend,
     script: &str,
     timeout: Duration,
+    agent_cancel: Arc<AtomicBool>,
+    on_abort: Option<Box<dyn Fn() + Send + Sync + 'a>>,
 ) -> Value {
     let runtime = match AsyncRuntime::new() {
         Ok(rt) => rt,
@@ -412,12 +511,14 @@ pub(crate) async fn run_drive(
     let deadline = Instant::now() + timeout;
     let gate_aborted = Arc::new(AtomicBool::new(false));
     let timed_out = Arc::new(AtomicBool::new(false));
+    let abort_notify = Arc::new(Notify::new());
     {
         let gate_flag = Arc::clone(&gate_aborted);
+        let cancel_flag = Arc::clone(&agent_cancel);
         let timeout_flag = Arc::clone(&timed_out);
         runtime
             .set_interrupt_handler(Some(Box::new(move || {
-                if gate_flag.load(Ordering::Acquire) {
+                if gate_flag.load(Ordering::Acquire) || cancel_flag.load(Ordering::Acquire) {
                     return true;
                 }
                 if Instant::now() >= deadline {
@@ -445,6 +546,8 @@ pub(crate) async fn run_drive(
         Arc::new(Mutex::new(std::collections::HashMap::new()));
     let timers_for_js = Arc::clone(&timers);
     let gate_for_timers = Arc::clone(&gate_aborted);
+    let cancel_for_timers = Arc::clone(&agent_cancel);
+    let notify_for_js = Arc::clone(&abort_notify);
     let script_owned = script.to_owned();
 
     let js_fut = async move {
@@ -488,12 +591,27 @@ pub(crate) async fn run_drive(
                     .set("__sikemuxInvoke", invoke_fn)
                     .map_err(|e| format!("could not set invoke: {e}"))?;
 
+                let gate_sleep = Arc::clone(&gate_for_timers);
+                let cancel_sleep = Arc::clone(&cancel_for_timers);
+                let notify_sleep = Arc::clone(&notify_for_js);
                 let sleep_fn = Function::new(
                     ctx.clone(),
-                    Async(move |ms: f64| async move {
-                        let dur = Duration::from_millis(ms.clamp(0.0, 60_000.0) as u64);
-                        let left = deadline.saturating_duration_since(Instant::now());
-                        tokio::time::sleep(dur.min(left)).await;
+                    Async(move |ms: f64| {
+                        let gate = Arc::clone(&gate_sleep);
+                        let cancel = Arc::clone(&cancel_sleep);
+                        let notify = Arc::clone(&notify_sleep);
+                        async move {
+                            if gate.load(Ordering::Acquire) || cancel.load(Ordering::Acquire) {
+                                return;
+                            }
+                            let dur = Duration::from_millis(ms.clamp(0.0, 60_000.0) as u64);
+                            let left = deadline.saturating_duration_since(Instant::now());
+                            tokio::select! {
+                                biased;
+                                () = notify.notified() => {},
+                                () = tokio::time::sleep(dur.min(left)) => {},
+                            }
+                        }
                     }),
                 )
                 .map_err(|e| format!("could not register sleep: {e}"))?;
@@ -503,25 +621,41 @@ pub(crate) async fn run_drive(
 
                 let timers_wait = Arc::clone(&timers_for_js);
                 let gate_wait = Arc::clone(&gate_for_timers);
+                let cancel_wait = Arc::clone(&cancel_for_timers);
+                let notify_wait = Arc::clone(&notify_for_js);
                 let wait_timer_fn = Function::new(
                     ctx.clone(),
                     Async(move |id: f64, ms: f64| {
                         let timers = Arc::clone(&timers_wait);
                         let gate = Arc::clone(&gate_wait);
+                        let cancel = Arc::clone(&cancel_wait);
+                        let notify = Arc::clone(&notify_wait);
                         async move {
                             let id = id as u64;
                             let dur = Duration::from_millis(ms.clamp(0.0, 60_000.0) as u64);
                             let left = deadline.saturating_duration_since(Instant::now());
-                            if left.is_zero() || gate.load(Ordering::Acquire) {
+                            if left.is_zero()
+                                || gate.load(Ordering::Acquire)
+                                || cancel.load(Ordering::Acquire)
+                            {
                                 return false;
                             }
                             let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
-                            timers.locked().insert(id, cancel_tx);
+                            {
+                                let mut map = timers.locked();
+                                if map.len() >= MAX_TIMERS {
+                                    return false;
+                                }
+                                map.insert(id, cancel_tx);
+                            }
                             let fire = tokio::select! {
                                 biased;
                                 _ = cancel_rx => false,
+                                () = notify.notified() => false,
                                 () = tokio::time::sleep(dur.min(left)) => {
-                                    Instant::now() < deadline && !gate.load(Ordering::Acquire)
+                                    Instant::now() < deadline
+                                        && !gate.load(Ordering::Acquire)
+                                        && !cancel.load(Ordering::Acquire)
                                 }
                             };
                             timers.locked().remove(&id);
@@ -583,14 +717,28 @@ pub(crate) async fn run_drive(
     let sleep_deadline = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline));
     tokio::pin!(sleep_deadline);
 
+    let mut cancel_guard = CancelOnDrop {
+        armed: false,
+        on_abort,
+    };
     let mut in_flight: Vec<InFlight<'_>> = Vec::new();
     let mut completed_steps: Vec<Value> = Vec::new();
     let mut next_step: usize = 0;
     let mut held_write: Option<HeldWrite> = None;
 
     let js_outcome: Option<Result<String, String>> = std::future::poll_fn(|cx| {
+        if agent_cancel.load(Ordering::Acquire) {
+            gate_aborted.store(true, Ordering::Release);
+            abort_notify.notify_waiters();
+            for (_, cancel) in timers.locked().drain() {
+                let _ = cancel.send(());
+            }
+            return Poll::Ready(None);
+        }
+
         if sleep_deadline.as_mut().poll(cx).is_ready() {
             timed_out.store(true, Ordering::Release);
+            abort_notify.notify_waiters();
             for (_, cancel) in timers.locked().drain() {
                 let _ = cancel.send(());
             }
@@ -625,6 +773,7 @@ pub(crate) async fn run_drive(
                 reply: Some(req.reply),
                 future,
             });
+            cancel_guard.armed = true;
         }
 
         let mut progressed = false;
@@ -659,8 +808,9 @@ pub(crate) async fn run_drive(
                             "ok": false,
                             "error": err,
                         }));
-                        if is_held_write_error(err) {
+                        if is_abort_error(err) {
                             gate_aborted.store(true, Ordering::Release);
+                            abort_notify.notify_waiters();
                             held_write = Some(HeldWrite {
                                 step: done.step,
                                 method: done.method,
@@ -681,6 +831,9 @@ pub(crate) async fn run_drive(
                 idx += 1;
             }
         }
+        if in_flight.is_empty() {
+            cancel_guard.armed = false;
+        }
 
         if progressed {
             cx.waker().wake_by_ref();
@@ -689,16 +842,29 @@ pub(crate) async fn run_drive(
     })
     .await;
 
+    // If any in-flight backend calls remain when exiting early, trigger helper cancel.
+    cancel_guard.armed = !in_flight.is_empty();
+    drop(in_flight);
+    drop(cancel_guard);
+
     if let Some(held) = held_write {
         return json!({
             "ok": false,
-            "heldWrite": {
+            "heldAt": {
                 "step": held.step,
                 "method": held.method,
                 "summary": held.summary,
                 "message": held.error,
             },
             "error": held.error,
+            "completedSteps": completed_steps,
+        });
+    }
+
+    if agent_cancel.load(Ordering::Acquire) {
+        return json!({
+            "ok": false,
+            "error": "[human_takeover] desktop_drive cancelled",
             "completedSteps": completed_steps,
         });
     }
@@ -718,24 +884,7 @@ pub(crate) async fn run_drive(
                 "ok": true,
                 "completedSteps": completed_steps,
             });
-            // If the script returned a screenshot payload directly, lift data/mimeType to the
-            // top level so MCP renders it as a native image block without duplicating base64 text.
-            if let Some(obj) = value.as_object_mut() {
-                let is_img = obj
-                    .get("mimeType")
-                    .and_then(Value::as_str)
-                    .is_some_and(|m| m.starts_with("image/"));
-                if is_img && obj.get("data").and_then(Value::as_str).is_some() {
-                    if let (Some(data), Some(mime), Some(out_map)) = (
-                        obj.remove("data"),
-                        obj.remove("mimeType"),
-                        out.as_object_mut(),
-                    ) {
-                        out_map.insert("data".into(), data);
-                        out_map.insert("mimeType".into(), mime);
-                    }
-                }
-            }
+            lift_image_payload(&mut value, &mut out);
             if let Some(out_map) = out.as_object_mut() {
                 out_map.insert("value".into(), value);
             }
@@ -751,6 +900,35 @@ pub(crate) async fn run_drive(
             "error": "desktop_drive terminated early",
             "completedSteps": completed_steps,
         }),
+    }
+}
+
+/// Lifts a screenshot `{ data, mimeType }` returned directly OR nested under `value.screenshot`
+/// to the top level so MCP renders it as a native image block without duplicating base64 text.
+fn lift_image_payload(value: &mut Value, out: &mut Value) {
+    let extract_from = |obj: &mut serde_json::Map<String, Value>| -> Option<(Value, Value)> {
+        let is_img = obj
+            .get("mimeType")
+            .and_then(Value::as_str)
+            .is_some_and(|m| m.starts_with("image/"));
+        if is_img && obj.get("data").and_then(Value::as_str).is_some() {
+            let data = obj.remove("data")?;
+            let mime = obj.remove("mimeType")?;
+            return Some((data, mime));
+        }
+        None
+    };
+
+    let lifted = value.as_object_mut().and_then(|obj| {
+        extract_from(obj).or_else(|| {
+            obj.get_mut("screenshot")
+                .and_then(Value::as_object_mut)
+                .and_then(extract_from)
+        })
+    });
+    if let (Some((data, mime)), Some(out_map)) = (lifted, out.as_object_mut()) {
+        out_map.insert("data".into(), data);
+        out_map.insert("mimeType".into(), mime);
     }
 }
 

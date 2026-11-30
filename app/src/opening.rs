@@ -471,13 +471,14 @@ impl Workbench {
                 let check_agent = agent.clone();
                 let check_project = project.clone();
                 let check = move |what: String, origin: String, with_queries: String| {
-                    let asked = check_core.request_typed::<call::CheckWebWrite>(WebWriteParams {
-                        agent: check_agent.clone(),
-                        project: check_project.clone(),
-                        what,
-                        origin,
-                        with_queries,
-                    });
+                    let asked =
+                        check_core.request_typed::<call::CheckDesktopAction>(WebWriteParams {
+                            agent: check_agent.clone(),
+                            project: check_project.clone(),
+                            what,
+                            origin,
+                            with_queries,
+                        });
                     Box::pin(async move { asked.await?.map_or(Ok(()), Err) })
                         as Pin<Box<dyn Future<Output = Result<(), String>>>>
                 };

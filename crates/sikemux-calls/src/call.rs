@@ -72,6 +72,7 @@ crate::calls! {
     "refuseShip" RefuseShip (crate::ship::HoldParams) -> ();
     "letShipGo" LetShipGo (crate::ship::HoldParams) -> ();
     "checkWebWrite" CheckWebWrite (crate::ship::WebWriteParams) -> Option<String>;
+    "checkDesktopAction" CheckDesktopAction (crate::ship::WebWriteParams) -> Option<String>;
     "streamCancel" StreamCancel (crate::streams::StreamParams) -> ();
     "theme" Theme (Option<crate::themes::ThemeParams>) -> sikemux_view::theme::Palette;
     "themePalette" ThemePalette (crate::themes::ThemePaletteParams) -> sikemux_view::theme::Palette;

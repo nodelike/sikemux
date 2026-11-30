@@ -593,6 +593,7 @@ calls! { core, client, method, params;
     "pinAfter" = PinAfter: Full => super::pins::after(&core, params).await?,
     "pinPicture" = PinPicture: Watch => super::pins::picture(&core, params).await?,
     "checkWebWrite" = CheckWebWrite: Owner => ship::check_web_write(&core, params).await?,
+    "checkDesktopAction" = CheckDesktopAction: Owner => ship::check_desktop_action(&core, params).await?,
     "agentMessages": Watch, any_program => answer(messages::agent_messages(&core, parse(params)?).await?),
     "agentMessageRows" = AgentMessageRows: Watch, any_program => {
         messages::agent_message_rows(&core, params).await?

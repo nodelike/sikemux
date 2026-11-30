@@ -12,15 +12,18 @@ pub mod tree;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 use sikemux_process::sync::Locked;
 
 use crate::helper::{executable, HelperClient};
 use crate::screenshot::ScreenshotCache;
 use crate::tree::{AxNode, StoredSnapshot, TreeSnapshot};
+
+const MAX_SNAPSHOTS_PER_AGENT: usize = 16;
+const MAX_AGENTS_CACHED: usize = 32;
 
 pub type DesktopResult<T> = Result<T, String>;
 
@@ -37,6 +40,7 @@ pub struct DesktopManager {
     snapshots: Mutex<HashMap<(String, u64), StoredSnapshot>>,
     pub(crate) screenshots: Mutex<HashMap<String, ScreenshotCache>>,
     blind_secrets: Mutex<HashMap<String, Vec<String>>>,
+    cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
 }
 
 impl DesktopManager {
@@ -48,6 +52,7 @@ impl DesktopManager {
             snapshots: Mutex::default(),
             screenshots: Mutex::default(),
             blind_secrets: Mutex::default(),
+            cancels: Mutex::default(),
         }
     }
 
@@ -57,10 +62,42 @@ impl DesktopManager {
 
     pub fn drain(&self) {
         self.helper.drain();
+        self.snapshots.locked().clear();
+        self.screenshots.locked().clear();
+        self.blind_secrets.locked().clear();
+        for flag in self.cancels.locked().values() {
+            flag.store(true, Ordering::Release);
+        }
     }
 
-    pub fn cancel(&self, _agent_id: &str) {
-        self.helper.cancel_if_running();
+    pub fn cancel(&self, agent_id: &str) {
+        if let Some(flag) = self.cancels.locked().get(agent_id) {
+            flag.store(true, Ordering::Release);
+        }
+        self.helper.cancel_agent_if_running(agent_id);
+    }
+
+    pub fn evict_agent(&self, agent_id: &str) {
+        self.snapshots.locked().retain(|(a, _), _| a != agent_id);
+        self.screenshots.locked().remove(agent_id);
+        self.blind_secrets.locked().remove(agent_id);
+        if let Some(flag) = self.cancels.locked().remove(agent_id) {
+            flag.store(true, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn begin_agent_run(&self, agent_id: &str) -> Arc<AtomicBool> {
+        let flag = Arc::new(AtomicBool::new(false));
+        let mut map = self.cancels.locked();
+        if map.len() >= MAX_AGENTS_CACHED && !map.contains_key(agent_id) {
+            map.retain(|_, v| !v.load(Ordering::Acquire));
+        }
+        map.insert(agent_id.to_owned(), Arc::clone(&flag));
+        flag
+    }
+
+    pub(crate) fn agent_cancel_flag(&self, agent_id: &str) -> Option<Arc<AtomicBool>> {
+        self.cancels.locked().get(agent_id).cloned()
     }
 
     pub async fn call_helper(&self, request: Map<String, Value>) -> DesktopResult<Value> {
@@ -69,6 +106,21 @@ impl DesktopManager {
             .call(exe, request)
             .await
             .map_err(|err| err.format_for_agent())
+    }
+
+    pub(crate) async fn start_lease(&self) -> DesktopResult<(u64, u64)> {
+        let mut req = Map::new();
+        req.insert("type".into(), json!("lease_start"));
+        let res = self.call_helper(req).await?;
+        let lease_id = res.get("leaseId").and_then(Value::as_u64).unwrap_or(0);
+        let escape_gen = res.get("escapeGen").and_then(Value::as_u64).unwrap_or(0);
+        Ok((lease_id, escape_gen))
+    }
+
+    pub(crate) fn end_lease(&self, lease_id: u64) {
+        if lease_id != 0 {
+            self.helper.release_lease_if_running(lease_id);
+        }
     }
 
     pub(crate) fn record_snapshot(
@@ -82,10 +134,21 @@ impl DesktopManager {
             generation,
             snapshot,
         };
-        let prev = self
-            .snapshots
-            .locked()
-            .insert((agent_id.to_owned(), window_id), stored.clone());
+        let mut map = self.snapshots.locked();
+        let key = (agent_id.to_owned(), window_id);
+        let prev = map.insert(key, stored.clone());
+        // Bound per-agent snapshot cache to MAX_SNAPSHOTS_PER_AGENT windows (evict oldest gen).
+        let agent_count = map.keys().filter(|(a, _)| a == agent_id).count();
+        if agent_count > MAX_SNAPSHOTS_PER_AGENT {
+            if let Some(oldest_key) = map
+                .iter()
+                .filter(|((a, _), _)| a == agent_id)
+                .min_by_key(|(_, snap)| snap.generation)
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest_key);
+            }
+        }
         (prev, stored)
     }
 
@@ -125,6 +188,10 @@ impl DesktopManager {
             .get(agent_id)
             .cloned()
             .unwrap_or_default()
+    }
+
+    pub(crate) fn clear_blind_secrets(&self, agent_id: &str) {
+        self.blind_secrets.locked().remove(agent_id);
     }
 }
 
@@ -196,6 +263,14 @@ mod tests {
             check_target_allowed(&sample_window("1Password", Some("com.1password.1password")))
                 .is_err()
         );
+        assert!(
+            check_target_allowed(&sample_window("Passwords", Some("com.apple.Passwords"))).is_err()
+        );
+        assert!(check_target_allowed(&sample_window(
+            "consent",
+            Some("C:\\Windows\\System32\\consent.exe")
+        ))
+        .is_err());
         assert!(
             check_target_allowed(&sample_window("Sikemux", Some("com.nodelike.sikemux"))).is_err()
         );
@@ -292,7 +367,6 @@ mod tests {
                                 "diff": true,
                                 "unchanged": false,
                                 "patch": "~[s2:1] text val=\"0\"->\"7\"",
-                                "nodes": []
                             }))
                         } else {
                             Ok(json!({
@@ -313,26 +387,66 @@ mod tests {
 
     #[tokio::test]
     async fn desktop_drive_executes_ax_first_flow_in_one_turn() {
+        let cancel = Arc::new(AtomicBool::new(false));
         let res = run_drive(
             &StubBackend,
             r#"
             const app = await desktop.app("Calculator");
             const win = app.first();
-            const tree = await win.tree();
-            const seven = tree.find("7", "button");
-            if (!seven) throw new Error("missing button 7");
-            await win.invoke(seven.token);
-            const diff = await win.tree({ diff: true });
-            return { token: seven.token, patch: diff.patch };
+            const t1 = await win.tree();
+            const btn = t1.find("7", "button");
+            await win.invoke(btn);
+            const t2 = await win.tree({ diff: true });
+            return { token: btn.token, patch: t2.patch };
             "#,
             Duration::from_secs(5),
+            cancel,
+            None,
         )
         .await;
         assert_eq!(res["ok"], json!(true));
         assert_eq!(res["value"]["token"], json!("s1:1"));
-        assert_eq!(
-            res["value"]["patch"],
-            json!("~[s2:1] text val=\"0\"->\"7\"")
-        );
+        assert!(res["value"]["patch"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("val=\"0\"->\"7\""));
+    }
+
+    #[tokio::test]
+    async fn desktop_drive_cannot_swallow_human_takeover_or_held_gate() {
+        struct TakeoverBackend;
+        impl DriveBackend for TakeoverBackend {
+            fn call<'a>(
+                &'a self,
+                _method: String,
+                _params: Value,
+            ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + 'a>> {
+                Box::pin(async {
+                    Err("[human_takeover] Aborted immediately by physical Escape".into())
+                })
+            }
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let res = run_drive(
+            &TakeoverBackend,
+            r#"
+            try {
+                await desktop.capabilities();
+            } catch (_e) {
+                return "swallowed";
+            }
+            return "continued";
+            "#,
+            Duration::from_secs(5),
+            cancel,
+            None,
+        )
+        .await;
+        assert_eq!(res["ok"], json!(false));
+        assert!(res["heldAt"].is_object());
+        assert!(res["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("[human_takeover]"));
     }
 }

@@ -6,12 +6,12 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc as std_mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{json, Map, Value};
 use sikemux_base::download::{self, PinnedFile};
-use sikemux_process::command::{Child, ChildStdin, Stdio};
+use sikemux_process::command::{Child, Stdio};
 use sikemux_process::sync::Locked;
 use tokio::sync::oneshot;
 
@@ -61,7 +61,7 @@ struct Pending {
 
 struct Helper {
     child: Child,
-    stdin: ChildStdin,
+    writer: std_mpsc::Sender<String>,
     waiting: Waiting,
     generation: u64,
     hangs: u32,
@@ -91,10 +91,8 @@ pub struct HelperClient {
 
 impl HelperClient {
     pub fn drain(&self) {
-        if let Some(mut helper) = self.helper.locked().take() {
-            let _ = helper.child.kill();
-            let _ = helper.child.wait();
-            fail_all(&helper.waiting, "Sikemux is quitting");
+        if let Some(helper) = self.helper.locked().take() {
+            retire(helper, "Sikemux is quitting");
         }
     }
 
@@ -120,8 +118,16 @@ impl HelperClient {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
         request.insert("id".into(), Value::from(id));
         let (sender, receiver) = oneshot::channel();
+        let client = self.clone();
+        let program = executable.into();
+        let payload = Value::Object(request);
         let (waiting, generation) =
-            self.send(executable.into(), id, sender, &Value::Object(request))?;
+            tokio::task::spawn_blocking(move || client.send(program, id, sender, &payload))
+                .await
+                .map_err(|e| {
+                    HelperCallError::new("helper_stopped", format!("helper dispatch failed: {e}"))
+                })??;
+
         match tokio::time::timeout(timeout, receiver).await {
             Ok(Ok(reply)) => {
                 self.note_answer(generation);
@@ -134,7 +140,8 @@ impl HelperClient {
             Err(_) => {
                 waiting.locked().senders.remove(&id);
                 if timeout >= HANG {
-                    self.note_hang(generation);
+                    let client = self.clone();
+                    tokio::task::spawn_blocking(move || client.note_hang(generation));
                 }
                 Err(HelperCallError::new(
                     "timeout",
@@ -144,18 +151,32 @@ impl HelperClient {
         }
     }
 
-    /// Sends a best-effort immediate cancel frame to an already-running helper without starting one.
-    pub fn cancel_if_running(&self) {
-        let mut slot = self.helper.locked();
-        let Some(helper) = slot.as_mut() else {
+    /// Sends a non-blocking cancel frame for `agent_id` to an already-running helper.
+    pub fn cancel_agent_if_running(&self, agent_id: &str) {
+        let slot = self.helper.locked();
+        let Some(helper) = slot.as_ref() else {
             return;
         };
         let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
-        let line = format!("{}\n", json!({ "id": id, "type": "cancel" }));
-        let _ = helper
-            .stdin
-            .write_all(line.as_bytes())
-            .and_then(|()| helper.stdin.flush());
+        let line = format!(
+            "{}\n",
+            json!({ "id": id, "type": "cancel", "agentId": agent_id })
+        );
+        let _ = helper.writer.send(line);
+    }
+
+    /// Sends a non-blocking lease release frame to an already-running helper.
+    pub fn release_lease_if_running(&self, lease_id: u64) {
+        let slot = self.helper.locked();
+        let Some(helper) = slot.as_ref() else {
+            return;
+        };
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
+        let line = format!(
+            "{}\n",
+            json!({ "id": id, "type": "lease_end", "leaseId": lease_id })
+        );
+        let _ = helper.writer.send(line);
     }
 
     fn send(
@@ -172,7 +193,7 @@ impl HelperClient {
         };
         if !running {
             if let Some(old) = slot.take() {
-                retire(old);
+                retire(old, "the desktop helper stopped");
             }
             *slot = Some(self.spawn(executable.clone())?);
         }
@@ -190,7 +211,7 @@ impl HelperClient {
             }
             drop(pending);
             if let Some(old) = slot.take() {
-                retire(old);
+                retire(old, "the desktop helper stopped");
             }
             *slot = Some(self.spawn(executable.clone())?);
         }
@@ -202,15 +223,11 @@ impl HelperClient {
         };
         let mut line = request.to_string();
         line.push('\n');
-        let written = helper
-            .stdin
-            .write_all(line.as_bytes())
-            .and_then(|()| helper.stdin.flush());
-        if let Err(error) = written {
+        if helper.writer.send(line).is_err() {
             helper.waiting.locked().senders.remove(&id);
             return Err(HelperCallError::new(
                 "helper_stopped",
-                format!("desktop helper stopped listening: {error}"),
+                "desktop helper stopped listening",
             ));
         }
         Ok((Arc::clone(&helper.waiting), helper.generation))
@@ -233,11 +250,10 @@ impl HelperClient {
         if helper.hangs < HANGS_BEFORE_RESTART {
             return;
         }
-        if let Some(mut helper) = slot.take() {
-            let _ = helper.child.kill();
-            let _ = helper.child.wait();
-            fail_all(
-                &helper.waiting,
+        if let Some(helper) = slot.take() {
+            drop(slot);
+            retire(
+                helper,
                 "the desktop helper stopped answering, so it was restarted; try again",
             );
         }
@@ -256,12 +272,22 @@ impl HelperClient {
                     format!("could not start sikemux-desktop helper: {error}"),
                 )
             })?;
-        let stdin = child.stdin.take().ok_or_else(|| {
+        let mut stdin = child.stdin.take().ok_or_else(|| {
             HelperCallError::new("spawn_failed", "sikemux-desktop helper has no stdin")
         })?;
         let stdout = child.stdout.take().ok_or_else(|| {
             HelperCallError::new("spawn_failed", "sikemux-desktop helper has no stdout")
         })?;
+
+        let (writer_tx, writer_rx) = std_mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            for line in writer_rx {
+                if stdin.write_all(line.as_bytes()).is_err() || stdin.flush().is_err() {
+                    break;
+                }
+            }
+        });
+
         let waiting: Waiting = Arc::default();
         let answers = Arc::clone(&waiting);
         std::thread::spawn(move || {
@@ -277,7 +303,7 @@ impl HelperClient {
         });
         Ok(Helper {
             child,
-            stdin,
+            writer: writer_tx,
             waiting,
             generation: self.generation.fetch_add(1, Ordering::SeqCst) + 1,
             hangs: 0,
@@ -285,10 +311,11 @@ impl HelperClient {
     }
 }
 
-fn retire(mut helper: Helper) {
+fn retire(mut helper: Helper, message: &str) {
+    drop(helper.writer);
     let _ = helper.child.kill();
     let _ = helper.child.wait();
-    fail_all(&helper.waiting, "the desktop helper stopped");
+    fail_all(&helper.waiting, message);
 }
 
 fn fail_all(waiting: &Waiting, message: &str) {
@@ -331,18 +358,24 @@ fn binary_filename() -> &'static str {
     }
 }
 
-/// Resolves a local dev helper: `SIKEMUX_DESKTOP_EXECUTABLE`, beside the current binary,
-/// or in the workspace `target/debug` / `target/release` directory in dev runs.
+/// Resolves a local helper. Release builds only trust `SIKEMUX_DESKTOP_EXECUTABLE` or a sibling
+/// beside the app binary; dev builds may also locate the binary in the Cargo target directory.
 pub fn local_helper() -> Option<PathBuf> {
     let name = binary_filename();
     if let Some(found) = download::local_helper("SIKEMUX_DESKTOP_EXECUTABLE", name) {
         return Some(found);
     }
-    let exe = std::env::current_exe().ok()?;
-    for ancestor in exe.ancestors().skip(1).take(5) {
-        let candidate = ancestor.join(name);
-        if candidate.is_file() {
-            return Some(candidate);
+    #[cfg(debug_assertions)]
+    {
+        let exe = std::env::current_exe().ok()?;
+        let dir = exe.parent()?;
+        for candidate in [
+            dir.join(name),
+            dir.parent().map(|p| p.join(name)).unwrap_or_default(),
+        ] {
+            if candidate.is_file() {
+                return Some(candidate);
+            }
         }
     }
     None

@@ -1044,8 +1044,20 @@ fn invalid_with_schema(message: &str, schema: Option<&str>) -> Value {
 
 fn answer(tool: &Tool, result: Result<Value, String>) -> Value {
     match result {
-        Ok(value) if tool.answer.is_some() && value.get("data").is_some() => {
-            content(content_for(tool.answer.as_deref(), &value), false)
+        Ok(mut value) if tool.answer.is_some() && value.get("data").is_some() => {
+            // Bound non-image fields alongside the image payload so large metadata never slips through.
+            let data = value.as_object_mut().and_then(|m| m.remove("data"));
+            let mime = value.as_object_mut().and_then(|m| m.remove("mimeType"));
+            let mut bounded = bound::bounded(value, |name| tool.takes(name));
+            if let Some(map) = bounded.as_object_mut() {
+                if let Some(d) = data {
+                    map.insert("data".into(), d);
+                }
+                if let Some(m) = mime {
+                    map.insert("mimeType".into(), m);
+                }
+            }
+            content(content_for(tool.answer.as_deref(), &bounded), false)
         }
         Ok(value) => content(
             content_for(None, &bound::bounded(value, |name| tool.takes(name))),

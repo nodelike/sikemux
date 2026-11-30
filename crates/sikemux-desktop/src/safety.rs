@@ -44,7 +44,10 @@ const BLOCKED_BUNDLE_FRAGMENTS: &[&str] = &[
     "com.apple.localauthentication",
     "com.apple.loginwindow",
     "com.apple.screensaver",
+    "com.apple.passwords",
+    "com.apple.systempreferences",
     "com.nodelike.sikemux",
+    "consent.exe",
 ];
 
 const BLOCKED_APP_NAMES: &[&str] = &[
@@ -58,6 +61,7 @@ const BLOCKED_APP_NAMES: &[&str] = &[
     "securityagent",
     "polkit-gnome-authentication-agent",
     "polkit-kde-authentication-agent",
+    "consent",
     "consent.exe",
     "credentialuibroker",
     "sikemux",
