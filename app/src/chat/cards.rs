@@ -51,7 +51,10 @@ pub(super) fn permission(
                     t.line
                 })
                 .rounded(theme::radius_2())
-                .bg(t.line_soft)
+                .bg(Hsla {
+                    a: t.surface_composer.a,
+                    ..t.line_soft
+                })
                 .when(!busy, |button| {
                     button.hover(move |style| style.bg(t.surface_chosen))
                 })

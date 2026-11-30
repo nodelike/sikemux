@@ -5002,12 +5002,9 @@ fn frame(
     cx: &mut Context<Workbench>,
 ) -> AnyElement {
     let t = Tokens::get(cx).clone();
-    let (edge, ground) = (t.border, crate::see_through::ground(t.surface, cx));
+    let (edge, ground) = (t.border, t.surface);
     if bench.is_child_agent(agent) {
-        return ui::pane_frame(cx)
-            .bg(ground)
-            .child(content)
-            .into_any_element();
+        return ui::pane_frame(cx).child(content).into_any_element();
     }
     div()
         .relative()

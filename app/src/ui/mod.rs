@@ -51,7 +51,6 @@ pub use stepper::stepper;
 
 use std::f32::consts::TAU;
 
-use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     canvas, div, img, point, px, svg, AnyElement, App, Context, Div, ElementId, FontWeight,
     HighlightStyle, Hsla, InteractiveElement, IntoElement, ParentElement, PathBuilder, Render,
@@ -467,7 +466,7 @@ pub fn panel(cx: &App) -> Div {
         .flex()
         .flex_col()
         .overflow_hidden()
-        .when(!crate::see_through::clear(cx), |panel| panel.bg(t.surface))
+        .bg(t.surface)
         .border(crate::theme::border())
         .border_color(t.border)
         .rounded(theme::radius_3())

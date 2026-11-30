@@ -415,7 +415,7 @@ fn strip_tabs(
     let mut glide = bench.strip.glide.borrow_mut();
     let glided = glide.choose(front.clone(), cx.reduce_motion());
     glide.set_order(order);
-    let chosen = Tokens::get(cx).surface_chosen;
+    let chosen = crate::see_through::chosen_surface(Tokens::get(cx));
     let copy = glide.copy(move |copy| copy.rounded(crate::theme::radius_2()).bg(chosen));
     let fit = Fit { width, named };
     let mut measured: Vec<Option<String>> = (listed.iter())

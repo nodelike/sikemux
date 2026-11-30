@@ -716,12 +716,12 @@ pub fn field(cx: &App) -> Option<AnyElement> {
 }
 
 /// The pane's own surface painted on the window's ground layer under any grain or picture
-/// backdrop, clearing when the window is see-through.
+/// backdrop, following the shared see-through pane opacity tier.
 pub fn pane_fill(cx: &App) -> Option<AnyElement> {
-    if crate::see_through::clear(cx) {
+    let surface = Tokens::get(cx).surface.to_rgb();
+    if surface.a <= 0.001 {
         return None;
     }
-    let surface = Tokens::get(cx).surface.to_rgb();
     let radius = inner_radius();
     Some(
         canvas(

@@ -200,7 +200,10 @@ fn island(t: &Tokens) -> StyleRefinement {
         .p_0()
         .gap(px(0.))
         .rounded(px(12.))
-        .bg(t.surface_raised)
+        .bg(gpui_kit::Hsla {
+            a: t.surface_overlay.a,
+            ..t.surface_raised
+        })
         .border_color(t.border)
 }
 

@@ -335,7 +335,10 @@ fn float(
 ) -> AlertDialog {
     let t = Tokens::get(cx).clone();
     let scrim = if flat {
-        t.surface_sunken.opacity(0.62)
+        Hsla {
+            a: 0.62,
+            ..t.surface_sunken
+        }
     } else {
         Hsla {
             h: 0.,

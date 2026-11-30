@@ -485,6 +485,10 @@ pub fn text_scale(cx: &App) -> f32 {
     cx.try_global::<TextScale>().map_or(1., |scale| scale.0)
 }
 
+struct ActivePalette(Palette);
+
+impl Global for ActivePalette {}
+
 /// Draws with `palette` from the next frame, GPUI Kit's widgets too.
 pub fn apply(palette: &Palette, cx: &mut App) {
     wear_style(&palette.style);
@@ -494,7 +498,24 @@ pub fn apply(palette: &Palette, cx: &mut App) {
         cx,
     );
     crate::ui::grain::wear(&palette.backdrop, cx);
-    let tokens = Tokens::new(palette);
+    cx.set_global(ActivePalette(palette.clone()));
+    install_tokens(palette, cx);
+}
+
+/// Re-derives surface tokens when window transparency changes without reloading fonts or backdrops.
+pub fn refresh_see_through(cx: &mut App) {
+    let Some(palette) = cx
+        .try_global::<ActivePalette>()
+        .map(|active| active.0.clone())
+    else {
+        return;
+    };
+    install_tokens(&palette, cx);
+}
+
+fn install_tokens(palette: &Palette, cx: &mut App) {
+    let mut tokens = Tokens::new(palette);
+    crate::see_through::apply(&mut tokens, cx);
     let scale = text_scale(cx);
     let kit = KitTheme::global_mut(cx);
     kit.font_family = ui_font();

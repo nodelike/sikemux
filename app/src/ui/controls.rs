@@ -943,7 +943,7 @@ impl RenderOnce for Field {
                 .border_color(t.line)
                 .rounded(radius_2())
                 .bg(Hsla {
-                    a: 0.62,
+                    a: 0.62 * t.surface_composer.a,
                     ..t.line_soft
                 }),
         }

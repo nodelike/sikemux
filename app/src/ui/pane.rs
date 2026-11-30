@@ -84,7 +84,10 @@ pub fn floating_panel(id: impl Into<ElementId>, cx: &App) -> Stateful<Div> {
         .rounded(radius_4())
         .border(crate::theme::border())
         .border_color(t.border_strong)
-        .bg(t.surface_sunken)
+        .bg(Hsla {
+            a: t.surface_overlay.a,
+            ..t.surface_sunken
+        })
         .shadow(t.shadow_float())
 }
 

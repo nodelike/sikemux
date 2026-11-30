@@ -582,10 +582,11 @@ impl RenderOnce for Tab {
         let t = Tokens::get(cx).clone();
         let (over, keep_over) = motion::hovered(&self.id, window, cx);
         let closing = self.on_close.clone().filter(|_| over);
+        let chosen = crate::see_through::chosen_surface(&t);
         let (rest, rest_ink) = match (self.active, self.glided) {
-            (true, false) => (t.surface_chosen, t.text_primary),
-            (true, true) => (t.surface_chosen.opacity(0.), t.text_primary),
-            (false, _) => (crate::see_through::pill(t.surface, cx), t.text_tertiary),
+            (true, false) => (chosen, t.text_primary),
+            (true, true) => (chosen.opacity(0.), t.text_primary),
+            (false, _) => (t.surface, t.text_tertiary),
         };
         let hovered = ElementId::NamedChild(Arc::new(self.id.clone()), "hover".into());
         let lit = motion::follow(

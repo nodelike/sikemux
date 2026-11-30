@@ -51,12 +51,15 @@ or one the person made; the app wears the palette the core resolves from it
 
 ## Things that are easy to break
 
-- **Window transparency & pane backdrops.** Below full opacity the shell's ground
-  takes the theme's colour at that opacity and both the rails (`ui::panel`) and
-  centre panes (`ui::pane_frame` / `pane_fill.wgsl`) clear (`see_through.rs`).
-  When opaque, panes paint `--surface` on the window's ground layer *under* the
-  grain and picture shaders so backdrops never vanish behind an opaque scene
-  layer; any new opaque surface must clear with `see_through::clear`, or it shows
-  as a dark slab over the desktop.
+- **Window transparency & pane backdrops.** Below full opacity (`window_opacity < 1.0`)
+  every surface follows the shared four-tier opacity ladder in `see_through.rs` (applied to
+  `Tokens` by `theme.rs`): window ground at `t`, every primary pane (`ui::panel`,
+  `ui::pane_frame` / `pane_fill.wgsl`, `desk::frame`, Settings, Playbook) and inactive tab
+  at one unified step deeper (`t^3`) with zero double-stacking (`rows::card_fill` clears),
+  lifted/inset in-pane surfaces (composer, bubbles, active tab, cards, inputs, wells) one
+  step denser (`t^1.5`), and floating overlays (`--surface-overlay`, tooltips, toasts,
+  sticky headers) kept dense (`0.86 + 0.14 * t`) for legibility. All tiers converge to
+  `1.0` at solid opacity. Panes always paint `--surface` on the window's ground layer
+  *under* grain and picture shaders so backdrops never vanish behind an opaque scene layer.
 - **Blur on large surfaces.** Blur on the rails or the stage costs frame time
   next to busy terminals. Keep it to small floating surfaces.

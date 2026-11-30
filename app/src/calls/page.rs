@@ -1247,7 +1247,9 @@ fn tile(
         .border(crate::theme::border())
         .disabled(sending)
         .map(|tile| match on {
-            true => tile.bg(t.surface_chosen).border_color(t.border_strong),
+            true => tile
+                .bg(crate::see_through::chosen_surface(t))
+                .border_color(t.border_strong),
             false => (tile.bg(t.surface_composer).border_color(t.border))
                 .hover(move |style| style.bg(hover)),
         })

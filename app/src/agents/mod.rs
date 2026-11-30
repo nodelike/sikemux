@@ -2152,7 +2152,10 @@ impl OutOfSight {
                 false => "needs-you-below",
             })
             .rounded(px(10.))
-            .bg(t.surface)
+            .bg(gpui_kit::Hsla {
+                a: t.surface_overlay.a,
+                ..t.surface
+            })
             .shadow(theme::shadow_small())
             .child(
                 div()

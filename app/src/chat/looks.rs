@@ -240,7 +240,7 @@ impl Looks {
             found_current: t.accent,
             table_head: t.surface_hover,
             table_ground: Hsla {
-                a: 0.72,
+                a: 0.72 * t.surface_composer.a,
                 ..t.line_soft
             },
             card: crate::reading::code_card(t),
@@ -326,13 +326,16 @@ impl Looks {
             designed,
             scale,
             line: Hsla { a: 0.8, ..t.line },
-            bubble: theme::over(
-                Hsla {
-                    a: 0.1,
-                    ..theme::mix(t.accent, t.text_primary, 0.25)
-                },
-                t.surface,
-            ),
+            bubble: Hsla {
+                a: t.surface_composer.a,
+                ..theme::over(
+                    Hsla {
+                        a: 0.1,
+                        ..theme::mix(t.accent, t.text_primary, 0.25)
+                    },
+                    t.surface,
+                )
+            },
             asked: t.surface_composer,
             quiet: t.text_tertiary,
             faint: t.text_disabled,

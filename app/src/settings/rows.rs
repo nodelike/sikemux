@@ -36,9 +36,12 @@ pub type DrawnAt = Rc<Cell<Option<Bounds<Pixels>>>>;
 
 impl Global for Reveal {}
 
-/// The fill under the settings sheet: the theme's ground, held back enough that the
-/// pane's picture still shows through while the words stay readable over it.
+/// The fill under the settings sheet: softens a backdrop picture behind text when solid,
+/// and clears when the window is see-through so Settings and Playbook match every other pane.
 pub fn card_fill(cx: &App) -> Hsla {
+    if crate::see_through::clear(cx) {
+        return Hsla::transparent_black();
+    }
     let t = Tokens::get(cx);
     t.surface.opacity(if t.dark { 0.84 } else { 0.9 })
 }

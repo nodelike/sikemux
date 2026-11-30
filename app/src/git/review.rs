@@ -602,7 +602,10 @@ fn pinned_header(pane: &GitPane, view: &Entity<GitPane>, cx: &App) -> Option<Any
             .top_0()
             .left_0()
             .right_0()
-            .bg(t.surface)
+            .bg(gpui_kit::Hsla {
+                a: t.surface_overlay.a,
+                ..t.surface
+            })
             .child(header(view, pane, card, true, cx))
             .into_any_element(),
     )
