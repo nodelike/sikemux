@@ -23,14 +23,7 @@ import com.nodelike.sikemux.artifacts.ArtifactsTab
 import com.nodelike.sikemux.asks.CallsTab
 import com.nodelike.sikemux.auth.AccountProfile
 import com.nodelike.sikemux.auth.AccountState
-import com.nodelike.sikemux.auth.Checking
-import com.nodelike.sikemux.auth.DeleteAccountScreen
-import com.nodelike.sikemux.auth.FarewellScreen
-import com.nodelike.sikemux.auth.FoldScreen
 import com.nodelike.sikemux.auth.Registration
-import com.nodelike.sikemux.auth.RestoreAccountScreen
-import com.nodelike.sikemux.auth.SignInScreen
-import com.nodelike.sikemux.auth.WelcomeScreen
 import com.nodelike.sikemux.auth.WireDevice
 import com.nodelike.sikemux.core.problemOf
 import com.nodelike.sikemux.design.LocalAnimationsActive
@@ -58,6 +51,7 @@ internal fun RootScreen(
     onCallSecure: (Boolean) -> Unit,
 ) {
     val updateRequired by container.relayDirectory.updateRequired.collectAsState()
+    val updateState by container.updateController.state.collectAsState()
     val accountState by container.accountStore.state.collectAsState()
     val showcaseMode by container.showcaseMode.collectAsState()
     val stack by container.router.stack.collectAsState()
@@ -67,7 +61,9 @@ internal fun RootScreen(
     CompositionLocalProvider(LocalAnimationsActive provides resumed) {
         when {
             updateRequired != null && !showcaseMode ->
-                UpdateRequiredScreen(updateRequired!!) { container.updateController.startDownloadOrInstall(activity) }
+                UpdateRequiredScreen(updateRequired!!, updateState) {
+                    container.updateController.startDownloadOrInstall(activity)
+                }
             currentRoute is Route.ShareChat -> ShareChatRoute(currentRoute, container)
             !showcaseMode && accountState !is AccountState.SignedIn -> AccountGate(accountState, container)
             else ->
@@ -78,6 +74,7 @@ internal fun RootScreen(
                         signedIn = accountState as? AccountState.SignedIn,
                         showcaseMode = showcaseMode,
                         currentRoute = currentRoute,
+                        updateState = updateState,
                         onCallSecure = onCallSecure,
                     )
                 }
@@ -157,13 +154,13 @@ private fun AuthenticatedApp(
     signedIn: AccountState.SignedIn?,
     showcaseMode: Boolean,
     currentRoute: Route,
+    updateState: UpdateState,
     onCallSecure: (Boolean) -> Unit,
 ) {
     val activeTab by container.router.activeTab.collectAsState()
     val accountSheetOpen by container.router.accountSheetOpen.collectAsState()
     val notifySheetOpen by container.router.notifySheetOpen.collectAsState()
     val stashSheetOpen by container.router.stashSheetOpen.collectAsState()
-    val updateState by container.updateController.state.collectAsState()
 
     val anySheetOpen = accountSheetOpen || notifySheetOpen || stashSheetOpen
     BackHandler(enabled = anySheetOpen) { container.router.pop() }
@@ -250,12 +247,14 @@ private fun AppOverlays(
             haptics = container.hapticsPref,
             crashReports = container.crashReports,
             onNotifications = container.router::openNotifySheet,
+            onCheckUpdates = container.updateController::checkNow,
             onUpdate = { container.updateController.startDownloadOrInstall(activity) },
             onDelete = {
                 container.router.closeAccountSheet()
                 container.router.push(Route.DeleteAccount)
             },
             onClose = container.router::closeAccountSheet,
+            onOpened = container.updateController::onAccountSheetOpened,
         )
     }
     if (notifySheetOpen) {
@@ -323,6 +322,7 @@ private fun HomeRoute(
                 )
             }
         }
+    val dismissedUpdateVersionCode by container.updateController.dismissedVersionCode.collectAsState()
     val callbacks =
         remember(container, activity) {
             HomeCallbacks(
@@ -335,6 +335,7 @@ private fun HomeRoute(
                 onOpenHostSignIn = { code -> container.router.push(Route.HostSignIn(code)) },
                 onRetryAccountHosts = container.accountStore.hosts::retry,
                 onUpdateAction = { container.updateController.startDownloadOrInstall(activity) },
+                onUpdateDismiss = container.updateController::dismissBanner,
             )
         }
     HomeScreen(
@@ -343,6 +344,7 @@ private fun HomeRoute(
         callbacks = callbacks,
         hostJoins = if (showcaseMode) null else container.hostJoins,
         updateState = updateState,
+        dismissedUpdateVersionCode = dismissedUpdateVersionCode,
         initialTab = activeTab,
         asksTabContent = { _, singleCore, project ->
             CallsTab(

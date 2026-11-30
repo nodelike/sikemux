@@ -13,12 +13,26 @@ object AppConfig {
     val backupDays: Int = BuildConfig.BACKUP_DAYS
     val versionName: String = BuildConfig.VERSION_NAME
     val versionCode: Int = BuildConfig.VERSION_CODE
+    val channel: String = BuildConfig.CHANNEL
+    val isPlayDistribution: Boolean = BuildConfig.IS_PLAY_DISTRIBUTION
     const val UPDATE_LINK: String = "https://sikemux.com/?utm_source=android-app&utm_medium=app"
 }
 
 object Versions {
     private val SEMVER_REGEX = Regex("""^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$""")
+    private val VERSION_CODE_REGEX = Regex("""^(\d+)\.(\d+)\.(\d+)(?:-nightly\.(\d+))?$""")
     private val NUMERIC_REGEX = Regex("""^\d+$""")
+
+    fun computeVersionCode(version: String): Int? {
+        val match = VERSION_CODE_REGEX.matchEntire(version.trim()) ?: return null
+        val major = match.groupValues[1].toIntOrNull() ?: return null
+        val minor = match.groupValues[2].toIntOrNull() ?: return null
+        val patch = match.groupValues[3].toIntOrNull() ?: return null
+        val nightly = match.groupValues[4].takeIf { it.isNotEmpty() }?.toIntOrNull()
+        if (minor > 99 || patch > 99) return null
+        if (nightly != null && nightly > 998) return null
+        return major * 10_000_000 + minor * 100_000 + patch * 1_000 + (nightly ?: 999)
+    }
 
     fun fromVersionCode(code: Int): String? {
         if (code < 1_000) return null

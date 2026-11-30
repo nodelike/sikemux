@@ -198,7 +198,7 @@ jobs:
         run: |
           ./gradlew help --no-daemon || ./gradlew help --no-daemon --refresh-dependencies ||
             ./gradlew help --no-daemon --refresh-dependencies
-          ./gradlew :app:ktlintCheck :app:detekt :app:checkArchitecture :app:testProdDebugUnitTest --no-daemon
+          ./gradlew :app:ktlintCheck :app:detekt :app:checkArchitecture :app:testProdDebugUnitTest :app:testProdPlayUnitTest :app:verifyPlayManifest --no-daemon
           ./gradlew :app:assembleProdRelease -PversionName="$VERSION" -PversionCode="$BUILD" -PabiFilters=arm64-v8a --no-daemon
           ./gradlew :app:bundleProdPlay -PversionName="$VERSION" -PversionCode="$BUILD" -PabiFilters=arm64-v8a,x86_64 --no-daemon
           mkdir -p "$RUNNER_TEMP/unsigned"
@@ -318,15 +318,16 @@ jobs:
           name: sikemux-android-${{ needs.plan.outputs.version }}
           path: dist
 
-      - name: Write the nightly update manifest
-        if: needs.plan.outputs.channel == 'nightly'
+      - name: Write the Android update manifest
         env:
           VERSION: ${{ needs.plan.outputs.version }}
           BUILD: ${{ needs.plan.outputs.build }}
           COMMIT: ${{ needs.plan.outputs.commit }}
+          CHANNEL: ${{ needs.plan.outputs.channel }}
           TAG: ${{ needs.plan.outputs.tag }}
         run: |
           notes="$(node mobile/scripts/play-release.mjs notes "$VERSION")"
+          manifest="dist/${CHANNEL}-android.json"
           node mobile/android/scripts/write-nightly-manifest.mjs \
             --version "$VERSION" \
             --version-code "$BUILD" \
@@ -334,7 +335,7 @@ jobs:
             --apk-url "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/Sikemux_${VERSION}_android.apk" \
             --apk "dist/Sikemux_${VERSION}_android.apk" \
             --notes "$notes" \
-            --out "dist/nightly-android.json"
+            --out "$manifest"
 
       - name: Publish the APK
         env:
@@ -352,8 +353,8 @@ jobs:
           notes="$(node mobile/scripts/play-release.mjs notes "$VERSION")
 
           Built from $(git rev-parse --short HEAD). Install the APK on your Android phone. A copy installed from Google Play cannot update this one, or the other way round: to switch, uninstall first."
-          assets=("dist/Sikemux_${VERSION}_android.apk")
-          [[ "$CHANNEL" == "nightly" ]] && assets+=("dist/nightly-android.json")
+          manifest="dist/${CHANNEL}-android.json"
+          assets=("dist/Sikemux_${VERSION}_android.apk" "$manifest")
           # A re-run after a later step failed finds the release already made.
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "${assets[@]}" --clobber
@@ -364,6 +365,15 @@ jobs:
           if [[ "$CHANNEL" == "nightly" ]]; then
             gh release upload nightly dist/nightly-android.json --clobber
             gh api --silent -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/mobile-claim-$VERSION" || true
+          else
+            if gh release view mobile-stable >/dev/null 2>&1; then
+              gh release upload mobile-stable dist/stable-android.json --clobber
+            else
+              gh release create mobile-stable dist/stable-android.json \
+                --title "Sikemux for Android stable feed" \
+                --notes "Rolling Android stable update feed." \
+                --target "$SHA" --latest=false
+            fi
           fi
 
       # Last, because Google Play never takes the same version code twice: everything that can be

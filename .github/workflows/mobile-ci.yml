@@ -119,7 +119,7 @@ jobs:
         run: |
           ./gradlew help --no-daemon || ./gradlew help --no-daemon --refresh-dependencies ||
             ./gradlew help --no-daemon --refresh-dependencies
-          ./gradlew :app:ktlintCheck :app:detekt :app:checkArchitecture :app:testProdDebugUnitTest :app:assembleProdRelease -PabiFilters=arm64-v8a --no-daemon
+          ./gradlew :app:ktlintCheck :app:detekt :app:checkArchitecture :app:testProdDebugUnitTest :app:testProdPlayUnitTest :app:verifyPlayManifest :app:assembleProdRelease -PabiFilters=arm64-v8a --no-daemon
 
       - name: Check APK size and 16 KB ELF alignment
         run: node mobile/android/scripts/check-apk-size.mjs

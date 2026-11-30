@@ -20,16 +20,24 @@ test("versionCode encodes nightly and stable releases monotonically", () => {
   assert.throws(() => versionCode("0.5.0-nightly.999", "0.5.0"));
 });
 
-test("NightlyUpdater cert pin and manifest URL match mobile-release.yml", () => {
+test("DirectUpdater cert pin, channel manifests, and Play permission split match workflows", () => {
   const updater = readFileSync(
     join(
       root,
-      "mobile/android/app/src/main/java/com/nodelike/sikemux/updates/NightlyUpdater.kt",
+      "mobile/android/app/src/direct/java/com/nodelike/sikemux/updates/DirectUpdater.kt",
     ),
     "utf8",
   );
   const workflow = readFileSync(
     join(root, ".github/workflows/mobile-release.yml"),
+    "utf8",
+  );
+  const ciWorkflow = readFileSync(
+    join(root, ".github/workflows/mobile-ci.yml"),
+    "utf8",
+  );
+  const gradle = readFileSync(
+    join(root, "mobile/android/app/build.gradle.kts"),
     "utf8",
   );
 
@@ -39,24 +47,70 @@ test("NightlyUpdater cert pin and manifest URL match mobile-release.yml", () => 
   const certInWorkflow = /UPLOAD_CERT_SHA256:\s*([0-9a-f]{64})/i.exec(
     workflow,
   )?.[1];
-  assert.ok(certInApp, "NightlyUpdater.kt must pin PINNED_UPLOAD_CERT_SHA256");
+  assert.ok(certInApp, "DirectUpdater.kt must pin PINNED_UPLOAD_CERT_SHA256");
   assert.equal(certInApp, certInWorkflow);
 
-  const manifestUrl = /DEFAULT_MANIFEST_URL\s*=\s*"([^"]+)"/.exec(
+  const nightlyUrl = /NIGHTLY_MANIFEST_URL\s*=\s*"([^"]+)"/.exec(
     updater,
   )?.[1];
   assert.equal(
-    manifestUrl,
+    nightlyUrl,
     "https://github.com/nodelike/sikemux/releases/download/nightly/nightly-android.json",
+  );
+  const stableUrl = /STABLE_MANIFEST_URL\s*=\s*"([^"]+)"/.exec(updater)?.[1];
+  assert.equal(
+    stableUrl,
+    "https://github.com/nodelike/sikemux/releases/download/mobile-stable/stable-android.json",
   );
   assert.ok(
     workflow.includes("gh release upload nightly dist/nightly-android.json --clobber"),
     "mobile-release.yml must upload dist/nightly-android.json to the nightly release",
   );
   assert.ok(
+    workflow.includes("gh release upload mobile-stable dist/stable-android.json --clobber"),
+    "mobile-release.yml must upload dist/stable-android.json to the mobile-stable release",
+  );
+  assert.ok(
     workflow.includes(":app:bundleProdPlay"),
     "mobile-release.yml must build the Play AAB with the play buildType",
   );
+  assert.ok(
+    workflow.includes(":app:verifyPlayManifest") &&
+      ciWorkflow.includes(":app:verifyPlayManifest"),
+    "both mobile-ci.yml and mobile-release.yml must run :app:verifyPlayManifest",
+  );
+  assert.match(
+    gradle,
+    /"playImplementation"\(libs\.play\.app\.update\.ktx\)/,
+    "build.gradle.kts must scope play-app-update-ktx to playImplementation only",
+  );
+
+  const mainManifest = readFileSync(
+    join(root, "mobile/android/app/src/main/AndroidManifest.xml"),
+    "utf8",
+  );
+  assert.ok(
+    !mainManifest.includes("REQUEST_INSTALL_PACKAGES"),
+    "main AndroidManifest.xml must not declare REQUEST_INSTALL_PACKAGES",
+  );
+  assert.ok(
+    !mainManifest.includes("ApkInstallReceiver"),
+    "main AndroidManifest.xml must not register ApkInstallReceiver",
+  );
+
+  const directManifest = readFileSync(
+    join(root, "mobile/android/app/src/direct/AndroidManifest.xml"),
+    "utf8",
+  );
+  assert.ok(
+    directManifest.includes("android.permission.REQUEST_INSTALL_PACKAGES"),
+    "direct AndroidManifest.xml must declare REQUEST_INSTALL_PACKAGES",
+  );
+  assert.ok(
+    directManifest.includes("ApkInstallReceiver"),
+    "direct AndroidManifest.xml must register ApkInstallReceiver",
+  );
+
   const playManifest = readFileSync(
     join(root, "mobile/android/app/src/play/AndroidManifest.xml"),
     "utf8",

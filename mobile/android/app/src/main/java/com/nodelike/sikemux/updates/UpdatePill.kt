@@ -13,23 +13,35 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.nodelike.sikemux.design.BrandMark
+import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxMotion
 import com.nodelike.sikemux.design.SikemuxRadius
 import com.nodelike.sikemux.design.SikemuxSpace
@@ -41,13 +53,20 @@ fun UpdatePill(
     state: UpdateState,
     onAction: () -> Unit,
     modifier: Modifier = Modifier,
+    dismissedVersionCode: Int = 0,
+    onDismiss: (() -> Unit)? = null,
 ) {
-    val visible =
-        state is UpdateState.Available ||
-            state is UpdateState.Downloading ||
-            state is UpdateState.ReadyToInstall ||
-            state is UpdateState.Error
+    val visible = shouldShowUpdateBanner(state, dismissedVersionCode)
     val reduced = SikemuxTheme.reducedMotion
+    val haptics = LocalHaptics.current
+    var wasReady by remember { mutableStateOf(state is UpdateState.ReadyToInstall) }
+    val isReady = state is UpdateState.ReadyToInstall
+    LaunchedEffect(isReady) {
+        if (isReady && !wasReady) {
+            haptics.streamDone()
+        }
+        wasReady = isReady
+    }
 
     AnimatedVisibility(
         visible = visible,
@@ -55,14 +74,42 @@ fun UpdatePill(
         exit = fadeOut(SikemuxMotion.snappy(reduced)) + shrinkVertically(SikemuxMotion.snappy(reduced)),
         modifier = modifier,
     ) {
-        UpdatePillBody(state = state, onAction = onAction)
+        UpdatePillBody(state = state, onAction = onAction, onDismiss = onDismiss)
     }
 }
+
+internal fun shouldShowUpdateBanner(
+    state: UpdateState,
+    dismissedVersionCode: Int,
+): Boolean =
+    when (state) {
+        is UpdateState.Available -> state.mandatory || state.versionCode != dismissedVersionCode
+        is UpdateState.Downloading,
+        is UpdateState.ReadyToInstall,
+        is UpdateState.Installing,
+        is UpdateState.NeedsInstallPermission,
+        -> true
+        is UpdateState.Error -> state.userVisibleOnHome
+        UpdateState.Idle,
+        is UpdateState.Checking,
+        is UpdateState.UpToDate,
+        -> false
+    }
+
+private fun isDismissibleUpdateState(state: UpdateState): Boolean =
+    when (state) {
+        is UpdateState.Available -> !state.mandatory
+        is UpdateState.Error,
+        is UpdateState.NeedsInstallPermission,
+        -> true
+        else -> false
+    }
 
 @Composable
 private fun UpdatePillBody(
     state: UpdateState,
     onAction: () -> Unit,
+    onDismiss: (() -> Unit)?,
 ) {
     val palette = SikemuxTheme.palette
     val typography = SikemuxTheme.typography
@@ -70,33 +117,21 @@ private fun UpdatePillBody(
     val haptics = LocalHaptics.current
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
-    val interactive = state !is UpdateState.Downloading
+    val interactive = state !is UpdateState.Downloading && state !is UpdateState.Installing
+    val dismissAction = onDismiss.takeIf { isDismissibleUpdateState(state) }
     val scale by animateFloatAsState(
-        targetValue = if (pressed && interactive && !reduced) 0.97f else 1f,
+        targetValue = if (pressed && interactive && !reduced) 0.985f else 1f,
         animationSpec = SikemuxMotion.tactile(reduced),
         label = "updatePillScale",
     )
 
     val shape = RoundedCornerShape(SikemuxRadius.control)
-    val borderColor =
-        when (state) {
-            is UpdateState.Error -> palette.danger.copy(alpha = 0.55f)
-            is UpdateState.ReadyToInstall -> palette.live.copy(alpha = 0.55f)
-            else -> palette.borderSelected
-        }
-    val fillColor =
-        when (state) {
-            is UpdateState.Error -> palette.raised
-            is UpdateState.ReadyToInstall -> palette.raised
-            else -> palette.accentSoft
-        }
+    val (fillColor, borderColor) = updatePillColors(state)
 
-    Row(
-        horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s2),
-        verticalAlignment = Alignment.CenterVertically,
+    Column(
         modifier =
             Modifier
-                .defaultMinSize(minHeight = 36.dp)
+                .fillMaxWidth()
                 .graphicsLayer {
                     scaleX = scale
                     scaleY = scale
@@ -117,16 +152,109 @@ private fun UpdatePillBody(
                         }
                         onAction()
                     },
-                )
-                .padding(horizontal = SikemuxSpace.s3, vertical = SikemuxSpace.s1h),
+                ),
     ) {
-        UpdateLeadingIndicator(state = state)
-        Text(
-            text = updateLabel(state),
-            style = typography.chip,
-            color = if (state is UpdateState.Error) palette.danger else palette.ink,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s2),
+            verticalAlignment = Alignment.CenterVertically,
+            modifier =
+                Modifier
+                    .fillMaxWidth()
+                    .defaultMinSize(minHeight = 36.dp)
+                    .padding(
+                        start = SikemuxSpace.s3,
+                        end = if (dismissAction != null) SikemuxSpace.s1h else SikemuxSpace.s3,
+                        top = SikemuxSpace.s1h,
+                        bottom = SikemuxSpace.s1h,
+                    ),
+        ) {
+            UpdateLeadingIndicator(state = state)
+            Text(
+                text = updateLabel(state),
+                style = typography.chip,
+                color = if (state is UpdateState.Error) palette.danger else palette.ink,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            if (dismissAction != null) {
+                DismissBannerButton(onDismiss = dismissAction)
+            }
+        }
+        if (state is UpdateState.Downloading && state.progress > 0f) {
+            UpdateProgressBar(progress = state.progress)
+        }
+    }
+}
+
+@Composable
+private fun updatePillColors(state: UpdateState): Pair<Color, Color> {
+    val palette = SikemuxTheme.palette
+    val borderColor =
+        when (state) {
+            is UpdateState.Error -> palette.danger.copy(alpha = 0.55f)
+            is UpdateState.ReadyToInstall -> palette.live.copy(alpha = 0.55f)
+            is UpdateState.NeedsInstallPermission -> palette.warn.copy(alpha = 0.55f)
+            else -> palette.borderSelected
+        }
+    val fillColor =
+        when (state) {
+            is UpdateState.Error,
+            is UpdateState.ReadyToInstall,
+            is UpdateState.NeedsInstallPermission,
+            -> palette.raised
+            else -> palette.accentSoft
+        }
+    return fillColor to borderColor
+}
+
+@Composable
+private fun DismissBannerButton(onDismiss: () -> Unit) {
+    val palette = SikemuxTheme.palette
+    val haptics = LocalHaptics.current
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier =
+            Modifier
+                .size(28.dp)
+                .clip(CircleShape)
+                .clickable(
+                    role = Role.Button,
+                    onClick = {
+                        haptics.select()
+                        onDismiss()
+                    },
+                )
+                .semantics { contentDescription = "Dismiss update banner" },
+    ) {
+        BrandMark(vector = PhoneIcons.Close, size = 13.dp, tint = palette.tertiary)
+    }
+}
+
+@Composable
+internal fun UpdateProgressBar(
+    progress: Float,
+    modifier: Modifier = Modifier,
+) {
+    val palette = SikemuxTheme.palette
+    val animated by animateFloatAsState(
+        targetValue = progress.coerceIn(0f, 1f),
+        animationSpec = SikemuxMotion.snappy(SikemuxTheme.reducedMotion),
+        label = "updateProgress",
+    )
+    Box(
+        modifier =
+            modifier
+                .fillMaxWidth()
+                .height(2.5.dp)
+                .background(palette.border),
+    ) {
+        Box(
+            modifier =
+                Modifier
+                    .fillMaxWidth(animated)
+                    .height(2.5.dp)
+                    .background(palette.accent),
         )
     }
 }
@@ -152,49 +280,49 @@ private fun UpdateLeadingIndicator(state: UpdateState) {
                 )
             }
         }
-        is UpdateState.ReadyToInstall -> {
-            Box(
-                modifier =
-                    Modifier
-                        .size(7.dp)
-                        .clip(RoundedCornerShape(4.dp))
-                        .background(palette.live),
+        is UpdateState.Installing -> {
+            CircularProgressIndicator(
+                color = palette.accent,
+                strokeWidth = 2.dp,
+                modifier = Modifier.size(14.dp),
             )
         }
-        is UpdateState.Error -> {
-            Box(
-                modifier =
-                    Modifier
-                        .size(7.dp)
-                        .clip(RoundedCornerShape(4.dp))
-                        .background(palette.danger),
-            )
-        }
-        else -> {
-            Box(
-                modifier =
-                    Modifier
-                        .size(7.dp)
-                        .clip(RoundedCornerShape(4.dp))
-                        .background(palette.accent),
-            )
-        }
+        is UpdateState.ReadyToInstall -> StatusDot(palette.live)
+        is UpdateState.NeedsInstallPermission -> StatusDot(palette.warn)
+        is UpdateState.Error -> StatusDot(palette.danger)
+        else -> StatusDot(palette.accent)
     }
+}
+
+@Composable
+private fun StatusDot(color: Color) {
+    Box(
+        modifier =
+            Modifier
+                .size(7.dp)
+                .clip(RoundedCornerShape(4.dp))
+                .background(color),
+    )
 }
 
 private fun updateLabel(state: UpdateState): String =
     when (state) {
-        is UpdateState.Available -> "Update ${state.version} · Tap to download"
+        is UpdateState.Available -> "Update v${state.version} available · Tap to update"
         is UpdateState.Downloading -> {
             val pct = (state.progress * 100f).toInt().coerceIn(0, 100)
-            if (pct > 0) "Downloading update · $pct%" else "Downloading update…"
+            if (pct > 0) "Downloading v${state.version} · $pct%" else "Downloading v${state.version}…"
         }
         is UpdateState.ReadyToInstall ->
             if (state.source == UpdateChannelSource.PlayStore) {
                 "Update ready · Tap to restart"
             } else {
-                "Update ready · Tap to install"
+                "v${state.version} ready · Tap to install"
             }
+        is UpdateState.Installing -> "Installing v${state.version}…"
+        is UpdateState.NeedsInstallPermission -> "Allow installs in Settings to update"
         is UpdateState.Error -> "Update failed · Tap to retry"
-        UpdateState.Idle, UpdateState.Checking -> ""
+        UpdateState.Idle,
+        is UpdateState.Checking,
+        is UpdateState.UpToDate,
+        -> ""
     }

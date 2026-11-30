@@ -43,6 +43,7 @@ fun HomeScreen(
     modifier: Modifier = Modifier,
     hostJoins: HostJoins? = null,
     updateState: UpdateState = UpdateState.Idle,
+    dismissedUpdateVersionCode: Int = 0,
     initialTab: HomeTab = HomeTab.Agents,
     accountButton: (@Composable () -> Unit)? = null,
     asksTabContent: (@Composable (hosts: List<UnifiedHostEntry>, singleCore: String?, scope: ProjectInfo?) -> Unit)? =
@@ -93,6 +94,8 @@ fun HomeScreen(
             accountLabel = accountState.accountLabel,
             hostJoins = hostJoins,
             callbacks = callbacks,
+            updateState = updateState,
+            dismissedUpdateVersionCode = dismissedUpdateVersionCode,
             modifier = modifier,
             accountButton = renderAccountButton,
         )
@@ -109,6 +112,7 @@ fun HomeScreen(
         foldedStore = foldedStore,
         toast = toast,
         updateState = updateState,
+        dismissedUpdateVersionCode = dismissedUpdateVersionCode,
         initialTab = initialTab,
         callbacks = callbacks,
         accountButton = renderAccountButton,
@@ -129,6 +133,7 @@ private fun HomePairedContent(
     foldedStore: FoldedGroupsStore,
     toast: AwayToastController,
     updateState: UpdateState,
+    dismissedUpdateVersionCode: Int,
     initialTab: HomeTab,
     callbacks: HomeCallbacks,
     accountButton: @Composable () -> Unit,
@@ -211,6 +216,8 @@ private fun HomePairedContent(
                 UpdatePill(
                     state = updateState,
                     onAction = callbacks.onUpdateAction,
+                    dismissedVersionCode = dismissedUpdateVersionCode,
+                    onDismiss = callbacks.onUpdateDismiss,
                     modifier =
                         Modifier
                             .fillMaxWidth()

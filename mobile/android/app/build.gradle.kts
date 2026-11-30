@@ -1,10 +1,14 @@
+import com.android.build.api.artifact.SingleArtifact
 import org.gradle.api.DefaultTask
 import org.gradle.api.GradleException
+import org.gradle.api.file.ConfigurableFileCollection
 import org.gradle.api.file.DirectoryProperty
 import org.gradle.api.file.RegularFileProperty
 import org.gradle.api.tasks.InputDirectory
 import org.gradle.api.tasks.InputFile
+import org.gradle.api.tasks.InputFiles
 import org.gradle.api.tasks.OutputDirectory
+import org.gradle.api.tasks.OutputFile
 import org.gradle.api.tasks.PathSensitive
 import org.gradle.api.tasks.PathSensitivity
 import org.gradle.api.tasks.TaskAction
@@ -81,59 +85,88 @@ abstract class SyncShowcaseFixturesTask : DefaultTask() {
 }
 
 abstract class CheckArchitectureTask : DefaultTask() {
-    @get:InputDirectory
+    @get:InputFiles
     @get:PathSensitive(PathSensitivity.RELATIVE)
-    abstract val sourceDir: DirectoryProperty
+    abstract val sourceDirs: ConfigurableFileCollection
 
     @TaskAction
     fun verify() {
         val violations = mutableListOf<String>()
         val forbiddenPackages = setOf("utils", "helpers", "common")
         val leafPackages = setOf("design", "haptics")
-        val root = sourceDir.get().asFile
-        if (!root.exists()) return
 
-        root.walkTopDown()
-            .filter { it.isFile && it.extension == "kt" }
-            .forEach { file ->
-                val rel = file.relativeTo(root).path
-                val lines = file.readLines()
-                if (lines.size > 400) {
-                    violations += "$rel exceeds 400 lines (${lines.size} lines)"
-                }
-                val pkgLine =
-                    lines.firstOrNull {
-                        it.startsWith(
-                            "package ",
-                        )
-                    }?.removePrefix("package ")?.trim().orEmpty()
-                val segments = pkgLine.split(".")
-                segments.firstOrNull { it in forbiddenPackages }?.let { bad ->
-                    violations += "$rel uses forbidden package segment '$bad'"
-                }
-                val pkgBucket = segments.getOrNull(3)
-                val imports =
-                    lines.filter { it.startsWith("import ") }
-                        .map { it.removePrefix("import ").trim() }
-                if (pkgBucket in leafPackages) {
-                    imports.filter { it.startsWith("com.nodelike.sikemux.") }.forEach { imp ->
-                        val targetBucket = imp.removePrefix("com.nodelike.sikemux.").substringBefore(".")
-                        val allowed = targetBucket == pkgBucket || targetBucket == "R" || targetBucket == "BuildConfig"
-                        if (!allowed) {
-                            violations += "$rel ($pkgBucket/) must not import '$imp'"
+        sourceDirs.files.filter { it.exists() }.forEach { root ->
+            root.walkTopDown()
+                .filter { it.isFile && it.extension == "kt" }
+                .forEach { file ->
+                    val rel = "${root.parentFile.name}/${file.relativeTo(root).path}"
+                    val lines = file.readLines()
+                    if (lines.size > 400) {
+                        violations += "$rel exceeds 400 lines (${lines.size} lines)"
+                    }
+                    val pkgLine =
+                        lines.firstOrNull {
+                            it.startsWith(
+                                "package ",
+                            )
+                        }?.removePrefix("package ")?.trim().orEmpty()
+                    val segments = pkgLine.split(".")
+                    segments.firstOrNull { it in forbiddenPackages }?.let { bad ->
+                        violations += "$rel uses forbidden package segment '$bad'"
+                    }
+                    val pkgBucket = segments.getOrNull(3)
+                    val imports =
+                        lines.filter { it.startsWith("import ") }
+                            .map { it.removePrefix("import ").trim() }
+                    if (pkgBucket in leafPackages) {
+                        imports.filter { it.startsWith("com.nodelike.sikemux.") }.forEach { imp ->
+                            val targetBucket = imp.removePrefix("com.nodelike.sikemux.").substringBefore(".")
+                            val allowed =
+                                targetBucket == pkgBucket || targetBucket == "R" || targetBucket == "BuildConfig"
+                            if (!allowed) {
+                                violations += "$rel ($pkgBucket/) must not import '$imp'"
+                            }
+                        }
+                    }
+                    if (pkgBucket != null && pkgBucket != "app") {
+                        imports.filter { it.startsWith("com.nodelike.sikemux.app.") }.forEach { imp ->
+                            violations += "$rel ($pkgBucket/) must not depend upward on app/ ('$imp')"
                         }
                     }
                 }
-                if (pkgBucket != null && pkgBucket != "app") {
-                    imports.filter { it.startsWith("com.nodelike.sikemux.app.") }.forEach { imp ->
-                        violations += "$rel ($pkgBucket/) must not depend upward on app/ ('$imp')"
-                    }
-                }
-            }
+        }
 
         if (violations.isNotEmpty()) {
             throw GradleException("Architecture check failed:\n" + violations.joinToString("\n") { " - $it" })
         }
+    }
+}
+
+abstract class VerifyPlayManifestTask : DefaultTask() {
+    @get:InputFile
+    @get:PathSensitive(PathSensitivity.NONE)
+    abstract val mergedManifest: RegularFileProperty
+
+    @get:OutputFile
+    abstract val stampFile: RegularFileProperty
+
+    @TaskAction
+    fun verify() {
+        val text = mergedManifest.get().asFile.readText()
+        val forbidden =
+            listOf(
+                "android.permission.REQUEST_INSTALL_PACKAGES",
+                "ApkInstallReceiver",
+            )
+        val found = forbidden.filter { it in text }
+        if (found.isNotEmpty()) {
+            throw GradleException(
+                "Play merged manifest contains forbidden direct-update entries: ${found.joinToString(", ")}",
+            )
+        }
+        val out = stampFile.get().asFile
+        out.parentFile.mkdirs()
+        out.writeText("ok\n")
     }
 }
 
@@ -298,10 +331,12 @@ android {
     buildTypes {
         debug {
             isMinifyEnabled = false
+            buildConfigField("boolean", "IS_PLAY_DISTRIBUTION", "false")
         }
         release {
             isMinifyEnabled = true
             isShrinkResources = true
+            buildConfigField("boolean", "IS_PLAY_DISTRIBUTION", "false")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
@@ -311,6 +346,7 @@ android {
         create("play") {
             initWith(getByName("release"))
             matchingFallbacks += listOf("release")
+            buildConfigField("boolean", "IS_PLAY_DISTRIBUTION", "true")
         }
     }
 
@@ -356,6 +392,14 @@ android {
                 layout.buildDirectory.dir("generated/icons"),
                 layout.buildDirectory.dir("generated/buddies"),
             )
+        }
+        getByName("debug") {
+            java.srcDir("src/direct/java")
+            manifest.srcFile("src/direct/AndroidManifest.xml")
+        }
+        getByName("release") {
+            java.srcDir("src/direct/java")
+            manifest.srcFile("src/direct/AndroidManifest.xml")
         }
     }
 
@@ -412,6 +456,8 @@ val syncShowcaseFixtures =
         outputDir.set(layout.buildDirectory.dir("generated/assets/showcase"))
     }
 
+val verifyPlayManifest = tasks.register("verifyPlayManifest")
+
 androidComponents {
     beforeVariants { variant ->
         if (variant.flavorName == "dev" && variant.buildType == "play") {
@@ -427,11 +473,22 @@ androidComponents {
             )
         }
     }
+    onVariants(selector().withBuildType("play")) { variant ->
+        val taskName = "verify${variant.name.replaceFirstChar { it.uppercase() }}Manifest"
+        val checkTask =
+            tasks.register<VerifyPlayManifestTask>(taskName) {
+                mergedManifest.set(variant.artifacts.get(SingleArtifact.MERGED_MANIFEST))
+                stampFile.set(layout.buildDirectory.file("reports/${variant.name}-manifest-verified.txt"))
+            }
+        verifyPlayManifest.configure {
+            dependsOn(checkTask)
+        }
+    }
 }
 
 val checkArchitecture =
     tasks.register<CheckArchitectureTask>("checkArchitecture") {
-        sourceDir.set(layout.projectDirectory.dir("src/main/java"))
+        sourceDirs.from("src/main/java", "src/direct/java", "src/play/java")
     }
 
 ktlint {
@@ -445,7 +502,7 @@ ktlint {
 detekt {
     buildUponDefaultConfig = true
     config.setFrom(files("${rootProject.projectDir}/config/detekt.yml"))
-    source.setFrom(files("src/main/java"))
+    source.setFrom(files("src/main/java", "src/direct/java", "src/play/java"))
 }
 
 tasks.named("detekt") {
@@ -476,7 +533,7 @@ dependencies {
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.okhttp)
-    implementation(libs.play.app.update.ktx)
+    "playImplementation"(libs.play.app.update.ktx)
     implementation(libs.firebase.messaging)
     implementation(libs.sentry.android.core)
 

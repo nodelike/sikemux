@@ -71,6 +71,7 @@ data class HomeCallbacks(
     val onOpenHostSignIn: (code: String?) -> Unit = {},
     val onRetryAccountHosts: () -> Unit = {},
     val onUpdateAction: () -> Unit = {},
+    val onUpdateDismiss: () -> Unit = {},
 )
 
 @Immutable

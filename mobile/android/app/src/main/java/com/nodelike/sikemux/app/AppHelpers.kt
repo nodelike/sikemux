@@ -62,6 +62,8 @@ import com.nodelike.sikemux.design.SikemuxPalette
 import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.home.PairingScreen
+import com.nodelike.sikemux.updates.UpdateChannelSource
+import com.nodelike.sikemux.updates.UpdateState
 import kotlinx.coroutines.CancellationException
 import java.io.File
 
@@ -129,10 +131,29 @@ internal fun shareImageBitmap(
 @Composable
 internal fun UpdateRequiredScreen(
     requirement: MinimumVersionRequirement,
+    updateState: UpdateState,
     onUpdate: () -> Unit,
 ) {
     val palette = SikemuxTheme.palette
     val typography = SikemuxTheme.typography
+    val busy =
+        updateState is UpdateState.Checking ||
+            updateState is UpdateState.Downloading ||
+            updateState is UpdateState.Installing
+    val buttonLabel =
+        when (updateState) {
+            is UpdateState.Checking -> "Checking for update…"
+            is UpdateState.Downloading -> {
+                val pct = (updateState.progress * 100f).toInt().coerceIn(0, 100)
+                if (pct > 0) "Downloading… $pct%" else "Downloading…"
+            }
+            is UpdateState.ReadyToInstall ->
+                if (updateState.source == UpdateChannelSource.PlayStore) "Restart to update" else "Install update"
+            is UpdateState.Installing -> "Installing…"
+            is UpdateState.NeedsInstallPermission -> "Allow installs in Settings"
+            is UpdateState.Error -> "Try again"
+            else -> "Update now"
+        }
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(SikemuxSpace.s3),
@@ -157,10 +178,19 @@ internal fun UpdateRequiredScreen(
             color = palette.secondary,
             textAlign = TextAlign.Center,
         )
+        if (updateState is UpdateState.Error) {
+            Text(
+                text = updateState.message,
+                style = typography.meta,
+                color = palette.danger,
+                textAlign = TextAlign.Center,
+            )
+        }
         Spacer(Modifier.weight(1f))
         ActionButton(
-            title = "Update now",
+            title = buttonLabel,
             onClick = onUpdate,
+            busy = busy,
             kind = ButtonKind.Primary,
             modifier = Modifier.fillMaxWidth(),
         )

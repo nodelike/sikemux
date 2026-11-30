@@ -37,6 +37,7 @@ class MainActivity : FragmentActivity() {
             window.isFrameRatePowerSavingsBalanced = true
         }
         handleIncomingIntent(intent)
+        container.startUpdatesIfNeeded()
         observeWindowSecurity()
 
         setContent {
@@ -60,6 +61,7 @@ class MainActivity : FragmentActivity() {
 
     override fun onResume() {
         super.onResume()
+        container.setForegroundActivity(this)
         container.providerSignIn.resumed()
         if (!container.showcaseMode.value) {
             container.lockStore.onAppForeground()
@@ -70,6 +72,7 @@ class MainActivity : FragmentActivity() {
     }
 
     override fun onPause() {
+        container.clearForegroundActivity(this)
         if (!container.showcaseMode.value) {
             container.lockStore.onAppInactive()
         }

@@ -29,6 +29,8 @@ import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.design.WorkingSquares
 import com.nodelike.sikemux.haptics.LocalHaptics
+import com.nodelike.sikemux.updates.UpdatePill
+import com.nodelike.sikemux.updates.UpdateState
 
 @Composable
 fun EmptyHome(
@@ -39,6 +41,8 @@ fun EmptyHome(
     hostJoins: HostJoins?,
     callbacks: HomeCallbacks,
     modifier: Modifier = Modifier,
+    updateState: UpdateState = UpdateState.Idle,
+    dismissedUpdateVersionCode: Int = 0,
     accountButton: @Composable () -> Unit,
 ) {
     val palette = SikemuxTheme.palette
@@ -82,6 +86,17 @@ fun EmptyHome(
             }
             accountButton()
         }
+
+        UpdatePill(
+            state = updateState,
+            onAction = callbacks.onUpdateAction,
+            dismissedVersionCode = dismissedUpdateVersionCode,
+            onDismiss = callbacks.onUpdateDismiss,
+            modifier =
+                Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = SikemuxSpace.s4, vertical = SikemuxSpace.s1),
+        )
 
         Column(
             verticalArrangement = Arrangement.spacedBy(SikemuxSpace.s2h),

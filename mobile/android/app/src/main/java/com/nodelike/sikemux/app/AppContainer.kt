@@ -1,5 +1,6 @@
 package com.nodelike.sikemux.app
 
+import android.app.Activity
 import android.content.Context
 import androidx.compose.runtime.Stable
 import com.nodelike.sikemux.BuildConfig
@@ -43,11 +44,9 @@ import com.nodelike.sikemux.settings.CrashReports
 import com.nodelike.sikemux.settings.HapticsPref
 import com.nodelike.sikemux.stash.StashApi
 import com.nodelike.sikemux.stash.StashStore
-import com.nodelike.sikemux.updates.AndroidApkCertificateReader
-import com.nodelike.sikemux.updates.ApkInstaller
-import com.nodelike.sikemux.updates.NightlyUpdater
-import com.nodelike.sikemux.updates.PlayUpdater
+import com.nodelike.sikemux.updates.PrefsDismissedUpdateStore
 import com.nodelike.sikemux.updates.UpdateController
+import com.nodelike.sikemux.updates.createUpdateBackend
 import com.nodelike.sikemux.widgets.LimitsWidgetStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -58,6 +57,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import uniffi.sikemux_mobile.ConnectionInterface
 import java.io.File
+import java.lang.ref.WeakReference
 import java.util.concurrent.ConcurrentHashMap
 
 @Stable
@@ -155,22 +155,28 @@ internal class AppContainer(
     val outboxStore = OutboxStore(File(context.filesDir, "outbox"))
     val lockStore = LockStore(vault = vault)
 
-    private val apkInstaller = ApkInstaller(context)
-    private val nightlyUpdater =
-        NightlyUpdater(
-            cacheDir = context.cacheDir,
-            certificateReader = AndroidApkCertificateReader(context),
-            httpClient = httpClient,
-        )
+    @Volatile
+    private var foregroundActivityRef = WeakReference<Activity>(null)
+    private var updatesStarted = false
     private var updateControllerRef: UpdateController? = null
-    private val playUpdater = PlayUpdater(context) { next -> updateControllerRef?.onPlayStateChanged(next) }
+    private val updateBackend =
+        createUpdateBackend(
+            context = context,
+            httpClient = httpClient,
+            onState = { next -> updateControllerRef?.onBackendStateChanged(next) },
+            onInstallEvent = { event ->
+                updateControllerRef?.onInstallEvent(event) { confirm ->
+                    val activity = foregroundActivityRef.get() ?: return@onInstallEvent false
+                    runCatching { activity.startActivity(confirm) }.isSuccess
+                } ?: false
+            },
+        )
     val updateController =
         UpdateController(
-            playUpdater = playUpdater,
-            nightlyUpdater = nightlyUpdater,
-            apkInstaller = apkInstaller,
+            backend = updateBackend,
             relayDirectory = relayDirectory,
             scope = appScope,
+            dismissStore = PrefsDismissedUpdateStore(context),
         ).also { updateControllerRef = it }
 
     val limitsWidgetStore = LimitsWidgetStore(context, hub)
@@ -242,7 +248,6 @@ internal class AppContainer(
         identityStore.warmUpNativeCore()
         hub.startObservingPlatform()
         stashStore.follow(accountStore.stashChanges)
-        updateController.onColdStart()
         observeAccountLifecycle()
         observeNetworkAndLock()
         appScope.launch {
@@ -252,9 +257,26 @@ internal class AppContainer(
         }
     }
 
+    fun startUpdatesIfNeeded() {
+        if (updatesStarted || _showcaseMode.value) return
+        updatesStarted = true
+        updateController.onColdStart()
+    }
+
+    fun setForegroundActivity(activity: Activity) {
+        foregroundActivityRef = WeakReference(activity)
+    }
+
+    fun clearForegroundActivity(activity: Activity) {
+        if (foregroundActivityRef.get() === activity) {
+            foregroundActivityRef = WeakReference(null)
+        }
+    }
+
     fun enterShowcase(launch: ShowcaseLaunch) {
         if (!BuildConfig.DEBUG && !BuildConfig.IS_DEV) return
         _showcaseMode.value = true
+        updateController.disableForShowcase()
         lockStore.bypassForShowcase()
         router.setLocked(false)
         appScope.launch {

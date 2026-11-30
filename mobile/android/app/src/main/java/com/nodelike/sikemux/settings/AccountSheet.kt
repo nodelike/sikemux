@@ -45,6 +45,7 @@ import com.nodelike.sikemux.design.SwitchListRow
 import com.nodelike.sikemux.haptics.LocalHaptics
 import com.nodelike.sikemux.lock.LockRow
 import com.nodelike.sikemux.lock.LockStore
+import com.nodelike.sikemux.updates.UpdateAccountRow
 import com.nodelike.sikemux.updates.UpdateState
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
@@ -71,9 +72,11 @@ fun AccountSheet(
     haptics: HapticsPref,
     crashReports: CrashReports,
     onNotifications: () -> Unit,
+    onCheckUpdates: () -> Unit,
     onUpdate: () -> Unit,
     onDelete: () -> Unit,
     onClose: () -> Unit,
+    onOpened: () -> Unit = {},
 ) {
     val engine = LocalHaptics.current
     val scope = rememberCoroutineScope()
@@ -83,6 +86,8 @@ fun AccountSheet(
     val hapticsOn by haptics.on.collectAsState()
     val sharing by crashReports.shared.collectAsState()
     var leaving by remember { mutableStateOf<Leaving>(Leaving.Here) }
+
+    LaunchedEffect(Unit) { onOpened() }
 
     fun signOut() {
         leaving = Leaving.Going
@@ -125,7 +130,11 @@ fun AccountSheet(
                 detail = { Meta("What broke and on which phone; never your chats or name.") },
             )
         }
-        UpdateRow(update, onUpdate)
+        UpdateAccountRow(
+            state = update,
+            onCheckUpdates = onCheckUpdates,
+            onAction = onUpdate,
+        )
         Spacer(Modifier.height(SikemuxSpace.s4))
         SignOut(
             leaving = leaving,
