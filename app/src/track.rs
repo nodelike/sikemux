@@ -138,6 +138,7 @@ impl<K: Clone + PartialEq> Around<K> {
 }
 
 impl<K: Clone + PartialEq> Slide<K> {
+    #[cfg(test)]
     pub(crate) fn handle(&self) -> Handle {
         self.handle.clone()
     }
@@ -384,7 +385,7 @@ fn settle_part<K: 'static>(
     });
 }
 
-/// Stops drawing a motion's extra things once it has arrived.
+#[cfg(test)]
 pub(crate) fn settle<T: 'static, K: 'static>(
     owner: &mut T,
     moved: (usize, Duration),

@@ -937,6 +937,13 @@ fn project_tree(
         Some(shared) => ui::org_mark(&shared.name, &shared.org, 14.).into_any_element(),
         None => project_glyph(13., cx).into_any_element(),
     };
+    let git_pill = (!active)
+        .then(|| {
+            let copy = front.as_ref()?;
+            let git = copy.git.as_ref()?;
+            project_git_pill(&key, copy, folded.identity.clone(), git, cx)
+        })
+        .flatten();
     let go = {
         let (front, identity) = (front, folded.identity.clone());
         cx.listener(move |bench, _, _, cx| {
@@ -958,6 +965,7 @@ fn project_tree(
     .when(close.is_some(), |row| row.hover_padding(PROJECT_ROW, 28.))
     .on_click(go)
     .child(faces(&agents, cx))
+    .children(git_pill)
     .children(crate::copies::copy_note(bench, folded, cx))
     .children(crate::copies::clone_note(bench, folded, cx))
     .children(crate::copies::where_held(folded, cx))
@@ -1177,6 +1185,180 @@ fn rollup(bench: &Workbench, folded: &Folded, cx: &App) -> Option<gpui_kit::AnyE
     ui::status_mark(&key, status, cx)
 }
 
+/// Compact sync/changes pill shown on folded (inactive) project headers in the rail.
+fn project_git_pill(
+    key: &str,
+    copy: &crate::copies::HostCopy,
+    identity: Option<String>,
+    git: &sikemux_view::workspace::ProjectGit,
+    cx: &Context<Workbench>,
+) -> Option<AnyElement> {
+    if git.ahead == 0 && git.behind == 0 && git.files == 0 && !git.dirty {
+        return None;
+    }
+    let t = Tokens::get(cx).clone();
+    let tip: SharedString = if git.ahead > 0 || git.behind > 0 {
+        let mut parts = Vec::new();
+        if git.ahead > 0 {
+            parts.push(if git.ahead == 1 {
+                t!("1 commit to push").to_owned()
+            } else {
+                t!("{n} commits to push", n = git.ahead)
+            });
+        }
+        if git.behind > 0 {
+            parts.push(if git.behind == 1 {
+                t!("1 commit to pull").to_owned()
+            } else {
+                t!("{n} commits to pull", n = git.behind)
+            });
+        }
+        format!("{} · {}", git.branch, parts.join(", ")).into()
+    } else if git.files == 1 {
+        t!("1 file changed").into()
+    } else if git.files > 1 {
+        t!("{n} files changed", n = git.files).into()
+    } else {
+        t!("Uncommitted changes").into()
+    };
+    let copy = copy.clone();
+    let mut pill = div()
+        .id(SharedString::from(format!("project-git-pill-{key}")))
+        .flex_none()
+        .h(px(16.))
+        .px(px(5.))
+        .rounded(radius_1())
+        .bg(t.surface_hover)
+        .hover(move |style| style.bg(t.surface_chosen).text_color(t.text_primary))
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .cursor_pointer()
+        .text_size(crate::theme::ui_text(TEXT_3XS))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(t.text_secondary)
+        .tooltip(ui::tooltip(tip))
+        .clicks(cx.listener(move |bench, _, _, cx| {
+            cx.stop_propagation();
+            bench.go_to_copy(&copy, identity.as_deref(), cx);
+            bench.open_git(cx);
+        }));
+    if git.ahead > 0 || git.behind > 0 {
+        if !git.branch.is_empty() {
+            pill = pill.child(
+                div()
+                    .max_w(px(64.))
+                    .truncate()
+                    .font_family(crate::theme::mono_font())
+                    .text_color(t.text_tertiary)
+                    .child(git.branch.clone()),
+            );
+        }
+        if git.ahead > 0 {
+            pill = pill.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .text_color(t.live)
+                    .child(ui::icon(Icon::ArrowUp, 9.).text_color(t.live))
+                    .child(git.ahead.to_string()),
+            );
+        }
+        if git.behind > 0 {
+            pill = pill.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .text_color(t.warn)
+                    .child(ui::icon(Icon::ArrowDown, 9.).text_color(t.warn))
+                    .child(git.behind.to_string()),
+            );
+        }
+    } else {
+        let label = match git.files {
+            0 => t!("dirty").to_owned(),
+            1 => t!("1 file").to_owned(),
+            n => t!("{n} files", n = n),
+        };
+        pill = pill.child(label);
+    }
+    Some(pill.into_any_element())
+}
+
+/// Quiet tail on the active project's Changes tree row (`5 ↑2 ↓1`), clicking syncs when ahead/behind.
+fn changes_tail(bench: &Workbench, cx: &Context<Workbench>) -> Option<AnyElement> {
+    let git = bench.project()?.git.as_ref()?;
+    let files = match bench.feeds.in_front().git_status.as_ref() {
+        Some(Ok(status)) => status.files.len() as u32,
+        _ => git.files,
+    };
+    let (ahead, behind) = match bench.feeds.in_front().git_status.as_ref() {
+        Some(Ok(status)) => (
+            u32::try_from(status.ahead).unwrap_or(0),
+            u32::try_from(status.behind).unwrap_or(0),
+        ),
+        _ => (git.ahead, git.behind),
+    };
+    if files == 0 && ahead == 0 && behind == 0 {
+        return None;
+    }
+    let t = Tokens::get(cx).clone();
+    let can_sync = ahead > 0 || behind > 0;
+    let tip = if can_sync {
+        t!("Sync: pull, then push")
+    } else {
+        t!("Open Changes")
+    };
+    Some(
+        div()
+            .id("surface-changes-tail")
+            .ml_auto()
+            .flex_none()
+            .h(px(17.))
+            .px(px(5.))
+            .rounded(radius_1())
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .cursor_pointer()
+            .text_size(crate::theme::ui_text(TEXT_3XS))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(t.text_tertiary)
+            .hover(move |style| style.bg(t.surface_hover).text_color(t.text_secondary))
+            .tooltip(ui::tooltip(tip))
+            .clicks(cx.listener(move |bench, _, _, cx| {
+                cx.stop_propagation();
+                if can_sync {
+                    bench.sync_git(cx);
+                } else {
+                    bench.open_git(cx);
+                }
+            }))
+            .when(files > 0, |tail| tail.child(files.to_string()))
+            .when(ahead > 0, |tail| {
+                tail.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .text_color(t.live)
+                        .child(ui::icon(Icon::ArrowUp, 9.).text_color(t.live))
+                        .child(ahead.to_string()),
+                )
+            })
+            .when(behind > 0, |tail| {
+                tail.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .text_color(t.warn)
+                        .child(ui::icon(Icon::ArrowDown, 9.).text_color(t.warn))
+                        .child(behind.to_string()),
+                )
+            })
+            .into_any_element(),
+    )
+}
+
 /// The project's surfaces, its pages and its Playbook, hung off a spine with a tick to each, the
 /// one in front lit.
 fn surfaces(
@@ -1192,15 +1374,24 @@ fn surfaces(
         .map(|(index, surface)| {
             let (kind, command) = (surface.kind, surface.command);
             let bench = bench.clone();
+            let git_tail = (kind == PaneKind::Git)
+                .then(|| changes_tail(workbench, cx))
+                .flatten();
+            let keys = if git_tail.is_some() {
+                None
+            } else {
+                keymap::hint(command, cx)
+            };
             let row = tree_row(
                 SharedString::from(format!("surface-{index}")),
                 crate::pane_kind::of(kind).icon,
                 surface.label,
                 Some(kind) == front,
                 false,
-                keymap::hint(command, cx),
+                keys,
                 cx,
             )
+            .children(git_tail)
             .clicks(move |_, window, cx| {
                 if let Some(page) = crate::pane_kind::page_of(kind) {
                     let _ = bench.update(cx, |bench, cx| {

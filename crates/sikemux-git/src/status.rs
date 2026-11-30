@@ -590,6 +590,7 @@ pub async fn git_chip(repo: String) -> Result<sikemux_view::workspace::ProjectGi
         ahead: u32::try_from(status.ahead).unwrap_or(0),
         behind: u32::try_from(status.behind).unwrap_or(0),
         dirty: !status.files.is_empty(),
+        files: u32::try_from(status.files.len()).unwrap_or(0),
         pull: None,
         needs_pull: false,
     })

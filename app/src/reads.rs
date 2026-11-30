@@ -75,8 +75,7 @@ pub enum Read {
     ProjectConfig,
     Ports,
     GitProjectRepo,
-    GitOverview,
-    GitDraft,
+    GitStatus,
     /// The composer drafts kept on a core.
     Drafts,
     /// The worktree in front's pull requests.
@@ -124,7 +123,7 @@ impl Read {
 
     /// What the core in front is watched for while its project is in front. A feed's `leave`
     /// lets go of what they answered.
-    pub const OF_THE_PROJECT_IN_FRONT: [Read; 12] = [
+    pub const OF_THE_PROJECT_IN_FRONT: [Read; 11] = [
         Read::Activity,
         Read::Mods,
         Read::Tasks,
@@ -134,8 +133,7 @@ impl Read {
         Read::Ports,
         Read::ProjectConfig,
         Read::GitProjectRepo,
-        Read::GitOverview,
-        Read::GitDraft,
+        Read::GitStatus,
         Read::WorktreePulls,
     ];
 
@@ -186,8 +184,8 @@ impl Read {
                 git_call::ProjectRepo::METHOD,
                 &[Topic::Git, Topic::Preferences],
             ),
-            Read::GitOverview => (git_call::Overview::METHOD, &[Topic::Git]),
-            Read::GitDraft | Read::Drafts => (call::Drafts::METHOD, &[Topic::Drafts]),
+            Read::GitStatus => (git_call::Status::METHOD, &[Topic::Git]),
+            Read::Drafts => (call::Drafts::METHOD, &[Topic::Drafts]),
             Read::WorktreePulls => (call::CodeHostPulls::METHOD, &[Topic::CodeHost]),
             Read::SignIn => (call::AccountSignIn::METHOD, &[]),
             Read::SignInFinished => (call::AccountSignInFinish::METHOD, &[]),
@@ -514,20 +512,20 @@ impl Workbench {
                 }
                 self.follow_git_repo(was, cx);
             }
-            Read::GitOverview => {
-                // An overview that does not read is kept too, which the Git pane says.
+            Read::GitStatus => {
                 let in_front = self.git_in_front();
                 let feed = self.feeds.at_mut(&place);
-                feed.git_overview =
+                feed.git_status =
                     Some(serde_json::from_value(value).map_err(|error| error.to_string()));
-                let overview = feed.git_overview.as_ref();
-                if let Some(Ok(overview)) = overview {
-                    self.files.mark(overview);
+                let status = feed.git_status.as_ref();
+                if let Some(Ok(status)) = status {
+                    self.files.mark(status);
                 }
-                if let Some(overview) = overview {
-                    self.git.overview(overview, in_front, cx);
+                if let Some(status) = status {
+                    self.git.status(status, in_front, cx);
                 }
-                self.parts.redraw_set(PartSet::BAR | PartSet::AGENTS, cx);
+                self.parts
+                    .redraw_set(PartSet::SIDE | PartSet::BAR | PartSet::AGENTS, cx);
             }
             Read::ProjectFiles => {
                 let answered = decoded(value, "project files")
@@ -578,15 +576,6 @@ impl Workbench {
                 crate::notifications::introduce(self, cx);
                 crate::notifications::kept_running(self, cx);
                 self.redraw_all(cx);
-            }
-            Read::GitDraft => {
-                let feed = self.feeds.at_mut(&place);
-                if !keep_decoded(&mut feed.git_draft, value, "drafts") {
-                    return;
-                }
-                if let Some(drafts) = &feed.git_draft {
-                    self.git.drafts(drafts, cx);
-                }
             }
             Read::Stash => {
                 if !self.reads.keep_stash(value) {
@@ -653,7 +642,6 @@ impl Workbench {
                     return;
                 }
                 cx.set_global(self.reads.catalog.clone());
-                self.git.catalog(&self.reads.catalog, cx);
                 self.redraw_composers(cx);
                 let mut dirty = PartSet::AGENTS | PartSet::STAGE;
                 if self.overlays.in_layer(crate::overlays::Layer::Finder) {

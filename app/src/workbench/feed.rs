@@ -616,7 +616,6 @@ impl Workbench {
         target.watch_plain(Read::Mods);
         let feed = self.feeds.at_mut(&place);
         feed.git_project_repo = None;
-        feed.git_draft = None;
         self.git.listing = false;
         self.git.repos_behind = false;
         match &path {

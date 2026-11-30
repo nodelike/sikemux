@@ -73,7 +73,7 @@ fn choices() -> [Choice; 8] {
         Choice::of(
             PaneKind::Git,
             actions::FocusGit::ID,
-            t!("Changes, branches and stashes"),
+            t!("Review diffs, pull, push and open a PR"),
             true,
         ),
         Choice::of(

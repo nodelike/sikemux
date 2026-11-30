@@ -2,10 +2,9 @@
 //! a revision.
 
 use crate::ui::Clicks;
-use sikemux_calls::call;
-use sikemux_calls::drafts::DraftsParams;
-use sikemux_view::layout::At;
-use sikemux_view::layout::OpenTab;
+use sikemux_view::layout::{At, OpenTab, PaneKind};
+use sikemux_view::owners::{CommitLines, FileOwners, Owners};
+use sikemux_view::workspace::ProjectCodeHost;
 use std::collections::HashMap;
 use std::future::Future;
 use std::ops::Range;
@@ -14,74 +13,48 @@ use std::sync::Arc;
 
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, Action, App, AppContext, Context, Div, HighlightStyle, Hsla, InteractiveElement,
-    IntoElement, ParentElement, Pixels, SharedString, StatefulInteractiveElement, Styled,
-    StyledText, Task, Window,
+    div, px, Action, App, AppContext, Context, Div, FontWeight, HighlightStyle, Hsla,
+    InteractiveElement, IntoElement, ParentElement, Pixels, SharedString,
+    StatefulInteractiveElement, Styled, StyledText, Task, Window,
 };
-use sikemux_agents::git::diff::changes;
-use sikemux_agents::git::diff::DiffRow;
-use sikemux_agents::git::diff::ROW_ADDED;
-use sikemux_agents::git::diff::ROW_DELETED;
-use sikemux_agents::git::diff::ROW_HIDDEN;
-use sikemux_agents::git::log::GitOverview;
-use sikemux_agents::git::status::DiscoveredRepo;
-use sikemux_view::layout::PaneKind;
-use sikemux_view::workspace::ProjectCodeHost;
-
-use sikemux_view::owners::{CommitLines, FileOwners, Owners};
+use sikemux_agents::git::diff::{changes, DiffRow, ROW_ADDED, ROW_DELETED, ROW_HIDDEN};
+use sikemux_agents::git::status::{DiscoveredRepo, GitStatus};
 
 use crate::editor::OpenAt;
 use crate::keyboard::TakesKeys;
 use crate::reads::Read;
 use crate::syntax::LineRuns;
-use crate::theme::{Tokens, TEXT_2XS};
+use crate::theme::{radius_1, Tokens, SPACE_2, SPACE_3, TEXT_2XS, TEXT_3XS};
 use crate::workbench::Workbench;
-use crate::{syntax, tabs, theme, ui};
+use crate::{syntax, tabs, theme, toast, ui};
 use sikemux_calls::git::call as git_call;
 
-/// What the Git tab holds: the local workbench pane.
+/// What the Changes tab holds: the local workbench pane.
 #[derive(Default)]
 pub struct GitTab {
-    /// The Git pane of the project whose Git tab was last in front.
+    /// The Changes pane of the project whose Changes tab was last in front.
     pub(crate) pane: Option<gpui_kit::Entity<GitPane>>,
     /// The repository picked from the list inside a project folder, by the folder.
     pub(crate) picked: Option<(String, String)>,
-    /// The list of repositories inside the project folder shows in the Git tab.
+    /// The list of repositories inside the project folder shows in the Changes tab.
     pub(crate) listing: bool,
-    /// The repository changed while the Git pane was out of sight, so it reads it and its
+    /// The repository changed while the Changes pane was out of sight, so it reads it and its
     /// review again once it shows rather than on every change.
     pub(crate) behind: bool,
     /// Child repository statuses changed while the repository picker was out of sight.
     pub(crate) repos_behind: bool,
-    /// A commit to show once the Git pane is made.
+    /// A commit to show once the Changes pane is made.
     pub(crate) wanted: Option<String>,
 }
 
 impl GitTab {
-    /// Hands the repository's overview to the Git pane, or marks it behind while it is out of
+    /// Hands the repository's status to the Changes pane, or marks it behind while it is out of
     /// sight.
-    pub fn overview(
-        &mut self,
-        overview: &Result<GitOverview, String>,
-        in_front: bool,
-        cx: &mut App,
-    ) {
+    pub fn status(&mut self, status: &Result<GitStatus, String>, in_front: bool, cx: &mut App) {
         match (&self.pane, in_front) {
-            (Some(pane), true) => pane.update(cx, |pane, cx| pane.overview(overview, cx)),
+            (Some(pane), true) => pane.update(cx, |pane, cx| pane.status(status, cx)),
             (Some(_), false) => self.behind = true,
             (None, _) => {}
-        }
-    }
-
-    pub fn drafts(&self, drafts: &crate::reads::Drafts, cx: &mut App) {
-        if let Some(pane) = &self.pane {
-            pane.update(cx, |pane, cx| pane.drafts(drafts, cx));
-        }
-    }
-
-    pub fn catalog(&self, catalog: &crate::reads::Catalog, cx: &mut App) {
-        if let Some(pane) = &self.pane {
-            pane.update(cx, |pane, cx| pane.catalog(catalog, cx));
         }
     }
 }
@@ -91,13 +64,9 @@ pub use sikemux_agents::git::diff::DiffKind;
 
 pub(crate) mod pane;
 pub mod repos;
+mod review;
 
-/// The key the core keeps `repo`'s commit message under.
-fn draft_key(repo: &str) -> String {
-    format!("git:{repo}")
-}
-
-/// The project's Git view: the repository picker while none is chosen, else its pane, which
+/// The project's Changes view: the repository picker while none is chosen, else its pane, which
 /// takes the keys when it was just opened.
 pub(crate) fn pane(
     bench: &Workbench,
@@ -111,7 +80,7 @@ pub(crate) fn pane(
     }
     match &bench.git.pane {
         Some(pane) => {
-            if bench.claims_keys(crate::keyboard::TakesKeys::Git) {
+            if bench.claims_keys(TakesKeys::Git) {
                 let focused = pane.clone();
                 cx.defer_in(window, move |_, window, cx| {
                     focused.update(cx, |pane, cx| pane.take_keys(window, cx));
@@ -122,12 +91,11 @@ pub(crate) fn pane(
         None => ui::pane(cx).into_any_element(),
     }
 }
-mod review;
 
 /// A diff side longer than this is drawn without colours.
 const COLOURED_MAX_LINES: usize = 10_000;
-const ROW_HEIGHT: Pixels = px(19.);
-const HIDDEN_HEIGHT: Pixels = px(4.);
+const ROW_HEIGHT: Pixels = px(20.);
+const HIDDEN_HEIGHT: Pixels = px(24.);
 const CODE_SIZE: Pixels = px(12.);
 const TAB_SIZE: usize = 2;
 
@@ -177,16 +145,26 @@ pub struct Compared {
     pub head: Option<String>,
 }
 
+/// One row of a side-by-side diff, referencing indices into `Diff::rows`.
+#[derive(Clone, Copy)]
+pub enum SplitRow {
+    Hidden(u32),
+    Pair(Option<usize>, Option<usize>),
+}
+
 /// A file's diff as the core's rows give it, with each side's text kept whole so it
 /// colours as a file of its own.
 pub struct Diff {
     rows: Vec<DiffRow>,
+    split: Vec<SplitRow>,
     /// The old side holds unchanged and deleted lines, the new side unchanged and added.
     sides: [SharedString; 2],
     /// Each row's line in the side it is drawn from.
     at: Vec<u32>,
     /// Each row's line in the new text, from 0: where a deleted row sits above.
     targets: Vec<u32>,
+    adds: usize,
+    dels: usize,
     digits: usize,
     widest: usize,
 }
@@ -194,9 +172,16 @@ pub struct Diff {
 impl Diff {
     pub fn new(mut rows: Vec<DiffRow>) -> Self {
         let mut sides: [Vec<&str>; 2] = [Vec::new(), Vec::new()];
+        let mut adds = 0;
+        let mut dels = 0;
         for row in &mut rows {
             if row.2.contains('\t') {
                 row.2 = expand_tabs(&row.2);
+            }
+            match row.0 {
+                ROW_ADDED => adds += 1,
+                ROW_DELETED => dels += 1,
+                _ => {}
             }
         }
         let [old, new] = &mut sides;
@@ -236,6 +221,7 @@ impl Diff {
             })
             .collect();
         targets.reverse();
+        let split = pair_split_rows(&rows);
         let largest = rows.iter().map(|row| row.1).max().unwrap_or(0);
         Self {
             sides: sides.map(|lines| lines.join("\n").into()),
@@ -247,6 +233,9 @@ impl Diff {
                 .unwrap_or(0),
             at,
             targets,
+            adds,
+            dels,
+            split,
             rows,
         }
     }
@@ -255,8 +244,28 @@ impl Diff {
         self.rows.len()
     }
 
+    pub fn split_len(&self) -> usize {
+        self.split.len()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.rows.is_empty()
+    }
+
+    pub fn adds(&self) -> usize {
+        self.adds
+    }
+
+    pub fn dels(&self) -> usize {
+        self.dels
+    }
+
+    pub fn row_at(&self, index: usize) -> Option<&DiffRow> {
+        self.rows.get(index)
+    }
+
+    pub fn split_at(&self, index: usize) -> Option<SplitRow> {
+        self.split.get(index).copied()
     }
 
     /// The line in the new text a row stands for, from 0, as an editor opens it.
@@ -301,7 +310,7 @@ impl Diff {
 
     /// The widest the diff is drawn, so it scrolls sideways only as far as its longest line.
     pub fn width(&self, advance: Pixels) -> Pixels {
-        advance * (self.digits + self.widest + 5) as f32
+        advance * (self.digits + self.widest + 6) as f32
     }
 
     fn colourable(&self) -> bool {
@@ -309,6 +318,43 @@ impl Diff {
             .iter()
             .all(|side| side.lines().count() <= COLOURED_MAX_LINES)
     }
+}
+
+fn pair_split_rows(rows: &[DiffRow]) -> Vec<SplitRow> {
+    let mut paired = Vec::with_capacity(rows.len());
+    let mut i = 0;
+    while i < rows.len() {
+        let Some(row) = rows.get(i) else {
+            break;
+        };
+        if row.0 == ROW_HIDDEN {
+            paired.push(SplitRow::Hidden(row.1));
+            i += 1;
+            continue;
+        }
+        if row.0 != ROW_DELETED && row.0 != ROW_ADDED {
+            paired.push(SplitRow::Pair(Some(i), Some(i)));
+            i += 1;
+            continue;
+        }
+        let del_start = i;
+        while rows.get(i).is_some_and(|r| r.0 == ROW_DELETED) {
+            i += 1;
+        }
+        let del_end = i;
+        let add_start = i;
+        while rows.get(i).is_some_and(|r| r.0 == ROW_ADDED) {
+            i += 1;
+        }
+        let add_end = i;
+        let count = (del_end - del_start).max(add_end - add_start);
+        for offset in 0..count {
+            let left = (del_start + offset < del_end).then_some(del_start + offset);
+            let right = (add_start + offset < add_end).then_some(add_start + offset);
+            paired.push(SplitRow::Pair(left, right));
+        }
+    }
+    paired
 }
 
 fn expand_tabs(line: &str) -> String {
@@ -393,33 +439,87 @@ pub struct RowLook {
     pub wash: f32,
     pub added: Hsla,
     pub deleted: Hsla,
+    pub added_num: Hsla,
+    pub deleted_num: Hsla,
+    pub added_gutter: Hsla,
+    pub deleted_gutter: Hsla,
     pub number: Hsla,
-    pub gutter: Hsla,
+    pub border: Hsla,
     pub ink: Hsla,
+    pub ink_secondary: Hsla,
+    pub accent: Hsla,
     pub hover: Hsla,
+    pub raised: Hsla,
     pub advance: Pixels,
     pub scrolled: Pixels,
 }
 
 impl RowLook {
     pub fn new(t: &Tokens, advance: Pixels, scrolled: Pixels) -> Self {
+        let wash = if t.dark { 0.075 } else { 0.12 };
         Self {
             note: None,
-            wash: if t.dark { 0.08 } else { 0.14 },
+            wash,
             added: t.live,
             deleted: t.danger,
+            added_num: theme::mix(t.live, t.text_tertiary, 0.7),
+            deleted_num: theme::mix(t.danger, t.text_tertiary, 0.7),
+            added_gutter: theme::mix(t.live, t.surface, if t.dark { 0.09 } else { 0.12 }),
+            deleted_gutter: theme::mix(t.danger, t.surface, if t.dark { 0.09 } else { 0.12 }),
             number: t.ink_faint,
-            gutter: t.surface_sunken.opacity(0.3),
+            border: t.border,
             ink: t.text_primary,
+            ink_secondary: t.text_secondary,
+            accent: t.accent,
             hover: t.surface_hover,
+            raised: t.surface_raised,
             advance,
             scrolled,
         }
     }
 }
 
-/// One row of a diff: its one number column, which opens `file` in the editor at its
-/// line, then its code. A hidden row is a bar that calls `expand` when clicked.
+/// An expandable hidden-context row: `"N unchanged lines"` followed by a subtle hairline rule.
+pub fn hidden_row(
+    count: u32,
+    look: &RowLook,
+    id: SharedString,
+    expand: impl Fn(&mut Window, &mut App) + 'static,
+) -> Div {
+    let label = match count {
+        1 => t!("1 unchanged line").to_owned(),
+        n => t!("{n} unchanged lines", n = n),
+    };
+    let hover = look.hover;
+    let ink = look.ink_secondary;
+    div().child(
+        div()
+            .id(id)
+            .h(HIDDEN_HEIGHT)
+            .w_full()
+            .pl(px(52.))
+            .pr(SPACE_3)
+            .flex()
+            .items_center()
+            .gap(SPACE_3)
+            .cursor_pointer()
+            .font_family(theme::ui_font())
+            .text_size(theme::ui_text(TEXT_2XS))
+            .text_color(look.number)
+            .hover(move |bar| bar.bg(hover).text_color(ink))
+            .tooltip(ui::tooltip(t!("Click to expand unchanged lines")))
+            .clicks(move |_, window, cx| expand(window, cx))
+            .child(div().flex_none().whitespace_nowrap().child(label))
+            .child(div().flex_1().h(crate::theme::border()).bg(look.border)),
+    )
+}
+
+/// Callback invoked when the user clicks the hovered "Ask" button on a diff line.
+pub type OnAsk = Box<dyn Fn(&mut Window, &mut App) + 'static>;
+
+/// One unified row of a diff: calm muted line number, code with syntax highlights, optional
+/// inline author note, and a hover `"Ask"` action pill.
+#[allow(clippy::too_many_arguments)]
 pub fn row(
     diff: &Diff,
     colours: &Colours,
@@ -428,56 +528,84 @@ pub fn row(
     id: SharedString,
     file: Option<&Path>,
     expand: impl Fn(&mut Window, &mut App) + 'static,
+    ask: Option<OnAsk>,
 ) -> Div {
     let Some(DiffRow(kind, number, text)) = diff.rows.get(index) else {
         return div();
     };
     if *kind == ROW_HIDDEN {
-        let hover = look.hover;
-        let shown = match *number {
-            1 => t!("Show 1 unchanged line").to_owned(),
-            number => t!("Show {number} unchanged lines", number = number),
-        };
-        return div().child(
-            div()
-                .id(id)
-                .h(HIDDEN_HEIGHT)
-                .w_full()
-                .hover(move |bar| bar.bg(hover))
-                .tooltip(ui::tooltip(shown))
-                .clicks(move |_, window, cx| expand(window, cx)),
-        );
+        return hidden_row(*number, look, id, expand);
     }
-    let tint = match *kind {
-        ROW_ADDED => Some(look.added),
-        ROW_DELETED => Some(look.deleted),
-        _ => None,
+    let (tint, num_ink, num_bg) = match *kind {
+        ROW_ADDED => (Some(look.added), look.added_num, Some(look.added_gutter)),
+        ROW_DELETED => (
+            Some(look.deleted),
+            look.deleted_num,
+            Some(look.deleted_gutter),
+        ),
+        _ => (None, look.number, None),
     };
-    let digits = look.advance * diff.digits as f32;
+    let num_w = (look.advance * (diff.digits as f32 + 2.5)).max(px(44.));
     let open = file.map(|file| OpenAt {
         path: file.to_owned(),
         line: diff.target(index),
         column: None,
     });
+    let row_group: SharedString = format!("diff-row-{id}").into();
+    let hover_ink = look.ink;
+    let ask_btn = ask.map(|on_ask| {
+        let accent = look.accent;
+        let raised = look.raised;
+        let hovered = theme::mix(look.accent, look.raised, 0.14);
+        div()
+            .id(SharedString::from(format!("ask-{id}")))
+            .flex_none()
+            .invisible()
+            .group_hover(row_group.clone(), |btn| btn.visible())
+            .mr(px(10.))
+            .h(px(18.))
+            .px(SPACE_2)
+            .rounded(radius_1())
+            .bg(raised)
+            .hover(move |btn| btn.bg(hovered).text_color(accent))
+            .flex()
+            .items_center()
+            .cursor_pointer()
+            .font_family(theme::ui_font())
+            .text_size(theme::ui_text(TEXT_3XS))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(look.ink_secondary)
+            .clicks(move |_, window, cx| {
+                cx.stop_propagation();
+                on_ask(window, cx);
+            })
+            .child(t!("Ask"))
+    });
     div()
+        .group(row_group)
         .h(ROW_HEIGHT)
         .w_full()
         .flex()
+        .items_center()
         .overflow_hidden()
         .child(
             div()
                 .id(id)
                 .flex_none()
-                .w(digits + look.advance * 3. + px(3.))
-                .pl(look.advance * 2.)
-                .pr(look.advance)
-                .border_r_2()
+                .w(num_w)
+                .h_full()
+                .pr(px(12.))
+                .flex()
+                .items_center()
+                .justify_end()
                 .whitespace_nowrap()
-                .bg(look.gutter)
-                .text_right()
-                .text_color(tint.unwrap_or(look.number))
+                .when_some(num_bg, |gutter, bg| gutter.bg(bg))
+                .text_size(theme::ui_text(TEXT_2XS))
+                .text_color(num_ink)
                 .when_some(open, |gutter, open| {
                     gutter
+                        .cursor_pointer()
+                        .hover(move |gutter| gutter.text_color(hover_ink))
                         .clicks(move |_, window, cx| window.dispatch_action(open.boxed_clone(), cx))
                 })
                 .child(number.to_string()),
@@ -486,31 +614,163 @@ pub fn row(
             div()
                 .flex_1()
                 .min_w_0()
+                .h_full()
+                .flex()
+                .items_center()
                 .overflow_hidden()
                 .when_some(tint, |code, tint| code.bg(tint.opacity(look.wash)))
                 .child(
-                    div()
-                        .ml(-look.scrolled)
-                        .px(look.advance)
-                        .flex()
-                        .whitespace_nowrap()
-                        .text_color(look.ink)
-                        .child(
-                            StyledText::new(SharedString::from(text.clone()))
-                                .with_highlights(colours.of(diff, index).iter().cloned()),
-                        )
-                        .when_some(look.note.clone(), |code, note| {
-                            code.child(
-                                div()
-                                    .ml(look.advance * 4.)
-                                    .font_family(theme::ui_font())
-                                    .text_size(crate::theme::ui_text(TEXT_2XS))
-                                    .text_color(look.number)
-                                    .child(note),
+                    div().flex_1().min_w_0().overflow_hidden().child(
+                        div()
+                            .ml(-look.scrolled)
+                            .pl(SPACE_2)
+                            .pr(SPACE_3)
+                            .flex()
+                            .items_center()
+                            .whitespace_nowrap()
+                            .text_color(look.ink)
+                            .child(
+                                StyledText::new(SharedString::from(text.clone()))
+                                    .with_highlights(colours.of(diff, index).iter().cloned()),
                             )
-                        }),
-                ),
+                            .when_some(look.note.clone(), |code, note| {
+                                code.child(
+                                    div()
+                                        .ml(px(24.))
+                                        .font_family(theme::ui_font())
+                                        .text_size(theme::ui_text(TEXT_2XS))
+                                        .text_color(look.number)
+                                        .child(note),
+                                )
+                            }),
+                    ),
+                )
+                .children(ask_btn),
         )
+}
+
+/// One side-by-side row of a diff: left (old) and right (new) equal columns separated by a
+/// hairline rule.
+#[allow(clippy::too_many_arguments)]
+pub fn split_row(
+    diff: &Diff,
+    colours: &Colours,
+    split_index: usize,
+    look: &RowLook,
+    id: SharedString,
+    file: Option<&Path>,
+    expand: impl Fn(&mut Window, &mut App) + 'static,
+) -> Div {
+    let Some(split) = diff.split_at(split_index) else {
+        return div();
+    };
+    match split {
+        SplitRow::Hidden(count) => hidden_row(count, look, id, expand),
+        SplitRow::Pair(left, right) => {
+            let num_w = (look.advance * (diff.digits as f32 + 2.5)).max(px(44.));
+            let cell = |side_index: Option<usize>, suffix: &str| {
+                let Some(row_index) = side_index else {
+                    return div()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .flex()
+                        .overflow_hidden()
+                        .child(div().flex_none().w(num_w).h_full())
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .bg(look.hover.opacity(0.35)),
+                        );
+                };
+                let Some(DiffRow(kind, number, text)) = diff.rows.get(row_index) else {
+                    return div().flex_1().min_w_0();
+                };
+                let (tint, num_ink, num_bg) = match *kind {
+                    ROW_ADDED => (Some(look.added), look.added_num, Some(look.added_gutter)),
+                    ROW_DELETED => (
+                        Some(look.deleted),
+                        look.deleted_num,
+                        Some(look.deleted_gutter),
+                    ),
+                    _ => (None, look.number, None),
+                };
+                let open = file.map(|file| OpenAt {
+                    path: file.to_owned(),
+                    line: diff.target(row_index),
+                    column: None,
+                });
+                let hover_ink = look.ink;
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("{id}-{suffix}")))
+                            .flex_none()
+                            .w(num_w)
+                            .h_full()
+                            .pr(px(12.))
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .whitespace_nowrap()
+                            .when_some(num_bg, |gutter, bg| gutter.bg(bg))
+                            .text_size(theme::ui_text(TEXT_2XS))
+                            .text_color(num_ink)
+                            .when_some(open, |gutter, open| {
+                                gutter
+                                    .cursor_pointer()
+                                    .hover(move |gutter| gutter.text_color(hover_ink))
+                                    .clicks(move |_, window, cx| {
+                                        window.dispatch_action(open.boxed_clone(), cx)
+                                    })
+                            })
+                            .child(number.to_string()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .overflow_hidden()
+                            .when_some(tint, |code, tint| code.bg(tint.opacity(look.wash)))
+                            .child(
+                                div()
+                                    .ml(-look.scrolled)
+                                    .px(SPACE_2)
+                                    .whitespace_nowrap()
+                                    .text_color(look.ink)
+                                    .child(
+                                        StyledText::new(SharedString::from(text.clone()))
+                                            .with_highlights(
+                                                colours.of(diff, row_index).iter().cloned(),
+                                            ),
+                                    ),
+                            ),
+                    )
+            };
+            div()
+                .h(ROW_HEIGHT)
+                .w_full()
+                .flex()
+                .overflow_hidden()
+                .child(cell(left, "l"))
+                .child(
+                    cell(right, "r")
+                        .border_l(crate::theme::border())
+                        .border_color(look.border),
+                )
+        }
+    }
 }
 
 /// Who wrote which lines, as the core said of a checkout or of a commit.
@@ -595,7 +855,7 @@ pub(crate) fn advance(window: &Window) -> Pixels {
 }
 
 impl Workbench {
-    /// Tells the Git pane whether its host is in reach, and its repository's code host.
+    /// Tells the Changes pane whether its host is in reach, and its repository's code host.
     pub(crate) fn tell_reach(&self, cx: &mut Context<Self>) {
         let away = self.out_of_reach();
         if let Some(pane) = &self.git.pane {
@@ -622,7 +882,7 @@ impl Workbench {
         Some((host, account))
     }
 
-    /// The repository the Git views of the project in front open on: one picked from the
+    /// The repository the Changes view of the project in front opens on: one picked from the
     /// list, else the core's pick, the folder when it is one or the one chosen among those
     /// inside it. None while the person has to pick.
     pub(crate) fn git_repo(&self) -> Option<String> {
@@ -653,7 +913,7 @@ impl Workbench {
             .as_ref()
     }
 
-    /// Opens `repo` in the project's Git views until the project changes.
+    /// Opens `repo` in the project's Changes view until the project changes.
     pub(crate) fn pick_git_repo(&mut self, repo: String, cx: &mut Context<Self>) {
         let was = self.git_repo();
         self.git.picked = self.watched.project.clone().map(|folder| (folder, repo));
@@ -699,24 +959,17 @@ impl Workbench {
         .detach();
     }
 
-    /// Points the git overview at the repository shown, when it moved from `was`.
+    /// Points the git status watch at the repository shown, when it moved from `was`.
     pub(crate) fn follow_git_repo(&mut self, was: Option<String>, cx: &mut Context<Self>) {
         let repo = self.git_repo();
         if let Some(repo) = repo.as_ref().filter(|repo| {
-            Some(*repo) != was.as_ref() || self.feeds.in_front().git_overview.as_ref().is_none()
+            Some(*repo) != was.as_ref() || self.feeds.in_front().git_status.as_ref().is_none()
         }) {
             let target = self.target();
-            target.watch_folder::<git_call::Overview>(
-                Read::GitOverview,
-                git_call::Overview { repo: repo.clone() },
+            target.watch_folder::<git_call::Status>(
+                Read::GitStatus,
+                git_call::Status { repo: repo.clone() },
                 repo.clone(),
-            );
-            let draft = draft_key(repo);
-            target.watch::<call::Drafts>(
-                Read::GitDraft,
-                Some(DraftsParams {
-                    keys: Some(vec![draft]),
-                }),
             );
         }
         self.parts.redraw_stage(cx);
@@ -728,8 +981,78 @@ impl Workbench {
             .is_some_and(|(kind, _)| kind == PaneKind::Git)
     }
 
-    /// Makes the Git pane when the project's Git tab comes to the front.
-    pub(crate) fn git_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Pulls then pushes the active project's repository, as the rail Changes tail triggers.
+    pub(crate) fn sync_git(&mut self, cx: &mut Context<Self>) {
+        if let Some(pane) = self.git.pane.clone() {
+            pane.update(cx, |pane, cx| pane.sync_now(cx));
+            return;
+        }
+        let Some(repo) = self.git_repo() else {
+            self.open_git(cx);
+            return;
+        };
+        let (ahead, behind) = match self.feeds.in_front().git_status.as_ref() {
+            Some(Ok(status)) => (status.ahead, status.behind),
+            _ => self
+                .project()
+                .and_then(|project| project.git.as_ref())
+                .map_or((0, 0), |git| (git.ahead as i32, git.behind as i32)),
+        };
+        if ahead <= 0 && behind <= 0 {
+            self.open_git(cx);
+            return;
+        }
+        let target = self.target();
+        let name = self
+            .project()
+            .map(|project| project.name.clone())
+            .unwrap_or_else(|| "repository".to_owned());
+        cx.spawn(async move |bench, cx| {
+            if behind > 0 {
+                if let Err(error) = target
+                    .request_typed::<git_call::Pull>(git_call::Pull { repo: repo.clone() })
+                    .await
+                {
+                    let _ = bench.update(cx, |bench, cx| {
+                        bench.notify(toast::error(first_line(&error)).autohide(false), cx);
+                    });
+                    return;
+                }
+            }
+            if ahead > 0 {
+                if let Err(error) = target
+                    .request_typed::<git_call::Push>(git_call::Push { repo: repo.clone() })
+                    .await
+                {
+                    let _ = bench.update(cx, |bench, cx| {
+                        bench.notify(toast::error(first_line(&error)).autohide(false), cx);
+                    });
+                    return;
+                }
+            }
+            let _ = bench.update(cx, |bench, cx| {
+                let mut parts = Vec::new();
+                if behind > 0 {
+                    parts.push(format!("pulled {behind}"));
+                }
+                if ahead > 0 {
+                    parts.push(format!("pushed {ahead}"));
+                }
+                bench.notify(
+                    toast::success(t!(
+                        "Synced {name} · {what}",
+                        name = name,
+                        what = parts.join(", ")
+                    )),
+                    cx,
+                );
+            });
+        })
+        .detach();
+    }
+
+    /// Makes the Changes pane when the project's Changes tab comes to the front.
+    pub(crate) fn git_pane(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(project) = self.project() else {
             return;
         };
@@ -745,13 +1068,13 @@ impl Workbench {
         let target = self.target();
         if let Some(pane) = self.git.pane.as_ref().filter(|pane| {
             let pane = pane.read(cx);
-            pane.repo == repo && pane.place() == target.place()
+            pane.project_repo() == repo && pane.place() == target.place()
         }) {
             if std::mem::take(&mut self.git.behind) {
-                let overview = self.feeds.in_front().git_overview.as_ref();
+                let status = self.feeds.in_front().git_status.as_ref();
                 pane.update(cx, |pane, cx| {
-                    if let Some(overview) = overview {
-                        pane.overview(overview, cx);
+                    if let Some(status) = status {
+                        pane.status(status, cx);
                     }
                     pane.git_moved(None, None, cx);
                 });
@@ -762,20 +1085,13 @@ impl Workbench {
         let bench = cx.entity().downgrade();
         let away = self.out_of_reach();
         let host = self.code_host_of(&repo);
-        let pane = cx.new(|cx| GitPane::new(target, repo, bench, window, cx));
+        let pane = cx.new(|cx| GitPane::new(target, repo, bench, cx));
         pane.update(cx, |pane, cx| {
             pane.set_out_of_reach(away, cx);
             pane.set_code_host(host, cx);
         });
-        if let Some(overview) = self.feeds.in_front().git_overview.as_ref() {
-            pane.update(cx, |pane, cx| pane.overview(overview, cx));
-        }
-        if !self.reads.catalog.is_empty() {
-            let catalog = &self.reads.catalog;
-            pane.update(cx, |pane, cx| pane.catalog(catalog, cx));
-        }
-        if let Some(drafts) = self.feeds.in_front().git_draft.as_ref() {
-            pane.update(cx, |pane, cx| pane.drafts(drafts, cx));
+        if let Some(status) = self.feeds.in_front().git_status.as_ref() {
+            pane.update(cx, |pane, cx| pane.status(status, cx));
         }
         if let Some(hash) = self.git.wanted.take() {
             pane.update(cx, |pane, cx| pane.show_named_commit(hash, cx));
@@ -783,7 +1099,7 @@ impl Workbench {
         self.git.pane = Some(pane);
     }
 
-    /// Brings the project's Git tab forward on the commit `hash`.
+    /// Brings the project's Changes tab forward on the commit `hash`.
     pub(crate) fn open_commit(&mut self, hash: String, cx: &mut Context<Self>) {
         match self.git.pane.clone() {
             Some(pane) => pane.update(cx, |pane, cx| pane.show_named_commit(hash, cx)),
@@ -792,15 +1108,19 @@ impl Workbench {
         self.open_git(cx);
     }
 
-    /// Brings the project's Git tab to the front, opening one when it has none.
+    /// Brings the project's Changes tab to the front, opening one when it has none.
     pub fn open_git(&mut self, cx: &mut App) {
         self.take_keys_when_shown(TakesKeys::Git, cx);
         if let Some(project) = self.project() {
             self.open_in_front(OpenTab::new(
                 At::project(&project.id),
                 PaneKind::Git,
-                project.path.to_string_lossy(),
+                project.path.to_string_lossy().into_owned(),
             ));
         }
     }
+}
+
+pub(crate) fn first_line(text: &str) -> String {
+    text.trim().lines().next().unwrap_or_default().to_owned()
 }

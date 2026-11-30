@@ -282,6 +282,9 @@ pub struct ProjectGit {
     pub behind: u32,
     /// Something in it changed since its last commit.
     pub dirty: bool,
+    /// Number of changed files in the working tree.
+    #[serde(default)]
+    pub files: u32,
     /// The open pull request the branch is the head of, as its code host
     /// last said.
     #[serde(default, skip_serializing_if = "Option::is_none")]

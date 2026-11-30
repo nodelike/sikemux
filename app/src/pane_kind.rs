@@ -47,7 +47,7 @@ pub fn of(kind: PaneKind) -> Kind {
         PaneKind::Agent => kind_of(Icon::Agent, t!("Agent"), Never, true),
         PaneKind::Terminal => kind_of(Icon::Terminal, t!("Terminal"), Always, true),
         PaneKind::Files => kind_of(Icon::File, t!("Files"), WhenSaved, false),
-        PaneKind::Git => kind_of(Icon::Git, "Git", Always, true),
+        PaneKind::Git => kind_of(Icon::Git, t!("Changes"), Always, true),
         PaneKind::Desk => kind_of(Icon::PanelRight, t!("Desk"), Never, false),
         PaneKind::ProjectSettings => kind_of(Icon::Book, t!("Playbook"), Never, true),
         PaneKind::InstallSikemux => kind_of(Icon::Server, "Sikemux", Never, true),
@@ -82,7 +82,7 @@ pub const SURFACES: [Surface; 4] = [
     },
     Surface {
         kind: PaneKind::Git,
-        label: n!("Git"),
+        label: n!("Changes"),
         command: actions::FocusGit::ID,
     },
 ];

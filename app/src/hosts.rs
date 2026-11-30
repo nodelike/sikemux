@@ -10,8 +10,7 @@ use std::collections::HashMap;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::WindowExt;
 use gpui_kit::{App, Context, SharedString};
-use sikemux_agents::git::log::GitOverview;
-use sikemux_agents::git::status::ProjectRepo;
+use sikemux_agents::git::status::{GitStatus, ProjectRepo};
 use sikemux_calls::activity_log::ActivitySummary;
 use sikemux_calls::call;
 use sikemux_calls::hosts::AliasParams as HostAliasParams;
@@ -98,9 +97,8 @@ pub struct Feed {
     pub activity: Option<ActivitySummary>,
     pub mods: Option<ModList>,
     pub git_project_repo: Option<ProjectRepo>,
-    /// The repository's status, branches and log, or why they did not read.
-    pub git_overview: Option<Result<GitOverview, String>>,
-    pub git_draft: Option<Drafts>,
+    /// The repository's status, or why it did not read.
+    pub git_status: Option<Result<GitStatus, String>>,
     /// The worktree in front's pull requests.
     pub worktree_pulls: Option<PullList>,
     /// Whether it asks the person before a new device joins, once it has said.
@@ -145,8 +143,7 @@ impl Feed {
         self.activity = None;
         self.mods = None;
         self.git_project_repo = None;
-        self.git_overview = None;
-        self.git_draft = None;
+        self.git_status = None;
         self.worktree_pulls = None;
     }
 }

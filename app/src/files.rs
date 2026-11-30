@@ -21,7 +21,7 @@ use gpui_kit::{
 };
 #[cfg(feature = "drive")]
 use serde_json::json;
-use sikemux_agents::git::log::GitOverview;
+use sikemux_agents::git::status::GitStatus;
 use sikemux_view::layout::PaneKind;
 
 use crate::core::Target;
@@ -354,9 +354,9 @@ impl FileTree {
     }
 
     /// Takes in what git says of the project's files.
-    pub fn mark(&mut self, overview: &GitOverview) {
+    pub fn mark(&mut self, status: &GitStatus) {
         if let Some(root) = &self.root {
-            self.marks = git_marks(root, overview);
+            self.marks = git_marks(root, status);
         }
     }
 
@@ -431,9 +431,9 @@ impl Mark {
 
 /// Every changed file's letter and mark, and every folder holding changes with the most
 /// telling mark below it, by absolute path.
-fn git_marks(root: &Path, overview: &GitOverview) -> HashMap<PathBuf, (Option<char>, Mark)> {
+fn git_marks(root: &Path, status: &GitStatus) -> HashMap<PathBuf, (Option<char>, Mark)> {
     let mut marks: HashMap<PathBuf, (Option<char>, Mark)> = HashMap::new();
-    for file in &overview.status.files {
+    for file in &status.files {
         let path = file.path.as_str();
         let sides = [file.index, file.worktree];
         let Some((letter, mark)) = sides
