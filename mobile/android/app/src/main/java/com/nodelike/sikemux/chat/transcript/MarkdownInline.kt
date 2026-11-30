@@ -2,7 +2,6 @@ package com.nodelike.sikemux.chat.transcript
 
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.text.InlineTextContent
-import androidx.compose.foundation.text.appendInlineContent
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
@@ -35,6 +34,7 @@ import com.nodelike.sikemux.design.SikemuxPalette
 import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.design.mixedWith
 import com.nodelike.sikemux.haptics.Haptics
+import androidx.compose.foundation.text.appendInlineContent as composeAppendInlineContent
 
 @Composable
 fun RichProseText(
@@ -166,7 +166,7 @@ private class InlineMarkdownBuilder(
                             },
                         )
                     }
-                appendInlineContent(id, agent.written)
+                appendInline(id, agent.written)
             } else {
                 appendPlain(part.words)
             }
@@ -196,7 +196,7 @@ private class InlineMarkdownBuilder(
         HostFileRules.serviceMarkIcon(url)?.let { iconName ->
             PhoneIcons.named(iconName)?.let { vector ->
                 val id = registerInline(16f, 15f) { BrandMark(vector = vector, size = 12.dp, tint = linkInk) }
-                appendInlineContent(id, "")
+                appendInline(id, "")
             }
         }
         pushLink(
@@ -293,7 +293,7 @@ private class InlineMarkdownBuilder(
                 registerInline(15f, 14f) {
                     BrandMark(vector = PhoneIcons.File, size = 12.dp, tint = palette.inkDim)
                 }
-            appendInlineContent(iconId, "")
+            appendInline(iconId, "")
         }
         val plainCode = { FindText.words(MdElement.P(el.c), false) }
         if (imagePath != null) {
@@ -338,7 +338,7 @@ private class InlineMarkdownBuilder(
                     registerInline(15f, 14f) {
                         BrandMark(vector = PhoneIcons.File, size = 12.dp, tint = palette.inkDim)
                     }
-                appendInlineContent(iconId, "")
+                appendInline(iconId, "")
                 appendHostImageLink(imgPath) { appendNodes(el.c, false) }
             }
             else -> appendNodes(el.c, false)
@@ -366,6 +366,12 @@ private class InlineMarkdownBuilder(
                     },
                 )
             }
-        appendInlineContent(id, words.key)
+        appendInline(id, words.key)
     }
 }
+
+// Compose throws on an empty alternate text, which icon-only inlines would otherwise pass.
+internal fun AnnotatedString.Builder.appendInline(
+    id: String,
+    alternateText: String,
+) = composeAppendInlineContent(id, alternateText.ifEmpty { "\uFFFC" })

@@ -1,7 +1,6 @@
 package com.nodelike.sikemux.asks
 
 import androidx.compose.foundation.text.InlineTextContent
-import androidx.compose.foundation.text.appendInlineContent
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
@@ -21,6 +20,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.nodelike.sikemux.chat.transcript.appendInline
 import com.nodelike.sikemux.core.AgentFace
 import com.nodelike.sikemux.core.DeviceView
 import com.nodelike.sikemux.design.AgentBuddyMark
@@ -359,7 +359,7 @@ private class CallMdBuilder(
                             mark = { AskAgentMark(agent) },
                         )
                     }
-                appendInlineContent(id, agent.written)
+                appendInline(id, agent.written)
             } else {
                 append(words)
             }

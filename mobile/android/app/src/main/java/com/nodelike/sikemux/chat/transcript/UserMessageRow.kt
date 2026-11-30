@@ -14,7 +14,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.InlineTextContent
-import androidx.compose.foundation.text.appendInlineContent
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -220,7 +219,7 @@ private fun buildSentText(
                     InlineTextContent(Placeholder(widthSp.sp, 21.sp, PlaceholderVerticalAlign.TextCenter)) {
                         SentChipPill(chip, key, title, crew, thumbs, palette, callbacks)
                     }
-                appendInlineContent(id, key)
+                appendInline(id, key)
             }
         }
     return annotated to inlines
