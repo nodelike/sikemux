@@ -370,10 +370,26 @@ pub fn render(
             this,
             cx,
         ));
-    let version = match bench.connection.version.is_empty() {
-        true => t!("Version unknown").to_owned(),
-        false => t!("Version {version}", version = bench.connection.version),
+    let own = env!("CARGO_PKG_VERSION");
+    let version = match bench.connection.version.as_str() {
+        "" => t!("Version {version}", version = own),
+        core if core == own => t!("Version {version}", version = core),
+        core => t!("Version {own} (core {core})", own = own, core = core),
     };
+    let stale_restart = crate::updates::stale_window(bench).map(|_| {
+        let this = this.clone();
+        ui::Button::new(
+            "about-restart-update",
+            t!("Restart to update"),
+            ui::Variant::Primary,
+        )
+        .icon(Icon::Refresh)
+        .on_click(move |_, _, cx| {
+            this.update(cx, |bench, cx| {
+                crate::updates::restart_into_update(&bench.asks, cx)
+            })
+        })
+    });
     let (status_line, check) = match checked {
         Some((tone, last, check)) => (
             Some(
@@ -434,7 +450,7 @@ pub fn render(
                         .children(status_line),
                 ),
         )
-        .children(check);
+        .children(stale_restart.or(check));
     vec![
         rows::card(lit("Updates"), app, cx),
         rows::section(n!("Updates"), None, None, lit("Updates"), updates, cx),

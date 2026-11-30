@@ -1,6 +1,7 @@
 //! How updating this app stands: the rail's note, the screen an update that must be taken puts
 //! over the window, and installing it.
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -57,12 +58,47 @@ pub(crate) fn is_restarting() -> bool {
     RESTARTING.load(Ordering::SeqCst)
 }
 
+/// Path the app should re-exec when restarting into an update so an AppImage or
+/// Linux overlay/system install launches the new version instead of the old binary.
+pub(crate) fn restart_launcher() -> Option<PathBuf> {
+    if let Some(appimage) = std::env::var_os("APPIMAGE") {
+        return Some(appimage.into());
+    }
+    if let Some(folder) = std::env::var_os("APPDIR") {
+        return Some(std::path::Path::new(&folder).join("AppRun"));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::path::Path;
+        let exe = std::env::current_exe().ok()?;
+        let exe_str = exe.to_string_lossy();
+        let clean = Path::new(exe_str.strip_suffix(" (deleted)").unwrap_or(&exe_str));
+        let managed = clean == Path::new(sikemux_corekit::host_update::SYSTEM_APP)
+            || clean.starts_with(sikemux_corekit::host_update::OVERLAY_ROOT);
+        if managed {
+            for candidate in [
+                PathBuf::from(sikemux_corekit::host_update::LAUNCHER_APP),
+                PathBuf::from(sikemux_corekit::host_update::CURRENT_APP),
+                Path::new(sikemux_corekit::host_update::INSTALLED_APP).join("AppRun"),
+            ] {
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Starts the app again on the update in place. On Windows the core only fetched the release's
 /// installer, which the Sikemux service runs: it replaces the app and the core and opens the app
 /// again, so this hands over to it through the core.
-fn restart_into_update(asks: &UnboundedSender<Ask>, cx: &mut App) {
+pub(crate) fn restart_into_update(asks: &UnboundedSender<Ask>, cx: &mut App) {
     if RESTARTING.swap(true, Ordering::SeqCst) {
         return;
+    }
+    if let Some(launcher) = restart_launcher() {
+        cx.set_restart_path(launcher);
     }
     #[cfg(windows)]
     if sikemux_process::paths::update_setup().is_some_and(|setup| setup.is_file()) {
@@ -116,7 +152,8 @@ pub(crate) fn restart_when_idle(cx: &mut Context<Workbench>) {
         loop {
             let Ok((rested, asks)) = bench.update(cx, |bench, cx| {
                 let ready = pending(bench)
-                    .is_some_and(|update| update.by_itself && update.state == UpdateState::Ready);
+                    .is_some_and(|update| update.by_itself && update.state == UpdateState::Ready)
+                    || stale_window(bench).is_some();
                 let rested = ready.then(|| cx.try_global::<LastKey>().map(|key| key.0.elapsed()));
                 (rested, bench.asks.clone())
             }) else {
@@ -154,7 +191,111 @@ pub(crate) fn install_now(bench: &Workbench, cx: &mut App) {
         Some(update) if update.by_itself && update.state == UpdateState::Ready => {
             restart_into_update(&bench.asks, cx)
         }
+        None if stale_window(bench).is_some() => restart_into_update(&bench.asks, cx),
         _ => install(bench, false),
+    }
+}
+
+/// Returns the newer on-disk version when the connected core outran this window and an
+/// updated app binary is present on disk to restart into.
+pub(crate) fn stale_window_version(
+    own: &str,
+    core_version: &str,
+    disk_version: Option<&str>,
+    exe_replaced: bool,
+) -> Option<String> {
+    if !sikemux_corekit::build::older_version(own, core_version) {
+        return None;
+    }
+    if let Some(disk) = disk_version {
+        return sikemux_corekit::build::older_version(own, disk).then(|| disk.to_owned());
+    }
+    exe_replaced.then(|| core_version.to_owned())
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn plist_short_version(plist: &str) -> Option<&str> {
+    let (_, after_key) = plist.split_once("<key>CFBundleShortVersionString</key>")?;
+    let (_, after_open) = after_key.split_once("<string>")?;
+    let (version, _) = after_open.split_once("</string>")?;
+    let trimmed = version.trim();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+#[cfg(target_os = "linux")]
+fn disk_app_state() -> (Option<String>, bool) {
+    use std::path::Path;
+    let overlay_dir = Path::new(sikemux_corekit::host_update::CURRENT_LINK);
+    let overlay_ver = (Path::new(sikemux_corekit::host_update::CURRENT_APP).is_file()
+        || Path::new(sikemux_corekit::host_update::CURRENT_APP_DIR)
+            .join("AppRun")
+            .is_file())
+    .then(|| sikemux_corekit::host_update::read_version_file(overlay_dir))
+    .flatten();
+    let system_ver = Path::new(sikemux_corekit::host_update::SYSTEM_APP)
+        .is_file()
+        .then(|| {
+            sikemux_corekit::host_update::read_version_file(Path::new(
+                sikemux_corekit::host_update::SYSTEM_ROOT,
+            ))
+        })
+        .flatten();
+    let disk_version = match (overlay_ver, system_ver) {
+        (Some(ov), Some(sv)) => Some(if sikemux_corekit::build::older_version(&sv, &ov) {
+            ov
+        } else {
+            sv
+        }),
+        (Some(ov), None) => Some(ov),
+        (None, Some(sv)) => Some(sv),
+        (None, None) => None,
+    };
+    let exe_replaced = std::env::current_exe().is_ok_and(|exe| {
+        exe.to_str()
+            .and_then(|path| path.strip_suffix(" (deleted)"))
+            .is_some_and(|clean| Path::new(clean).is_file())
+    });
+    (disk_version, exe_replaced)
+}
+
+#[cfg(target_os = "macos")]
+fn disk_app_state() -> (Option<String>, bool) {
+    let version = std::env::current_exe().ok().and_then(|exe| {
+        let contents = exe.parent()?.parent()?;
+        let plist = std::fs::read_to_string(contents.join("Info.plist")).ok()?;
+        plist_short_version(&plist).map(str::to_owned)
+    });
+    (version, false)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn disk_app_state() -> (Option<String>, bool) {
+    (None, false)
+}
+
+/// Newer app version waiting on disk after the core updated ahead of this window.
+pub(crate) fn stale_window(bench: &Workbench) -> Option<String> {
+    let own = env!("CARGO_PKG_VERSION");
+    let core_version = if !bench.connection.version.is_empty() {
+        bench.connection.version.as_str()
+    } else {
+        bench.reads.update.as_ref()?.current.as_str()
+    };
+    if !sikemux_corekit::build::older_version(own, core_version) {
+        return None;
+    }
+    let (disk_version, exe_replaced) = disk_app_state();
+    stale_window_version(own, core_version, disk_version.as_deref(), exe_replaced)
+}
+
+/// Schedules an idle restart when the running window is older than the core and the
+/// updated app binary is already on disk.
+pub(crate) fn check_stale_window(bench: &Workbench, cx: &mut Context<Workbench>) {
+    if stale_window(bench).is_some() {
+        if let Some(launcher) = restart_launcher() {
+            cx.set_restart_path(launcher);
+        }
+        restart_when_idle(cx);
     }
 }
 
@@ -268,6 +409,24 @@ pub(crate) fn tell_put_back(bench: &mut Workbench, cx: &mut Context<Workbench>) 
 /// screen; with no update, the quiet note that a nightly's notes wait unread.
 pub fn rail_chip(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement> {
     let Some(update) = pending(bench) else {
+        if let Some(version) = stale_window(bench) {
+            let own = env!("CARGO_PKG_VERSION");
+            let tip = format!(
+                "{}\n{}",
+                t!(
+                    "v{version} is installed; this window is running v{own}.",
+                    version = version,
+                    own = own
+                ),
+                t!("It restarts once you leave the keys for 10 minutes; terminals and chats carry over.")
+            );
+            let chip =
+                ui::Button::new("rail-update", t!("Restart to update"), ui::Variant::Primary)
+                    .icon(Icon::Refresh)
+                    .tooltip(tip)
+                    .on_click(cx.listener(|bench, _, _, cx| restart_into_update(&bench.asks, cx)));
+            return Some(rail_slot(chip));
+        }
         return news_note(bench, cx);
     };
     let version = available_version(update);
@@ -525,7 +684,7 @@ pub(crate) fn install_button(update: &UpdateStatus) -> (String, bool) {
 mod tests {
     use sikemux_view::updates::{UpdateRelease, UpdateState, UpdateStatus};
 
-    use super::is_pending_for;
+    use super::{is_pending_for, plist_short_version, stale_window_version};
 
     fn status_with(version: &str) -> UpdateStatus {
         UpdateStatus {
@@ -557,5 +716,36 @@ mod tests {
         let stable = status_with("0.6.4");
         assert!(is_pending_for(&stable, "0.6.4-nightly.733"));
         assert!(!is_pending_for(&stable, "0.6.4"));
+    }
+
+    #[test]
+    fn detects_stale_window_when_core_and_disk_binary_are_newer() {
+        assert_eq!(
+            stale_window_version("0.6.1-nightly.22", "0.6.4", Some("0.6.4"), false),
+            Some("0.6.4".into())
+        );
+        assert_eq!(
+            stale_window_version("0.6.4", "0.6.4", Some("0.6.4"), false),
+            None
+        );
+        assert_eq!(
+            stale_window_version("0.6.1-nightly.22", "0.6.4", Some("0.6.1-nightly.22"), false),
+            None
+        );
+        assert_eq!(
+            stale_window_version("0.6.1-nightly.22", "0.6.4", None, true),
+            Some("0.6.4".into())
+        );
+        assert_eq!(
+            stale_window_version("0.6.1-nightly.22", "0.6.4", None, false),
+            None
+        );
+    }
+
+    #[test]
+    fn reads_short_version_from_info_plist() {
+        let plist =
+            "<dict><key>CFBundleShortVersionString</key>\n<string>0.6.4-nightly.42</string></dict>";
+        assert_eq!(plist_short_version(plist), Some("0.6.4-nightly.42"));
     }
 }

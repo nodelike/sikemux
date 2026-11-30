@@ -432,9 +432,9 @@ impl Workbench {
                 crate::updates::tell_put_back(self, cx);
                 if now && !already {
                     // The core put the update in place of this app; opening the app again starts it.
-                    // An AppImage runs from a mount that goes with this process, and an unpacked one
-                    // from a folder the update replaced, so each starts again from its own launcher.
-                    if let Some(launcher) = appimage_launcher() {
+                    // An AppImage runs from a mount that goes with this process, and a Linux
+                    // package or overlay from a versioned folder, so each restarts via its launcher.
+                    if let Some(launcher) = crate::updates::restart_launcher() {
                         cx.set_restart_path(launcher);
                     }
                     if self
@@ -452,6 +452,8 @@ impl Workbench {
                         let asks = self.asks.clone();
                         cx.defer(move |cx| crate::updates::restart_when_keys_rest(asks, cx));
                     }
+                } else {
+                    crate::updates::check_stale_window(self, cx);
                 }
                 self.redraw(PartSet::SIDE | PartSet::STAGE | PartSet::SHELL, cx);
             }
@@ -851,13 +853,6 @@ impl Workbench {
             _ => {}
         }
     }
-}
-
-fn appimage_launcher() -> Option<std::path::PathBuf> {
-    if let Some(appimage) = std::env::var_os("APPIMAGE") {
-        return Some(appimage.into());
-    }
-    std::env::var_os("APPDIR").map(|folder| std::path::Path::new(&folder).join("AppRun"))
 }
 
 /// Keeps `value` decoded in `slot`, and says whether it differs from what was kept. An answer

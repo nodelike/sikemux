@@ -74,6 +74,7 @@ impl Workbench {
                     });
                     self.usage_wanted = true;
                 }
+                crate::updates::check_stale_window(self, cx);
                 self.on_screen = None;
                 self.desk_news.sent = None;
                 self.desks_moved(cx);
