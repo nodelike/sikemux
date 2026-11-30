@@ -129,7 +129,7 @@ class ProviderSignIn(
 
     private companion object {
         const val SIGN_INS = "v1/client/sign_ins"
-        const val GOOGLE_TOKEN = "oauth_token_google"
+        const val GOOGLE_TOKEN = "google_one_tap"
         const val NONCE = "rotating_token_nonce"
         const val TRY_AGAIN = "Something went wrong; try again."
         const val UNSUPPORTED_SIGN_IN =
