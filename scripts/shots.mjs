@@ -5,10 +5,11 @@
  * incremental. The "before" of each picture is the last one taken under the same scene name.
  *
  *   node scripts/shots.mjs mac <commit> <film scene>...       film/scenes/<scene>.film, its snaps
- *   node scripts/shots.mjs phone <commit> <showcase scene>... mobile/showcase/capture.mjs scenes
+ *   node scripts/shots.mjs phone <commit>                     builds the native Android app on the showcase's data,
+ *                                                             then prints the sim calls that take each picture
  *   node scripts/shots.mjs iphone <commit>                    builds the iPhone app on the showcase's data,
  *                                                             then prints the sim calls that take each picture
- *   node scripts/shots.mjs iphone <commit> --compare  once its pictures are in <out>/after
+ *   node scripts/shots.mjs phone|iphone <commit> --compare    once its pictures are in <out>/after
  *     [--out <folder>]   default ~/Library/Caches/com.nodelike.sikemux/shots/out/<commit>
  *
  * It writes compare.html beside the pictures, each pair stacked at full width, for page_show.
@@ -41,10 +42,10 @@ const PLATFORMS = { mac: shootMac, phone: shootPhone, iphone: buildIphone };
 if (
   !PLATFORMS[platform] ||
   !wanted ||
-  (scenes.length === 0 && platform !== "iphone")
+  (scenes.length === 0 && platform === "mac")
 ) {
   console.error(
-    "usage: node scripts/shots.mjs mac|phone <commit> <scene>... | iphone <commit> [--compare] [--out <folder>]",
+    "usage: node scripts/shots.mjs mac <commit> <scene>... | phone|iphone <commit> [--compare] [--out <folder>]",
   );
   process.exit(2);
 }
@@ -311,33 +312,56 @@ async function shootMac(side) {
   }
 }
 
+const androidApps = join(here, "mobile/android/app/build/shots");
+
 async function shootPhone(side) {
-  const installed =
+  const android = join(checkout, "mobile/android");
+  const built =
     (await run(
       "pnpm",
       ["install", "--silent", "--frozen-lockfile", "--prefer-offline"],
       checkout,
     )) +
     (await run(
-      "pnpm",
-      ["install", "--silent", "--frozen-lockfile", "--prefer-offline"],
-      join(checkout, "mobile"),
+      "mobile/android/scripts/build-core.sh",
+      ["--abis", "arm64-v8a"],
+      checkout,
+      cargoPath,
+    )) +
+    (await run(
+      "./gradlew",
+      [":app:assembleDevDebug", "-PabiFilters=arm64-v8a", "--no-daemon"],
+      android,
+      cargoPath,
+      { timeoutMs: PHONE_TIMEOUT_MS },
     ));
-  say(`${side}: installed in ${Math.round(installed)} s`);
-  await run(
-    "node",
-    [
-      "showcase/capture.mjs",
-      ...scenes,
-      "--port",
-      "8797",
-      "--out",
-      join(out, side),
-    ],
-    join(checkout, "mobile"),
-    cargoPath,
-    { timeoutMs: PHONE_TIMEOUT_MS },
+  say(`${side}: built in ${Math.round(built)} s`);
+  if (!existsSync(showcaseData))
+    await run(
+      "node",
+      ["showcase/export.mjs", showcaseData],
+      join(checkout, "mobile"),
+      cargoPath,
+    );
+  mkdirSync(androidApps, { recursive: true });
+  rmSync(join(androidApps, `${side}.apk`), { force: true });
+  cpSync(
+    join(
+      android,
+      "app/build/outputs/apk/dev/debug/app-dev-arm64-v8a-debug.apk",
+    ),
+    join(androidApps, `${side}.apk`),
   );
+}
+
+function androidSteps() {
+  console.log(`The app is built. Take each picture with the sim tool:
+  sim attach
+  sim install ${relative(here, join(androidApps, "after.apk"))}
+  sim launch com.nodelike.sikemux.mobile.dev
+  (or pass showcase extras via ShowcaseHarness: --ez showcase true --es showcase_scene home|chat|asks|artifacts|terminals|settings)
+  sim screenshot, saving the picture as ${relative(here, join(out, "after"))}/<name>.jpg
+then run this again with --compare for compare.html; a picture keeps its name across commits to have a before.`);
 }
 
 /** sim install takes an app only from inside the caller's project, so it is copied into its ignored build folder. */
@@ -350,7 +374,7 @@ async function buildIphone(side) {
     (await run(
       "pnpm",
       ["install", "--silent", "--frozen-lockfile", "--prefer-offline"],
-      join(checkout, "mobile"),
+      checkout,
     )) +
     (await run("scripts/build-core.sh", ["--sim-only"], ios)) +
     (await run("xcodegen", ["generate", "--quiet"], ios)) +
@@ -515,6 +539,8 @@ try {
 }
 if (platform === "iphone") {
   iphoneSteps();
+} else if (platform === "phone") {
+  androidSteps();
 } else {
   compare();
   say(`wrote ${join(out, "compare.html")}`);

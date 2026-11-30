@@ -22,7 +22,6 @@ on:
       - "crates/sikemux-corekit/src/themes.rs"
       - "crates/sikemux-markdown/**"
       - "crates/sikemux-markdown-wasm/**"
-      - mobile/app/certs/updates-certificate.pem
       - .github/workflows/server.yml
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]

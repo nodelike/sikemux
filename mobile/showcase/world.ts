@@ -20,10 +20,10 @@ import type {
   ToolDetail,
   TurnState,
 } from '@shared/wire.generated';
-import ADAPTER_HUNT from './recorded/adapter-hunt.json';
-import LOGIN_FIX from './recorded/login-fix.json';
-import PAGE_SHOWN from './recorded/page-shown.json';
-import SIGNUP_CHECK from './recorded/signup-check.json';
+import ADAPTER_HUNT from './recorded/adapter-hunt.json' with { type: 'json' };
+import LOGIN_FIX from './recorded/login-fix.json' with { type: 'json' };
+import PAGE_SHOWN from './recorded/page-shown.json' with { type: 'json' };
+import SIGNUP_CHECK from './recorded/signup-check.json' with { type: 'json' };
 
 export const CORE = 'showcase0000000000000000000000000000000000000000000000000000core';
 export const HOST = { name: 'MacBook Pro', model: 'MacBook Pro' };

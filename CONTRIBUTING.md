@@ -41,7 +41,7 @@ Terminals, agents and tasks run in a separate process, the core (`sikemux core`)
 
 ### The mobile app
 
-The phone apps live in `mobile/`. The iPhone app is native SwiftUI in `mobile/ios`; the Android app is the Expo app in `mobile/app`, which with `mobile/native` and the rest of `mobile/` is a pnpm workspace of its own, so nothing in it is installed or checked with the desktop app. Both link `crates/sikemux-mobile`, the core's own client, pairing and iroh connection, through UniFFI: Swift bindings for the iPhone, and for Android `@sikemux/native`, a Turbo Module that `uniffi-bindgen-react-native` generates. [ADR 0008](docs/architecture/0008-mobile-app-expo-and-rust-client.md) records why.
+The phone apps live in `mobile/`. The iPhone app is native SwiftUI in `mobile/ios`, and the Android app is native Kotlin + Jetpack Compose in `mobile/android`. Both link `crates/sikemux-mobile`, the core's own client, pairing and iroh connection, directly through UniFFI (Swift bindings for iPhone, Kotlin bindings for Android).
 
 You need rustup's Rust (Homebrew's Rust ignores `rust-toolchain.toml` and has no phone targets), and `rust-toolchain.toml` lists the phone targets, so rustup installs them with the toolchain. For the iPhone you need Xcode with its Metal toolchain (`xcodebuild -downloadComponent MetalToolchain`, once) and XcodeGen (`brew install xcodegen`):
 
@@ -53,24 +53,23 @@ xcodebuild -project Sikemux.xcodeproj -scheme Sikemux -sdk iphonesimulator -deri
 
 Run `build-core.sh` again after changing `sikemux-mobile`, `sikemux-client` or the protocol in `sikemux-wire`; without `--sim-only` it adds the device slice, and `--profile mobile` builds with the small profile releases use. The Debug configuration is Sikemux Dev, which installs beside the release app. CI and releases build with the newest Xcode 26 (`.github/actions/setup-xcode-ios`): Xcode 27 dithers the app icon's flattened renditions, so the same icon costs 2.5 MB more there, and an archive made with it locally is that much larger than a release. Everything under `mobile/ios/build/` and the generated project are build output and are not committed. The Swift follows `mobile/ios/.swift-format`, which Mobile CI checks; run `xcrun swift-format format --in-place --configuration .swift-format` in `mobile/ios` on the files you changed; the generated `*.generated.swift` files are left as their generators write them.
 
-For Android you need the NDK and `cargo-ndk`:
+For Android you need JDK 17, the Android SDK + NDK, and `cargo-ndk`:
 
 ```bash
 cargo install cargo-ndk
-cd mobile
-pnpm install
-pnpm run doctor             # checks the toolchain, the Android SDK and what is built
-pnpm native:android         # builds the Rust client for Android and generates its bindings
-pnpm android                # builds the development app and runs it on a device or emulator
+mobile/android/scripts/build-core.sh --abis arm64-v8a
+cd mobile/android
+./gradlew :app:ktlintCheck :app:detekt :app:checkArchitecture :app:testProdDebugUnitTest
+./gradlew :app:assembleDevDebug
 ```
 
-`pnpm native:android:release` builds with the `mobile` profile that release runs require. These scripts put `~/.cargo/bin` first on `PATH` themselves and stop if the toolchain or a target is missing. `pnpm clean` deletes the generated native project and bindings. The app needs a development build; Expo Go cannot load `@sikemux/native`. To pair a phone with your Mac, turn on Settings, Devices in a dev build of Sikemux.
+Use `--profile mobile` when building release binaries (`./gradlew :app:assembleProdRelease`), and `node mobile/android/scripts/check-apk-size.mjs` enforces the 15 MiB size and 16 KB ELF alignment gates. To pair a phone with your Mac, turn on Settings, Devices in a dev build of Sikemux.
 
-`pnpm check` in `mobile/` runs the phone's typecheck, lint, Prettier check and unit tests (vitest, with stand-ins for React Native and the native modules in `mobile/app/test/mocks`). Its lint also fails if anything `shared/` imports reaches a desktop-only package or a file outside `shared/` and `server/protocol`, which the phone and the share page cannot bundle; the repo's `pnpm lint` runs that check too.
+Mobile contract tests live in `mobile/test/*.node-test.mjs` (`pnpm mobile-contracts:test`), and the root `pnpm lint` runs `mobile/scripts/check-shared-imports.mjs` to ensure `shared/` stays free of DOM-only packages.
 
 #### Designing phone screens
 
-Every phone screen is drawn first in `mobile/design/screens.src.html`, with the Mac app's own icons and fonts. A design change starts there, before the app: run `pnpm design` in `mobile/` and open http://127.0.0.1:8791/mobile/design/screens.html, which rebuilds on each reload. In the PR, add a screenshot of each screen you changed or added from that page, so the design is reviewed before the code. `{{IconName}}` or `{{IconName:size}}` in the file draws one of the app's icons. The glyphs the phone draws itself live in `shared/ui/drawnIcons.ts`, which the Android app and the page read and `scripts/generate-notch-icons.mjs` turns into the iPhone app's icons.
+Every phone screen is drawn first in `mobile/design/screens.src.html`, with the Mac app's own icons and fonts. A design change starts there, before the app: run `node mobile/design/build.mjs --serve` and open http://127.0.0.1:8791/mobile/design/screens.html, which rebuilds on each reload. In the PR, add a screenshot of each screen you changed or added from that page, so the design is reviewed before the code. `{{IconName}}` or `{{IconName:size}}` in the file draws one of the app's icons. The glyphs the phone draws itself live in `shared/ui/drawnIcons.ts`, which `scripts/generate-notch-icons.mjs` and `scripts/generate-android-icons.mjs` turn into native iPhone and Android icons.
 
 ### The accounts server
 

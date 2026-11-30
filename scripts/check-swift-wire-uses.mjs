@@ -20,7 +20,6 @@ const GENERATOR_INPUTS = [
   "crates",
   "scripts/generate-wire-types.mjs",
   "helpers/notch/wire.json",
-  "mobile/app/wire.json",
 ];
 
 const git = (...args) =>
@@ -50,9 +49,24 @@ function declared(checkout) {
 const before = mkdtempSync(join(tmpdir(), "swift-wire-base-"));
 let gone;
 try {
+  const phoneWire = git(
+    "ls-tree",
+    "--name-only",
+    base,
+    "mobile/wire.json",
+    "mobile/app/wire.json",
+  )
+    .split("\n")
+    .find(Boolean);
   const archive = execFileSync(
     "git",
-    ["archive", base, "--", ...GENERATOR_INPUTS],
+    [
+      "archive",
+      base,
+      "--",
+      ...GENERATOR_INPUTS,
+      ...(phoneWire ? [phoneWire] : []),
+    ],
     {
       cwd: root,
       maxBuffer: 1 << 30,

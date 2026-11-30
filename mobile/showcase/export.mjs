@@ -5,8 +5,7 @@
  *   node showcase/export.mjs <out.json>
  */
 import { execFileSync, spawn } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
@@ -40,20 +39,11 @@ globalThis.fetch = async (url, request) => {
   return { json: async () => trees };
 };
 
-const work = mkdtempSync(join(tmpdir(), 'sxshowcase'));
 try {
-  const entry = join(work, 'entry.ts');
-  writeFileSync(
-    entry,
-    `export * from ${JSON.stringify(join(here, 'native.ts'))};\nexport { RECORDED } from ${JSON.stringify(join(here, 'world.ts'))};\n`,
-  );
-  const bundle = join(work, 'native.mjs');
-  execFileSync(
-    join(here, '../app/node_modules/.bin/esbuild'),
-    [entry, '--bundle', '--platform=node', '--format=esm', `--outfile=${bundle}`, '--log-level=warning'],
-    { stdio: 'inherit' },
-  );
-  const { Device, RECORDED } = await import(pathToFileURL(bundle).href);
+  const [{ Device }, { RECORDED }] = await Promise.all([
+    import(pathToFileURL(join(here, 'native.ts')).href),
+    import(pathToFileURL(join(here, 'world.ts')).href),
+  ]);
   let view;
   const connection = await new Device().connect('', {
     events: (events) => (view ??= JSON.parse(events[0].inner.viewJson)),
@@ -76,5 +66,4 @@ try {
   console.error(`wrote ${out}`);
 } finally {
   parser.kill();
-  rmSync(work, { recursive: true, force: true });
 }

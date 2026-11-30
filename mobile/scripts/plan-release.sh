@@ -3,7 +3,7 @@
 # outputs as name=value lines.
 #   plan-release.sh nightly          main's next nightly, or skip=true when no phone code changed
 #                                    since the last phone release. Writes the nightly's version into
-#                                    app.json and project.yml and its notes into RELEASE_NOTES.md.
+#                                    project.yml and its notes into RELEASE_NOTES.md.
 #   plan-release.sh mobile-v<ver>    a pushed tag. A stable one names the nightly it promotes: the
 #                                    newest before it whose phone code it shares.
 set -euo pipefail
@@ -13,11 +13,10 @@ PHONE=(mobile shared crates/sikemux-mobile crates/sikemux-wire crates/sikemux-cl
 NOTES=mobile/RELEASE_NOTES.md
 NOTES_LIMIT=480
 
-app_version() { node -p "require('./mobile/app/app.json').expo.version"; }
+app_version() { sed -n 's/^ *MARKETING_VERSION: *//p' mobile/ios/project.yml; }
 
 version_code() {
-  (cd mobile/app && SIKEMUX_MOBILE_VERSION="$1" APP_VARIANT=production \
-    node -p "require('./app.config.js')({ config: require('./app.json').expo }).android.versionCode")
+  node mobile/scripts/version-code.mjs "$1" "$(app_version)"
 }
 
 nightly() {
@@ -32,9 +31,8 @@ nightly() {
   base="$(app_version)"
   if git rev-parse -q --verify "refs/tags/mobile-v$base" >/dev/null; then
     IFS=. read -r major minor patch <<<"$base"
-    sed -i.bak "s/\"version\": \"$base\"/\"version\": \"$major.$minor.$((patch + 1))\"/" mobile/app/app.json
     sed -i.bak "s/^\( *MARKETING_VERSION: *\)$base\$/\1$major.$minor.$((patch + 1))/" mobile/ios/project.yml
-    rm -f mobile/app/app.json.bak mobile/ios/project.yml.bak
+    rm -f mobile/ios/project.yml.bak
     base="$major.$minor.$((patch + 1))"
   fi
   n="$(git tag -l "mobile-v$base-nightly.*" | sed 's/.*-nightly\.//' | sort -n | tail -1)"
@@ -59,7 +57,7 @@ tagged() {
   version="${tag#mobile-v}"
   base="$(app_version)"
   if [[ "${version%%-*}" != "$base" ]]; then
-    echo "::error::Tag $tag is not a release of $base, the version in mobile/app/app.json" >&2
+    echo "::error::Tag $tag is not a release of $base, the version in mobile/ios/project.yml" >&2
     exit 1
   fi
   case "$version" in
@@ -81,9 +79,8 @@ tagged() {
   fi
 }
 
-ios_version="$(sed -n 's/^ *MARKETING_VERSION: *//p' mobile/ios/project.yml)"
-[[ "$ios_version" == "$(app_version)" ]] || {
-  echo "::error::mobile/ios/project.yml is at $ios_version and mobile/app/app.json at $(app_version): release both at one version" >&2
+[[ -n "$(app_version)" ]] || {
+  echo "::error::mobile/ios/project.yml is missing MARKETING_VERSION" >&2
   exit 1
 }
 

@@ -43,7 +43,6 @@ docs/research/
 /mobile/ios/Sikemux/Core/Wire.generated.swift
 /mobile/ios/Shared/Notify/Card.generated.swift
 /mobile/ios/Shared/Glance/Glance.generated.swift
-/mobile/app/modules/notify/android/src/main/java/com/nodelike/sikemux/notify/Card.generated.kt
 
 # Written by scripts/generate-notch-{icons,sources}.mjs, which the notch's build and
 # mobile/ios/scripts/build-core.sh run first.

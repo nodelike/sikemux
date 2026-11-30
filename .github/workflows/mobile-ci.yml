@@ -36,7 +36,7 @@ on:
       - "server/protocol/**"
       - "shared/**"
       - .github/workflows/mobile-ci.yml
-      - .github/workflows/mobile-update.yml
+      - .github/workflows/mobile-release.yml
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     paths: *paths
@@ -74,6 +74,9 @@ jobs:
 
       - name: Install the codegen dependencies
         run: pnpm install --frozen-lockfile
+
+      - name: Run mobile contract tests
+        run: node --test mobile/test/*.node-test.mjs
 
       - name: Setup Android
         uses: ./.github/actions/setup-android
@@ -155,6 +158,9 @@ jobs:
 
       - name: Install the icon generators' dependencies
         run: pnpm install --frozen-lockfile
+
+      - name: Run mobile contract tests
+        run: node --test mobile/test/*.node-test.mjs
 
       - name: Install XcodeGen
         run: scripts/install-xcodegen.sh

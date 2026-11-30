@@ -5,6 +5,7 @@
 // rather than guess. The outputs are build output: each client's build runs this first,
 // and it leaves an output untouched while its contents are the same.
 
+import { existsSync } from "node:fs";
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 
@@ -103,8 +104,12 @@ const {
 );
 
 /** The calls the phone makes, which it says itself: the Mac reads the Rust, so nothing else reads the table. */
+const phoneWirePath =
+  shapesOf && !existsSync(resolve(root, "mobile/wire.json"))
+    ? "mobile/app/wire.json"
+    : "mobile/wire.json";
 const { calls: PHONE_CALLS } = JSON.parse(
-  await readFile(resolve(root, "mobile/app/wire.json"), "utf8"),
+  await readFile(resolve(root, phoneWirePath), "utf8"),
 );
 
 /** Limits the clients check before they send, read from where the core enforces them. */
@@ -131,8 +136,6 @@ const OUTPUTS = {
   notch: "helpers/notch/Sources/NotchKit/Wire.generated.swift",
   cardSwift: "mobile/ios/Shared/Notify/Card.generated.swift",
   glanceSwift: "mobile/ios/Shared/Glance/Glance.generated.swift",
-  cardKotlin:
-    "mobile/app/modules/notify/android/src/main/java/com/nodelike/sikemux/notify/Card.generated.kt",
   androidKotlin:
     "mobile/android/app/build/generated/wire/com/nodelike/sikemux/core/Wire.generated.kt",
 };
@@ -931,7 +934,7 @@ function typescript(roots, preamble) {
 }
 
 /**
- * The methods the phone calls, as mobile/app/wire.json names them, from the core's `calls!` rows that name
+ * The methods the phone calls, as mobile/wire.json names them, from the core's `calls!` rows that name
  * their params and answer, as `"method" Marker (Params) -> Answer`.
  */
 function coreCalls() {
@@ -954,9 +957,7 @@ function coreCalls() {
   return PHONE_CALLS.map((method) => {
     const row = rows.get(method);
     if (!row)
-      fail(
-        `mobile/app/wire.json names ${method}, which calls.rs does not type`,
-      );
+      fail(`mobile/wire.json names ${method}, which calls.rs does not type`);
     return {
       method,
       takes: parseType(row.takes, row.file),
@@ -1250,112 +1251,8 @@ ${closure(CARD_ROOTS)
 `;
 }
 
-const kotlinDocs = (lines, indent) =>
-  lines.length ? `${indent}/** ${lines.join(" ")} */\n` : "";
 const kotlinCase = (name) =>
   words(name.replaceAll("-", "_")).join("_").toUpperCase();
-
-/** The card in Kotlin, read from org.json, which the phone's Android code already uses. */
-function cardKotlin() {
-  const typeOf = (type) => {
-    switch (type.kind) {
-      case "string":
-        return "String";
-      case "bool":
-        return "Boolean";
-      case "int":
-        return "Long";
-      case "float":
-        return "Double";
-      case "named":
-        return type.name;
-      case "option":
-        return `${typeOf(type.of)}?`;
-      case "list":
-        return `List<${typeOf(type.of)}>`;
-      default:
-        fail(`Kotlin cannot read ${type.kind}`);
-    }
-  };
-  const declarations = closure(CARD_ROOTS);
-  const kinds = new Map(declarations.map((d) => [d.name, d.kind]));
-  const read = (type, key) => {
-    switch (type.kind) {
-      case "string":
-        return `json.getString(${key})`;
-      case "bool":
-        return `json.getBoolean(${key})`;
-      case "int":
-        return `json.getLong(${key})`;
-      case "float":
-        return `json.getDouble(${key})`;
-      case "named":
-        if (kinds.get(type.name) !== "strings")
-          fail(`Kotlin reads only strings enums, not ${type.name}`);
-        return `${type.name}.of(json.getString(${key}))`;
-      case "option":
-        return `if (json.isNull(${key})) null else ${read(type.of, key)}`;
-      case "list":
-        if (type.of.kind !== "named" || kinds.get(type.of.name) !== "struct")
-          fail(`Kotlin reads only lists of structs, not of ${type.of.kind}`);
-        return `json.getJSONArray(${key}).let { list -> (0 until list.length()).mapNotNull { ${type.of.name}.of(list.getJSONObject(it)) } }`;
-      default:
-        fail(`Kotlin cannot read ${type.kind}`);
-    }
-  };
-  const declare = (d) => {
-    if (d.kind === "strings") {
-      const cases = d.variants
-        .filter((v) => !v.other)
-        .map(
-          (v) =>
-            `${kotlinDocs(v.docs, "  ")}  ${kotlinCase(v.name)}(${JSON.stringify(v.name)}),`,
-        );
-      return `${kotlinDocs(d.docs, "")}enum class ${d.name}(val wire: String) {
-${cases.join("\n")}
-  /** One added after this build. */
-  UNKNOWN("");
-
-  companion object {
-    fun of(wire: String): ${d.name} = entries.firstOrNull { it.wire == wire } ?: UNKNOWN
-  }
-}`;
-    }
-    if (d.kind !== "struct") fail(`Kotlin cannot read ${d.name}`);
-    const fields = d.fields.map((f) => {
-      const optional = f.mayBeAbsent && f.type.kind !== "option";
-      const type = optional ? { kind: "option", of: f.type } : f.type;
-      return { ...f, type };
-    });
-    return `${kotlinDocs(d.docs, "")}data class ${d.name}(
-${fields.map((f) => `${kotlinDocs(f.docs, "  ")}  val ${f.name}: ${typeOf(f.type)},`).join("\n")}
-) {
-  companion object {
-    /** Null when \`json\` is not one. */
-    fun of(json: JSONObject): ${d.name}? =
-      try {
-        ${d.name}(
-${fields.map((f) => `          ${f.name} = ${read(f.type, JSON.stringify(f.name))},`).join("\n")}
-        )
-      } catch (_: JSONException) {
-        null
-      }
-  }
-}`;
-  };
-  const pkg = /java\/(.+)\/[^/]+$/
-    .exec(OUTPUTS.cardKotlin)[1]
-    .replaceAll("/", ".");
-  return `// ${BANNER}
-
-package ${pkg}
-
-import org.json.JSONException
-import org.json.JSONObject
-
-${declarations.map(declare).join("\n\n")}
-`;
-}
 
 /**
  * Names Apple's frameworks, the app's own code and its Rust bridge (`SikemuxCore`) give their types, which a wire
@@ -1768,7 +1665,7 @@ protocol PhoneCallable: Sendable {
     static var method: String { get }
 }
 
-/// The core's calls the phone makes, as mobile/app/wire.json names them.
+/// The core's calls the phone makes, as mobile/wire.json names them.
 enum PhoneCall {
 ${callNames.map((name) => `    enum ${name} {}`).join("\n")}
 }
@@ -2533,7 +2430,7 @@ interface PhoneCallable<Params, Answer> {
     val answerSerializer: KSerializer<Answer>
 }
 
-/** The core's calls the phone makes, as mobile/app/wire.json names them. */
+/** The core's calls the phone makes, as mobile/wire.json names them. */
 object PhoneCall {
 ${calls
   .map((call, index) => {
@@ -2710,7 +2607,6 @@ if (shapesOf) {
     [OUTPUTS.notch, swift()],
     [OUTPUTS.cardSwift, cardSwift()],
     [OUTPUTS.glanceSwift, glanceSwift],
-    [OUTPUTS.cardKotlin, cardKotlin()],
     [OUTPUTS.androidKotlin, await phoneKotlin()],
   ];
   if (!checkOnly) {

@@ -9,7 +9,7 @@ on:
   push:
     tags: ["mobile-v*"]
   workflow_run:
-    workflows: [CI]
+    workflows: [CI, "Mobile CI"]
     types: [completed]
     branches: [main]
   workflow_dispatch:
@@ -73,7 +73,6 @@ jobs:
         with:
           name: phone-plan
           path: |
-            mobile/app/app.json
             mobile/ios/project.yml
             mobile/RELEASE_NOTES.md
           if-no-files-found: error
@@ -84,7 +83,7 @@ jobs:
         if: steps.plan.outputs.version != ''
         env:
           VERSION: ${{ steps.plan.outputs.version }}
-        run: node mobile/app/scripts/play-release.mjs notes "$VERSION"
+        run: node mobile/scripts/play-release.mjs notes "$VERSION"
 
   # GitHub refuses the publish job's token a tag on a commit whose workflow files no branch has, and
   # main's can change while the nightly builds, so this branch has them until the tag is made. A
@@ -307,7 +306,7 @@ jobs:
           COMMIT: ${{ needs.plan.outputs.commit }}
           TAG: ${{ needs.plan.outputs.tag }}
         run: |
-          notes="$(node mobile/app/scripts/play-release.mjs notes "$VERSION")"
+          notes="$(node mobile/scripts/play-release.mjs notes "$VERSION")"
           node mobile/android/scripts/write-nightly-manifest.mjs \
             --version "$VERSION" \
             --version-code "$BUILD" \
@@ -330,7 +329,7 @@ jobs:
           # A pushed tag is already there; a nightly from main gets its tag made here.
           if [[ "$GITHUB_EVENT_NAME" == push ]]; then flags+=(--verify-tag); else flags+=(--target "$SHA"); fi
           [[ "$CHANNEL" == "nightly" ]] && flags+=(--prerelease)
-          notes="$(node mobile/app/scripts/play-release.mjs notes "$VERSION")
+          notes="$(node mobile/scripts/play-release.mjs notes "$VERSION")
 
           Built from $(git rev-parse --short HEAD). Install the APK on your Android phone. A copy installed from Google Play cannot update this one, or the other way round: to switch, uninstall first."
           assets=("dist/Sikemux_${VERSION}_android.apk")
@@ -352,7 +351,7 @@ jobs:
         env:
           PLAY_SERVICE_ACCOUNT: ${{ secrets.PLAY_SERVICE_ACCOUNT }}
           VERSION: ${{ needs.plan.outputs.version }}
-        run: node mobile/app/scripts/play-release.mjs upload "$VERSION" "dist/Sikemux_${VERSION}_android.aab"
+        run: node mobile/scripts/play-release.mjs upload "$VERSION" "dist/Sikemux_${VERSION}_android.aab"
 
   ios-build:
     name: Build iOS

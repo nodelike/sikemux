@@ -4,7 +4,7 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 
-import { repo } from './native-build.mjs';
+const repo = resolve(import.meta.dirname, '../..');
 
 const DOM_ONLY = /^react-dom(\/|$)/;
 const shared = join(repo, 'shared');

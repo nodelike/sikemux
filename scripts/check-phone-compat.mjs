@@ -69,7 +69,7 @@ function tagged(version) {
     "sh",
     [
       "-c",
-      'git archive "$1" crates mobile/app/wire.json helpers/notch/wire.json | tar -x -C "$2"',
+      'wire="$(git ls-tree --name-only "$1" mobile/wire.json mobile/app/wire.json | head -1)" && git archive "$1" crates "$wire" helpers/notch/wire.json | tar -x -C "$2"',
       "sh",
       tag,
       dir,

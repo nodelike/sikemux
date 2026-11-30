@@ -46,8 +46,5 @@ await build({
   logLevel: "warning",
 });
 // publish-update checks bundles against the certificate the phones trust, so it ships beside the API.
-copyFileSync(
-  "../../mobile/app/certs/updates-certificate.pem",
-  "dist/updates-certificate.pem",
-);
+copyFileSync("certs/updates-certificate.pem", "dist/updates-certificate.pem");
 console.log(`Built server/api/dist/main.mjs for ${version}`);

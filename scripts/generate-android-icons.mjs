@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // Generates Compose ImageVector builders for the native Android app from the
 // same shared/ui/Icons.tsx, shared/ui/drawnIcons.ts, shared/assets/agent-logos,
-// app/assets/icons, and brand/mark sources that mobile/app/scripts/generate.mjs
-// and scripts/generate-notch-icons.mjs consume.
+// app/assets/icons, and brand/mark sources that scripts/generate-notch-icons.mjs
+// consumes.
 
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
