@@ -357,10 +357,9 @@ mod clone {
                     let _ = std::os::unix::fs::symlink(link_target, &dst);
                 }
             } else if kind.is_file() {
-                if let Err(error) = reflink_file(&src, &dst) {
-                    if error.kind() != io::ErrorKind::NotFound {
-                        return Err(error);
-                    }
+                match reflink_file(&src, &dst) {
+                    Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+                    _ => {}
                 }
             }
         }

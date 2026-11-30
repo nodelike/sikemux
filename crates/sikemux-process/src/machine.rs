@@ -573,8 +573,9 @@ mod system {
         let mut info = std::mem::MaybeUninit::<libc::utsname>::zeroed();
         // SAFETY: `info` is a writable utsname buffer.
         if unsafe { libc::uname(info.as_mut_ptr()) } == 0 {
-            // SAFETY: uname succeeded and NUL-terminated `machine`.
+            // SAFETY: uname succeeded and initialized `info`.
             let info = unsafe { info.assume_init() };
+            // SAFETY: uname NUL-terminates `info.machine`.
             let raw = unsafe { std::ffi::CStr::from_ptr(info.machine.as_ptr()) };
             if let Ok(text) = raw.to_str() {
                 return super::normalize_arch(text);
