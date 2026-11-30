@@ -96,7 +96,9 @@ for (const agent of agents) {
     !(
       typeof agent.installWindows === "string" &&
       (/^irm https:\/\/\S+\.ps1 \| iex$/.test(agent.installWindows) ||
-        agent.installWindows.includes("https://opencode.ai/update/api/latest/cli/opencode/"))
+        agent.installWindows.includes(
+          "https://opencode.ai/update/api/latest/cli/opencode/",
+        ))
     )
   )
     throw new Error(
