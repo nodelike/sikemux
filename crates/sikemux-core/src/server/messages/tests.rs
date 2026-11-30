@@ -1278,3 +1278,121 @@ async fn mid_turn_land_waits_until_worker_finishes_before_waking_lead() {
         CalmWait::At { at: 200 }
     );
 }
+
+/// Reproduces the repeat bug where @Charanko on nexus finished 1.2 s after @Chief's turn ended
+/// while @Hakari was running: its report hit AUTO_SETTLE_MS (30 s) instead of SETTLE_MS (1.5 s),
+/// leaving @Chief idle until Kishore typed a prompt 19 s later and got the report steered onto it.
+#[test]
+fn worker_reports_person_work_and_lead_messages_wake_in_settle_ms_not_30s() {
+    use crate::server::board::asked::{Asked, Holder};
+    use crate::server::board_state::BoardParts;
+    use crate::server::names::{Starting, Worker};
+
+    let core = Core::new(Default::default(), None).unwrap();
+    let open = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect();
+    core.names().give(
+        Starting {
+            agent_id: "chief",
+            project: "/shop".into(),
+            provider: Some("antigravity"),
+            resume_id: None,
+        },
+        open(&["chief"]),
+    );
+    for id in ["charanko", "hakari", "upkeep"] {
+        core.names()
+            .hire(
+                Worker {
+                    agent_id: id,
+                    lead: "chief",
+                    project: None,
+                    provider: "claude",
+                    session: None,
+                    reports: true,
+                    task: None,
+                },
+                open(&["chief"]),
+            )
+            .unwrap();
+    }
+    core.names()
+        .settle(open(&["chief", "charanko", "hakari", "upkeep"]));
+    (core.boards().state.locked().made("/shop")).ask(
+        "Check nexus dual boot".to_owned(),
+        1,
+        Asked {
+            to: "chief".to_owned(),
+            owners: vec![Holder {
+                agent: "charanko".to_owned(),
+                before: None,
+            }],
+            ..Asked::default()
+        },
+    );
+    core.names().mark_for_person("hakari", true);
+
+    let mailbox = &core.harness().mailbox;
+    let queued = |from: &str, kind: MessageKind, calm: Option<CalmWait>| Queued {
+        text: "update".to_owned(),
+        origin: Some(Origin {
+            from: from.to_owned(),
+            kind,
+            awaited: false,
+            calm,
+        }),
+        mark: None,
+        paths: Vec::new(),
+    };
+
+    // 1. Remote worker (@Charanko on nexus) non-calm completion report wakes in SETTLE_MS (1.5 s).
+    mailbox.wait("chief", queued("charanko", MessageKind::Report, None));
+    assert_eq!(mailbox.rest_for(&core, "chief"), SETTLE_MS);
+    let _ = mailbox.take("chief");
+
+    // 2. Local work:true worker's calm report (CalmWait::At) also wakes in SETTLE_MS, not 30 s.
+    let now = epoch_ms();
+    mailbox.wait(
+        "chief",
+        queued(
+            "hakari",
+            MessageKind::Report,
+            Some(CalmWait::At { at: now }),
+        ),
+    );
+    assert_eq!(mailbox.rest_for(&core, "chief"), SETTLE_MS);
+    let _ = mailbox.take("chief");
+
+    // 3. Non-calm report from a worker without work:true (failure/blocker/read-only) wakes in SETTLE_MS.
+    mailbox.wait("chief", queued("upkeep", MessageKind::Report, None));
+    assert_eq!(mailbox.rest_for(&core, "chief"), SETTLE_MS);
+    let _ = mailbox.take("chief");
+
+    // 4. Worker question to its lead wakes in SETTLE_MS.
+    mailbox.wait("chief", queued("upkeep", MessageKind::Question, None));
+    assert_eq!(mailbox.rest_for(&core, "chief"), SETTLE_MS);
+    let _ = mailbox.take("chief");
+
+    // 5. Lead messaging its own worker wakes the worker in SETTLE_MS.
+    mailbox.wait("upkeep", queued("chief", MessageKind::Message, None));
+    assert_eq!(mailbox.rest_for(&core, "upkeep"), SETTLE_MS);
+    let _ = mailbox.take("upkeep");
+
+    // 6. Background upkeep calm reports and triggers still coalesce over AUTO_SETTLE_MS (30 s).
+    mailbox.wait(
+        "chief",
+        queued(
+            "upkeep",
+            MessageKind::Report,
+            Some(CalmWait::At { at: now }),
+        ),
+    );
+    assert_eq!(mailbox.rest_for(&core, "chief"), AUTO_SETTLE_MS);
+    let _ = mailbox.take("chief");
+
+    mailbox.wait(
+        "chief",
+        queued(Sender::Trigger.id(), MessageKind::Message, None),
+    );
+    assert_eq!(mailbox.rest_for(&core, "chief"), AUTO_SETTLE_MS);
+    let _ = mailbox.take("chief");
+}

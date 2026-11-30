@@ -418,4 +418,32 @@ mod tests {
         core.seen().show(1, ["agent-chief".to_owned()], true);
         assert!(at_rest(&core, &worker, &turn, &waited));
     }
+
+    #[test]
+    fn a_remote_worker_stays_open_until_its_linked_lead_reads_its_report() {
+        let core = Core::new(Default::default(), None).unwrap();
+        let (worker, turn) = finished_worker("agent-charanko");
+        let waited = HashSet::new();
+        assert!(at_rest(&core, &worker, &turn, &waited));
+
+        let mailbox = &core.harness().mailbox;
+        mailbox.note_remote_unread("agent-charanko", "agent-chief", false);
+        assert!(!at_rest(&core, &worker, &turn, &waited));
+
+        // Lead finishing an earlier turn before picking up the waiting report keeps worker open.
+        assert!(!mailbox.remote_lead_ended("agent-chief"));
+        assert!(!at_rest(&core, &worker, &turn, &waited));
+
+        // Lead starts a turn to read the report, then finishes it: worker can close now.
+        mailbox.remote_lead_working("agent-chief");
+        assert!(!at_rest(&core, &worker, &turn, &waited));
+        assert!(mailbox.remote_lead_ended("agent-chief"));
+        assert!(at_rest(&core, &worker, &turn, &waited));
+
+        // If the lead closes or unlinks while the report is still waiting, the hold clears too.
+        mailbox.note_remote_unread("agent-charanko", "agent-chief", false);
+        assert!(!at_rest(&core, &worker, &turn, &waited));
+        assert!(mailbox.remote_lead_gone("agent-chief"));
+        assert!(at_rest(&core, &worker, &turn, &waited));
+    }
 }

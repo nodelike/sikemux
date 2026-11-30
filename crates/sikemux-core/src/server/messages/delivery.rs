@@ -193,20 +193,6 @@ async fn handed(
     if !notice {
         mailbox.note_sent(&letter, &target.agent_id);
     }
-    struct DeliveringGuard<'a> {
-        mailbox: &'a Mailbox,
-        agent_id: String,
-    }
-    impl Drop for DeliveringGuard<'_> {
-        fn drop(&mut self) {
-            self.mailbox
-                .state
-                .locked()
-                .delivering
-                .remove(&self.agent_id);
-            self.mailbox.wake.now();
-        }
-    }
 
     let mut delivering_guard = None;
     if held.is_none() {
@@ -237,12 +223,15 @@ async fn handed(
     }
     if held.is_none() {
         let delivered = match reach {
-            Reach::Terminal => {
-                ready_terminal(core, &target.agent_id, settle_ms([queued])).map(|terminal| {
-                    paste(core, &target.agent_id, terminal, vec![queued.clone()]);
-                    MessageOutcome::Typed
-                })
-            }
+            Reach::Terminal => ready_terminal(
+                core,
+                &target.agent_id,
+                settle_ms(core, &target.agent_id, [queued]),
+            )
+            .map(|terminal| {
+                paste(core, &target.agent_id, terminal, vec![queued.clone()]);
+                MessageOutcome::Typed
+            }),
             _ => {
                 let one = std::slice::from_ref(queued);
                 let handed = hand(core, &target.agent_id, one).await;
@@ -345,7 +334,7 @@ async fn hand(core: &Core, agent_id: &str, queued: &[Queued]) -> Result<Delivery
         chat.start_agent();
         return Err("is still starting");
     }
-    if !chat.turn_running() && !rested(core, agent_id, settle_ms(queued)) {
+    if !chat.turn_running() && !rested(core, agent_id, settle_ms(core, agent_id, queued)) {
         return Err("has just finished a turn");
     }
     let paths: Vec<String> = queued
@@ -732,7 +721,7 @@ pub(crate) fn settle(core: &Arc<Core>) {
             next = sooner(next, Some(until));
             continue;
         }
-        let rest = mailbox.rest_for(&agent_id);
+        let rest = mailbox.rest_for(core, &agent_id);
         if let Some(chat) = core.chats().get(&agent_id) {
             if !chat.is_ready() {
                 chat.start_agent();
@@ -847,6 +836,22 @@ pub(super) fn show(core: &Core) {
     }
 }
 
+struct DeliveringGuard<'a> {
+    mailbox: &'a Mailbox,
+    agent_id: String,
+}
+
+impl Drop for DeliveringGuard<'_> {
+    fn drop(&mut self) {
+        self.mailbox
+            .state
+            .locked()
+            .delivering
+            .remove(&self.agent_id);
+        self.mailbox.wake.now();
+    }
+}
+
 enum Pending {
     Chat,
     /// The chat is at work on a turn, which may take what waits.
@@ -862,11 +867,27 @@ fn deliver_later(core: &Arc<Core>, agent_id: String, pending: Pending) {
     let core = core.clone();
     tokio::spawn(async move {
         let mailbox = &core.harness().mailbox;
+        let _delivering = DeliveringGuard {
+            mailbox,
+            agent_id: agent_id.clone(),
+        };
         match pending {
             Pending::Chat => {
                 let texts = mailbox.take(&agent_id);
                 if !texts.is_empty() {
-                    match hand(&core, &agent_id, &texts).await {
+                    mailbox
+                        .state
+                        .locked()
+                        .offered
+                        .entry(agent_id.clone())
+                        .or_default()
+                        .push(texts.clone());
+                    let handed = hand(&core, &agent_id, &texts).await;
+                    if !matches!(handed, Ok(Delivery::Steered)) {
+                        let mut state = mailbox.state.locked();
+                        state.take_offered(&agent_id, &joined(&texts));
+                    }
+                    match handed {
                         Ok(_) => log(&core, &agent_id, &texts, MessageOutcome::Delivered),
                         Err(_) => mailbox.put_back(&agent_id, texts),
                     }
@@ -899,7 +920,5 @@ fn deliver_later(core: &Arc<Core>, agent_id: String, pending: Pending) {
                 };
             }
         }
-        mailbox.state.locked().delivering.remove(&agent_id);
-        mailbox.wake.now();
     });
 }

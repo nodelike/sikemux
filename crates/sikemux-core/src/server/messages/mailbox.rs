@@ -11,7 +11,7 @@ use super::format::{digest, joined, wrapped, Letter, Sender};
 use super::log::MessageLog;
 use super::{
     AUTO_SETTLE_MS, FILE, LOOP_MESSAGES, MAX_HELD, MAX_WAITING, PAIR_LIMIT, PAIR_WINDOW_MS,
-    REPEAT_WINDOW_MS, REPORTED_MS, REPORT_DUE_MS, SETTLE_MS, TASK,
+    REMOTE_UNREAD_MAX_MS, REPEAT_WINDOW_MS, REPORTED_MS, REPORT_DUE_MS, SETTLE_MS, TASK,
 };
 use crate::server::kept::Kept;
 use crate::server::wake::Wake;
@@ -122,8 +122,33 @@ pub(super) fn in_charge(core: &Core, from: &str, agent_id: &str) -> bool {
             || crate::server::chief::chief_over(core, agent_id).as_deref() == Some(from))
 }
 
-pub(super) fn settle_ms<'a>(queued: impl IntoIterator<Item = &'a Queued>) -> u64 {
-    match awaited(queued) {
+/// Whether `queued` should wake an idle agent after the short settle delay instead of the
+/// 30-second automatic coalescing window.
+pub(super) fn prompt_wake<'a>(
+    core: &Core,
+    agent_id: &str,
+    queued: impl IntoIterator<Item = &'a Queued>,
+) -> bool {
+    let person = Sender::Person.id();
+    queued.into_iter().any(|queued| {
+        queued.origin.as_ref().is_none_or(|origin| {
+            origin.awaited
+                || origin.from == person
+                || origin.kind == MessageKind::Answer
+                || origin.kind == MessageKind::Question
+                || (origin.kind == MessageKind::Report && origin.calm.is_none())
+                || crate::server::now::asks::person_waits_on(core, &origin.from)
+                || in_charge(core, &origin.from, agent_id)
+        })
+    })
+}
+
+pub(super) fn settle_ms<'a>(
+    core: &Core,
+    agent_id: &str,
+    queued: impl IntoIterator<Item = &'a Queued>,
+) -> u64 {
+    match prompt_wake(core, agent_id, queued) {
         true => SETTLE_MS,
         false => AUTO_SETTLE_MS,
     }
@@ -166,6 +191,12 @@ pub(super) struct Pasted {
     pub(super) entered_at: Option<u64>,
 }
 
+pub(super) struct RemoteReport {
+    pub(super) lead: String,
+    pub(super) steered: bool,
+    pub(super) at: u64,
+}
+
 #[derive(Default)]
 pub(super) struct State {
     pub(super) waiting: HashMap<String, Vec<Queued>>,
@@ -199,6 +230,9 @@ pub(super) struct State {
     pub(super) offered_last: HashMap<String, Vec<Vec<Queued>>>,
     /// Until when each worker's report of the turn it just ended may still be on its way.
     pub(super) reporting: HashMap<String, u64>,
+    /// Workers here whose non-calm report went to a lead on a linked host that has not yet
+    /// finished reading it.
+    pub(super) remote_unread: HashMap<String, RemoteReport>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -449,9 +483,11 @@ impl Mailbox {
     }
 
     /// How long the agent rests after a turn before what waits for it goes.
-    pub(super) fn rest_for(&self, agent_id: &str) -> u64 {
-        let state = self.state.locked();
-        state.waiting.get(agent_id).map_or(SETTLE_MS, settle_ms)
+    pub(super) fn rest_for(&self, core: &Core, agent_id: &str) -> u64 {
+        let waiting = self.state.locked().waiting.get(agent_id).cloned();
+        waiting
+            .as_deref()
+            .map_or(SETTLE_MS, |waiting| settle_ms(core, agent_id, waiting))
     }
 
     /// Holds `queued` for the agent stopped at [`MAX_AUTO_TURNS`], until the person writes to it.
@@ -488,9 +524,17 @@ impl Mailbox {
     /// Whether a report from `worker` still waits for its lead to read. A calm one, read
     /// only with the lead's next turn, does not count.
     pub(crate) fn report_unread(&self, worker: &str) -> bool {
+        let now = epoch_ms();
         let state = self.state.locked();
         let on_its_way = state.reporting.get(worker);
-        if on_its_way.is_some_and(|until| *until > epoch_ms()) {
+        if on_its_way.is_some_and(|until| *until > now) {
+            return true;
+        }
+        if state
+            .remote_unread
+            .get(worker)
+            .is_some_and(|report| now.saturating_sub(report.at) < REMOTE_UNREAD_MAX_MS)
+        {
             return true;
         }
         let offered = state.offered.values().flatten().flatten();
@@ -505,6 +549,52 @@ impl Mailbox {
                         origin.kind == MessageKind::Report && origin.from == worker
                     })
             })
+    }
+
+    pub(crate) fn note_remote_unread(&self, worker: &str, lead: &str, steered: bool) -> u64 {
+        let now = epoch_ms();
+        let mut state = self.state.locked();
+        state
+            .remote_unread
+            .retain(|_, report| now.saturating_sub(report.at) < REMOTE_UNREAD_MAX_MS);
+        state.remote_unread.insert(
+            worker.to_owned(),
+            RemoteReport {
+                lead: lead.to_owned(),
+                steered,
+                at: now,
+            },
+        );
+        now.saturating_add(REMOTE_UNREAD_MAX_MS)
+    }
+
+    pub(crate) fn clear_remote_unread(&self, worker: &str) {
+        self.state.locked().remote_unread.remove(worker);
+    }
+
+    pub(crate) fn remote_lead_working(&self, lead: &str) {
+        let mut state = self.state.locked();
+        for report in state.remote_unread.values_mut() {
+            if report.lead == lead {
+                report.steered = true;
+            }
+        }
+    }
+
+    pub(crate) fn remote_lead_ended(&self, lead: &str) -> bool {
+        let mut state = self.state.locked();
+        let before = state.remote_unread.len();
+        state
+            .remote_unread
+            .retain(|_, report| !(report.lead == lead && report.steered));
+        state.remote_unread.len() != before
+    }
+
+    pub(crate) fn remote_lead_gone(&self, lead: &str) -> bool {
+        let mut state = self.state.locked();
+        let before = state.remote_unread.len();
+        state.remote_unread.retain(|_, report| report.lead != lead);
+        state.remote_unread.len() != before
     }
 
     /// The worker's turn just ended, and its report may follow. Answers until when it is

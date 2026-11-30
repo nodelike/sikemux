@@ -160,6 +160,9 @@ impl ActivityCore for Core {
 
     fn note_linked_turn_ended(&self, agent_id: &str) {
         super::questions::turn_ended(self, agent_id);
+        if self.harness().mailbox.remote_lead_ended(agent_id) {
+            super::finished::moved(self);
+        }
     }
 
     fn note_agent_gone(&self, agent_id: &str) {

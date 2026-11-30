@@ -375,13 +375,23 @@ pub(super) fn happened_here(core: &Core, host: &str, params: HappenedParams) -> 
     if let Some(happened) = happened {
         core.harness()
             .note_agent(&foreign.project, happened.kind(), &foreign.agent_id);
-        if foreign.role == Role::Lead
-            && matches!(
-                happened,
-                Happened::Done | Happened::Stopped | Happened::Failed
-            )
-        {
-            core.note_linked_turn_ended(&foreign.agent_id);
+        if foreign.role == Role::Lead {
+            match happened {
+                Happened::Working => {
+                    core.harness()
+                        .mailbox
+                        .remote_lead_working(&foreign.agent_id);
+                }
+                Happened::Done | Happened::Stopped | Happened::Failed => {
+                    core.note_linked_turn_ended(&foreign.agent_id);
+                }
+                Happened::Gone => {
+                    if core.harness().mailbox.remote_lead_gone(&foreign.agent_id) {
+                        super::super::finished::moved(core);
+                    }
+                }
+                Happened::NeedsYou => {}
+            }
         }
         let leads = foreign.role == Role::Lead && leads_here(core, &foreign.agent_id, None);
         if closed && !leads {
@@ -558,6 +568,11 @@ pub(super) fn team_here(core: &Core, host: &str, params: TeamParams) -> CoreResu
                     &foreign.agent_id,
                 );
                 core.hosts().team.close(&foreign.agent_id);
+                if foreign.role == Role::Lead
+                    && core.harness().mailbox.remote_lead_gone(&foreign.agent_id)
+                {
+                    super::super::finished::moved(core);
+                }
                 if let (Role::Worker, Some(lead)) = (foreign.role, foreign.parent.clone()) {
                     let host = name_of(core, host);
                     let why = match was_away {
@@ -658,6 +673,9 @@ pub(super) fn host_gone(core: &Core, host: &str, why: &str) {
                 }
             }
             Role::Lead => {
+                if core.harness().mailbox.remote_lead_gone(&foreign.agent_id) {
+                    super::super::finished::moved(core);
+                }
                 for worker in workers_of(core, &foreign.agent_id) {
                     notice(core, worker, format!("Your lead {} ran on {name}, which is no longer linked with this host ({why}), so your answers can no longer reach it. Finish your task and stop, or ask the person with ask.", crate::server::names::at_name(&foreign.name)));
                 }

@@ -84,6 +84,8 @@ pub(super) const CALM_CEILING_MS: u64 = 10 * 60 * 1000;
 /// How long after a worker's turn ends its report to its lead is taken to be on its way,
 /// before the report has begun.
 pub(super) const REPORT_DUE_MS: u64 = 10_000;
+/// Fallback ceiling for holding a local worker open while its report waits on a linked host's lead.
+pub(super) const REMOTE_UNREAD_MAX_MS: u64 = 10 * 60 * 1000;
 /// How long Sikemux remembers that an agent reported, so the chief's digest does not repeat it.
 pub(super) const REPORTED_MS: u64 = 24 * 60 * 60_000;
 /// Turns in a row an agent may start on messages nobody waits on before the rest wait for the
@@ -670,6 +672,22 @@ async fn carry(
         },
         Err(_) => MessageOutcome::Refused,
     };
+    if letter.kind == MessageKind::Report && letter.calm.is_none() {
+        let mailbox = &core.harness().mailbox;
+        match outcome {
+            MessageOutcome::Waiting => {
+                let until = mailbox.note_remote_unread(&letter.from_id, &target.agent_id, false);
+                core.finishing().wake.at(until);
+            }
+            MessageOutcome::Steered => {
+                let until = mailbox.note_remote_unread(&letter.from_id, &target.agent_id, true);
+                core.finishing().wake.at(until);
+            }
+            _ => {
+                mailbox.clear_remote_unread(&letter.from_id);
+            }
+        }
+    }
     log(core, &target.agent_id, [&queued], outcome);
     sent
 }
