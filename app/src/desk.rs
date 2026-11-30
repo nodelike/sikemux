@@ -32,7 +32,7 @@ use sikemux_agents::harness::runs::RunStatus;
 use sikemux_base::pages::page_id_of;
 use sikemux_browser::{
     BrowserBounds, BrowserDownload, BrowserManager, BrowserShortcut, BrowserSnapshot, Host,
-    ParentView,
+    ParentView, ProjectedTab,
 };
 use sikemux_process::sync::Locked;
 use sikemux_view::device::DeviceView;
@@ -62,6 +62,8 @@ use crate::workbench::{Strip, Workbench};
 pub struct Desks {
     pub(crate) engine: Option<Arc<BrowserManager>>,
     pub(crate) strips: HashMap<String, Arc<BrowserSnapshot>>,
+    pub(crate) projected: HashMap<String, Vec<ProjectedTab>>,
+    pub(crate) borrowed_to: HashMap<String, String>,
     pub(crate) pages: HashMap<String, Page>,
     /// Each agent's tabs as last heard, so only a tab it newly opened brings its desk out.
     known: HashMap<String, HashSet<String>>,
@@ -359,6 +361,37 @@ pub enum DeskKind {
     Tasks,
 }
 
+pub(crate) enum DisplayedPage<'a> {
+    Own(&'a sikemux_browser::BrowserTab),
+    Projected(&'a ProjectedTab),
+}
+
+impl<'a> DisplayedPage<'a> {
+    pub(crate) fn tab(&self) -> &'a sikemux_browser::BrowserTab {
+        match self {
+            DisplayedPage::Own(tab) => tab,
+            DisplayedPage::Projected(projected) => &projected.tab,
+        }
+    }
+
+    pub(crate) fn owner<'b>(&self, desk: &'b str) -> &'b str
+    where
+        'a: 'b,
+    {
+        match self {
+            DisplayedPage::Own(_) => desk,
+            DisplayedPage::Projected(projected) => projected.owner_agent_id.as_str(),
+        }
+    }
+
+    pub(crate) fn projected(&self) -> Option<&'a ProjectedTab> {
+        match self {
+            DisplayedPage::Own(_) => None,
+            DisplayedPage::Projected(projected) => Some(projected),
+        }
+    }
+}
+
 /// One desk's page area and address bar.
 pub(crate) struct Page {
     pub(crate) surface: NativeSurface,
@@ -448,6 +481,8 @@ impl Desks {
         Self {
             engine,
             strips: HashMap::new(),
+            projected: HashMap::new(),
+            borrowed_to: HashMap::new(),
             pages: HashMap::new(),
             known: HashMap::new(),
             kinds: HashMap::new(),
@@ -532,6 +567,8 @@ impl Desks {
 
     fn forget(&mut self, agent: &str) {
         self.strips.remove(agent);
+        self.projected.remove(agent);
+        self.borrowed_to.retain(|_, target| target != agent);
         self.pages.remove(agent);
         self.known.remove(agent);
         self.kinds.remove(agent);
@@ -662,8 +699,18 @@ impl Desks {
     /// Takes in the agent's pages as the browser lists them, new ones last in the strip.
     fn take_strip(&mut self, agent: &str, strip: BrowserSnapshot) {
         let ids: HashSet<String> = strip.tabs.iter().map(|tab| tab.id.clone()).collect();
+        let projected_ids: HashSet<String> = self
+            .projected
+            .get(agent)
+            .into_iter()
+            .flatten()
+            .map(|projected| projected.tab.id.clone())
+            .collect();
         let order = self.order.entry(agent.to_owned()).or_default();
-        order.retain(|key| key.strip_prefix(PAGE_TAB).is_none_or(|id| ids.contains(id)));
+        order.retain(|key| {
+            key.strip_prefix(PAGE_TAB)
+                .is_none_or(|id| ids.contains(id) || projected_ids.contains(id))
+        });
         let known: HashSet<&str> = (order.iter())
             .filter_map(|key| key.strip_prefix(PAGE_TAB))
             .collect();
@@ -674,6 +721,69 @@ impl Desks {
         order.extend(new);
         self.strips.insert(agent.to_owned(), Arc::new(strip));
         self.strips_revision = self.strips_revision.wrapping_add(1);
+    }
+
+    fn take_projected(&mut self, agent: &str, projected: Vec<ProjectedTab>) {
+        let own_ids: HashSet<String> = self
+            .strips
+            .get(agent)
+            .into_iter()
+            .flat_map(|strip| strip.tabs.iter().map(|tab| tab.id.clone()))
+            .collect();
+        let projected_ids: HashSet<String> =
+            projected.iter().map(|item| item.tab.id.clone()).collect();
+        let order = self.order.entry(agent.to_owned()).or_default();
+        order.retain(|key| {
+            key.strip_prefix(PAGE_TAB)
+                .is_none_or(|id| own_ids.contains(id) || projected_ids.contains(id))
+        });
+        let known: HashSet<&str> = (order.iter())
+            .filter_map(|key| key.strip_prefix(PAGE_TAB))
+            .collect();
+        let new: Vec<String> = projected
+            .iter()
+            .filter(|item| !known.contains(item.tab.id.as_str()))
+            .map(|item| format!("{PAGE_TAB}{}", item.tab.id))
+            .collect();
+        order.extend(new);
+        if projected.is_empty() {
+            self.projected.remove(agent);
+        } else {
+            self.projected.insert(agent.to_owned(), projected);
+        }
+        self.strips_revision = self.strips_revision.wrapping_add(1);
+    }
+
+    pub(crate) fn displayed_page(&self, agent: &str) -> Option<DisplayedPage<'_>> {
+        if let Some(projected) = self
+            .projected
+            .get(agent)
+            .and_then(|tabs| tabs.iter().find(|item| item.active_on_desk))
+        {
+            return Some(DisplayedPage::Projected(projected));
+        }
+        let strip = self.strips.get(agent)?;
+        let tab = strip
+            .tabs
+            .iter()
+            .find(|tab| Some(&tab.id) == strip.active_tab_id.as_ref())?;
+        Some(DisplayedPage::Own(tab))
+    }
+
+    pub(crate) fn projected_to(&self, tab_id: &str) -> Option<&str> {
+        self.borrowed_to.get(tab_id).map(String::as_str)
+    }
+
+    pub(crate) fn live_tab(
+        &self,
+        agent_id: &str,
+        tab_id: &str,
+    ) -> Option<&sikemux_browser::BrowserTab> {
+        self.strips
+            .get(agent_id)?
+            .tabs
+            .iter()
+            .find(|tab| tab.id == tab_id)
     }
 
     /// The artifacts in tabs of the agent's desk, each with whether its tab is in front.
@@ -702,7 +812,7 @@ impl Desks {
     /// The item in front of the agent's pages; a desk with nothing but mods shows its last one.
     fn front_item(&self, agent: &str) -> Option<&DeskItem> {
         let items = || self.items.get(agent).into_iter().flatten().rev();
-        let no_pages = || (self.strips.get(agent)).is_none_or(|strip| strip.tabs.is_empty());
+        let no_pages = || !self.has_tabs(agent);
         (self.front.get(agent)).or_else(|| {
             items()
                 .find(|item| matches!(item, DeskItem::Mod(_)))
@@ -710,9 +820,10 @@ impl Desks {
         })
     }
 
-    /// Whether the agent's desk holds a browser tab.
+    /// Whether the agent's desk holds a browser tab (own or projected).
     fn has_tabs(&self, agent: &str) -> bool {
         (self.strips.get(agent)).is_some_and(|strip| !strip.tabs.is_empty())
+            || (self.projected.get(agent)).is_some_and(|tabs| !tabs.is_empty())
     }
 
     /// The mods on the agent's desk.
@@ -1393,6 +1504,47 @@ impl Workbench {
         let files = self.desks.read(cx).page_files.clone();
         let mut any_changed = false;
         let mut flush_desks = false;
+        let mut projections_changed = false;
+        let mut next_borrowed: HashMap<String, String> = HashMap::new();
+        let mut emptied_desks: Vec<String> = Vec::new();
+        for agent in &agents {
+            let projected_now = engine.projected_tabs_for_desk(agent);
+            for item in &projected_now {
+                next_borrowed.insert(item.tab.id.clone(), agent.clone());
+            }
+            let prev_had_projected = self
+                .desks
+                .read(cx)
+                .projected
+                .get(agent)
+                .is_some_and(|tabs| !tabs.is_empty());
+            let projected_changed = self
+                .desks
+                .read(cx)
+                .projected
+                .get(agent)
+                .map_or(&[][..], Vec::as_slice)
+                != projected_now.as_slice();
+            if projected_changed {
+                let now_empty = projected_now.is_empty();
+                self.desks.update(cx, |desks, _| {
+                    desks.take_projected(agent, projected_now);
+                });
+                any_changed = true;
+                projections_changed = true;
+                if prev_had_projected && now_empty && !self.desks.read(cx).has_tabs(agent) {
+                    emptied_desks.push(agent.clone());
+                }
+            }
+        }
+        if self.desks.read(cx).borrowed_to != next_borrowed {
+            self.desks.update(cx, |desks, _| {
+                desks.borrowed_to = next_borrowed;
+                desks.strips_revision = desks.strips_revision.wrapping_add(1);
+            });
+            any_changed = true;
+            projections_changed = true;
+        }
         for agent in agents {
             let Ok(strip) = engine.snapshot(&agent) else {
                 continue;
@@ -1444,12 +1596,24 @@ impl Workbench {
                 flush_desks = true;
             }
             if emptied {
-                self.shut_empty_desk(&agent, cx);
+                emptied_desks.push(agent.clone());
             }
             self.take_pictures(&agent, cx);
         }
+        for agent in emptied_desks {
+            self.shut_empty_desk(&agent, cx);
+        }
         if any_changed {
-            self.desks.update(cx, |_, cx| cx.notify());
+            self.desks.update(cx, |desks, cx| {
+                if projections_changed {
+                    desks.redraw_call_pages(cx);
+                }
+                cx.notify();
+            });
+            if projections_changed {
+                self.calls.update(cx, |_, cx| cx.notify());
+                self.parts.redraw_stage(cx);
+            }
             if flush_desks {
                 self.tell_desks(cx);
             }
@@ -1469,7 +1633,7 @@ impl Workbench {
             .is_none_or(Vec::is_empty)
             && !self.desks.read(cx).holds_simulator(agent)
             && !self.desks.read(cx).opening_artifacts.contains_key(agent)
-            && (self.desks.read(cx).strips.get(agent)).is_none_or(|strip| strip.tabs.is_empty());
+            && !self.desks.read(cx).has_tabs(agent);
         if !empty {
             return;
         }
@@ -2324,8 +2488,8 @@ impl Workbench {
                     .get(&agent)
                     .and_then(|strip| strip.active_tab_id.clone());
                 match shown {
-                    Some(page) => {
-                        self.with_engine(cx, |engine| engine.close_tab_by_person(&agent, &page));
+                    Some((owner, page)) => {
+                        self.with_engine(cx, |engine| engine.close_tab_by_person(&owner, &page));
                         true
                     }
                     None => false,
@@ -2367,24 +2531,27 @@ impl Workbench {
         else {
             return false;
         };
-        let Some(strip) = self
-            .desks
-            .read(cx)
+        let desks = self.desks.read(cx);
+        let mut ids: Vec<String> = desks
             .strips
             .get(&agent)
-            .filter(|strip| !strip.tabs.is_empty())
-        else {
+            .into_iter()
+            .flat_map(|strip| strip.tabs.iter().map(|tab| tab.id.clone()))
+            .collect();
+        if let Some(projected) = desks.projected.get(&agent) {
+            ids.extend(projected.iter().map(|item| item.tab.id.clone()));
+        }
+        if ids.is_empty() {
             return false;
-        };
-        let at = strip
-            .tabs
-            .iter()
-            .position(|tab| Some(&tab.id) == strip.active_tab_id.as_ref())
+        }
+        let active_id = desks
+            .displayed_page(&agent)
+            .map(|page| page.tab().id.clone());
+        let at = active_id
+            .as_deref()
+            .and_then(|active| ids.iter().position(|id| id == active))
             .unwrap_or(0) as i32;
-        let Some(next) = (strip
-            .tabs
-            .get((at + by).rem_euclid(strip.tabs.len() as i32) as usize))
-        .map(|tab| &tab.id) else {
+        let Some(next) = ids.get((at + by).rem_euclid(ids.len() as i32) as usize) else {
             return false;
         };
         self.with_engine(cx, |engine| engine.switch_tab(&agent, next));
@@ -2393,14 +2560,34 @@ impl Workbench {
 
     pub fn reload_front_page(&self, cx: &App) {
         if let Some(agent) = self.front_pages(cx) {
-            self.with_engine(cx, |engine| engine.reload(&agent));
+            let target = self
+                .desks
+                .read(cx)
+                .displayed_page(&agent)
+                .map(|page| (page.owner(&agent).to_owned(), page.tab().id.clone()));
+            match target {
+                Some((owner, tab_id)) => {
+                    self.with_engine(cx, |engine| engine.reload_tab_by_id(&owner, &tab_id))
+                }
+                None => self.with_engine(cx, |engine| engine.reload(&agent)),
+            }
         }
     }
 
     /// Steps the front desk's page back or forward through its history.
     pub fn step_front_page(&self, by: i32, cx: &App) {
         if let Some(agent) = self.front_pages(cx) {
-            self.with_engine(cx, |engine| engine.history(&agent, by));
+            let target = self
+                .desks
+                .read(cx)
+                .displayed_page(&agent)
+                .map(|page| (page.owner(&agent).to_owned(), page.tab().id.clone()));
+            match target {
+                Some((owner, tab_id)) => {
+                    self.with_engine(cx, |engine| engine.history_tab(&owner, &tab_id, by))
+                }
+                None => self.with_engine(cx, |engine| engine.history(&agent, by)),
+            }
         }
     }
 
@@ -2690,8 +2877,10 @@ impl Workbench {
     }
 
     fn front_page<'a>(&self, agent: &str, cx: &'a App) -> Option<&'a sikemux_browser::BrowserTab> {
-        let strip = self.desks.read(cx).strips.get(agent)?;
-        (strip.tabs.iter()).find(|tab| Some(&tab.id) == strip.active_tab_id.as_ref())
+        self.desks
+            .read(cx)
+            .displayed_page(agent)
+            .map(|page| page.tab())
     }
 
     /// The title of artifact `page` on the agent's desk.
@@ -2719,13 +2908,176 @@ impl Workbench {
 
     /// Opens what was typed in the agent's address, or reloads the page when it is unchanged.
     fn go_typed(&self, agent: &str, input: &str, cx: &App) {
-        let Some(front) = self.front_page(agent, cx) else {
+        let Some((owner, tab_id, unchanged, projected)) =
+            self.desks.read(cx).displayed_page(agent).map(|page| {
+                let tab = page.tab();
+                (
+                    page.owner(agent).to_owned(),
+                    tab.id.clone(),
+                    input.is_empty() || shown_address(tab) == input,
+                    page.projected().is_some(),
+                )
+            })
+        else {
             return self.open_typed(agent, input, cx);
         };
-        match input.is_empty() || shown_address(front) == input {
-            true => self.with_engine(cx, |engine| engine.reload(agent)),
-            false => self.with_engine(cx, |engine| engine.navigate_typed(agent, input)),
+        match (unchanged, projected) {
+            (true, true) => self.with_engine(cx, |engine| engine.reload_tab_by_id(&owner, &tab_id)),
+            (false, true) => self.with_engine(cx, |engine| {
+                engine.navigate_tab(&owner, &tab_id, input).map(drop)
+            }),
+            (true, false) => self.with_engine(cx, |engine| engine.reload(agent)),
+            (false, false) => self.with_engine(cx, |engine| engine.navigate_typed(agent, input)),
         }
+    }
+
+    /// The non-default browser profile name for `profile_id`, or `None` when default/unknown.
+    pub(crate) fn non_default_profile_name(&self, profile_id: Option<&str>) -> Option<String> {
+        let id = profile_id?;
+        if id.is_empty() || id == sikemux_view::browser_profiles::DEFAULT_PROFILE_ID {
+            return None;
+        }
+        let global = self.global_default_browser_profile();
+        let profile = self.browser_profile_by_id(id)?;
+        (profile.id != global.id).then_some(profile.name)
+    }
+
+    /// Projects the live child tab attached to `call_id` onto the root desk with zero reload,
+    /// falling back to opening the URL in the original profile only if the host tab is gone.
+    pub(crate) fn take_over_call_tab(&mut self, call_id: &str, cx: &mut Context<Self>) {
+        let Some((place, call)) = self.call_at(call_id) else {
+            return;
+        };
+        if place != crate::hosts::Place::This {
+            return;
+        }
+        let Some(call_tab) = call.tab.clone() else {
+            return;
+        };
+        let shown_desk = self.desk_showing(&place, call);
+        let desk = self.root_desk_of(&shown_desk).unwrap_or(shown_desk);
+        let Some(engine) = self.desks.read(cx).engine.clone() else {
+            return;
+        };
+        if engine.project_tab(&call_tab.tab_id, &desk).is_ok() {
+            self.open_agent(&desk, cx);
+            self.desks.update(cx, |desks, cx| {
+                desks.cancel_opening_artifact(&desk, cx);
+                desks.clear_pending_artifact(&desk, cx);
+                desks.turn_to_pages(&desk, cx);
+                desks.want_page_focused(&desk);
+            });
+            self.ensure_desk_open(&desk, cx);
+            self.read_strips(cx);
+            self.parts.redraw_stage(cx);
+            return;
+        }
+        let tab_profile = call_tab
+            .profile_id
+            .as_deref()
+            .and_then(|id| self.browser_profile_by_id(id))
+            .map(|profile| {
+                let inherited = self.inherited_profile_for_agent(&desk);
+                crate::browser_profiles::tab_profile_for(
+                    &profile,
+                    profile.id != inherited.profile.id,
+                    None,
+                )
+            })
+            .unwrap_or_else(|| self.default_tab_profile_for_agent(&call_tab.agent_id));
+        self.open_agent(&desk, cx);
+        self.desks.update(cx, |desks, cx| {
+            desks.cancel_opening_artifact(&desk, cx);
+            desks.clear_pending_artifact(&desk, cx);
+            desks.turn_to_pages(&desk, cx);
+            desks.want_page_focused(&desk);
+        });
+        self.ensure_desk_open(&desk, cx);
+        let (desk_owned, url) = (desk.clone(), call_tab.url.clone());
+        runtime().spawn(async move {
+            if let Err(error) = engine
+                .open_tab_in_profile(&desk_owned, Some(&url), None, true, false, tab_profile)
+                .await
+            {
+                eprintln!(
+                    "sikemux: takeover fallback could not open {}: {error}",
+                    redacted_url(&url)
+                );
+            }
+        });
+        self.notify(
+            toast::info(t!("Opened in a new tab — original tab had closed")),
+            cx,
+        );
+    }
+
+    /// Resolves the open takeover ask for `tab_id` as done, releases projection and person locks,
+    /// and notifies the person with toast feedback.
+    pub(crate) fn finish_takeover(
+        &mut self,
+        call_id: Option<&str>,
+        owner_agent_id: &str,
+        tab_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let who = self.agent_name(owner_agent_id).to_owned();
+        let matched_call_id = call_id.map(str::to_owned).or_else(|| {
+            self.this_view().and_then(|view| {
+                view.calls
+                    .iter()
+                    .find(|call| {
+                        call.state == sikemux_view::calls::CallState::Open
+                            && call.tab.as_ref().is_some_and(|tab| tab.tab_id == tab_id)
+                    })
+                    .map(|call| call.id.clone())
+            })
+        });
+        if let Some(engine) = self.desks.read(cx).engine.clone() {
+            if matched_call_id.is_some() {
+                engine.unproject_tab(tab_id);
+            } else {
+                engine.release_takeover(tab_id);
+            }
+        }
+        self.read_strips(cx);
+        self.parts.redraw_stage(cx);
+        if let Some(id) = matched_call_id {
+            self.answer_call_done(&id, cx);
+            self.notify(
+                toast::success(t!("Handed back to @{who} · carrying on", who = who)),
+                cx,
+            );
+        } else {
+            self.notify(toast::info(t!("Returned to @{who}", who = who)), cx);
+        }
+    }
+
+    /// Unprojects a borrowed tab back to its child desk without resolving the open ask.
+    pub(crate) fn return_takeover_unfinished(
+        &mut self,
+        owner_agent_id: &str,
+        tab_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let who = self.agent_name(owner_agent_id).to_owned();
+        if let Some(engine) = self.desks.read(cx).engine.clone() {
+            engine.unproject_tab(tab_id);
+        }
+        self.read_strips(cx);
+        self.parts.redraw_stage(cx);
+        self.notify(
+            toast::info(t!("Returned to @{who} unfinished", who = who)),
+            cx,
+        );
+    }
+
+    /// Pulls a borrowed tab back to its owning child desk.
+    pub(crate) fn return_borrowed_tab_here(&mut self, tab_id: &str, cx: &mut Context<Self>) {
+        if let Some(engine) = self.desks.read(cx).engine.clone() {
+            engine.unproject_tab(tab_id);
+        }
+        self.read_strips(cx);
+        self.parts.redraw_stage(cx);
     }
 
     /// Opens what was typed in a new page, for a desk whose pages are all closed.
@@ -2920,13 +3272,9 @@ pub fn prepare(bench: &mut Workbench, window: &mut Window, cx: &mut Context<Work
         .pages
         .iter()
         .filter_map(|(agent, page)| {
-            let url = desks.strips.get(agent).and_then(|strip| {
-                strip
-                    .tabs
-                    .iter()
-                    .find(|tab| Some(&tab.id) == strip.active_tab_id.as_ref())
-                    .map(shown_address)
-            })?;
+            let url = desks
+                .displayed_page(agent)
+                .map(|displayed| shown_address(displayed.tab()))?;
             let typing = page.address.read(cx).focus_handle(cx).is_focused(window);
             (!typing && page.address.read(cx).value() != url.as_str())
                 .then(|| (page.address.clone(), url))
@@ -3097,7 +3445,10 @@ fn head(
 ) -> gpui_kit::Div {
     let desks = bench.desks.read(cx);
     let strip = desks.strips.get(agent).cloned();
+    let projected: Vec<ProjectedTab> = desks.projected.get(agent).cloned().unwrap_or_default();
+    let borrowed_to = desks.borrowed_to.clone();
     let front_item = desks.front_item(agent).cloned();
+    let any_projected_active = projected.iter().any(|item| item.active_on_desk);
     let held: Vec<DeskItem> = desks.items.get(agent).cloned().unwrap_or_default();
     let simulator = cfg!(target_os = "macos")
         && (desks.holds_simulator(agent) || bench.sims.read(cx).holds(agent));
@@ -3133,14 +3484,25 @@ fn head(
         narrowed.is_none_or(|ask| page.active || ask.pages.iter().any(|it| it.id == page.id))
     };
     for page in pages.iter().filter(|page| in_ask(page)) {
-        let label = if !page.title.is_empty() {
+        let base_label = if !page.title.is_empty() {
             page.title.clone()
         } else if page.url == sikemux_browser::BLANK_URL {
             t!("New tab").to_owned()
         } else {
             page.url.clone()
         };
-        let shown = lit && page.active && front_item.is_none();
+        let borrowed_target = borrowed_to
+            .get(&page.id)
+            .map(|target| bench.agent_name(target));
+        let label = match &borrowed_target {
+            Some(target) => t!(
+                "{title} · with @{target}",
+                title = base_label,
+                target = target
+            ),
+            None => base_label,
+        };
+        let shown = lit && !any_projected_active && page.active && front_item.is_none();
         let artifact_id = page.local_file.as_deref().and_then(page_id_of);
         let is_artifact = artifact_id.is_some() || page.preview || page.artifact_group.is_some();
         let is_preview = is_artifact && !page.pinned;
@@ -3171,6 +3533,15 @@ fn head(
                 .flex_none()
                 .into_any_element(),
             favicon => ui::favicon(favicon, 13., cx),
+        };
+        let mark = if borrowed_target.is_some() {
+            div()
+                .flex_none()
+                .opacity(0.55)
+                .child(mark)
+                .into_any_element()
+        } else {
+            mark
         };
         let at_work = acting
             .as_ref()
@@ -3250,6 +3621,60 @@ fn head(
                 id: page.id.clone(),
                 url: page.url.clone(),
                 artifact: artifact_menu,
+            },
+            None,
+        )));
+        let arrived = arrival(&format!("{PAGE_TAB}{}", page.id));
+        tabs.push((arrived, shown, tab.into_any_element()));
+    }
+    for projected_item in &projected {
+        let page = &projected_item.tab;
+        let owner = &projected_item.owner_agent_id;
+        let label = if !page.title.is_empty() {
+            page.title.clone()
+        } else if page.url == sikemux_browser::BLANK_URL {
+            t!("New tab").to_owned()
+        } else {
+            page.url.clone()
+        };
+        let shown = lit && projected_item.active_on_desk && front_item.is_none();
+        let mark = desk_agent_mark(bench, owner, 13., cx);
+        let (switch_agent, switch_tab) = (agent.to_owned(), page.id.clone());
+        let (close_owner, close_tab) = (owner.clone(), page.id.clone());
+        let who = bench.agent_name(owner);
+        let tab = pill(
+            SharedString::from(format!("desk-projected-{}", page.id)),
+            mark,
+            label.clone(),
+            shown,
+            None,
+            ui::spot(|| format!("desk-close-{agent}-{}", page.title)),
+            cx.listener(move |bench, _, _, cx| {
+                bench.with_engine(cx, |engine| {
+                    engine.close_tab_by_person(&close_owner, &close_tab)
+                })
+            }),
+            cx,
+        )
+        .tooltip(ui::tooltip(t!("Handed over by @{who}", who = who)))
+        .clicks(cx.listener(move |bench, _, _, cx| {
+            bench.desks.update(cx, |desks, cx| {
+                desks.cancel_opening_artifact(&switch_agent, cx);
+                desks.clear_pending_artifact(&switch_agent, cx);
+                desks.turn_to_pages(&switch_agent, cx);
+            });
+            bench.with_engine(cx, |engine| {
+                engine.note_tab_interacted(&switch_tab);
+                engine.switch_tab(&switch_agent, &switch_tab)
+            });
+        }))
+        .context_menu(ui::menu(tab_menu(
+            cx.weak_entity(),
+            agent,
+            DeskTab::Projected {
+                owner: owner.clone(),
+                id: page.id.clone(),
+                url: page.url.clone(),
             },
             None,
         )));
@@ -3614,16 +4039,28 @@ fn pages_desk(
     cx: &mut Context<Workbench>,
 ) -> AnyElement {
     let desks = bench.desks.read(cx);
-    let strip = desks.strips.get(agent).cloned();
     let front_item = desks.front_item(agent).cloned();
     let opening = desks.opening_artifacts.get(agent).cloned();
-    let strip = strip.as_deref();
-    let front = strip.and_then(|strip| {
-        strip
-            .tabs
-            .iter()
-            .find(|tab| Some(&tab.id) == strip.active_tab_id.as_ref())
+    let has_tabs = desks.has_tabs(agent);
+    let projected_front = desks
+        .displayed_page(agent)
+        .and_then(|page| page.projected().cloned());
+    let own_front = desks.displayed_page(agent).and_then(|page| match page {
+        DisplayedPage::Own(tab) => Some(tab.clone()),
+        DisplayedPage::Projected(_) => None,
     });
+    let borrowed_target = own_front
+        .as_ref()
+        .and_then(|tab| desks.projected_to(&tab.id).map(str::to_owned));
+    let front_owned = projected_front
+        .as_ref()
+        .map(|item| item.tab.clone())
+        .or(own_front);
+    let front = front_owned.as_ref();
+    let front_owner = projected_front
+        .as_ref()
+        .map(|item| item.owner_agent_id.as_str())
+        .unwrap_or(agent);
     if let Some(item) = front_item {
         let shown = match item {
             DeskItem::File(path) => {
@@ -3640,7 +4077,7 @@ fn pages_desk(
         };
         return div().flex_1().min_h_0().child(shown).into_any_element();
     }
-    let no_pages = strip.is_none_or(|strip| strip.tabs.is_empty());
+    let no_pages = !has_tabs;
     if let crate::hosts::Place::Account(host) = bench.place() {
         if no_pages && opening.is_none() {
             return elsewhere(bench, &host, cx);
@@ -3687,6 +4124,7 @@ fn pages_desk(
     let foot = shown.as_ref().map(|_| page_foot(bench, agent, cx));
     let asked = (shown.as_deref()).and_then(|page| bench.asked_about(page, agent, cx));
     let shown_front = front.filter(|_| opening.is_none());
+    let is_projected = projected_front.is_some();
     let bar = second_row(cx)
         .map(|bar| match artifact {
             Some((id, title, group, tab_id)) => artifact_bar::populate(
@@ -3702,10 +4140,19 @@ fn pages_desk(
                 },
                 cx,
             ),
-            None => navigation(bar, bench, agent, shown_front, window, cx),
+            None => navigation(
+                bar,
+                bench,
+                agent,
+                front_owner,
+                is_projected,
+                shown_front,
+                window,
+                cx,
+            ),
         })
-        .children(shown_front.map(|tab| width::chip(bench, agent, &tab.id, cx)))
-        .children(blind_fill_pill(bench, agent, shown_front, cx))
+        .children(shown_front.map(|tab| width::chip(bench, front_owner, &tab.id, cx)))
+        .children(blind_fill_pill(bench, front_owner, shown_front, cx))
         .when(opening.is_none(), |bar| {
             bar.child(snip_toggle(bench, agent, cx))
         })
@@ -3718,6 +4165,26 @@ fn pages_desk(
             .glyph(13.)
             .on_click(move |_, _, cx| cx.open_url(&address))
         }));
+    let ribbon = projected_front
+        .as_ref()
+        .filter(|_| opening.is_none())
+        .map(|item| takeover_ribbon(bench, item, cx));
+    let borrowed_view = match (
+        opening.is_none() && !no_pages,
+        borrowed_target.as_deref(),
+        front,
+        bench
+            .desks
+            .read(cx)
+            .pages
+            .get(agent)
+            .map(|page| page.focus.clone()),
+    ) {
+        (true, Some(target_desk), Some(tab), Some(focus)) => {
+            Some(borrowed_placeholder(bench, target_desk, tab, &focus, cx))
+        }
+        _ => None,
+    };
     let page = bench.desks.read(cx).pages.get(agent);
     let show_bar = !no_pages || opening.is_some();
     let body = div()
@@ -3731,67 +4198,247 @@ fn pages_desk(
             body.child(artifact_loading(page.map(|page| &page.focus), cx))
         })
         .when(opening.is_none(), |body| {
-            body.children(page.filter(|_| !no_pages).map(|page| {
-                match front {
-                    Some(tab) if idle_blank(tab) => div()
+            let live_body = |page: &Page| match front {
+                Some(tab) if idle_blank(tab) => div()
+                    .track_focus(&page.focus)
+                    .size_full()
+                    .into_any_element(),
+                _ => {
+                    let live = match front {
+                        Some(tab) if loading_artifact(tab) => {
+                            artifact_loading(Some(&page.focus), cx)
+                        }
+                        _ => native_view(
+                            SharedString::from(format!("desk-page-{agent}")),
+                            &page.surface,
+                        )
                         .track_focus(&page.focus)
                         .size_full()
                         .into_any_element(),
-                    _ => {
-                        let live = match front {
-                            Some(tab) if loading_artifact(tab) => {
-                                artifact_loading(Some(&page.focus), cx)
-                            }
-                            _ => native_view(
-                                SharedString::from(format!("desk-page-{agent}")),
-                                &page.surface,
-                            )
-                            .track_focus(&page.focus)
-                            .size_full()
-                            .into_any_element(),
-                        };
-                        match front.filter(|tab| width::shows_all(bench, agent, tab, cx)) {
-                            Some(tab) => width::all(bench, agent, tab, live, cx),
-                            None => live,
-                        }
+                    };
+                    match front.filter(|tab| width::shows_all(bench, front_owner, tab, cx)) {
+                        Some(tab) => width::all(bench, front_owner, tab, live, cx),
+                        None => live,
                     }
                 }
-            }))
+            };
+            body.map(|body| match borrowed_view {
+                Some(placeholder) => body.child(placeholder),
+                None => body.children(page.filter(|_| !no_pages).map(live_body)),
+            })
             .when(no_pages, |body| body.child(on_this_desk(bench, agent, cx)))
         })
         .children(foot)
         .children(address::overlay(bench, agent, cx));
-    let dialog_bar = dialog::banner(bench, agent, shown_front, cx);
+    let dialog_bar = dialog::banner(bench, front_owner, shown_front, cx);
     div()
         .flex_1()
         .min_h_0()
         .flex()
         .flex_col()
         .when(show_bar, |content| content.child(bar))
+        .children(ribbon)
         .children(dialog_bar)
         .child(body)
         .into_any_element()
 }
 
+fn desk_agent_mark(bench: &Workbench, agent_id: &str, size: f32, cx: &App) -> AnyElement {
+    match bench.agent_by_id(agent_id) {
+        Some(row) if row.chief => ui::chief_mark(size),
+        Some(row) => row.mark(size, cx),
+        None => ui::icon(Icon::Agent, size)
+            .text_color(Tokens::get(cx).text_tertiary)
+            .flex_none()
+            .into_any_element(),
+    }
+}
+
+/// Option A · Quiet Inline Ribbon: slim 36px handover bar directly above a projected child tab.
+fn takeover_ribbon(
+    bench: &Workbench,
+    projected: &ProjectedTab,
+    cx: &mut Context<Workbench>,
+) -> AnyElement {
+    let t = Tokens::get(cx).clone();
+    let owner = projected.owner_agent_id.clone();
+    let tab_id = projected.tab.id.clone();
+    let who = bench.agent_name(&owner);
+    let profile = bench.non_default_profile_name(projected.tab.profile_id.as_deref());
+    let (ret_owner, ret_tab) = (owner.clone(), tab_id.clone());
+    let (done_owner, done_tab) = (owner.clone(), tab_id.clone());
+    div()
+        .h(px(36.))
+        .flex_none()
+        .w_full()
+        .pl(px(12.))
+        .pr(px(8.))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(SPACE_2)
+        .bg(t.surface_raised)
+        .border_b(crate::theme::border())
+        .border_color(t.border)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(SPACE_1H)
+                .text_size(crate::theme::ui_text(12.))
+                .child(desk_agent_mark(bench, &owner, 14., cx))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_color(t.text_secondary)
+                        .child(t!("Handed over by")),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.text_primary)
+                        .child(format!("@{who}")),
+                )
+                .when_some(profile, |row, name| {
+                    row.child(div().flex_none().text_color(t.text_disabled).child("·"))
+                        .child(div().flex_none().text_color(t.text_secondary).child(name))
+                })
+                .child(div().flex_none().text_color(t.text_disabled).child("·"))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(t.text_tertiary)
+                        .child(t!("Waiting for you")),
+                ),
+        )
+        .child(
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(SPACE_1H)
+                .child(
+                    ui::Button::new(
+                        SharedString::from(format!("takeover-return-{tab_id}")),
+                        t!("Return without finishing"),
+                        ui::Variant::Ghost,
+                    )
+                    .sized(24., 8., 12.)
+                    .on_click(cx.listener(move |bench, _, _, cx| {
+                        bench.return_takeover_unfinished(&ret_owner, &ret_tab, cx);
+                    })),
+                )
+                .child(
+                    ui::Button::new(
+                        SharedString::from(format!("takeover-done-{tab_id}")),
+                        t!("Done"),
+                        ui::Variant::Primary,
+                    )
+                    .icon(Icon::Check)
+                    .sized(24., 10., 12.)
+                    .on_click(cx.listener(move |bench, _, _, cx| {
+                        bench.finish_takeover(None, &done_owner, &done_tab, cx);
+                    })),
+                ),
+        )
+        .into_any_element()
+}
+
+/// Calm child-desk state while its live tab is projected onto another desk.
+fn borrowed_placeholder(
+    bench: &Workbench,
+    target_desk: &str,
+    tab: &sikemux_browser::BrowserTab,
+    focus: &FocusHandle,
+    cx: &mut Context<Workbench>,
+) -> AnyElement {
+    let t = Tokens::get(cx).clone();
+    let target_name = bench.agent_name(target_desk);
+    let profile = bench.non_default_profile_name(tab.profile_id.as_deref());
+    let detail = match profile {
+        Some(profile) => t!(
+            "Live on @{target}'s desk · {profile}",
+            target = target_name,
+            profile = profile
+        ),
+        None => t!("Live on @{target}'s desk", target = target_name),
+    };
+    let tab_id = tab.id.clone();
+    div()
+        .track_focus(focus)
+        .size_full()
+        .px(px(24.))
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(SPACE_2)
+        .child(ui::icon(Icon::Hand, 18.).text_color(t.text_tertiary))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(SPACE_1H)
+                .text_size(crate::theme::ui_text(13.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(t.text_primary)
+                .child(desk_agent_mark(bench, target_desk, 14., cx))
+                .child(t!("Handed to @{target}", target = target_name)),
+        )
+        .child(
+            div()
+                .text_size(crate::theme::ui_text(12.))
+                .text_color(t.text_tertiary)
+                .child(detail),
+        )
+        .child(
+            div().mt(SPACE_1).child(
+                ui::Button::new(
+                    SharedString::from(format!("takeover-return-here-{}", tab.id)),
+                    t!("Return here"),
+                    ui::Variant::Outline,
+                )
+                .sized(28., 12., 12.5)
+                .on_click(cx.listener(move |bench, _, _, cx| {
+                    bench.return_borrowed_tab_here(&tab_id, cx);
+                })),
+            ),
+        )
+        .into_any_element()
+}
+
 /// Back, forward, reload and the address of the agent's tab in front, at the start of its bar.
+#[allow(clippy::too_many_arguments)]
 fn navigation(
     bar: gpui_kit::Div,
     bench: &Workbench,
     agent: &str,
+    front_owner: &str,
+    is_projected: bool,
     front: Option<&sikemux_browser::BrowserTab>,
     window: &Window,
     cx: &Context<Workbench>,
 ) -> gpui_kit::Div {
     let t = Tokens::get(cx).clone();
     let page = bench.desks.read(cx).pages.get(agent);
-    let (back, forward, reload) = (agent.to_owned(), agent.to_owned(), agent.to_owned());
+    let front_tab_id = front.map(|tab| tab.id.clone());
+    let (back_owner, back_tab) = (front_owner.to_owned(), front_tab_id.clone());
+    let (fwd_owner, fwd_tab) = (front_owner.to_owned(), front_tab_id.clone());
+    let (reload_owner, reload_tab) = (front_owner.to_owned(), front_tab_id);
     bar.child(
         IconButton::new("desk-back", Icon::Chevron, t!("Back"))
             .glyph(11.)
             .turned(std::f32::consts::PI)
             .disabled(!front.is_some_and(|tab| tab.can_go_back))
             .on_click(cx.listener(move |bench, _, _, cx| {
-                bench.with_engine(cx, |engine| engine.history(&back, -1))
+                bench.with_engine(cx, |engine| match (is_projected, back_tab.as_deref()) {
+                    (true, Some(tab_id)) => engine.history_tab(&back_owner, tab_id, -1),
+                    _ => engine.history(&back_owner, -1),
+                })
             })),
     )
     .child(
@@ -3799,14 +4446,20 @@ fn navigation(
             .glyph(11.)
             .disabled(!front.is_some_and(|tab| tab.can_go_forward))
             .on_click(cx.listener(move |bench, _, _, cx| {
-                bench.with_engine(cx, |engine| engine.history(&forward, 1))
+                bench.with_engine(cx, |engine| match (is_projected, fwd_tab.as_deref()) {
+                    (true, Some(tab_id)) => engine.history_tab(&fwd_owner, tab_id, 1),
+                    _ => engine.history(&fwd_owner, 1),
+                })
             })),
     )
     .child(
         IconButton::new("desk-reload", Icon::Refresh, t!("Reload"))
             .glyph(12.)
             .on_click(cx.listener(move |bench, _, _, cx| {
-                bench.with_engine(cx, |engine| engine.reload(&reload))
+                bench.with_engine(cx, |engine| match (is_projected, reload_tab.as_deref()) {
+                    (true, Some(tab_id)) => engine.reload_tab_by_id(&reload_owner, tab_id),
+                    _ => engine.reload(&reload_owner),
+                })
             })),
     )
     .children(page.map(|page| {
@@ -3836,7 +4489,7 @@ fn navigation(
                 field.hover(move |field| field.bg(t.text_primary.opacity(0.08)))
             })
             .when(!floating, |field| {
-                let pill = front.map(|tab| profile_pill(bench, agent, tab, cx));
+                let pill = front.map(|tab| profile_pill(bench, front_owner, tab, cx));
                 field
                     .children(pill.map(|pill| {
                         div()
@@ -4391,6 +5044,11 @@ enum DeskTab {
         url: String,
         artifact: Option<ArtifactTabMenu>,
     },
+    Projected {
+        owner: String,
+        id: String,
+        url: String,
+    },
     Item(DeskItem),
     Simulator,
 }
@@ -4414,7 +5072,8 @@ fn tab_menu(
         let close = {
             let (bench, agent) = (bench.clone(), agent.clone());
             let tab = match &tab {
-                DeskTab::Page { id, .. } => Some(Err(id.clone())),
+                DeskTab::Page { id, .. } => Some(Err((agent.clone(), id.clone()))),
+                DeskTab::Projected { owner, id, .. } => Some(Err((owner.clone(), id.clone()))),
                 DeskTab::Item(item) => Some(Ok(item.clone())),
                 DeskTab::Simulator => None,
             };
@@ -4423,8 +5082,8 @@ fn tab_menu(
                 .on_click(move |_, _, cx| {
                     let _ = bench.update(cx, |bench, cx| {
                         match &tab {
-                            Some(Err(page)) => bench
-                                .with_engine(cx, |engine| engine.close_tab_by_person(&agent, page)),
+                            Some(Err((owner, page))) => bench
+                                .with_engine(cx, |engine| engine.close_tab_by_person(owner, page)),
                             Some(Ok(item)) => bench.close_desk_item(&agent, item.clone(), cx),
                             None => bench.close_simulator(&agent, cx),
                         }
@@ -4606,6 +5265,32 @@ fn tab_menu(
                                 });
                             }),
                     )
+                    .item(close)
+            }
+            DeskTab::Projected { owner, id, url } => {
+                let who = bench
+                    .upgrade()
+                    .map(|workbench| workbench.read(cx).agent_name(owner).to_owned())
+                    .unwrap_or_else(|| owner.clone());
+                let (bench_ret, owner_ret, tab_ret) = (bench.clone(), owner.clone(), id.clone());
+                popup
+                    .item(
+                        PopupMenuItem::new(t!("Return to @{who}", who = who))
+                            .icon(Icon::HandOff)
+                            .on_click(move |_, _, cx| {
+                                let _ = bench_ret.update(cx, |bench, cx| {
+                                    bench.return_takeover_unfinished(&owner_ret, &tab_ret, cx);
+                                });
+                            }),
+                    )
+                    .separator()
+                    .item(
+                        PopupMenuItem::new(t!("Copy Link"))
+                            .icon(Icon::Copy)
+                            .disabled(url.is_empty() || url == sikemux_browser::BLANK_URL)
+                            .on_click(copy(url.clone(), t!("Copied link"))),
+                    )
+                    .separator()
                     .item(close)
             }
             DeskTab::Item(DeskItem::Terminal { .. } | DeskItem::Mod(_)) | DeskTab::Simulator => {

@@ -441,7 +441,19 @@ fn question(
         .children(changes(call, &t))
         .child(div().ml_auto().child(open_chat));
     let who = who(call, through, Some(tail.into_any_element()), cx);
+    let tab = call.tab.as_ref().map(|tab| {
+        div().mt(px(16.)).child(tab_tile(
+            SharedString::from(format!("call-page-tab-{}", call.id)),
+            call,
+            tab,
+            None,
+            through,
+            &t,
+            cx,
+        ))
+    });
     let link = (call.link.as_ref())
+        .filter(|link| !call.tab.as_ref().is_some_and(|tab| tab.url == link.url))
         .map(|link| div().mt(px(16.)).child(link_tile(call, link, through, &t)));
     let pages = SharedString::from(format!("call-page-pages-{}", call.id));
     let page =
@@ -495,6 +507,7 @@ fn question(
         .flex_col()
         .child(who)
         .child(question)
+        .children(tab)
         .children(link)
         .children(page)
         .children(why)
@@ -529,7 +542,7 @@ fn choices(
         .then_some(call.action.as_deref())
         .flatten()
         .map(|action| runs(call, action, &t));
-    let go = go_row(call, (&chosen, noted), sending, next, through);
+    let go = go_row(call, (&chosen, noted), sending, next, through, cx);
     div()
         .flex_none()
         .pt(px(14.))
@@ -795,10 +808,17 @@ fn go_row(
     sending: bool,
     next: Option<String>,
     through: Through,
+    cx: &App,
 ) -> Option<gpui_kit::Div> {
     let bench = through.bench;
-    let go = match (call.kind, &call.page) {
-        (CallKind::Look, Some(_)) => Some(go_button(
+    let takeover_state = call.tab.as_ref().and_then(|tab| {
+        bench
+            .upgrade()
+            .map(|strong| tab_takeover_state(strong.read(cx), through.target.place(), tab, cx))
+    });
+    let mut extra: Option<Button> = None;
+    let go = match (call.kind, &call.page, &call.tab, takeover_state) {
+        (CallKind::Look, Some(_), ..) => Some(go_button(
             call,
             t!("Open artifact").into(),
             true,
@@ -806,7 +826,7 @@ fn go_row(
             bench,
             Workbench::open_look,
         )),
-        (CallKind::Look, None) => Some(go_button(
+        (CallKind::Look, None, ..) => Some(go_button(
             call,
             t!("Seen").into(),
             true,
@@ -814,7 +834,88 @@ fn go_row(
             bench,
             Workbench::seen_look,
         )),
-        (CallKind::Do, _) => {
+        (CallKind::Do, _, Some(tab), Some(TabTakeoverState::Waiting)) if !not_doing(chosen) => {
+            let (bench_done, id_done, owner_done, tab_done) = (
+                bench.clone(),
+                call.id.clone(),
+                tab.agent_id.clone(),
+                tab.tab_id.clone(),
+            );
+            extra = Some(
+                Button::new(
+                    SharedString::from(format!("call-page-done-quiet-{}", call.id)),
+                    t!("Done"),
+                    Variant::Ghost,
+                )
+                .sized(30., 10., 12.5)
+                .disabled(sending)
+                .on_click(move |_, _, cx| {
+                    bench_done
+                        .update(cx, |bench, cx| {
+                            bench.finish_takeover(Some(&id_done), &owner_done, &tab_done, cx)
+                        })
+                        .ok();
+                }),
+            );
+            let (bench_take, id_take) = (bench.clone(), call.id.clone());
+            Some(
+                Button::new(
+                    SharedString::from(format!("call-page-takeover-{}", call.id)),
+                    t!("Take over tab"),
+                    Variant::Primary,
+                )
+                .icon(Icon::Hand)
+                .disabled(sending)
+                .on_click(move |_, _, cx| {
+                    bench_take
+                        .update(cx, |bench, cx| bench.take_over_call_tab(&id_take, cx))
+                        .ok();
+                }),
+            )
+        }
+        (CallKind::Do, _, Some(tab), Some(TabTakeoverState::Projected)) if !not_doing(chosen) => {
+            let (bench_ret, owner_ret, tab_ret) =
+                (bench.clone(), tab.agent_id.clone(), tab.tab_id.clone());
+            extra = Some(
+                Button::new(
+                    SharedString::from(format!("call-page-return-{}", call.id)),
+                    t!("Return unfinished"),
+                    Variant::Ghost,
+                )
+                .sized(30., 10., 12.5)
+                .disabled(sending)
+                .on_click(move |_, _, cx| {
+                    bench_ret
+                        .update(cx, |bench, cx| {
+                            bench.return_takeover_unfinished(&owner_ret, &tab_ret, cx)
+                        })
+                        .ok();
+                }),
+            );
+            let (bench_done, id_done, owner_done, tab_done) = (
+                bench.clone(),
+                call.id.clone(),
+                tab.agent_id.clone(),
+                tab.tab_id.clone(),
+            );
+            Some(
+                Button::new(
+                    SharedString::from(format!("call-page-done-{}", call.id)),
+                    t!("Done"),
+                    Variant::Primary,
+                )
+                .icon(Icon::Check)
+                .disabled(sending)
+                .on_click(move |_, _, cx| {
+                    bench_done
+                        .update(cx, |bench, cx| {
+                            bench.finish_takeover(Some(&id_done), &owner_done, &tab_done, cx)
+                        })
+                        .ok();
+                }),
+            )
+        }
+        (CallKind::Do, ..) => {
             let option =
                 (chosen.first()).and_then(|id| call.options.iter().find(|option| &option.id == id));
             let words: SharedString = match option {
@@ -859,6 +960,7 @@ fn go_row(
             .justify_end()
             .gap(SPACE_1H)
             .children(next)
+            .children(extra)
             .children(go)
     })
 }
@@ -1331,6 +1433,71 @@ pub(super) fn chat_row(
             .into_any_element(),
     };
     let headline = prose::plain_headline(call);
+    let tab_controls: Option<(Option<gpui_kit::Div>, AnyElement)> =
+        call.tab.as_ref().and_then(|tab| {
+            let strong = through.bench.upgrade()?;
+            let bench_read = strong.read(cx);
+            let state = tab_takeover_state(bench_read, through.target.place(), tab, cx);
+            let profile = bench_read
+                .non_default_profile_name(tab.profile_id.as_deref())
+                .map(|name| profile_badge(name, t));
+            let action = match state {
+                TabTakeoverState::Waiting => {
+                    let (bench_take, id_take) = (through.bench.clone(), call.id.clone());
+                    Button::new(
+                        SharedString::from(format!("call-chat-takeover-{}", call.id)),
+                        t!("Take over tab"),
+                        Variant::Primary,
+                    )
+                    .icon(Icon::Hand)
+                    .sized(22., 8., 11.5)
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        bench_take
+                            .update(cx, |bench, cx| bench.take_over_call_tab(&id_take, cx))
+                            .ok();
+                    })
+                    .into_any_element()
+                }
+                TabTakeoverState::Projected => {
+                    let (bench_take, id_take) = (through.bench.clone(), call.id.clone());
+                    BaseButton::new(SharedString::from(format!("call-chat-on-desk-{}", call.id)))
+                        .h(px(22.))
+                        .px(px(8.))
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .rounded(radius_2())
+                        .bg(t.surface_hover)
+                        .text_size(theme::ui_text(11.5))
+                        .text_color(t.text_secondary)
+                        .child(div().size(px(6.)).rounded_full().bg(t.live))
+                        .child(t!("On desk"))
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            bench_take
+                                .update(cx, |bench, cx| bench.take_over_call_tab(&id_take, cx))
+                                .ok();
+                        })
+                        .into_any_element()
+                }
+                TabTakeoverState::Remote(host) => div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .text_size(theme::ui_text(11.5))
+                    .text_color(t.text_tertiary)
+                    .child(ui::icon(Icon::Laptop, 11.).text_color(t.text_tertiary))
+                    .child(t!("On {host}", host = host))
+                    .into_any_element(),
+            };
+            Some((profile, action))
+        });
+    let (tab_profile, tab_action) = match tab_controls {
+        Some((profile, action)) => (profile, Some(action)),
+        None => (None, None),
+    };
     BaseButton::new(SharedString::from(format!("call-chat-row-{}", call.id)))
         .accessibility_label(SharedString::from(headline.clone()))
         .group(CHAT_ROW)
@@ -1361,18 +1528,22 @@ pub(super) fn chat_row(
         .child(bell)
         .child(asker_pill(call, through, cx))
         .child(div().flex_1().min_w_0().truncate().child(headline))
-        .child(
-            div()
-                .relative()
-                .flex_none()
-                .h_full()
-                .flex()
-                .items_center()
-                .justify_end()
-                .min_w(px(48.))
-                .child(room_for_label)
-                .child(age)
-                .child(open_in_calls),
-        )
+        .children(tab_profile)
+        .map(|row| match tab_action {
+            Some(action) => row.child(div().flex_none().child(action)),
+            None => row.child(
+                div()
+                    .relative()
+                    .flex_none()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .min_w(px(48.))
+                    .child(room_for_label)
+                    .child(age)
+                    .child(open_in_calls),
+            ),
+        })
         .into_any_element()
 }

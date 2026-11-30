@@ -293,7 +293,16 @@ impl Workbench {
             Some(Suggested {
                 to: Target::Page(url),
                 ..
-            }) => match self.front_url(&agent, cx) {
+            }) => match self.desks.read(cx).displayed_page(&agent).map(|page| {
+                (
+                    page.owner(&agent).to_owned(),
+                    page.tab().id.clone(),
+                    page.projected().is_some(),
+                )
+            }) {
+                Some((owner, tab_id, true)) => self.with_engine(cx, |engine| {
+                    engine.navigate_tab(&owner, &tab_id, &url).map(drop)
+                }),
                 Some(_) => self.with_engine(cx, |engine| engine.navigate(&agent, &url).map(drop)),
                 None => {
                     self.show_on_desk(&agent, &url, cx);
