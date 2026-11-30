@@ -2,72 +2,149 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="brand/wordmark/lockup-white.svg">
-  <img alt="Sikemux" src="brand/wordmark/lockup-black.svg" width="300">
+  <img alt="Sikemux" src="brand/wordmark/lockup-black.svg" width="240">
 </picture>
 
 ### Une app Rust native de 30 Mo pour Claude Code, Codex, Antigravity et toute votre équipe d'agents.
 
 **Zéro Electron. Vos propres abonnements. Un îlot dans l'encoche du MacBook et des apps mobiles natives.**
 
-_Votre usine logicielle, à vous._
-
 [![Latest release](https://img.shields.io/github/v/release/nodelike/sikemux?display_name=tag&color=a277ff)](https://github.com/nodelike/sikemux/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-a277ff)](LICENSE)
-[![Platforms](https://img.shields.io/badge/macOS%20·%20Windows%20·%20Linux%20·%20iOS%20·%20Android-16141c)](#installation)
+[![Platforms](<https://img.shields.io/badge/platforms-macOS%20%C2%B7%20Windows%20%C2%B7%20Linux%20%C2%B7%20iOS%20%C2%B7%20Android%20(beta)-6c4ec4>)](#installation)
 [![Native Rust, about 30 MB](https://img.shields.io/badge/native%20Rust-~30%20MB-d97757?logo=rust&logoColor=white)](#pourquoi-cest-si-rapide)
 [![Discord](https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white)](https://discord.gg/UKfmHpF9kX)
 
-[English](README.md) · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · Français · [Türkçe](README.tr.md) · [Русский](README.ru.md)
+**[Télécharger](#installation)** · **[Docs →](https://docs.sikemux.com)** · **[sikemux.com](https://sikemux.com/?utm_source=github&utm_medium=readme)**
 
-<img src="docs/assets/readme/hero.webp" alt="Sikemux avec un agent Antigravity au travail et l'équipe de son chef dans le rail" width="100%">
+<sub>[English](README.md) · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · Français · [Türkçe](README.tr.md) · [Русский](README.ru.md)</sub>
 
-[sikemux.com](https://sikemux.com/?utm_source=github&utm_medium=readme) · [Docs](https://docs.sikemux.com) · [Télécharger](https://github.com/nodelike/sikemux/releases/latest) · [Discord](https://discord.gg/UKfmHpF9kX)
+<img src="docs/assets/readme/hero.webp" alt="Atelier natif en Rust de Sikemux montrant un agent corrigeant l'arrondi du panier à côté du navigateur intégré et @Chief orchestrant des workers en parallèle" width="100%">
 
 </div>
 
 ## Tous les agents que vous payez déjà
 
-<table align="center">
+<p align="center">
+  <img src="docs/assets/readme/agents/claude.svg" width="32" height="32" alt="Claude Code" title="Claude Code">&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="docs/assets/readme/agents/codex.svg" width="32" height="32" alt="Codex" title="Codex">&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="docs/assets/readme/agents/antigravity.svg" width="32" height="32" alt="Antigravity" title="Antigravity">&nbsp;&nbsp;&nbsp;&nbsp;
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/agents/opencode-dark.svg"><img src="docs/assets/readme/agents/opencode-light.svg" width="32" height="32" alt="OpenCode" title="OpenCode"></picture>&nbsp;&nbsp;&nbsp;&nbsp;
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/agents/grok-dark.svg"><img src="docs/assets/readme/agents/grok-light.svg" width="32" height="32" alt="Grok" title="Grok"></picture>&nbsp;&nbsp;&nbsp;&nbsp;
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/agents/hermes-dark.svg"><img src="docs/assets/readme/agents/hermes-light.svg" width="32" height="32" alt="Hermes" title="Hermes"></picture>&nbsp;&nbsp;&nbsp;&nbsp;
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/agents/pi-dark.svg"><img src="docs/assets/readme/agents/pi-light.svg" width="32" height="32" alt="Pi" title="Pi"></picture>&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="docs/assets/readme/agents/omp.svg" width="32" height="32" alt="OMP" title="OMP">&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="docs/assets/readme/agents/muse.svg" width="32" height="32" alt="Muse" title="Muse">
+</p>
+
+<p align="center"><b>Claude Code</b> · <b>Codex</b> · <b>Antigravity</b> · <b>OpenCode</b> · <b>Grok</b> · <b>Hermes</b> · <b>Pi</b> · <b>OMP</b> · <b>Muse</b></p>
+
+<p align="center">Chacun tourne sur son propre pilote natif avec votre abonnement existant. OpenCode apporte tous les fournisseurs qu'il prend en charge, modèles gratuits compris, et tout autre agent ACP (Agent Client Protocol) peut être ajouté à la main.</p>
+
+## Fonctionnalités
+
+<table>
 <tr>
-<td align="center" width="88"><img src="docs/assets/readme/agents/claude.svg" width="36" height="36" alt=""><br><sub><b>Claude&nbsp;Code</b></sub></td>
-<td align="center" width="88"><img src="docs/assets/readme/agents/codex.svg" width="36" height="36" alt=""><br><sub><b>Codex</b></sub></td>
-<td align="center" width="88"><img src="docs/assets/readme/agents/antigravity.svg" width="36" height="36" alt=""><br><sub><b>Antigravity</b></sub></td>
-<td align="center" width="88"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/agents/opencode-dark.svg"><img src="docs/assets/readme/agents/opencode-light.svg" width="36" height="36" alt=""></picture><br><sub><b>OpenCode</b></sub></td>
-<td align="center" width="88"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/agents/grok-dark.svg"><img src="docs/assets/readme/agents/grok-light.svg" width="36" height="36" alt=""></picture><br><sub><b>Grok</b></sub></td>
-<td align="center" width="88"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/agents/hermes-dark.svg"><img src="docs/assets/readme/agents/hermes-light.svg" width="36" height="36" alt=""></picture><br><sub><b>Hermes</b></sub></td>
-<td align="center" width="88"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/agents/pi-dark.svg"><img src="docs/assets/readme/agents/pi-light.svg" width="36" height="36" alt=""></picture><br><sub><b>Pi</b></sub></td>
-<td align="center" width="88"><img src="docs/assets/readme/agents/omp.svg" width="36" height="36" alt=""><br><sub><b>OMP</b></sub></td>
-<td align="center" width="88"><img src="docs/assets/readme/agents/muse.svg" width="36" height="36" alt=""><br><sub><b>Muse</b></sub></td>
+<td width="44%" valign="middle">
+<h3>Chief et worktrees en parallèle</h3>
+<p>Donnez un objectif à <code>@Chief</code> et laissez-le répartir le travail entre des workers Claude, Codex et Gemini dans des git worktrees isolés avec leurs propres ports. Suivez chaque branche et statut dans un arbre en direct ou ouvrez n'importe quel chat.</p>
+<p><a href="https://docs.sikemux.com/agents/chats#chief">Docs →</a></p>
+</td>
+<td width="56%" valign="middle">
+<a href="https://docs.sikemux.com/agents/chats#chief"><img src="docs/assets/readme/fleet.webp" alt="@Chief répartissant des correctifs checkout entre des workers Claude, Codex et Gemini dans des git worktrees isolés à côté de l'arbre d'agents en direct" width="100%"></a>
+</td>
+</tr>
+<tr>
+<td width="44%" valign="middle">
+<h3>Interface de chat ou terminal brut</h3>
+<p>Basculez n'importe quelle session Claude Code ou Codex entre l'interface de chat épurée de Sikemux et la TUI terminal native de l'agent en un clic — votre brouillon non envoyé et toute la conversation suivent aussitôt.</p>
+<p><a href="https://docs.sikemux.com/agents/chats#gui-and-tui">Docs →</a></p>
+</td>
+<td width="56%" valign="middle">
+<a href="https://docs.sikemux.com/agents/chats#gui-and-tui"><img src="docs/assets/readme/tui.webp" alt="La même session @Wren affichée en mode chat GUI de Sikemux et en mode terminal TUI natif de Claude Code" width="100%"></a>
+</td>
+</tr>
+<tr>
+<td width="44%" valign="middle">
+<h3>Passez le relais entre agents</h3>
+<p>Limite atteinte en plein correctif ou envie d'un second avis ? Transférez une conversation en cours de Claude vers Gemini, Codex ou OpenCode avec tout le contexte intact, dans le même fil.</p>
+<p><a href="https://docs.sikemux.com/agents/chats#handing-a-chat-to-another-agent">Docs →</a></p>
+</td>
+<td width="56%" valign="middle">
+<a href="https://docs.sikemux.com/agents/chats#handing-a-chat-to-another-agent"><img src="docs/assets/readme/handoff.webp" alt="Fil de chat en direct montrant le séparateur Context handoff de claude-opus-5-5 vers Gemini 4 Neon poursuivant avec des tests de propriétés" width="100%"></a>
+</td>
+</tr>
+<tr>
+<td width="44%" valign="middle">
+<h3>Tous vos comptes et limites en direct</h3>
+<p>Suivez en temps réel les barres de quota par session et par semaine de tous vos comptes Personnel, Travail et Équipe — Claude, Codex, Antigravity et plus — pour déplacer le travail avant de buter sur un mur.</p>
+<p><a href="https://docs.sikemux.com/agents/accounts#limits">Limites</a> · <a href="https://docs.sikemux.com/agents/supported">Agents pris en charge →</a></p>
+</td>
+<td width="56%" valign="middle">
+<a href="https://docs.sikemux.com/agents/accounts#limits"><img src="docs/assets/readme/limits.webp" alt="Barres en direct de quota par session et par semaine pour les comptes Personal, Work et Team de Claude, Codex Pro et Antigravity" width="100%"></a>
+</td>
+</tr>
+<tr>
+<td width="44%" valign="middle">
+<h3>Navigateur intégré et profils</h3>
+<p>Chaque agent dispose d'un navigateur WebKit natif juste à côté de son chat, avec des profils connectés distincts pour Travail, Personnel et QA. Les agents pilotent les onglets en parallèle, lisent console et réseau, sans jamais redemander de connexion.</p>
+<p><a href="https://docs.sikemux.com/browser/desk-tabs#browser-profiles">Profils navigateur</a> · <a href="https://docs.sikemux.com/browser/agents-and-pages">Docs →</a></p>
+</td>
+<td width="56%" valign="middle">
+<a href="https://docs.sikemux.com/browser/desk-tabs#browser-profiles"><img src="docs/assets/readme/browser.webp" alt="Navigateur WebKit intégré à côté du chat @Wren avec le sélecteur de profils affichant Default, Work, Personal et Staging QA" width="100%"></a>
+</td>
+</tr>
+<tr>
+<td width="44%" valign="middle">
+<h3>Îlot dans l'encoche du MacBook</h3>
+<p>Activité des agents en direct, validations et questions en attente, et autorisations en un clic siègent dans l'encoche de votre MacBook — autorisez une commande ou répondez depuis n'importe quelle app sans casser votre rythme.</p>
+<p><a href="https://docs.sikemux.com/agents/chats#when-the-agent-asks-you-something">Docs →</a></p>
+</td>
+<td width="56%" valign="middle">
+<a href="https://docs.sikemux.com/agents/chats#when-the-agent-asks-you-something"><img src="docs/assets/readme/notch.webp" alt="Îlot animé dans l'encoche du MacBook affichant une autorisation @Otter, un état compact en direct et une notification de fin dans la barre de menus" width="100%"></a>
+</td>
+</tr>
+<tr>
+<td width="44%" valign="middle">
+<h3>Connecteurs et validations production</h3>
+<p>Outils natifs pour GitHub, Linear, Slack, AWS, Cloudflare, Jira, Vercel, Bitbucket, SigNoz, Rundeck et vos bases de données — avec votre propre connexion et des portes de validation sur les écritures en production.</p>
+<p><a href="https://docs.sikemux.com/agents/connectors">Connecteurs</a> · <a href="https://docs.sikemux.com/agents/playbook#places">Validations prod →</a></p>
+</td>
+<td width="56%" valign="middle">
+<a href="https://docs.sikemux.com/agents/connectors"><img src="docs/assets/readme/connectors.webp" alt="Intégrations connectées Cloudflare, Database, GitHub, Jira, Linear et Slack associées à une porte de validation de déploiement en production" width="100%"></a>
+</td>
+</tr>
+<tr>
+<td width="44%" valign="middle">
+<h3>Coffre chiffré (remplissage aveugle)</h3>
+<p>Stockez identifiants, codes 2FA, clés d'API, cartes et références <code>op://</code> 1Password chiffrés localement en AES-256-GCM. Les agents remplissent les formulaires web via votre validation sans jamais voir les secrets en clair. <em>(Builds nightly)</em></p>
+<p><a href="https://docs.sikemux.com/browser/agents-and-pages#the-vault">Le coffre</a> · <a href="https://docs.sikemux.com/agents/secrets">1Password →</a></p>
+</td>
+<td width="56%" valign="middle">
+<a href="https://docs.sikemux.com/browser/agents-and-pages#the-vault"><img src="docs/assets/readme/vault.webp" alt="Coffre chiffré contenant des références 1Password, des clés de déploiement AWS scellées et des identifiants Stripe masqués pour le remplissage sans exposition" width="100%"></a>
+</td>
+</tr>
+<tr>
+<td width="44%" valign="middle">
+<h3>Artefacts interactifs</h3>
+<p>Les agents construisent des tableaux de bord HTML en direct, graphiques de latence, schémas d'architecture et maquettes UI directement dans un onglet — inspectez de vraies données à côté du chat, épinglez l'essentiel ou partagez un lien.</p>
+<p><a href="https://docs.sikemux.com/browser/agents-and-pages#artifacts">Docs →</a></p>
+</td>
+<td width="56%" valign="middle">
+<a href="https://docs.sikemux.com/browser/agents-and-pages#artifacts"><img src="docs/assets/readme/artifacts.webp" alt="Tableau de bord interactif SigNoz de latence p95 Checkout ouvert dans un onglet à côté du chat @Wren" width="100%"></a>
+</td>
+</tr>
+<tr>
+<td width="44%" valign="middle">
+<h3>Apps mobiles natives et multi-hôtes</h3>
+<p>Reliez votre Mac, vos serveurs Linux et vos hôtes SSH dans un même espace. Recevez une alerte sur les apps natives iPhone et Android dès qu'un agent attend votre feu vert, répondez aux demandes et continuez à livrer depuis votre poche.</p>
+<p><a href="https://apps.apple.com/app/sikemux/id6819588876">iOS App Store</a> · <a href="https://docs.sikemux.com/getting-started/phone">Mobile</a> · <a href="https://docs.sikemux.com/getting-started/hosts">Hôtes →</a></p>
+</td>
+<td width="56%" valign="middle">
+<a href="https://docs.sikemux.com/getting-started/phone"><img src="docs/assets/readme/phones.webp" alt="App iPhone native affichant les demandes en attente de MacBook Pro au-dessus d'un espace multi-hôtes reliant Mac et serveurs Linux" width="100%"></a>
+</td>
 </tr>
 </table>
-
-<p align="center">Chacun tourne sur son propre pilote natif, connecté avec votre propre abonnement. OpenCode apporte les modèles de tous les fournisseurs qu'il prend en charge, gratuits compris, et tout autre agent ACP peut être ajouté à la main.</p>
-
-## À l'œuvre
-
-### Passez un chat à un autre agent
-
-Plus de Claude ? Le même chat continue dans Gemini, Codex ou un autre, avec son contexte.
-
-<img src="docs/assets/readme/handoff.webp" alt="Un chat Claude passé à Gemini 4 Neon, qui poursuit le correctif" width="100%">
-
-### Les limites de tous vos comptes
-
-L'usage par session et par semaine de chaque abonnement ajouté, pour déplacer le travail avant de buter sur un mur.
-
-<img src="docs/assets/readme/limits.webp" alt="Les limites de Claude, Codex et Antigravity sur trois comptes" width="100%">
-
-### Dans l'encoche du MacBook
-
-Agents au travail, questions et autorisations attendent sur l'îlot, à un clic d'une réponse.
-
-<img src="docs/assets/readme/notch.webp" alt="L'îlot de l'encoche : agents au travail, questions en attente, une autorisation, une exécution terminée" width="100%">
-
-### Des apps mobiles natives
-
-Chaque hôte, chat et question dans votre poche, avec une réponse d'un simple toucher.
-
-<img src="docs/assets/readme/phones.webp" alt="Sikemux sur iPhone : l'équipe, un appareil, un chat et une page" width="100%">
 
 ## Installation
 
@@ -94,27 +171,19 @@ curl -fsSL https://sikemux.com/install | sh
 
 La même ligne installe aussi sur Mac. Sur un serveur sans écran, installez seulement le cœur avec `sh -s -- --host`.
 
-**Téléphone** : [iPhone sur l'App Store](https://apps.apple.com/app/sikemux/id6819588876). Android est en test sur Google Play et pas encore public.
+**Téléphone** : [iPhone sur l'App Store](https://apps.apple.com/app/sikemux/id6819588876). Android est en test sur Google Play (bêta) et pas encore public.
 
 ## Pourquoi c'est si rapide
 
-- **Natif, pas un navigateur dans une boîte.** Du Rust dessiné sur le GPU, environ 30 Mo à télécharger, sans Electron ni Chromium embarqué.
-- **Rien ne s'arrête quand vous quittez.** Terminaux, agents et processus continuent de tourner dans le cœur et reviennent là où vous les avez laissés.
-- **N'importe quelle machine.** Lancez chats et terminaux sur n'importe quel hôte de votre compte. Faites d'un hôte SSH l'un d'eux en un clic.
-
-## Et ce n'est pas tout
-
-- **Des agents qui voient votre travail.** `@` un agent, `#` une issue, `!` une PR, `+` un fichier, `&` un élément du stash, passez une sélection de terminal ou un log. Donnez à un chat son propre worktree.
-- **Vos outils, déjà branchés.** GitHub, GitLab, Jira, Linear, Slack, Vercel, AWS, vos bases de données. Connectez-vous une fois ; tous les agents peuvent s'en servir.
-- **Un navigateur sur chaque bureau.** Chaque agent ouvre, teste et montre des pages dans ses propres onglets.
-- **Remplir des formulaires sans partager de secrets.** Le Vault garde identifiants, clés d'API, codes 2FA, cartes et documents chiffrés sur votre hôte, et les remplit dans les pages sans que l'agent les voie. Pour l'instant dans les builds nightly.
-- **Un vrai éditeur autour.** Éditeur de code, terminaux, Git et recherche, avec plus de 450 thèmes.
+- **Rust natif, pas un navigateur dans une boîte.** Rendu GPU avec GPUI, environ 30 Mo à télécharger — sans Electron ni Chromium embarqué, et toujours fluide avec des dizaines d'agents qui répondent en même temps.
+- **Rien ne s'arrête quand vous quittez.** Terminaux, agents et processus de dev continuent de tourner dans le cœur en arrière-plan et reviennent exactement là où vous les avez laissés.
+- **Un vrai atelier autour.** Éditeur de code natif, terminaux, diffs Git, recherche dans le projet, mentions `@` agent / `#` issue / `!` PR / `+` fichier et plus de 450 thèmes — le tout sans quitter la fenêtre.
 
 ## C'est gratuit ?
 
-Oui. Sikemux est gratuit et sous licence MIT, et ne demande aucun compte sur votre propre ordinateur. Il fait tourner les abonnements Claude Code, Codex et autres que vous payez déjà, ou des modèles gratuits si vous n'en avez aucun. Nous ne revendons pas de modèles et ne prenons pas de commission.
+Oui. Sikemux est gratuit et sous licence MIT, et ne demande aucun compte sur votre propre ordinateur. Il fait tourner les abonnements Claude Code, Codex, Antigravity et autres que vous payez déjà, ou des modèles gratuits si vous n'en avez aucun. Nous ne revendons pas de modèles et ne prenons pas de commission.
 
-**Comment le projet tient-il ?** Rien n'est à vendre aujourd'hui. Sikemux est construit par des gens qui s'en servent toute la journée. Si nous faisons payer un jour, ce sera pour ce qui nous coûte de l'argent à faire tourner, comme une machine que nous hébergeons pour vos agents, la synchronisation entre vos ordinateurs et les fonctions d'équipe. L'app que vous téléchargez reste gratuite et sous MIT, et la licence garantit que personne ne peut revenir là-dessus, nous compris.
+**Comment le projet tient-il ?** Rien n'est à vendre aujourd'hui. Sikemux est construit par des gens qui s'en servent toute la journée. Si nous faisons payer un jour, ce sera pour ce qui nous coûte de l'argent à faire tourner, comme des machines hébergées pour vos agents, la synchronisation entre vos ordinateurs et les fonctions d'équipe. L'app que vous téléchargez reste gratuite et sous MIT, et la licence garantit que personne ne peut revenir là-dessus, nous compris.
 
 ## Compiler depuis les sources
 

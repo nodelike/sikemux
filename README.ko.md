@@ -2,72 +2,149 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="brand/wordmark/lockup-white.svg">
-  <img alt="Sikemux" src="brand/wordmark/lockup-black.svg" width="300">
+  <img alt="Sikemux" src="brand/wordmark/lockup-black.svg" width="240">
 </picture>
 
 ### Claude Code, Codex, Antigravity와 에이전트 팀 전체를 위한 30 MB 네이티브 Rust 앱.
 
 **Electron 없음. 내 구독 그대로. MacBook 노치 아일랜드와 네이티브 모바일 앱.**
 
-_나만의 소프트웨어 팩토리를 소유하세요._
-
 [![Latest release](https://img.shields.io/github/v/release/nodelike/sikemux?display_name=tag&color=a277ff)](https://github.com/nodelike/sikemux/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-a277ff)](LICENSE)
-[![Platforms](https://img.shields.io/badge/macOS%20·%20Windows%20·%20Linux%20·%20iOS%20·%20Android-16141c)](#설치)
+[![Platforms](<https://img.shields.io/badge/platforms-macOS%20%C2%B7%20Windows%20%C2%B7%20Linux%20%C2%B7%20iOS%20%C2%B7%20Android%20(beta)-6c4ec4>)](#설치)
 [![Native Rust, about 30 MB](https://img.shields.io/badge/native%20Rust-~30%20MB-d97757?logo=rust&logoColor=white)](#왜-빠르게-느껴질까)
 [![Discord](https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white)](https://discord.gg/UKfmHpF9kX)
 
-[English](README.md) · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · 한국어 · [Español](README.es.md) · [Português](README.pt-BR.md) · [Français](README.fr.md) · [Türkçe](README.tr.md) · [Русский](README.ru.md)
+**[다운로드](#설치)** · **[문서 →](https://docs.sikemux.com)** · **[sikemux.com](https://sikemux.com/?utm_source=github&utm_medium=readme)**
 
-<img src="docs/assets/readme/hero.webp" alt="작업 중인 Antigravity 에이전트와 레일에 표시된 치프의 팀이 보이는 Sikemux" width="100%">
+<sub>[English](README.md) · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · 한국어 · [Español](README.es.md) · [Português](README.pt-BR.md) · [Français](README.fr.md) · [Türkçe](README.tr.md) · [Русский](README.ru.md)</sub>
 
-[sikemux.com](https://sikemux.com/?utm_source=github&utm_medium=readme) · [문서](https://docs.sikemux.com) · [다운로드](https://github.com/nodelike/sikemux/releases/latest) · [Discord](https://discord.gg/UKfmHpF9kX)
+<img src="docs/assets/readme/hero.webp" alt="실시간 내장 브라우저 옆에서 결제 반올림 버그를 수정하는 에이전트와 병렬 워커를 지휘하는 @Chief가 보이는 Sikemux 네이티브 Rust 워크벤치" width="100%">
 
 </div>
 
 ## 이미 결제하고 있는 모든 에이전트
 
-<table align="center">
+<p align="center">
+  <img src="docs/assets/readme/agents/claude.svg" width="32" height="32" alt="Claude Code" title="Claude Code">&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="docs/assets/readme/agents/codex.svg" width="32" height="32" alt="Codex" title="Codex">&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="docs/assets/readme/agents/antigravity.svg" width="32" height="32" alt="Antigravity" title="Antigravity">&nbsp;&nbsp;&nbsp;&nbsp;
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/agents/opencode-dark.svg"><img src="docs/assets/readme/agents/opencode-light.svg" width="32" height="32" alt="OpenCode" title="OpenCode"></picture>&nbsp;&nbsp;&nbsp;&nbsp;
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/agents/grok-dark.svg"><img src="docs/assets/readme/agents/grok-light.svg" width="32" height="32" alt="Grok" title="Grok"></picture>&nbsp;&nbsp;&nbsp;&nbsp;
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/agents/hermes-dark.svg"><img src="docs/assets/readme/agents/hermes-light.svg" width="32" height="32" alt="Hermes" title="Hermes"></picture>&nbsp;&nbsp;&nbsp;&nbsp;
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/agents/pi-dark.svg"><img src="docs/assets/readme/agents/pi-light.svg" width="32" height="32" alt="Pi" title="Pi"></picture>&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="docs/assets/readme/agents/omp.svg" width="32" height="32" alt="OMP" title="OMP">&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="docs/assets/readme/agents/muse.svg" width="32" height="32" alt="Muse" title="Muse">
+</p>
+
+<p align="center"><b>Claude Code</b> · <b>Codex</b> · <b>Antigravity</b> · <b>OpenCode</b> · <b>Grok</b> · <b>Hermes</b> · <b>Pi</b> · <b>OMP</b> · <b>Muse</b></p>
+
+<p align="center">각 에이전트는 자체 네이티브 드라이버로 실행되며 기존 요금제로 로그인합니다. OpenCode는 지원하는 모든 제공자의 모델을 무료 모델까지 포함해 가져오며, 다른 ACP(Agent Client Protocol) 에이전트도 직접 추가할 수 있습니다.</p>
+
+## 주요 기능
+
+<table>
 <tr>
-<td align="center" width="88"><img src="docs/assets/readme/agents/claude.svg" width="36" height="36" alt=""><br><sub><b>Claude&nbsp;Code</b></sub></td>
-<td align="center" width="88"><img src="docs/assets/readme/agents/codex.svg" width="36" height="36" alt=""><br><sub><b>Codex</b></sub></td>
-<td align="center" width="88"><img src="docs/assets/readme/agents/antigravity.svg" width="36" height="36" alt=""><br><sub><b>Antigravity</b></sub></td>
-<td align="center" width="88"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/agents/opencode-dark.svg"><img src="docs/assets/readme/agents/opencode-light.svg" width="36" height="36" alt=""></picture><br><sub><b>OpenCode</b></sub></td>
-<td align="center" width="88"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/agents/grok-dark.svg"><img src="docs/assets/readme/agents/grok-light.svg" width="36" height="36" alt=""></picture><br><sub><b>Grok</b></sub></td>
-<td align="center" width="88"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/agents/hermes-dark.svg"><img src="docs/assets/readme/agents/hermes-light.svg" width="36" height="36" alt=""></picture><br><sub><b>Hermes</b></sub></td>
-<td align="center" width="88"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/agents/pi-dark.svg"><img src="docs/assets/readme/agents/pi-light.svg" width="36" height="36" alt=""></picture><br><sub><b>Pi</b></sub></td>
-<td align="center" width="88"><img src="docs/assets/readme/agents/omp.svg" width="36" height="36" alt=""><br><sub><b>OMP</b></sub></td>
-<td align="center" width="88"><img src="docs/assets/readme/agents/muse.svg" width="36" height="36" alt=""><br><sub><b>Muse</b></sub></td>
+<td width="44%" valign="middle">
+<h3>Chief와 병렬 Worktree</h3>
+<p><code>@Chief</code>에게 목표를 주면 각각 독립된 git worktree와 포트를 가진 Claude, Codex, Gemini 워커들에게 작업을 나눠 맡깁니다. 실시간 레일 트리에서 모든 브랜치와 상태를 한눈에 보고, 원하는 워커 채팅으로 바로 들어가세요.</p>
+<p><a href="https://docs.sikemux.com/agents/chats#chief">문서 →</a></p>
+</td>
+<td width="56%" valign="middle">
+<a href="https://docs.sikemux.com/agents/chats#chief"><img src="docs/assets/readme/fleet.webp" alt="실시간 에이전트 트리 옆에서 독립된 git worktree의 Claude, Codex, Gemini 워커들에게 결제 수정을 분배하는 @Chief" width="100%"></a>
+</td>
+</tr>
+<tr>
+<td width="44%" valign="middle">
+<h3>채팅 UI 또는 네이티브 터미널</h3>
+<p>Claude Code나 Codex 세션을 클릭 한 번으로 Sikemux의 깔끔한 채팅 UI와 에이전트 본연의 터미널 TUI 사이에서 전환하세요. 작성 중인 초안과 전체 대화 내용이 그대로 따라옵니다.</p>
+<p><a href="https://docs.sikemux.com/agents/chats#gui-and-tui">문서 →</a></p>
+</td>
+<td width="56%" valign="middle">
+<a href="https://docs.sikemux.com/agents/chats#gui-and-tui"><img src="docs/assets/readme/tui.webp" alt="Sikemux GUI 채팅 모드와 원본 Claude Code 터미널 TUI 모드로 함께 보여 주는 동일한 @Wren 세션" width="100%"></a>
+</td>
+</tr>
+<tr>
+<td width="44%" valign="middle">
+<h3>에이전트 간 대화 넘기기</h3>
+<p>수정 도중 사용량 한도에 걸렸거나 다른 모델의 시각이 필요한가요? 진행 중인 대화를 맥락 그대로 Claude에서 Gemini, Codex, OpenCode로 같은 스레드 안에서 바로 넘기세요.</p>
+<p><a href="https://docs.sikemux.com/agents/chats#handing-a-chat-to-another-agent">문서 →</a></p>
+</td>
+<td width="56%" valign="middle">
+<a href="https://docs.sikemux.com/agents/chats#handing-a-chat-to-another-agent"><img src="docs/assets/readme/handoff.webp" alt="claude-opus-5-5에서 Gemini 4 Neon으로의 Context handoff 구분선과 속성 테스트를 이어 가는 실시간 채팅 스레드" width="100%"></a>
+</td>
+</tr>
+<tr>
+<td width="44%" valign="middle">
+<h3>모든 계정과 실시간 한도</h3>
+<p>추가한 개인, 업무, 팀 계정 전반(Claude, Codex, Antigravity 등)의 세션 및 주간 할당량 막대를 실시간으로 추적해 한도에 막히기 전에 작업을 옮길 수 있습니다.</p>
+<p><a href="https://docs.sikemux.com/agents/accounts#limits">한도</a> · <a href="https://docs.sikemux.com/agents/supported">지원 에이전트 →</a></p>
+</td>
+<td width="56%" valign="middle">
+<a href="https://docs.sikemux.com/agents/accounts#limits"><img src="docs/assets/readme/limits.webp" alt="개인, 업무, 팀 Claude 계정과 Codex Pro, Antigravity의 실시간 세션 및 주간 사용량 막대" width="100%"></a>
+</td>
+</tr>
+<tr>
+<td width="44%" valign="middle">
+<h3>내장 브라우저와 프로필</h3>
+<p>모든 에이전트 채팅 옆에 네이티브 WebKit 브라우저가 열리며, Work, Personal, QA별로 로그인된 프로필을 분리해 둘 수 있습니다. 에이전트가 탭을 병렬로 조작하고 콘솔·네트워크 로그를 읽으며, 다시 로그인할 필요가 없습니다.</p>
+<p><a href="https://docs.sikemux.com/browser/desk-tabs#browser-profiles">브라우저 프로필</a> · <a href="https://docs.sikemux.com/browser/agents-and-pages">문서 →</a></p>
+</td>
+<td width="56%" valign="middle">
+<a href="https://docs.sikemux.com/browser/desk-tabs#browser-profiles"><img src="docs/assets/readme/browser.webp" alt="@Wren 채팅 옆에 열린 내장 WebKit 브라우저와 Default, Work, Personal, Staging QA가 표시된 브라우저 프로필 전환기" width="100%"></a>
+</td>
+</tr>
+<tr>
+<td width="44%" valign="middle">
+<h3>MacBook 노치 아일랜드</h3>
+<p>실시간 에이전트 활동, 대기 중인 승인과 질문, 원클릭 권한 확인이 MacBook 노치에 자리합니다. 다른 앱을 쓰는 중에도 흐름을 끊지 않고 명령을 허용하거나 질문에 답하세요.</p>
+<p><a href="https://docs.sikemux.com/agents/chats#when-the-agent-asks-you-something">문서 →</a></p>
+</td>
+<td width="56%" valign="middle">
+<a href="https://docs.sikemux.com/agents/chats#when-the-agent-asks-you-something"><img src="docs/assets/readme/notch.webp" alt="macOS 메뉴 막대에서 @Otter 권한 승인, 컴팩트 실시간 상태, 완료 알림을 보여 주는 애니메이션 MacBook 노치 아일랜드" width="100%"></a>
+</td>
+</tr>
+<tr>
+<td width="44%" valign="middle">
+<h3>커넥터와 프로덕션 승인 게이트</h3>
+<p>GitHub, Linear, Slack, AWS, Cloudflare, Jira, Vercel, Bitbucket, SigNoz, Rundeck, 데이터베이스를 네이티브 도구로 연결합니다. 내 로그인을 그대로 쓰고 프로덕션 쓰기 작업에는 승인 게이트를 걸 수 있습니다.</p>
+<p><a href="https://docs.sikemux.com/agents/connectors">커넥터</a> · <a href="https://docs.sikemux.com/agents/playbook#places">프로덕션 게이트 →</a></p>
+</td>
+<td width="56%" valign="middle">
+<a href="https://docs.sikemux.com/agents/connectors"><img src="docs/assets/readme/connectors.webp" alt="연결된 Cloudflare, Database, GitHub, Jira, Linear, Slack 연동과 실시간 프로덕션 배포 승인 게이트" width="100%"></a>
+</td>
+</tr>
+<tr>
+<td width="44%" valign="middle">
+<h3>암호화 Vault (블라인드 자동 입력)</h3>
+<p>로그인 정보, 2FA 코드, API 키, 카드, 1Password <code>op://</code> 참조를 AES-256-GCM으로 로컬에 암호화해 보관합니다. 승인 게이트를 거쳐 브라우저 양식에 직접 채워 넣으므로 에이전트는 원본 비밀을 절대 볼 수 없습니다. <em>(Nightly 빌드 전용)</em></p>
+<p><a href="https://docs.sikemux.com/browser/agents-and-pages#the-vault">Vault</a> · <a href="https://docs.sikemux.com/agents/secrets">1Password →</a></p>
+</td>
+<td width="56%" valign="middle">
+<a href="https://docs.sikemux.com/browser/agents-and-pages#the-vault"><img src="docs/assets/readme/vault.webp" alt="비노출 블라인드 자동 입력을 위해 1Password 참조, 봉인된 AWS 배포 키, 마스킹된 Stripe 로그인을 저장한 암호화 Vault" width="100%"></a>
+</td>
+</tr>
+<tr>
+<td width="44%" valign="middle">
+<h3>인터랙티브 아티팩트</h3>
+<p>에이전트가 라이브 HTML 대시보드, 지연 시간 차트, 아키텍처 다이어그램, UI 목업을 탭 안에 바로 띄워 줍니다. 채팅 옆에서 실제 데이터를 살펴보고, 중요한 화면을 고정하거나 링크로 공유하세요.</p>
+<p><a href="https://docs.sikemux.com/browser/agents-and-pages#artifacts">문서 →</a></p>
+</td>
+<td width="56%" valign="middle">
+<a href="https://docs.sikemux.com/browser/agents-and-pages#artifacts"><img src="docs/assets/readme/artifacts.webp" alt="@Wren 채팅 옆 탭에 열린 인터랙티브 Checkout p95 latency SigNoz 대시보드 아티팩트" width="100%"></a>
+</td>
+</tr>
+<tr>
+<td width="44%" valign="middle">
+<h3>네이티브 모바일 앱과 멀티 호스트</h3>
+<p>Mac, Linux 서버, SSH 호스트를 하나의 워크스페이스로 연결하세요. 에이전트가 승인을 요청하면 네이티브 iPhone·Android 앱으로 알림이 오며, 주머니에서 바로 승인하고 배포를 이어 갈 수 있습니다.</p>
+<p><a href="https://apps.apple.com/app/sikemux/id6819588876">iOS App Store</a> · <a href="https://docs.sikemux.com/getting-started/phone">모바일</a> · <a href="https://docs.sikemux.com/getting-started/hosts">호스트 →</a></p>
+</td>
+<td width="56%" valign="middle">
+<a href="https://docs.sikemux.com/getting-started/phone"><img src="docs/assets/readme/phones.webp" alt="Mac과 Linux 호스트가 연결된 멀티 호스트 데스크톱 위에 MacBook Pro의 대기 중 Asks를 보여 주는 네이티브 iPhone 앱" width="100%"></a>
+</td>
 </tr>
 </table>
-
-<p align="center">각 에이전트는 자체 네이티브 드라이버로 실행되고, 내 요금제로 로그인합니다. OpenCode는 지원하는 모든 제공자의 모델을 무료 모델까지 포함해 가져오며, 다른 ACP 에이전트도 직접 추가할 수 있습니다.</p>
-
-## 실제로 보기
-
-### 채팅을 다른 에이전트에게 넘기세요
-
-Claude 한도가 끝났나요? 같은 채팅이 맥락을 유지한 채 Gemini, Codex 등 다른 에이전트에서 이어집니다.
-
-<img src="docs/assets/readme/handoff.webp" alt="Gemini 4 Neon에게 넘겨져 수정을 이어 가는 Claude 채팅" width="100%">
-
-### 계정 전체의 한도
-
-추가한 모든 요금제의 세션 및 주간 사용량을 보여 주므로, 한도에 막히기 전에 작업을 옮길 수 있습니다.
-
-<img src="docs/assets/readme/limits.webp" alt="세 계정에 걸친 Claude, Codex, Antigravity 한도" width="100%">
-
-### MacBook 노치 위에서
-
-작업 중인 에이전트, 질문, 권한 요청이 아일랜드에서 기다리고, 클릭 한 번이면 답할 수 있습니다.
-
-<img src="docs/assets/readme/notch.webp" alt="노치 아일랜드: 작업 중인 에이전트, 대기 중인 질문, 권한 요청, 끝난 실행" width="100%">
-
-### 네이티브 모바일 앱
-
-모든 호스트와 채팅, 질문이 주머니 속에. 탭 한 번으로 답하세요.
-
-<img src="docs/assets/readme/phones.webp" alt="iPhone의 Sikemux: 팀, 기기, 채팅, 페이지" width="100%">
 
 ## 설치
 
@@ -94,25 +171,17 @@ curl -fsSL https://sikemux.com/install | sh
 
 같은 명령으로 Mac에도 설치됩니다. 헤드리스 서버에는 `sh -s -- --host`로 코어만 설치하세요.
 
-**모바일**: [App Store의 iPhone 앱](https://apps.apple.com/app/sikemux/id6819588876). Android는 Google Play에서 테스트 중이며 아직 공개되지 않았습니다.
+**모바일**: [App Store의 iPhone 앱](https://apps.apple.com/app/sikemux/id6819588876). Android는 Google Play에서 테스트 중(beta)이며 아직 공개되지 않았습니다.
 
 ## 왜 빠르게 느껴질까
 
-- **상자에 담긴 브라우저가 아닌 네이티브.** GPU로 그리는 Rust, 다운로드 약 30 MB, Electron도 번들된 Chromium도 없습니다.
-- **앱을 종료해도 아무것도 멈추지 않습니다.** 터미널, 에이전트, 프로세스는 코어에서 계속 실행되고, 떠났던 그 자리로 돌아옵니다.
-- **어떤 머신에서든.** 계정에 연결된 어느 호스트에서든 채팅과 터미널을 실행하세요. SSH 호스트는 클릭 한 번으로 그런 호스트로 바꿀 수 있습니다.
-
-## 그 밖에 들어 있는 것
-
-- **작업을 보는 에이전트.** `@`로 에이전트, `#`로 이슈, `!`로 PR, `+`로 파일, `&`로 stash의 항목을 넣고, 터미널 선택 영역이나 로그를 넘겨주세요. 채팅마다 자체 worktree를 줄 수 있습니다.
-- **이미 연결된 도구.** GitHub, GitLab, Jira, Linear, Slack, Vercel, AWS, 그리고 데이터베이스. 한 번 로그인하면 모든 에이전트가 사용할 수 있습니다.
-- **모든 데스크에 브라우저.** 각 에이전트가 자신의 탭에서 페이지를 열고, 테스트하고, 보여 줍니다.
-- **비밀을 공유하지 않고 양식 채우기.** Vault는 로그인 정보, API 키, 2FA 코드, 카드, 문서를 호스트에 암호화해 보관하고, 에이전트가 보지 못하게 페이지에 채워 넣습니다. 지금은 nightly 빌드에서만 제공됩니다.
-- **제대로 된 에디터까지.** 코드 에디터, 터미널, Git, 검색, 그리고 450개 이상의 테마.
+- **상자에 담긴 브라우저가 아닌 네이티브 Rust.** GPUI로 GPU 렌더링하며 다운로드 크기는 약 30 MB입니다. Electron도 번들 Chromium도 없어 수십 개의 에이전트가 동시에 스트리밍해도 쾌적합니다.
+- **앱을 종료해도 아무것도 멈추지 않습니다.** 터미널, 에이전트, 개발 프로세스는 백그라운드 코어에서 계속 실행되고 떠났던 그 자리로 돌아옵니다.
+- **제대로 된 워크벤치까지 한 창에.** 네이티브 코드 에디터, 터미널, Git diff, 프로젝트 검색, `@` 에이전트 / `#` 이슈 / `!` PR / `+` 파일 멘션, 그리고 450개 이상의 테마를 창 밖으로 나가지 않고 쓸 수 있습니다.
 
 ## 무료인가요?
 
-네. Sikemux는 무료이며 MIT 라이선스이고, 내 컴퓨터에서는 계정이 필요 없습니다. 이미 결제하고 있는 Claude Code, Codex 등의 구독으로 실행되며, 구독이 없다면 무료 모델로 실행됩니다. 저희는 모델을 재판매하거나 수수료를 받지 않습니다.
+네. Sikemux는 무료이며 MIT 라이선스이고, 내 컴퓨터에서는 계정이 필요 없습니다. 이미 결제하고 있는 Claude Code, Codex, Antigravity 등의 구독으로 실행되며, 구독이 없다면 무료 모델로 실행됩니다. 저희는 모델을 재판매하거나 수수료를 받지 않습니다.
 
 **그럼 어떻게 유지되나요?** 현재 판매하는 것은 없습니다. Sikemux는 하루 종일 이것을 쓰는 사람들이 만듭니다. 나중에 비용을 받게 된다면, 에이전트를 위해 저희가 호스팅하는 머신, 컴퓨터 간 동기화, 팀 기능처럼 저희에게 운영 비용이 드는 것에 대해서일 것입니다. 내려받는 앱은 계속 무료이며 MIT로 남고, 라이선스 덕분에 저희를 포함해 누구도 이를 되돌릴 수 없습니다.
 
