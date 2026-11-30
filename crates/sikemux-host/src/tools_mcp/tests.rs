@@ -1585,3 +1585,251 @@ fn tab_turns_run_distinct_tabs_in_parallel_and_serialize_same_tab() {
     second.join().expect("second ticket");
     assert_eq!(*order.locked(), vec![1, 2]);
 }
+
+#[test]
+fn gateway_validation_errors_inline_compact_tool_or_action_schema() {
+    let manifest = Manifest::load().offering(true);
+    let offer = Offer::with_gateway(manifest, Some(Vec::new()));
+
+    let ask_err = call(
+        &offer,
+        &unreachable_app,
+        &unreachable_app,
+        GATEWAY_CALL,
+        &json!({
+            "name": "ask",
+            "arguments": {
+                "title": "x".repeat(31),
+                "question": "Pick one",
+                "choices": [{ "label": "A", "description": "extra" }]
+            }
+        }),
+    );
+    assert_eq!(ask_err["isError"], json!(true));
+    let body = field(&ask_err["content"][0], "text");
+    assert!(body.starts_with("Input validation error:"), "{body}");
+    assert!(body.contains("ask:"), "{body}");
+    assert!(body.contains("max 30 chars"), "{body}");
+    assert!(body.contains("label*"), "{body}");
+    assert!(body.contains("no extra keys"), "{body}");
+
+    let sim_action_err = call(
+        &offer,
+        &unreachable_app,
+        &unreachable_app,
+        GATEWAY_CALL,
+        &json!({ "name": "sim", "arguments": { "action": "type" } }),
+    );
+    assert_eq!(sim_action_err["isError"], json!(true));
+    let sim_body = field(&sim_action_err["content"][0], "text");
+    assert!(
+        sim_body.contains("Input validation error: sim type: 'text' is a required property"),
+        "{sim_body}"
+    );
+    assert!(sim_body.contains("sim (action: \"type\"):"), "{sim_body}");
+    assert!(
+        !sim_body.contains("- uninstall:"),
+        "single-action error should inline only the named action: {sim_body}"
+    );
+
+    let sim_bad_action = call(
+        &offer,
+        &unreachable_app,
+        &unreachable_app,
+        GATEWAY_CALL,
+        &json!({ "name": "sim", "arguments": { "action": "bogus" } }),
+    );
+    assert_eq!(sim_bad_action["isError"], json!(true));
+    let family_body = field(&sim_bad_action["content"][0], "text");
+    assert!(
+        family_body.contains("Actions (* = required):"),
+        "{family_body}"
+    );
+    assert!(family_body.contains("- attach:"), "{family_body}");
+}
+
+#[test]
+fn settle_normalizes_top_production_param_traps_and_stringified_ints() {
+    let manifest = Manifest::load().offering(true);
+    let settle_ok = |name: &str, args: Value| -> Value {
+        let tool = manifest.tool(name).expect("tool");
+        let settled = tool.settle(args);
+        assert!(
+            tool.validate(&settled).is_ok(),
+            "{name} failed validation after settle: {settled:?} -> {:?}",
+            tool.validate(&settled)
+        );
+        settled
+    };
+
+    assert_eq!(
+        settle_ok(
+            "process_start",
+            json!({ "command": "cargo test", "name": "tests" })
+        ),
+        json!({ "command": "cargo test", "label": "tests" })
+    );
+    assert_eq!(
+        settle_ok("process_start", json!({ "name": "web" })),
+        json!({ "processId": "web" })
+    );
+
+    assert_eq!(
+        settle_ok(
+            "decide",
+            json!({ "decision": "Ship the 4 fixes", "why": "Cuts syntax waste" })
+        ),
+        json!({ "text": "Ship the 4 fixes", "why": "Cuts syntax waste" })
+    );
+    assert_eq!(
+        settle_ok("decide", json!({ "decision": "42", "retire": true })),
+        json!({ "decision": 42, "retire": true })
+    );
+
+    assert_eq!(
+        settle_ok("page_list", json!({ "query": "Browser Profiles" })),
+        json!({ "words": "Browser Profiles" })
+    );
+    assert_eq!(
+        settle_ok("why", json!({ "query": "particle" })),
+        json!({ "words": "particle" })
+    );
+
+    assert_eq!(
+        settle_ok(
+            "agent_read",
+            json!({ "name": "@Musica", "limit": 6, "last": 10, "tail": 5 })
+        ),
+        json!({ "agent": "@Musica" })
+    );
+
+    assert_eq!(
+        settle_ok(
+            "agent_spawn",
+            json!({ "title": "Research", "prompt": "Check", "checkout": "inherit" })
+        ),
+        json!({ "title": "Research", "prompt": "Check", "checkout": "shared" })
+    );
+    assert_eq!(
+        settle_ok(
+            "agent_spawn",
+            json!({ "title": "Resume", "prompt": "Continue", "resume": "sess-1", "checkout": "own" })
+        ),
+        json!({ "title": "Resume", "prompt": "Continue", "resume": "sess-1" })
+    );
+
+    assert_eq!(
+        settle_ok(
+            "task_update",
+            json!({ "id": "42", "status": "done", "note": "Shipped" })
+        ),
+        json!({ "task": 42, "status": "done", "result": "Shipped" })
+    );
+
+    assert_eq!(
+        settle_ok(
+            "sim_attach",
+            json!({ "udid": "avd:Pixel_10_Pro_XL", "platform": "android" })
+        ),
+        json!({ "device": "avd:Pixel_10_Pro_XL" })
+    );
+
+    assert_eq!(
+        settle_ok("trigger_remove", json!({ "id": "4062" })),
+        json!({ "trigger": 4062 })
+    );
+    assert_eq!(
+        settle_ok(
+            "browser_wait",
+            json!({ "text": "on TMDB", "timeout": "8000" })
+        ),
+        json!({ "text": "on TMDB", "timeoutMs": 8000 })
+    );
+    assert_eq!(
+        settle_ok("browser_click", json!({ "ref": "1375" })),
+        json!({ "index": 1375 })
+    );
+}
+
+#[test]
+fn format_tool_schema_prints_nested_keys_length_caps_variants_and_family_actions() {
+    let manifest = Manifest::load().offering(true);
+
+    let ask = manifest
+        .tool_schema_text(&[], false, "ask")
+        .expect("ask schema");
+    assert!(ask.contains("max 30 chars"), "{ask}");
+    assert!(ask.contains("object[] {label*"), "{ask}");
+    assert!(ask.contains("picture (string)"), "{ask}");
+    assert!(ask.contains("no extra keys"), "{ask}");
+    assert!(ask.contains("url* (string)"), "{ask}");
+
+    let decide = manifest
+        .tool_schema_text(&[], false, "decide")
+        .expect("decide schema");
+    assert!(decide.contains("max 1000 chars"), "{decide}");
+
+    let memory = manifest
+        .tool_schema_text(&[], false, "memory_add")
+        .expect("memory_add schema");
+    assert!(
+        memory.contains("about (string[], only with kind: \"knowledge\")"),
+        "{memory}"
+    );
+    assert!(
+        memory.contains("goal (boolean, only with kind: \"rule\")"),
+        "{memory}"
+    );
+    assert!(
+        memory.contains("kind* (string, one of: pathExists, hostAnswers)"),
+        "{memory}"
+    );
+
+    let bb_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../plugins/bitbucket/manifest.json");
+    let bb_raw: Value =
+        serde_json::from_str(&std::fs::read_to_string(bb_path).expect("bb manifest"))
+            .expect("json");
+    let bb_family = bb_raw.get("family").cloned().expect("family");
+    let bb_tools: Vec<Tool> = bb_raw["tools"]
+        .as_array()
+        .expect("tools")
+        .iter()
+        .map(|tool| {
+            let mut tool = tool.clone();
+            tool["family"] = bb_family.clone();
+            serde_json::from_value(tool).expect("bb tool")
+        })
+        .collect();
+    let bb = manifest
+        .tool_schema_text(&bb_tools, false, "bitbucket")
+        .expect("bitbucket schema");
+    assert!(
+        bb.contains("Shared parameters: owner (string), name (string)"),
+        "{bb}"
+    );
+    assert!(bb.contains("- decline:"), "{bb}");
+    assert!(bb.contains("number* (integer)"), "{bb}");
+    assert!(bb.contains("state* (string, one of: closed)"), "{bb}");
+    assert!(bb.contains("sha* (string)"), "{bb}");
+
+    let always_loaded: Vec<String> = manifest
+        .declarations(&[], false)
+        .into_iter()
+        .filter(|decl| decl.pointer("/_meta/anthropic~1alwaysLoad") == Some(&json!(true)))
+        .filter_map(|decl| decl.get("name").and_then(Value::as_str).map(str::to_owned))
+        .collect();
+    for expected in [
+        "agent_send",
+        "git_commit",
+        "browser_drive",
+        "process_start",
+        "trigger_add",
+        "agent_read",
+    ] {
+        assert!(
+            always_loaded.iter().any(|name| name == expected),
+            "{expected} should have alwaysLoad: true; got {always_loaded:?}"
+        );
+    }
+}

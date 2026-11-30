@@ -778,7 +778,8 @@ fn call(
     }
     let manifest = offer.built_in(quick);
     let plugins = offer.plugin_tools(quick);
-    dispatch_tool(&manifest, &plugins, patient, name, arguments)
+    let setup = offer.setup.load(Ordering::Relaxed);
+    dispatch_tool(&manifest, &plugins, patient, name, arguments, false, setup)
 }
 
 fn call_gateway(
@@ -928,7 +929,15 @@ fn call_gateway(
         };
         return content(vec![text(&message)], true);
     }
-    dispatch_tool(&manifest, &plugins, patient, inner_name, &inner_args)
+    dispatch_tool(
+        &manifest,
+        &plugins,
+        patient,
+        inner_name,
+        &inner_args,
+        true,
+        setup,
+    )
 }
 
 fn dispatch_tool(
@@ -937,10 +946,17 @@ fn dispatch_tool(
     patient: &Relay<'_>,
     name: &str,
     arguments: &Value,
+    inline_schema: bool,
+    setup: bool,
 ) -> Value {
     let (tool, arguments) = match manifest.chosen(plugins, name, arguments) {
         Some(Ok(chosen)) => (chosen.tool, chosen.arguments),
-        Some(Err(message)) => return invalid(&message),
+        Some(Err(message)) => {
+            let schema = inline_schema
+                .then(|| manifest.error_schema_text(plugins, setup, name, arguments))
+                .flatten();
+            return invalid_with_schema(&message, schema.as_deref());
+        }
         None => {
             let Some(tool) = manifest.tool(name).or_else(|| {
                 plugins
@@ -951,7 +967,10 @@ fn dispatch_tool(
             };
             let arguments = tool.settle(arguments.clone());
             if let Err(message) = tool.validate(&arguments) {
-                return invalid(&message);
+                let schema = inline_schema
+                    .then(|| manifest.error_schema_text(plugins, setup, name, &arguments))
+                    .flatten();
+                return invalid_with_schema(&message, schema.as_deref());
             }
             (tool, arguments)
         }
@@ -1007,10 +1026,15 @@ fn wait_longer(patient: &Relay<'_>, arguments: &Value) -> Result<Value, String> 
 }
 
 fn invalid(message: &str) -> Value {
-    content(
-        vec![text(&format!("Input validation error: {message}"))],
-        true,
-    )
+    invalid_with_schema(message, None)
+}
+
+fn invalid_with_schema(message: &str, schema: Option<&str>) -> Value {
+    let body = match schema {
+        Some(schema) => format!("Input validation error: {message}\n\n{schema}"),
+        None => format!("Input validation error: {message}"),
+    };
+    content(vec![text(&bound::bounded_text(&body))], true)
 }
 
 fn answer(tool: &Tool, result: Result<Value, String>) -> Value {

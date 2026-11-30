@@ -295,6 +295,7 @@
     },
     {
       "name": "browser_drive",
+      "alwaysLoad": true,
       "row": {"verb": "drive", "kind": "edit", "icon": "steps", "target": ["{script}"]},
       "method": "browser.drive",
       "description": "Drive tabs with async JS (parallel).",
@@ -1317,6 +1318,7 @@
     },
     {
       "name": "process_start",
+      "alwaysLoad": true,
       "row": {"verb": "start", "kind": "execute", "icon": "run", "target": ["{processId}", "{label}", "{command}"], "detail": ["{command}"]},
       "method": "process.start",
       "description": "Start a sikemux.json process or a command.",
@@ -1960,6 +1962,7 @@
     },
     {
       "name": "agent_read",
+      "alwaysLoad": true,
       "row": {"verb": "read", "kind": "read", "icon": "message", "target": ["{agent}"]},
       "method": "agent.read",
       "description": "Read what an agent said.",
@@ -2559,6 +2562,7 @@
     },
     {
       "name": "trigger_add",
+      "alwaysLoad": true,
       "row": {"verb": "trigger", "kind": "edit", "icon": "bolt", "target": ["{title}"], "detail": ["after CI on {ci}", "after Rundeck run {rundeck}", "for {process}", "for {agent}", "daily at {daily}"]},
       "method": "trigger.add",
       "description": "Prompt this chat later.",
