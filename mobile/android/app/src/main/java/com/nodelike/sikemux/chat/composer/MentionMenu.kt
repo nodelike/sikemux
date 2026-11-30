@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -39,6 +40,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.nodelike.sikemux.core.TurnPhase
+import com.nodelike.sikemux.core.TurnState
+import com.nodelike.sikemux.core.formatAgeShort
 import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxRadius
@@ -160,7 +164,7 @@ private fun MentionRowView(row: MentionRow) {
             .clip(RoundedCornerShape(SikemuxRadius.rowPress))
             .background(if (pressed) palette.active else Color.Transparent)
             .clickable(interactionSource = interaction, indication = null, role = Role.Button) {
-                Haptics.tabSwitch()
+                Haptics.select()
                 row.take()
             }.semantics { contentDescription = listOfNotNull(row.title, row.detail).joinToString(", ") }
             .padding(horizontal = 12.dp),
@@ -184,6 +188,40 @@ private fun MentionRowView(row: MentionRow) {
             modifier = Modifier.weight(1f),
         )
         row.aside?.let { Text(it, style = typography.ui(12f), color = palette.inkFaint, maxLines = 1) }
+        row.turn?.let { MentionTurnMark(it) }
+    }
+}
+
+@Composable
+private fun MentionTurnMark(turn: TurnState) {
+    if (turn.seen == true) return
+    val palette = SikemuxTheme.palette
+    val typography = SikemuxTheme.typography
+    val time =
+        if (turn.state == TurnPhase.NEEDS_YOU) {
+            turn.call?.let { formatAgeShort(it.waitingSince) }
+        } else {
+            null
+        }
+    Row(
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (time != null) {
+            Text(text = time, style = typography.ui(11f), color = palette.warn, maxLines = 1)
+        }
+        Box(Modifier.size(14.dp), contentAlignment = Alignment.Center) {
+            when (turn.state) {
+                TurnPhase.WORKING -> Box(Modifier.size(7.dp).clip(CircleShape).background(palette.live))
+                TurnPhase.WAITING -> BrandMark(PhoneIcons.Timer, size = 11.dp, tint = palette.cmd)
+                TurnPhase.NEEDS_YOU -> Box(Modifier.size(7.dp).clip(CircleShape).background(palette.warn))
+                TurnPhase.DONE -> Box(Modifier.size(7.dp).clip(CircleShape).background(palette.accent))
+                TurnPhase.FAILED -> Box(Modifier.size(7.dp).clip(CircleShape).background(palette.danger))
+                TurnPhase.STOPPED ->
+                    Box(Modifier.size(7.dp).clip(CircleShape).border(1.5.dp, palette.secondary, CircleShape))
+                TurnPhase.UNKNOWN -> Unit
+            }
+        }
     }
 }
 

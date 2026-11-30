@@ -24,6 +24,7 @@ import com.nodelike.sikemux.core.URIS
 import com.nodelike.sikemux.core.WireJson
 import com.nodelike.sikemux.core.WorkspaceAgent
 import com.nodelike.sikemux.core.call
+import com.nodelike.sikemux.core.formatAgeShort
 import com.nodelike.sikemux.core.problemOf
 import com.nodelike.sikemux.design.PhoneIcons
 import kotlinx.coroutines.CancellationException
@@ -100,7 +101,10 @@ class MentionSearch(
         if (typed.trigger == Trigger.Skills) {
             if (skills == null) {
                 run("skills") {
-                    skills = attempt({ emptyList<Skill>() to problemOf(it) }) { open.call(SkillsCall).skills to null }
+                    skills =
+                        attempt({ emptyList<Skill>() to problemOf(it) }) {
+                            open.call(PhoneCall.SkillsOverview).skills to null
+                        }
                 }
             }
             return
@@ -221,6 +225,7 @@ class MentionSearch(
         write: Write,
     ): MentionRows {
         val agents = shown.workspace.agents.orEmpty()
+        val turns = shown.inbox.agents.associate { it.agentId to it.turn }
         val here = project
         val places = listOfNotNull(here) + shown.workspace.projects.filter { it.id != here?.id }
         val mates =
@@ -244,6 +249,7 @@ class MentionSearch(
                     MentionMark.Agent(agent.provider),
                     detail = agent.title,
                     group = group,
+                    turn = turns[agent.id],
                 ) {
                     write("@$name", Mentions.AGENT + agent.id, null, null)
                 }
@@ -296,7 +302,7 @@ class MentionSearch(
                 chat.title,
                 MentionMark.Agent(chat.cli),
                 plain = true,
-                aside = age(chat.activeAt),
+                aside = formatAgeShort(chat.activeAt),
                 group = group,
             ) {
                 write("", null, null, ChatContext("${URIS.EARLIER_URI}${chat.cli}/${chat.sessionId}", chat.title, ""))

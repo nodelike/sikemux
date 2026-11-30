@@ -88,7 +88,7 @@ fun ConfigSheet(
     var query by rememberSaveable { mutableStateOf("") }
     val typed = query.trim().lowercase()
     val pick: (ConfigPicker, String) -> Unit = { picker, value ->
-        haptics.tabSwitch()
+        haptics.select()
         onPick(picker, value)
     }
     SikemuxSheet(onDismissRequest = onDismissRequest) {

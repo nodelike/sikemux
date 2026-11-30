@@ -51,6 +51,8 @@ class HapticEngine(
 ) {
     fun tabSwitch() = play(HapticPattern.TabSwitch)
 
+    fun select() = play(HapticPattern.Select)
+
     fun hostPill() = play(HapticPattern.HostPill)
 
     fun treeFold(opening: Boolean) =
@@ -187,7 +189,10 @@ object Haptics {
     @Volatile
     private var engine: HapticEngine = HapticEngine.NoOp
 
-    fun init(context: Context) {
+    fun init(
+        context: Context,
+        userEnabled: () -> Boolean = { true },
+    ) {
         val appContext = context.applicationContext
         val capabilities = HapticCapabilities.probe(appContext)
         val vibrator = HapticCapabilities.resolveVibrator(appContext)
@@ -195,7 +200,7 @@ object Haptics {
             if (capabilities.hasVibrator && vibrator != null) {
                 HapticEngine(
                     capabilities = capabilities,
-                    isEnabled = { HapticCapabilities.isSystemHapticsEnabled(appContext) },
+                    isEnabled = { userEnabled() && HapticCapabilities.isSystemHapticsEnabled(appContext) },
                     sink = AndroidHapticSink(vibrator),
                 )
             } else {
@@ -206,6 +211,8 @@ object Haptics {
     fun current(): HapticEngine = engine
 
     fun tabSwitch() = engine.tabSwitch()
+
+    fun select() = engine.select()
 
     fun hostPill() = engine.hostPill()
 

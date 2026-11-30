@@ -23,6 +23,7 @@ import com.nodelike.sikemux.core.LinkedHost
 import com.nodelike.sikemux.core.PendingDevice
 import com.nodelike.sikemux.core.PhoneCall
 import com.nodelike.sikemux.core.RemotePairing
+import com.nodelike.sikemux.core.formatAgeShort
 import com.nodelike.sikemux.core.problemOf
 import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.ListRow

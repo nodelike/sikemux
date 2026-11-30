@@ -110,7 +110,7 @@ fun StashPicker(
                             fresh = item.id in fresh,
                             order = chosen.indexOf(item.id) + 1,
                             onClick = {
-                                haptics.tabSwitch()
+                                haptics.select()
                                 onToggle(item)
                             },
                             onLongClick = {

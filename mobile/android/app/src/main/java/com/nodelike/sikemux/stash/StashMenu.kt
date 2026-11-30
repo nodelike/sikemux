@@ -56,7 +56,7 @@ fun StashMenu(
             matches.forEach { item ->
                 MenuItem(
                     onClick = {
-                        haptics.tabSwitch()
+                        haptics.select()
                         onPick(item)
                     },
                 ) {

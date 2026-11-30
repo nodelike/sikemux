@@ -21,6 +21,7 @@ import com.nodelike.sikemux.core.DeviceView
 import com.nodelike.sikemux.core.Hub
 import com.nodelike.sikemux.core.OutdatedSide
 import com.nodelike.sikemux.core.ProjectInfo
+import com.nodelike.sikemux.core.formatAgeShort
 import com.nodelike.sikemux.design.ActionButton
 import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.ListRow

@@ -63,26 +63,5 @@ object CallWords {
         return if (lineCount > 1) "$lineCount lines, $characters" else characters
     }
 
-    fun age(
-        atMs: Long,
-        nowMs: Long,
-    ): String {
-        val seconds = ((nowMs - atMs) / MS_PER_SECOND).coerceAtLeast(0)
-        return when {
-            seconds < MINUTE -> "now"
-            seconds < HOUR -> "${seconds / MINUTE}m"
-            seconds < DAY -> "${seconds / HOUR}h"
-            seconds < MONTH -> "${seconds / DAY}d"
-            seconds < YEAR -> "${seconds / MONTH}mo"
-            else -> "${seconds / YEAR}y"
-        }
-    }
-
     private val HEADING_MARK = Regex("^#{1,6}\\s+")
-    private const val MS_PER_SECOND = 1_000L
-    private const val MINUTE = 60L
-    private const val HOUR = 3_600L
-    private const val DAY = 86_400L
-    private const val MONTH = 2_592_000L
-    private const val YEAR = 31_536_000L
 }

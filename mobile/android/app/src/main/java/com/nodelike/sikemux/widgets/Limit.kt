@@ -2,7 +2,7 @@ package com.nodelike.sikemux.widgets
 
 import com.nodelike.sikemux.core.AccountUsage
 import com.nodelike.sikemux.core.UsageResetAt
-import com.nodelike.sikemux.home.formatAgeShort
+import com.nodelike.sikemux.core.formatAgeShort
 import kotlinx.serialization.Serializable
 import java.time.Instant
 import java.time.format.DateTimeParseException

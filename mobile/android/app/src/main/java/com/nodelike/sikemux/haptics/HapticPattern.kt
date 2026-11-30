@@ -44,6 +44,11 @@ enum class HapticPattern(
         fallback = FallbackEffect.ClockTick,
         rateLimited = true,
     ),
+    Select(
+        first = PrimitiveStep(HapticPrimitive.Tick, 0.35f),
+        fallback = FallbackEffect.EffectTick,
+        rateLimited = true,
+    ),
     HostPill(
         first = PrimitiveStep(HapticPrimitive.Click, 0.55f),
         fallback = FallbackEffect.EffectClick,

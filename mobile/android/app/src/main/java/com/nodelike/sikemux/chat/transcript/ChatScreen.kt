@@ -23,12 +23,21 @@ import androidx.compose.ui.graphics.ImageBitmap
 import com.nodelike.sikemux.core.ChatConnection
 import com.nodelike.sikemux.core.ChatRole
 import com.nodelike.sikemux.core.DeviceAccess
+import com.nodelike.sikemux.core.HostFiles
 import com.nodelike.sikemux.core.HostPhase
 import com.nodelike.sikemux.core.Hub
 import com.nodelike.sikemux.core.SubagentCard
 import com.nodelike.sikemux.design.Hairline
 import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.haptics.Haptics
+
+@Immutable
+data class ChatOutboxOverlay(
+    val rows: List<com.nodelike.sikemux.core.ChatMessage> = emptyList(),
+    val unsent: Map<String, UnsentStatus> = emptyMap(),
+    val onRetryUnsent: (String) -> Unit = {},
+    val sending: Boolean = false,
+)
 
 @Immutable
 data class ChatScreenNavigation(
@@ -59,8 +68,9 @@ internal data class ChatScreenHeaderInfo(
 fun ChatScreen(
     hub: Hub,
     session: ChatSession,
-    fileCache: HostFileCache?,
+    fileCache: HostFiles?,
     navigation: ChatScreenNavigation = ChatScreenNavigation(),
+    outbox: ChatOutboxOverlay = ChatOutboxOverlay(),
     permissionDockSlot: @Composable (ChatSessionState) -> Unit = {},
     composerSlot: @Composable (ChatSessionState, Boolean) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier,
@@ -90,10 +100,10 @@ fun ChatScreen(
     val isClosed = hostSnap.phase is HostPhase.Offline
     val closedProblem = (hostSnap.phase as? HostPhase.Offline)?.problem.orEmpty()
     val canEdit = canEditMessages(state, header.watchOnly)
-    val entries = rememberShownEntries(state, canEdit)
+    val entries = rememberShownEntries(state, outbox, canEdit)
     val rowContext =
         buildRowContext(session, header, state, if (findOpen) findState.finding else null, fileCache)
-    val rowCallbacks = rememberRowCallbacks(session, navigation) { revealRowId = it }
+    val rowCallbacks = rememberRowCallbacks(session, navigation, outbox.onRetryUnsent) { revealRowId = it }
 
     Column(
         modifier =
@@ -279,19 +289,44 @@ private fun canEditMessages(
 @Composable
 private fun rememberShownEntries(
     state: ChatSessionState,
+    outbox: ChatOutboxOverlay,
     canEdit: Boolean,
 ): List<ShownRowEntry> =
-    remember(state.rows, state.folds, state.openStripRowId, state.editingRowId, canEdit) {
-        val msgs = state.rows.messages
+    remember(
+        state.rows,
+        outbox.rows,
+        outbox.unsent,
+        outbox.sending,
+        state.folds,
+        state.openStripRowId,
+        state.editingRowId,
+        canEdit,
+    ) {
+        val mergedRows =
+            if (outbox.rows.isEmpty() && !outbox.sending) {
+                state.rows
+            } else {
+                state.rows.copy(
+                    head = state.rows.head.copy(running = state.rows.running || outbox.sending),
+                    messages = state.rows.messages + outbox.rows,
+                )
+            }
+        val msgs = mergedRows.messages
         ShownRows.buildEntries(
-            rows = state.rows,
+            rows = mergedRows,
             isOpen = state::isFoldOpen,
             decorate = { message, look ->
+                val unsent = outbox.unsent[message.id]
                 val strip = if (message.id == state.openStripRowId) StripHelper.of(msgs, message.id) else null
                 val editable =
-                    canEdit && message.role == ChatRole.USER && message.promptId != null &&
+                    canEdit && unsent == null && message.role == ChatRole.USER && message.promptId != null &&
                         message.context.isNullOrEmpty()
-                look.copy(strip = strip, editable = editable, editing = editable && message.id == state.editingRowId)
+                look.copy(
+                    strip = strip,
+                    editable = editable,
+                    editing = editable && message.id == state.editingRowId,
+                    unsent = unsent,
+                )
             },
         )
     }
@@ -302,7 +337,7 @@ private fun buildRowContext(
     header: ChatScreenHeaderInfo,
     state: ChatSessionState,
     finding: Finding?,
-    fileCache: HostFileCache?,
+    fileCache: HostFiles?,
 ): TranscriptRowContext {
     val subagentLookup: (String) -> SubagentCard? =
         remember(state.rows) { { sessionId -> findSubagentCard(state.rows, sessionId) } }
@@ -329,11 +364,13 @@ private fun buildRowContext(
 private fun rememberRowCallbacks(
     session: ChatSession,
     navigation: ChatScreenNavigation,
+    onRetryUnsent: (String) -> Unit,
     onRevealRow: (String) -> Unit,
 ): MessageRowCallbacks =
-    remember(session, navigation) {
+    remember(session, navigation, onRetryUnsent) {
         MessageRowCallbacks(
             onTapMessage = { session.toggleStrip(it.id) },
+            onRetryUnsent = onRetryUnsent,
             onStartEdit = {
                 session.startEdit(it.id)
                 onRevealRow(it.id)

@@ -88,6 +88,8 @@ data class CallDraft(
 class CallStore(
     private val hub: Hub,
     private val scope: CoroutineScope,
+    val answerFailures: StateFlow<Map<String, String>> = MutableStateFlow(emptyMap()),
+    private val clearAnswerFailure: (core: String, callId: String) -> Unit = { _, _ -> },
     private val seenWaitsMs: List<Long> = listOf(0L, 2_000L, 5_000L, 10_000L),
     defaultDispatcher: CoroutineDispatcher = Dispatchers.Default,
 ) {
@@ -157,6 +159,11 @@ class CallStore(
         }
     }
 
+    fun clearFailure(
+        core: String,
+        callId: String,
+    ) = clearAnswerFailure(core, callId)
+
     fun answer(
         core: String,
         call: PersonCall,
@@ -174,6 +181,7 @@ class CallStore(
             try {
                 connection.call(PhoneCall.AnswerCall, params)
                 overlay.settle()
+                clearAnswerFailure(core, call.id)
                 if (params.option == CallWords.NOT_DOING_ID) Haptics.askDeny() else Haptics.askApprove()
                 _drafts.update { it - call.id }
             } catch (cancelled: CancellationException) {

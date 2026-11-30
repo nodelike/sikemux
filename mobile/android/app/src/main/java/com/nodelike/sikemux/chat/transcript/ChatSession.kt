@@ -7,6 +7,7 @@ import com.nodelike.sikemux.core.ChatRole
 import com.nodelike.sikemux.core.ChatState
 import com.nodelike.sikemux.core.ChatView
 import com.nodelike.sikemux.core.HostCallError
+import com.nodelike.sikemux.core.HostFiles
 import com.nodelike.sikemux.core.HostWatch
 import com.nodelike.sikemux.core.Hub
 import com.nodelike.sikemux.core.ToolDetail
@@ -36,7 +37,7 @@ class ChatSession(
     val agentId: String,
     private val hub: Hub,
     keptStore: KeptChatStore,
-    internal val fileCache: HostFileCache?,
+    internal val fileCache: HostFiles?,
     private val scope: CoroutineScope,
     private val mainDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
     internal val defaultDispatcher: CoroutineDispatcher = Dispatchers.Default,

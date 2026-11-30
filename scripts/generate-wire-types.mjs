@@ -2524,6 +2524,7 @@ ${encodeCases.join("\n")}
 
   const callNames = calls.map((call) => upperFirst(call.method));
   unique(callNames, "PhoneCall");
+  const callShadowed = new Set(callNames);
   const callTable = `/** A call the phone makes: the core's method, what it takes and what it answers. */
 @Immutable
 interface PhoneCallable<Params, Answer> {
@@ -2536,8 +2537,8 @@ interface PhoneCallable<Params, Answer> {
 object PhoneCall {
 ${calls
   .map((call, index) => {
-    const pType = ktType(call.takes);
-    const aType = ktType(call.gives);
+    const pType = ktType(call.takes, callShadowed);
+    const aType = ktType(call.gives, callShadowed);
     return `    object ${callNames[index]} : PhoneCallable<${pType}, ${aType}> {
         override val method: String = ${JSON.stringify(call.method)}
         override val paramsSerializer: KSerializer<${pType}> = serializer()

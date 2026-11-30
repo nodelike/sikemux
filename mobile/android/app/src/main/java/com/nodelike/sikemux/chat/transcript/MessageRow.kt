@@ -14,6 +14,7 @@ import androidx.compose.ui.unit.dp
 import com.nodelike.sikemux.core.ChatMessage
 import com.nodelike.sikemux.core.ChatPart
 import com.nodelike.sikemux.core.ChatRole
+import com.nodelike.sikemux.core.HostFiles
 import com.nodelike.sikemux.core.PartTree
 import com.nodelike.sikemux.core.SubagentCard
 import com.nodelike.sikemux.core.SubagentState
@@ -57,7 +58,7 @@ data class TranscriptRowContext(
     val setFold: (String, Boolean) -> Unit,
     val markWatched: (String, Boolean) -> Unit,
     val loadToolDetail: (suspend (String, Boolean) -> ToolDetail)?,
-    val fileCache: HostFileCache?,
+    val fileCache: HostFiles?,
 )
 
 @Composable

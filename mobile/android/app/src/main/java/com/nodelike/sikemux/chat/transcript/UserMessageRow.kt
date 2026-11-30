@@ -36,6 +36,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.nodelike.sikemux.core.ChatMessage
 import com.nodelike.sikemux.core.ChatPart
+import com.nodelike.sikemux.core.ImageDecoders
 import com.nodelike.sikemux.core.SentChip
 import com.nodelike.sikemux.core.SentChipKind
 import com.nodelike.sikemux.core.SentSpan

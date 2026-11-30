@@ -32,6 +32,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.nodelike.sikemux.core.formatAgeShort
 import com.nodelike.sikemux.design.InlinePill
 import com.nodelike.sikemux.design.ListRow
 import com.nodelike.sikemux.design.PhoneIcons
@@ -177,7 +178,7 @@ private fun ArtifactRow(
     ListRow(
         title = item.title,
         name = item.agent,
-        aside = ArtifactWords.age(item.shownAtMs, nowMs),
+        aside = formatAgeShort(item.shownAtMs, nowMs),
         place = item.project,
         under = ArtifactWords.lifeLine(item, nowMs),
         onClick = onClick,

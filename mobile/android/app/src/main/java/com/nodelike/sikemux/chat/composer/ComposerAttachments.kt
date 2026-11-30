@@ -46,6 +46,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.nodelike.sikemux.core.ChatContext
+import com.nodelike.sikemux.core.HostFiles
 import com.nodelike.sikemux.core.URIS
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxTheme
@@ -67,6 +68,8 @@ fun ComposerAttachments(
     modifier: Modifier = Modifier,
     chips: List<ChatContext> = emptyList(),
     onRemoveChip: (String) -> Unit = {},
+    core: String? = null,
+    hostFiles: HostFiles? = null,
     lead: @Composable RowScope.() -> Unit = {},
 ) {
     val failed = attachments.filter { it.upload == Upload.Failed }
@@ -80,7 +83,14 @@ fun ComposerAttachments(
             lead()
             chips.forEach { chip -> ContextChip(chip, onRemove = { onRemoveChip(chip.uri) }) }
             attachments.forEachIndexed { index, attachment ->
-                AttachmentTile(attachment, index + 1, onRemove = { onRemove(attachment.id) }, onRetry = onRetry)
+                AttachmentTile(
+                    attachment = attachment,
+                    number = index + 1,
+                    core = core,
+                    hostFiles = hostFiles,
+                    onRemove = { onRemove(attachment.id) },
+                    onRetry = onRetry,
+                )
             }
         }
         failed.firstOrNull()?.let { first ->
@@ -106,6 +116,8 @@ fun ComposerAttachments(
 private fun AttachmentTile(
     attachment: Attachment,
     number: Int,
+    core: String?,
+    hostFiles: HostFiles?,
     onRemove: () -> Unit,
     onRetry: () -> Unit,
 ) {
@@ -131,7 +143,7 @@ private fun AttachmentTile(
             .semantics { contentDescription = described },
     ) {
         if (attachment.kind == AttachmentKind.Image) {
-            TileImage(attachment, Modifier.width(58.dp).fillMaxHeight())
+            TileImage(attachment, core, hostFiles, Modifier.width(58.dp).fillMaxHeight())
         } else {
             FileChip(attachment.name, attachment.size.takeIf { it > 0 }, Modifier.widthIn(max = 190.dp).fillMaxHeight())
         }
@@ -204,12 +216,22 @@ private fun RemoveButton(
 @Composable
 private fun TileImage(
     attachment: Attachment,
+    core: String?,
+    hostFiles: HostFiles?,
     modifier: Modifier,
 ) {
-    var image by remember(attachment.uri) { mutableStateOf<ImageBitmap?>(null) }
-    LaunchedEffect(attachment.uri) {
-        if (attachment.onHostOnly) return@LaunchedEffect
-        image = withContext(Dispatchers.IO) { thumbnail(attachment.uri)?.asImageBitmap() }
+    var image by remember(attachment.uri, core) { mutableStateOf<ImageBitmap?>(null) }
+    LaunchedEffect(attachment.uri, core, hostFiles) {
+        image =
+            if (attachment.onHostOnly) {
+                if (core != null && hostFiles != null) {
+                    hostFiles.readImage(core, attachment.uri, maxDimensionPx = THUMBNAIL_PIXELS)
+                } else {
+                    null
+                }
+            } else {
+                withContext(Dispatchers.IO) { thumbnail(attachment.uri)?.asImageBitmap() }
+            }
     }
     Box(modifier, contentAlignment = Alignment.Center) {
         val shown = image

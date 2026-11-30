@@ -24,7 +24,9 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.nodelike.sikemux.core.CallKind
+import com.nodelike.sikemux.core.HostFiles
 import com.nodelike.sikemux.core.PersonCall
+import com.nodelike.sikemux.core.formatAgeShort
 import com.nodelike.sikemux.design.AgentInlinePill
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SectionLabel
@@ -36,6 +38,7 @@ import com.nodelike.sikemux.haptics.Haptics
 
 @Composable
 fun CallBody(
+    core: String,
     call: PersonCall,
     draft: CallDraft,
     seen: Boolean,
@@ -48,6 +51,7 @@ fun CallBody(
     onOpenChat: () -> Unit,
     onOpenLink: (String) -> Unit,
     modifier: Modifier = Modifier,
+    hostFiles: HostFiles? = null,
 ) {
     val palette = SikemuxTheme.palette
     val chosen = draft.chosen(call)
@@ -60,18 +64,20 @@ fun CallBody(
                 if (call.kind == CallKind.LOOK && canAnswer && !draft.sending) onGo()
             }
         }
-        WhyItCameUp(call)
+        WhyItCameUp(core, call, hostFiles)
         if (call.kind != CallKind.LOOK) {
             Column(verticalArrangement = Arrangement.spacedBy(SikemuxSpace.s2)) {
                 call.options.forEach { option ->
                     CallOptionTile(
+                        core = core,
                         option = option,
                         chosen = option.id in chosen,
                         picked = option.id == call.pick,
                         multi = call.multi == true,
                         enabled = !draft.sending,
+                        hostFiles = hostFiles,
                         onChoose = {
-                            Haptics.tabSwitch()
+                            Haptics.select()
                             onDraft { it.choose(option.id, call) }
                         },
                     )
@@ -110,7 +116,7 @@ private fun CallWho(
     ) {
         AgentInlinePill(agentName = call.asker.name, mark = { AskerMark(call.asker, size = 14.dp) })
         Text(text = "·", style = meta, color = palette.tertiary)
-        Text(text = CallWords.age(call.raisedAt, nowMs), style = meta, color = palette.warn)
+        Text(text = formatAgeShort(call.raisedAt, nowMs), style = meta, color = palette.warn)
         call.about?.let { about ->
             Text(text = CallWords.ABOUT, style = meta, color = palette.tertiary)
             AgentInlinePill(agentName = about.name, mark = { AskerMark(about, size = 14.dp) })
@@ -140,7 +146,11 @@ private fun QuestionLines(call: PersonCall) {
 }
 
 @Composable
-private fun WhyItCameUp(call: PersonCall) {
+private fun WhyItCameUp(
+    core: String,
+    call: PersonCall,
+    hostFiles: HostFiles?,
+) {
     val palette = SikemuxTheme.palette
     val style = SikemuxTheme.typography.ui(14f)
     val brief = call.brief
@@ -152,17 +162,29 @@ private fun WhyItCameUp(call: PersonCall) {
             }
             call.evidence.orEmpty().filter { it.picture == null }.forEach { add(it.what) }
         }
-    if (lines.isEmpty()) return
-    Column(verticalArrangement = Arrangement.spacedBy(SikemuxSpace.s1)) {
+    val pictures = call.evidence.orEmpty().filter { !it.picture.isNullOrBlank() }
+    if (lines.isEmpty() && pictures.isEmpty()) return
+    Column(verticalArrangement = Arrangement.spacedBy(SikemuxSpace.s2)) {
         SectionLabel(text = CallWords.WHY_IT_CAME_UP)
-        SelectionContainer {
-            Column(verticalArrangement = Arrangement.spacedBy(SikemuxSpace.s1h)) {
-                lines.forEach {
-                    Text(
-                        text = markdownLine(it, palette.secondary),
-                        style = style,
-                        color = palette.tertiary,
-                    )
+        if (lines.isNotEmpty()) {
+            SelectionContainer {
+                Column(verticalArrangement = Arrangement.spacedBy(SikemuxSpace.s1h)) {
+                    lines.forEach {
+                        Text(
+                            text = markdownLine(it, palette.secondary),
+                            style = style,
+                            color = palette.tertiary,
+                        )
+                    }
+                }
+            }
+        }
+        pictures.forEach { item ->
+            val path = item.picture ?: return@forEach
+            Column(verticalArrangement = Arrangement.spacedBy(SikemuxSpace.s1)) {
+                CallHostPicture(core = core, path = path, description = item.what, hostFiles = hostFiles)
+                if (item.what.isNotBlank()) {
+                    Text(text = item.what, style = SikemuxTheme.typography.meta, color = palette.tertiary)
                 }
             }
         }

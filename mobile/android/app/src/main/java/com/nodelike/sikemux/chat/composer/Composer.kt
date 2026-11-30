@@ -27,6 +27,7 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.dp
 import com.nodelike.sikemux.core.CatalogAgent
+import com.nodelike.sikemux.core.HostFiles
 import com.nodelike.sikemux.core.LIMITS
 import com.nodelike.sikemux.core.PermissionMode
 import com.nodelike.sikemux.core.RecentModel
@@ -84,13 +85,14 @@ fun Composer(
     onSent: () -> Unit,
     modifier: Modifier = Modifier,
     slots: ComposerSlots = ComposerSlots(),
+    hostFiles: HostFiles? = null,
 ) {
     Column(modifier.fillMaxWidth().padding(start = 10.dp, end = 10.dp, top = SikemuxSpace.s2, bottom = 6.dp)) {
         if (chat.watchOnly) {
             if (!Docked(session, chat, slots)) slots.strip?.invoke()
             Watching()
         } else {
-            Writing(session, mentions, chat, focus, onSent, slots)
+            Writing(session, mentions, chat, focus, onSent, slots, hostFiles)
         }
         slots.place?.invoke()
     }
@@ -153,6 +155,7 @@ private fun Writing(
     focus: ComposerFocus,
     onSent: () -> Unit,
     slots: ComposerSlots,
+    hostFiles: HostFiles?,
 ) {
     val palette = SikemuxTheme.palette
     val haptics = LocalHaptics.current
@@ -199,6 +202,8 @@ private fun Writing(
                 onRetry = sender::send,
                 chips = draft.chips,
                 onRemoveChip = draft::removeChip,
+                core = session.core,
+                hostFiles = hostFiles,
             )
         }
         ComposerInput(

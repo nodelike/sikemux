@@ -41,6 +41,7 @@ import com.nodelike.sikemux.core.Hub
 import com.nodelike.sikemux.core.ProjectInfo
 import com.nodelike.sikemux.core.RecentChatsParams
 import com.nodelike.sikemux.core.RecentInfo
+import com.nodelike.sikemux.core.formatAgeShort
 import com.nodelike.sikemux.core.problemOf
 import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.ListRow

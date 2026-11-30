@@ -185,7 +185,7 @@ fun YoloToggle(
             canSwitch && work != null && onWork != null -> Modifier.pressFill(7.dp) { menu = true }
             canSwitch ->
                 Modifier.pressFill(7.dp, enabled = !locked) {
-                    haptics.tabSwitch()
+                    haptics.select()
                     onToggle(if (on) PermissionMode.WORKSPACE_WRITE else PermissionMode.BYPASS)
                 }
             else -> Modifier
@@ -256,7 +256,7 @@ private fun YoloMenu(
         listOf("Safe" to PermissionMode.WORKSPACE_WRITE, "YOLO" to PermissionMode.BYPASS).forEach { (title, mode) ->
             val chosen = (mode == PermissionMode.BYPASS) == on
             MenuChoice(title, if (locked) "Changes once the turn ends" else null, chosen, enabled = !locked) {
-                haptics.tabSwitch()
+                haptics.select()
                 onDismiss()
                 if (!chosen) onToggle(mode)
             }
@@ -264,7 +264,7 @@ private fun YoloMenu(
         HorizontalDivider(color = palette.border)
         work.choices.forEach { choice ->
             MenuChoice(choice.label, choice.description, choice.value == work.current) {
-                haptics.tabSwitch()
+                haptics.select()
                 onDismiss()
                 onWork(work, choice.value)
             }

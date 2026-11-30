@@ -22,6 +22,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.nodelike.sikemux.core.formatAgeShort
 import com.nodelike.sikemux.design.InlinePill
 import com.nodelike.sikemux.design.ListRow
 import com.nodelike.sikemux.design.PhoneIcons
@@ -91,7 +92,7 @@ private fun AskRow(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 ask.hostName?.let { InlinePill(label = it, textSizeSp = HOST_TAG_SP) }
-                Text(text = CallWords.age(ask.call.raisedAt, nowMs), style = typography.meta, color = palette.warn)
+                Text(text = formatAgeShort(ask.call.raisedAt, nowMs), style = typography.meta, color = palette.warn)
             }
         },
     )

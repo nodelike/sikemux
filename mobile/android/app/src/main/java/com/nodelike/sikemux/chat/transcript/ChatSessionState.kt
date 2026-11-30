@@ -21,16 +21,15 @@ import com.nodelike.sikemux.core.FindParams
 import com.nodelike.sikemux.core.GuestMessageParams
 import com.nodelike.sikemux.core.HandOffParams
 import com.nodelike.sikemux.core.HostCallError
+import com.nodelike.sikemux.core.ImageDecoders
 import com.nodelike.sikemux.core.MoveChatParams
 import com.nodelike.sikemux.core.PartTree
 import com.nodelike.sikemux.core.PermissionAsk
 import com.nodelike.sikemux.core.PhoneCall
-import com.nodelike.sikemux.core.PhoneCallable
 import com.nodelike.sikemux.core.QueuedParams
 import com.nodelike.sikemux.core.call
 import com.nodelike.sikemux.haptics.Haptics
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.KSerializer
 import java.net.URLEncoder
 import java.util.UUID
 
@@ -290,21 +289,9 @@ fun ChatSession.dismissGuest(id: String) {
     }
 }
 
-private object ChatAccountsCall : PhoneCallable<ChatAccountsParams, ChatAccounts> {
-    override val method: String = PhoneCall.ChatAccounts.method
-    override val paramsSerializer: KSerializer<ChatAccountsParams> = ChatAccountsParams.serializer()
-    override val answerSerializer: KSerializer<ChatAccounts> = ChatAccounts.serializer()
-}
-
-private object ChatLeftOutCall : PhoneCallable<ChatLeftOutParams, ChatLeftOut> {
-    override val method: String = PhoneCall.ChatLeftOut.method
-    override val paramsSerializer: KSerializer<ChatLeftOutParams> = ChatLeftOutParams.serializer()
-    override val answerSerializer: KSerializer<ChatLeftOut> = ChatLeftOut.serializer()
-}
-
 suspend fun ChatSession.loadAccounts(): ChatAccounts? =
     runCatching {
-        openConnection().call(ChatAccountsCall, ChatAccountsParams(agentId = agentId))
+        openConnection().call(PhoneCall.ChatAccounts, ChatAccountsParams(agentId = agentId))
     }.getOrNull()
 
 fun ChatSession.toggleLeftOut(messageId: String) {
@@ -321,7 +308,7 @@ fun ChatSession.toggleLeftOut(messageId: String) {
     launchMain {
         val map =
             runCatching {
-                val ans = conn.call(ChatLeftOutCall, ChatLeftOutParams(agentId = agentId, messageId = messageId))
+                val ans = conn.call(PhoneCall.ChatLeftOut, ChatLeftOutParams(agentId = agentId, messageId = messageId))
                 ans.parts.associate { it.part to it.md }
             }.getOrDefault(emptyMap())
         updateState { it.copy(leftOut = it.leftOut + (messageId to map)) }

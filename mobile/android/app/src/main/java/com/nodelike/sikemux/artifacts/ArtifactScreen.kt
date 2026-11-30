@@ -11,8 +11,10 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -70,7 +72,14 @@ fun ArtifactScreen(
         }
     }
     val palette = SikemuxTheme.palette
-    Column(modifier = modifier.fillMaxSize().background(palette.ground)) {
+    Column(
+        modifier =
+            modifier
+                .fillMaxSize()
+                .background(palette.ground)
+                .statusBarsPadding()
+                .navigationBarsPadding(),
+    ) {
         ArtifactHeader(store, shown, onBack, onShare = { sharing = true })
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
             when (val current = page) {

@@ -1,14 +1,11 @@
-package com.nodelike.sikemux.chat.transcript
+package com.nodelike.sikemux.core
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.Base64
+import android.util.LruCache
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
-import com.nodelike.sikemux.core.ChatFileParams
-import com.nodelike.sikemux.core.Hub
-import com.nodelike.sikemux.core.PhoneCall
-import com.nodelike.sikemux.core.callToFile
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -21,23 +18,29 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.security.MessageDigest
 
-class HostFileCache(
+class HostFiles(
     private val cacheRoot: File,
     private val hub: Hub,
     private val scope: CoroutineScope,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val maxDiskBytes: Long = DEFAULT_MAX_DISK_BYTES,
     private val clockMs: () -> Long = System::currentTimeMillis,
 ) {
     private val mutex = Mutex()
     private val inflight = HashMap<String, Deferred<File?>>()
     private val failedAt = HashMap<String, Long>()
+    private val memoryImages =
+        object : LruCache<String, ImageBitmap>(MEMORY_IMAGE_SLOTS) {}
 
     suspend fun read(
         core: String,
         path: String,
     ): File? {
         val target = savedFile(core, path)
-        if (target.exists() && target.length() > 0L) return target
+        if (target.exists() && target.length() > 0L) {
+            runCatching { target.setLastModified(clockMs()) }
+            return target
+        }
         val key = "$core/$path"
         val existing: Deferred<File?> =
             mutex.withLock {
@@ -55,7 +58,12 @@ class HostFileCache(
                                 field = "data",
                                 destination = target,
                             )
-                            if (target.exists() && target.length() > 0L) target else null
+                            if (target.exists() && target.length() > 0L) {
+                                evictDiskToCap()
+                                target
+                            } else {
+                                null
+                            }
                         } catch (cancelled: CancellationException) {
                             throw cancelled
                         } catch (_: Exception) {
@@ -74,6 +82,29 @@ class HostFileCache(
         return result
     }
 
+    suspend fun readImage(
+        core: String,
+        path: String,
+        maxDimensionPx: Int = DEFAULT_MAX_IMAGE_PX,
+    ): ImageBitmap? {
+        val memKey = "$core|$path|$maxDimensionPx"
+        memoryImages.get(memKey)?.let { return it }
+        val file = read(core, path) ?: return null
+        val decoded = ImageDecoders.decodeFile(file, maxDimensionPx = maxDimensionPx, ioDispatcher = ioDispatcher)
+        if (decoded != null) memoryImages.put(memKey, decoded)
+        return decoded
+    }
+
+    suspend fun forgetHost(core: String) {
+        withContext(ioDispatcher) {
+            mutex.withLock {
+                failedAt.keys.removeAll { it.startsWith("$core/") }
+            }
+            memoryImages.evictAll()
+            File(cacheRoot, "chat-files/${core.take(16)}").deleteRecursively()
+        }
+    }
+
     private fun savedFile(
         core: String,
         path: String,
@@ -84,8 +115,24 @@ class HostFileCache(
         return File(cacheRoot, "chat-files/${core.take(16)}/$folder/$fileName")
     }
 
+    private fun evictDiskToCap() {
+        val root = File(cacheRoot, "chat-files")
+        if (!root.exists()) return
+        val files = root.walkTopDown().filter { it.isFile }.sortedBy { it.lastModified() }.toList()
+        var total = files.sumOf { it.length() }
+        if (total <= maxDiskBytes) return
+        for (file in files) {
+            if (total <= maxDiskBytes) break
+            val size = file.length()
+            if (file.delete()) total -= size
+        }
+    }
+
     companion object {
         private const val RETRY_AFTER_MS = 60_000L
+        private const val MEMORY_IMAGE_SLOTS = 24
+        private const val DEFAULT_MAX_IMAGE_PX = 1_600
+        private const val DEFAULT_MAX_DISK_BYTES = 32L * 1024L * 1024L
     }
 }
 

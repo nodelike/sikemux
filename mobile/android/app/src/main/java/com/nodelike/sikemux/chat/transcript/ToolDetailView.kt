@@ -35,6 +35,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.nodelike.sikemux.core.ChatPart
+import com.nodelike.sikemux.core.ImageDecoders
 import com.nodelike.sikemux.core.ToolDetail
 import com.nodelike.sikemux.core.ToolOutput
 import com.nodelike.sikemux.core.ToolStatus

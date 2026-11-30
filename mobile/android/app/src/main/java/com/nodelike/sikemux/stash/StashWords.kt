@@ -1,7 +1,7 @@
 package com.nodelike.sikemux.stash
 
 import com.nodelike.sikemux.core.URIS
-import com.nodelike.sikemux.home.formatAgeShort
+import com.nodelike.sikemux.core.formatAgeShort
 import java.util.Locale
 
 private val MENTION = Regex("(^|\\s)&(\\S*)$")

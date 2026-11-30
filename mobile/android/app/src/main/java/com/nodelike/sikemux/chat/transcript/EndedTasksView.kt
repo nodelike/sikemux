@@ -36,6 +36,8 @@ import androidx.compose.ui.unit.dp
 import com.nodelike.sikemux.core.ContentBlock
 import com.nodelike.sikemux.core.EndedTask
 import com.nodelike.sikemux.core.EndedTasks
+import com.nodelike.sikemux.core.HostFiles
+import com.nodelike.sikemux.core.ImageDecoders
 import com.nodelike.sikemux.core.NoticeState
 import com.nodelike.sikemux.core.PageRef
 import com.nodelike.sikemux.core.WorkerPage
@@ -246,7 +248,7 @@ private fun EndedTaskSheetRow(task: EndedTask) {
 fun ContentBlockView(
     block: ContentBlock,
     core: String?,
-    fileCache: HostFileCache?,
+    fileCache: HostFiles?,
     onOpenImage: (ImageBitmap, String) -> Unit,
 ) {
     val palette = SikemuxTheme.palette
@@ -275,7 +277,7 @@ fun ContentBlockView(
 private fun ContentImageBlock(
     block: ContentBlock.Image,
     core: String?,
-    fileCache: HostFileCache?,
+    fileCache: HostFiles?,
     onOpenImage: (ImageBitmap, String) -> Unit,
 ) {
     val data = block.data
@@ -305,13 +307,12 @@ private fun HostPictureCard(
     core: String,
     path: String,
     name: String,
-    fileCache: HostFileCache,
+    fileCache: HostFiles,
     onOpenImage: (ImageBitmap, String) -> Unit,
 ) {
     var img by remember(path) { mutableStateOf<ImageBitmap?>(null) }
     LaunchedEffect(core, path) {
-        val file = fileCache.read(core, path)
-        if (file != null) img = ImageDecoders.decodeFile(file)
+        img = fileCache.readImage(core, path)
     }
     val loaded = img
     if (loaded != null) {

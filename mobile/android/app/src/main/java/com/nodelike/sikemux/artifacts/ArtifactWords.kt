@@ -81,21 +81,6 @@ object ArtifactWords {
         }
     }
 
-    fun age(
-        atMs: Long,
-        nowMs: Long,
-    ): String {
-        val minutes = ((nowMs - atMs) / MINUTE_MS).coerceAtLeast(0)
-        val hours = minutes / MINUTES_PER_HOUR
-        val days = hours / HOURS_PER_DAY
-        return when {
-            minutes < 1 -> "now"
-            hours < 1 -> "${minutes}m"
-            days < 1 -> "${hours}h"
-            else -> "${days}d"
-        }
-    }
-
     private const val MINUTE_MS = 60_000L
     private const val MINUTES_PER_HOUR = 60L
     private const val HOURS_PER_DAY = 24L

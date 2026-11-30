@@ -7,8 +7,10 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -138,7 +140,14 @@ fun NewChatScreen(
         }
     }
 
-    Column(modifier.fillMaxSize().background(palette.ground).imePadding()) {
+    Column(
+        modifier
+            .fillMaxSize()
+            .background(palette.ground)
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .imePadding(),
+    ) {
         NewChatHeader(state, launcher, accounts.size > 1, parts, onBack) { sheet = NewChatSheet.Account }
         NewChatBody(state, workspace, launcher, project, blocked, parts, Modifier.weight(1f))
         NewChatBox(state, launcher, sendable, parts, onAttach, onStash, { sheet = NewChatSheet.Model }, ::start) {

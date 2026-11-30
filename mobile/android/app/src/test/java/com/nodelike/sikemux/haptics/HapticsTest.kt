@@ -52,6 +52,8 @@ class HapticsTest {
 
         engine.tabSwitch()
         now += 40L
+        engine.select()
+        now += 40L
         engine.hostPill()
         now += 40L
         engine.treeFold(opening = true)

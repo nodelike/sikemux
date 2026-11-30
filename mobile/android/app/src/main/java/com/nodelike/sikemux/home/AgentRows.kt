@@ -31,6 +31,7 @@ import com.nodelike.sikemux.core.AgentShown
 import com.nodelike.sikemux.core.RecentInfo
 import com.nodelike.sikemux.core.RemoteAgent
 import com.nodelike.sikemux.core.TurnPhase
+import com.nodelike.sikemux.core.formatAgeShort
 import com.nodelike.sikemux.design.ListRow
 import com.nodelike.sikemux.design.ShimmerText
 import com.nodelike.sikemux.design.SikemuxRadius

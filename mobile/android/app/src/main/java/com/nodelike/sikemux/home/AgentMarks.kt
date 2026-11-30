@@ -34,6 +34,7 @@ import com.nodelike.sikemux.core.TurnPhase
 import com.nodelike.sikemux.core.TurnState
 import com.nodelike.sikemux.core.TurnWait
 import com.nodelike.sikemux.core.TurnWaitKind
+import com.nodelike.sikemux.core.formatAgeShort
 import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxTheme
