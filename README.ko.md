@@ -5,9 +5,9 @@
   <img alt="Sikemux" src="brand/wordmark/lockup-black.svg" width="240">
 </picture>
 
-### Claude Code, Codex, Antigravity와 에이전트 팀 전체를 위한 30 MB 네이티브 Rust 앱.
+### 모든 프로젝트와 AI 코딩 에이전트를 위한 하나의 빠른 워크스페이스.
 
-**Electron 없음. 내 구독 그대로. MacBook 노치 아일랜드와 네이티브 모바일 앱.**
+**Claude Code, Codex, Antigravity 등을 나란히 실행 — 내 구독 그대로, 내장 브라우저, MacBook 노치 아일랜드, 네이티브 모바일 앱까지.**
 
 [![Latest release](https://img.shields.io/github/v/release/nodelike/sikemux?display_name=tag&color=a277ff)](https://github.com/nodelike/sikemux/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-a277ff)](LICENSE)

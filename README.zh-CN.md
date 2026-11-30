@@ -5,9 +5,9 @@
   <img alt="Sikemux" src="brand/wordmark/lockup-black.svg" width="240">
 </picture>
 
-### 一个 30 MB 的 Rust 原生应用，为 Claude Code、Codex、Antigravity 和你的整个智能体团队而做。
+### 一个极速工作区，汇聚你的所有项目和 AI 编程智能体。
 
-**没有 Electron。用你自己的订阅。MacBook 刘海上的浮岛，还有原生手机应用。**
+**并行运行 Claude Code、Codex、Antigravity 等更多智能体——使用你自己的订阅，自带内置浏览器、MacBook 刘海浮岛和原生手机应用。**
 
 [![Latest release](https://img.shields.io/github/v/release/nodelike/sikemux?display_name=tag&color=a277ff)](https://github.com/nodelike/sikemux/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-a277ff)](LICENSE)

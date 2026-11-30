@@ -5,9 +5,9 @@
   <img alt="Sikemux" src="brand/wordmark/lockup-black.svg" width="240">
 </picture>
 
-### Claude Code, Codex, Antigravity ve tüm ajan ekibiniz için 30 MB'lık yerel bir Rust uygulaması.
+### Tüm projeleriniz ve yapay zeka kodlama ajanlarınız için tek, hızlı bir çalışma alanı.
 
-**Sıfır Electron. Kendi abonelikleriniz. MacBook çentiğinde bir ada ve yerel telefon uygulamaları.**
+**Claude Code, Codex, Antigravity ve daha fazlasını yan yana çalıştırın — kendi aboneliklerinizle, yerleşik tarayıcı, MacBook çentik adası ve yerel telefon uygulamalarıyla.**
 
 [![Latest release](https://img.shields.io/github/v/release/nodelike/sikemux?display_name=tag&color=a277ff)](https://github.com/nodelike/sikemux/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-a277ff)](LICENSE)

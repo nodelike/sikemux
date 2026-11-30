@@ -5,9 +5,9 @@
   <img alt="Sikemux" src="brand/wordmark/lockup-black.svg" width="240">
 </picture>
 
-### Una app nativa en Rust de 30 MB para Claude Code, Codex, Antigravity y todo tu equipo de agentes.
+### Un único espacio de trabajo rápido para todos tus proyectos y agentes de programación con IA.
 
-**Cero Electron. Tus propias suscripciones. Una isla en el notch del MacBook y apps nativas para el móvil.**
+**Ejecuta Claude Code, Codex, Antigravity y más lado a lado — usando tus propias suscripciones, con navegador integrado, isla en el notch del MacBook y apps nativas para el móvil.**
 
 [![Latest release](https://img.shields.io/github/v/release/nodelike/sikemux?display_name=tag&color=a277ff)](https://github.com/nodelike/sikemux/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-a277ff)](LICENSE)

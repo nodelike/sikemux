@@ -5,9 +5,9 @@
   <img alt="Sikemux" src="brand/wordmark/lockup-black.svg" width="240">
 </picture>
 
-### Claude Code、Codex、Antigravity、そしてエージェントチーム全体のための、30 MB の Rust 製ネイティブアプリ。
+### すべてのプロジェクトと AI コーディングエージェントを、ひとつの高速なワークスペースで。
 
-**Electron なし。自分のサブスクリプションで。MacBook のノッチアイランドとネイティブのスマホアプリ。**
+**Claude Code、Codex、Antigravity などを並べて実行 — 自分のサブスクリプションそのままに、内蔵ブラウザ、MacBook のノッチアイランド、ネイティブのスマホアプリを備えています。**
 
 [![Latest release](https://img.shields.io/github/v/release/nodelike/sikemux?display_name=tag&color=a277ff)](https://github.com/nodelike/sikemux/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-a277ff)](LICENSE)
