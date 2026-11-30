@@ -104,7 +104,7 @@
       "name": "browser_state",
       "row": {"verb": "look", "kind": "read", "icon": "eye", "target": ["{selector}", "the page"]},
       "method": "browser.state",
-      "description": "Read the tab: numbered elements, text, tabs, downloads.",
+      "description": "Read tab elements, text, tabs, downloads.",
       "properties": {
         "tabId": {
           "type": "string",
@@ -388,7 +388,7 @@
           "maxItems": 20
         },
         "index": {
-          "description": "The file input, or the button opening a chooser",
+          "description": "File input or button opening chooser",
           "type": "integer",
           "minimum": 0
         },
@@ -495,7 +495,7 @@
           ]
         },
         "index": {
-          "description": "Element to show, or whose container deltaY and to scroll",
+          "description": "Element to show or scroll container",
           "type": "integer",
           "minimum": 0
         },
@@ -529,7 +529,7 @@
           "maxLength": 128
         },
         "script": {
-          "description": "An expression, or statements ending in return; may await",
+          "description": "JS expression or body ending in return",
           "type": "string",
           "minLength": 1,
           "maxLength": 20000
@@ -631,7 +631,7 @@
           "type": "boolean"
         },
         "index": {
-          "description": "Capture only this element; or text, role or selector",
+          "description": "Element, text, role or selector",
           "type": "integer",
           "minimum": 0
         },
@@ -1312,7 +1312,7 @@
       "offered": "setup",
       "row": {"verb": "check", "kind": "execute", "icon": "check", "target": ["the setup on fresh checkouts"]},
       "method": "setup.check",
-      "description": "Prove sikemux.json's setup on two fresh checkouts: steps, processes' ports, check, removal.",
+      "description": "Prove sikemux.json setup on two fresh checkouts.",
       "properties": {},
       "required": []
     },
@@ -1328,7 +1328,7 @@
           "type": "string"
         },
         "command": {
-          "description": "Shell command, when no processId; never cd out of the project",
+          "description": "Shell command (in project only)",
           "type": "string",
           "minLength": 1,
           "maxLength": 4096
@@ -1697,13 +1697,13 @@
           "type": "string"
         },
         "until": {
-          "description": "With executionId: exit, ready (its readyWhen) or text it prints",
+          "description": "With executionId: exit, ready, or output text",
           "type": "string",
           "minLength": 1,
           "maxLength": 4096
         },
         "file": {
-          "description": "Wait on this absolute path; with no text, until it stops changing",
+          "description": "Absolute path to watch until stable or matching text",
           "type": "string",
           "minLength": 1,
           "maxLength": 4096
@@ -1755,7 +1755,7 @@
           "minimum": 1
         },
         "work": {
-          "description": "true: starts work the person asked for this turn; never for a question or remark",
+          "description": "true: starts work asked this turn; not for remarks",
           "type": "boolean"
         },
         "to": {
@@ -1770,7 +1770,7 @@
           "maxLength": 65536
         },
         "answers": {
-          "description": "Id of a question that agent asked you, never of your own call",
+          "description": "Question id that agent asked you",
           "type": "string",
           "minLength": 1,
           "maxLength": 200
@@ -1804,7 +1804,7 @@
           "minimum": 1
         },
         "work": {
-          "description": "true: starts work the person asked for this turn; never for a question or remark",
+          "description": "true: starts work asked this turn; not for remarks",
           "type": "boolean"
         },
         "cli": {
@@ -1900,7 +1900,7 @@
       "description": "Who broke CI, a test or a commit; how to reach them.",
       "properties": {
         "target": {
-          "description": "Commit, path or path:line, test name, CI run URL or id, or ci",
+          "description": "Commit, path[:line], test, CI URL/id, or ci",
           "type": "string",
           "minLength": 1,
           "maxLength": 4096
@@ -2609,7 +2609,7 @@
           "type": "boolean"
         },
         "check": {
-          "description": "With every or daily: fire only when this command's output changed",
+          "description": "Fire only when command output changes",
           "type": "string",
           "minLength": 1,
           "maxLength": 4096
@@ -2641,7 +2641,7 @@
           "type": "object"
         },
         "until": {
-          "description": "process: text it prints, or ready. agent: done, needs_you, idle or any",
+          "description": "process: text/ready; agent: done/needs_you/idle/any",
           "type": "string"
         },
         "timeout": {
@@ -2724,7 +2724,7 @@
           "type": "boolean"
         },
         "force": {
-          "description": "After a rebase: replace the pushed branch; never main or release/*",
+          "description": "Replace pushed branch after rebase (never main/release/*)",
           "type": "boolean"
         }
       },
@@ -2923,6 +2923,27 @@
         }
       },
       "required": ["ref"]
+    },
+    {
+      "name": "desktop_drive",
+      "row": {"verb": "drive", "kind": "edit", "icon": "steps", "target": ["{script}"]},
+      "method": "desktop.drive",
+      "answer": "image",
+      "description": "Drive desktop apps with async JS.",
+      "properties": {
+        "script": {
+          "description": "Async JS with desktop.*",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40000
+        },
+        "timeoutMs": {
+          "type": "integer",
+          "minimum": 100,
+          "maximum": 60000
+        }
+      },
+      "required": ["script"]
     }
   ]
 }

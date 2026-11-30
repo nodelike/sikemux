@@ -17,6 +17,7 @@ node --check scripts/smoke-core.mjs
 node --check scripts/build-voice-helper.mjs
 node --check scripts/build-notch-helper.mjs
 node --check scripts/build-sim-helper.mjs
+node --check scripts/build-desktop-helper.mjs
 python3 -c 'import plistlib, sys; plistlib.load(open(sys.argv[1], "rb"))' packaging/Info.plist
 
 if scripts/release.sh 0.2.0 fixture --nightly >/dev/null 2>&1; then
@@ -132,7 +133,7 @@ if (!publish.includes('manifest["platforms"][f"linux-{arch}"]')) fail("the updat
 if (!publish.includes('manifest["platforms"][f"host-linux-{arch}"]')) fail("the update feed does not offer the host cores");
 if (!releaseWorkflow.includes("scripts/smoke-host-install.sh")) fail("the Release workflow does not install the host core with its own installer");
 const helpers = fs.readFileSync("scripts/release-shape.sh", "utf8").match(/^PUBLISHED_HELPERS=\((.*)\)$/m)?.[1].split(" ") ?? [];
-if (helpers.join(" ") !== "sikemux-voice sikemux-sim") fail("a release no longer publishes the voice and simulator helpers the app downloads");
+if (helpers.join(" ") !== "sikemux-voice sikemux-sim sikemux-desktop") fail("a release no longer publishes the voice, simulator and desktop helpers the app downloads");
 for (const helper of helpers) {
   if (!fs.existsSync(`scripts/build-${helper.replace("sikemux-", "")}-helper.mjs`)) fail(`no build script for ${helper}`);
 }

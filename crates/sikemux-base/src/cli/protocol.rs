@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use super::methods::{BROWSER_METHODS, HARNESS_METHODS, SIM_METHODS};
+use super::methods::{BROWSER_METHODS, DESKTOP_METHODS, HARNESS_METHODS, SIM_METHODS};
 
 pub const CLI_PROTOCOL_VERSION: u16 = 2;
 /// Room for a message between agents of up to 64 KB, escaped.
@@ -342,6 +342,13 @@ pub fn is_sim_method(method: &str) -> bool {
     SIM_METHODS.contains(&method) || method == SIM_OFFERED_METHOD || method == SIM_CANCEL_METHOD
 }
 
+/// The tools server sends this when the agent cancels an in-flight desktop call.
+pub const DESKTOP_CANCEL_METHOD: &str = "desktop.cancel";
+
+pub fn is_desktop_method(method: &str) -> bool {
+    DESKTOP_METHODS.contains(&method) || method == DESKTOP_CANCEL_METHOD
+}
+
 pub fn is_plugin_method(method: &str) -> bool {
     PLUGIN_METHODS.contains(&method)
 }
@@ -375,6 +382,7 @@ pub fn validate_harness(request: &HarnessRequest) -> Result<(), String> {
     if !HARNESS_METHODS.contains(&request.method.as_str())
         && !is_browser_method(&request.method)
         && !is_sim_method(&request.method)
+        && !is_desktop_method(&request.method)
         && !is_plugin_method(&request.method)
         && request.method != PLUGINS_CHANGED_METHOD
         && request.method != TOOLS_MANIFEST_METHOD

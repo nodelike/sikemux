@@ -4,7 +4,7 @@
 # shellcheck disable=SC2034
 
 # Published beside the app, which downloads them when first used, so they stay out of it.
-PUBLISHED_HELPERS=(sikemux-voice sikemux-sim)
+PUBLISHED_HELPERS=(sikemux-voice sikemux-sim sikemux-desktop)
 MAC_TARGET=aarch64-apple-darwin
 PUBLISHED_HELPER_FILES=("${PUBLISHED_HELPERS[@]/%/-$MAC_TARGET}")
 # The README and sikemux.com promise a small download.

@@ -11,6 +11,7 @@ VERSION="${1:-}"
 
 shopt -s nullglob
 INSTALLERS=(target/windows/Sikemux_"$VERSION"_*-setup.exe)
+DESKTOP_HELPERS=(target/windows/helpers/sikemux-desktop-*.exe)
 shopt -u nullglob
 [[ ${#INSTALLERS[@]} -eq 2 ]] || { echo "expected the x64 and arm64 installers, found ${#INSTALLERS[@]}" >&2; exit 1; }
 for installer in "${INSTALLERS[@]}"; do
@@ -35,7 +36,7 @@ for file in map(pathlib.Path, sys.argv[1:]):
 path.write_text(json.dumps(manifest, indent=2) + "\n")
 PY
 
-gh release upload "v$VERSION" "${INSTALLERS[@]}"
+gh release upload "v$VERSION" "${INSTALLERS[@]}" ${DESKTOP_HELPERS[@]+"${DESKTOP_HELPERS[@]}"}
 gh release upload "v$VERSION" "$dir/latest.json" --clobber
 echo "✓ v$VERSION carries the Windows installers"
 for feed in staff nightly; do

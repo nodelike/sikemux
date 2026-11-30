@@ -999,6 +999,17 @@ pub(super) const SPECS: &[(&str, Spec)] = &[
         },
     ),
     (
+        "desktop_drive",
+        Spec {
+            verb: "drive",
+            kind: "edit",
+            icon: "steps",
+            target: &["{script}"],
+            detail: &[],
+            plugin: None,
+        },
+    ),
+    (
         "aws_profiles",
         Spec {
             verb: "list",

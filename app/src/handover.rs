@@ -52,6 +52,7 @@ pub fn follow(bench: &mut Workbench, cx: &mut Context<Workbench>) {
         #[cfg(target_os = "macos")]
         sikemux_browser::macos::save_cookies();
         bench.voice.update(cx, |voice, _| voice.shutdown());
+        bench.desktop.drain();
         let simulators = bench.sims.read(cx).engine();
         if handed_over.get() {
             simulators.step_aside();

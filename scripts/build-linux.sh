@@ -87,6 +87,8 @@ fetch() {
 STEP="${BUILD_STEP:-all}"
 [[ "$STEP" == "all" || "$STEP" == "compile" || "$STEP" == "package" ]] || fail "BUILD_STEP must be compile or package"
 build_app() {
+  echo "→ Building the desktop helper"
+  node scripts/build-desktop-helper.mjs
   echo "→ Building the app"
   (cd app && cargo build --release --locked --bin sikemux)
 }

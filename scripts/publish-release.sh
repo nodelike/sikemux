@@ -36,6 +36,7 @@ TARBALLS=("$BUNDLE"/tar/*.tar.gz)
 PACMAN_PACKAGES=("$BUNDLE"/arch/*.pkg.tar.zst)
 HOSTS=("$ROOT"/target/host/sikemux-host-"$VERSION"-linux-*.tar.gz)
 SYMBOLS=("$ROOT"/target/symbols/Sikemux_"$VERSION"_*.dSYM.zip)
+LINUX_HELPERS=("$ROOT"/packaging/binaries/sikemux-desktop-*-unknown-linux-gnu)
 shopt -u nullglob
 [[ ${#DMGS[@]} -eq 1 ]] || fail "expected exactly one DMG, found ${#DMGS[@]}"
 [[ ${#DEBS[@]} -eq 2 ]] || fail "expected the amd64 and arm64 debs, found ${#DEBS[@]}"
@@ -46,7 +47,7 @@ shopt -u nullglob
 [[ ${#SYMBOLS[@]} -eq 3 ]] || fail "expected the Mac app's, core's and notch helper's symbols, found ${#SYMBOLS[@]}"
 HOST_SIGS=("${HOSTS[@]/%/.sig}")
 DMG="${DMGS[0]}"
-HELPERS=("${PUBLISHED_HELPER_FILES[@]/#/$ROOT/packaging/binaries/}")
+HELPERS=("${PUBLISHED_HELPER_FILES[@]/#/$ROOT/packaging/binaries/}" ${LINUX_HELPERS[@]+"${LINUX_HELPERS[@]}"})
 APPIMAGE_SIGS=("${APPIMAGES[@]/%/.sig}")
 PACMAN_PACKAGE="${PACMAN_PACKAGES[0]}"
 # The latest stable release is the pacman repository: its index, signed by the same

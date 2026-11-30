@@ -46,6 +46,7 @@ serde_json = "1"
 sys-locale = "0.3"
 smallvec = "1"
 sikemux-browser = { path = "../../crates/sikemux-browser" }
+sikemux-desktop = { path = "../../crates/sikemux-desktop" }
 sikemux-simulator = { path = "../../crates/sikemux-simulator" }
 sikemux-agents = { path = "../../crates/sikemux-agents" }
 sikemux-base = { path = "../../crates/sikemux-base" }

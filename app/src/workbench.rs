@@ -182,6 +182,7 @@ pub struct Workbench {
     pub desks: Entity<crate::desk::Desks>,
     pub(crate) desk_news: crate::desk::DeskNews,
     pub sims: Entity<crate::sim::pane::Simulators>,
+    pub desktop: Arc<sikemux_desktop::DesktopManager>,
     _sim_news: Subscription,
     /// What the person has done on the cards of the calls that wait on them.
     pub calls: Entity<crate::calls::Cards>,
@@ -361,6 +362,14 @@ impl Workbench {
             .detach();
         }
         let sims = cx.new(crate::sim::pane::Simulators::new);
+        struct DesktopHost;
+        impl sikemux_desktop::Host for DesktopHost {
+            fn data_dir(&self) -> Option<PathBuf> {
+                sikemux_process::paths::data_dir()
+            }
+            fn emit(&self, _event: &str, _payload: serde_json::Value) {}
+        }
+        let desktop = Arc::new(sikemux_desktop::DesktopManager::new(Arc::new(DesktopHost)));
         let desks = cx.new(|cx| crate::desk::Desks::new(window, cx));
         let calls = cx.new(|_| crate::calls::Cards::default());
         let mut bench = Self {
@@ -440,6 +449,7 @@ impl Workbench {
             desks,
             _sim_news: cx.subscribe(&sims, Self::hear_sims),
             sims,
+            desktop,
             _calls_go: cx.subscribe(&calls, |bench, _, go: &crate::calls::GoWith, cx| {
                 bench.go_with(&go.0, cx)
             }),

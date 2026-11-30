@@ -9,7 +9,7 @@
   },
   "scripts": {
     "prepare": "git config core.hooksPath .githooks || true",
-    "core:dev": "cargo build -p sikemux-host --bin sikemux-host && node scripts/build-voice-helper.mjs --dev && node scripts/build-notch-helper.mjs --dev && node scripts/build-sim-helper.mjs --dev",
+    "core:dev": "cargo build -p sikemux-host --bin sikemux-host && node scripts/build-voice-helper.mjs --dev && node scripts/build-notch-helper.mjs --dev && node scripts/build-sim-helper.mjs --dev && node scripts/build-desktop-helper.mjs --dev",
     "brand": "node scripts/brand.mjs",
     "dmg:background": "node scripts/dmg-background.mjs",
     "typecheck": "node scripts/generate-wire-types.mjs && tsc6 --noEmit",
@@ -61,7 +61,7 @@
     "release:check": "./scripts/check-release.sh",
     "check:generated": "pnpm agent-tools:check && pnpm agent-catalog:check && pnpm docs:reference:check && pnpm notch-sources:check && pnpm grammars:check && pnpm file-icons:check && pnpm faces:check && pnpm syntax:check",
     "check:code": "pnpm shell:lint && pnpm dev-launcher:test && pnpm mobile-contracts:test && pnpm shots:test && pnpm format:check && pnpm lint && pnpm typecheck && pnpm app-sleeps:check && pnpm release:check",
-    "check:helpers": "node scripts/build-voice-helper.mjs --dev && node scripts/build-notch-helper.mjs --dev --snapshots",
+    "check:helpers": "node scripts/build-voice-helper.mjs --dev && node scripts/build-notch-helper.mjs --dev --snapshots && node scripts/build-desktop-helper.mjs --dev",
     "check:rust": "pnpm rust:fmt:check && pnpm rust:hakari:check && pnpm backdrop-shaders:check && pnpm phone-deps:check && pnpm rust:clippy && pnpm rust:test && pnpm rust:no-plugins && pnpm rust:gpui",
     "check": "pnpm check:generated && pnpm deps:audit && pnpm check:code && pnpm check:helpers && pnpm check:rust",
     "build:sim-fixture": "node scripts/build-sim-fixture.mjs",

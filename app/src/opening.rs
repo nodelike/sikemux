@@ -23,6 +23,7 @@ use sikemux_calls::call;
 use sikemux_calls::params::AgentParams;
 use sikemux_calls::ship::WebWriteParams;
 use sikemux_corekit::cli::protocol::is_browser_method;
+use sikemux_corekit::cli::protocol::is_desktop_method;
 use sikemux_corekit::cli::protocol::is_sim_method;
 use sikemux_corekit::cli::protocol::CliOpenFailure;
 use sikemux_corekit::cli::protocol::CliOpenOutcome;
@@ -455,9 +456,86 @@ impl Workbench {
             _ => {}
         }
         let is_sim = is_sim_method(&request.method);
+        let is_desktop = is_desktop_method(&request.method);
         let run: Box<dyn FnOnce() -> Result<Value, String> + Send> = if is_sim {
             let engine = Arc::clone(self.sims.read(cx).engine());
             Box::new(move || sikemux_simulator::tools::execute(&engine, &request))
+        } else if is_desktop {
+            let engine = Arc::clone(&self.desktop);
+            let core = Target::here(&self.asks);
+            let desk_told = self.desks.read(cx).told.clone();
+            Box::new(move || {
+                let agent = request.agent_id.clone().unwrap_or_default();
+                let project = request.project.clone();
+                let check_core = core.clone();
+                let check_agent = agent.clone();
+                let check_project = project.clone();
+                let check = move |what: String, origin: String, with_queries: String| {
+                    let asked = check_core.request_typed::<call::CheckWebWrite>(WebWriteParams {
+                        agent: check_agent.clone(),
+                        project: check_project.clone(),
+                        what,
+                        origin,
+                        with_queries,
+                    });
+                    Box::pin(async move { asked.await?.map_or(Ok(()), Err) })
+                        as Pin<Box<dyn Future<Output = Result<(), String>>>>
+                };
+                let vault = move |reference: String,
+                                  domain: String,
+                                  tool: String,
+                                  for_upload: bool| {
+                    let agent_id = agent.clone();
+                    let notify_domain = domain.clone();
+                    let told = desk_told.clone();
+                    let asked = core.request_typed::<call::VaultResolveBrowser>(
+                        sikemux_calls::vault::VaultResolveBrowserParams {
+                            agent_id: agent_id.clone(),
+                            reference,
+                            domain,
+                            tool,
+                            for_upload,
+                        },
+                    );
+                    Box::pin(async move {
+                        let resolved = asked.await?;
+                        match resolved {
+                            sikemux_calls::vault::VaultResolvedBrowser::Text {
+                                value,
+                                masked_label,
+                                redaction_tokens,
+                                sensitive,
+                                ..
+                            } => {
+                                let _ = told.send(crate::desk::Heard::BlindFill {
+                                    agent: agent_id,
+                                    domain: notify_domain,
+                                    label: masked_label.clone(),
+                                    upload: false,
+                                });
+                                Ok(sikemux_desktop::safety::VaultResolved::Text {
+                                    value,
+                                    masked_label,
+                                    redaction_tokens,
+                                    sensitive,
+                                })
+                            }
+                            sikemux_calls::vault::VaultResolvedBrowser::File { .. } => Err(
+                                "Vault document entries cannot be typed into desktop text fields"
+                                    .into(),
+                            ),
+                        }
+                    })
+                        as Pin<
+                            Box<
+                                dyn Future<
+                                    Output = Result<sikemux_desktop::safety::VaultResolved, String>,
+                                >,
+                            >,
+                        >
+                };
+                sikemux_desktop::tools::execute_with_host(&engine, &request, &check, Some(&vault))
+            })
         } else if let Some(engine) = self
             .desks
             .read(cx)

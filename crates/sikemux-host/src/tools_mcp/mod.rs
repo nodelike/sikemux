@@ -26,8 +26,8 @@ use sikemux_process::sync::Locked;
 use manifest::{Manifest, Tool};
 use sikemux_core::cli::manifest::GATEWAY_CALL;
 use sikemux_core::cli::protocol::{
-    PLUGINS_CHANGED_METHOD, SETUP_OFFER, SIM_CANCEL_METHOD, SIM_OFFERED_METHOD,
-    TOOLS_MANIFEST_METHOD,
+    DESKTOP_CANCEL_METHOD, PLUGINS_CHANGED_METHOD, SETUP_OFFER, SIM_CANCEL_METHOD,
+    SIM_OFFERED_METHOD, TOOLS_MANIFEST_METHOD,
 };
 
 const LATEST_PROTOCOL_VERSION: &str = "2025-11-25";
@@ -375,6 +375,11 @@ fn serve(offer: Arc<Offer>, agent_id: String) {
                             let relays = Arc::clone(&relays);
                             std::thread::spawn(move || {
                                 (relays.quick)(SIM_CANCEL_METHOD, &json!({}))
+                            });
+                        } else if name == "desktop" || name.starts_with("desktop_") {
+                            let relays = Arc::clone(&relays);
+                            std::thread::spawn(move || {
+                                (relays.quick)(DESKTOP_CANCEL_METHOD, &json!({}))
                             });
                         }
                     }
@@ -1039,7 +1044,7 @@ fn invalid_with_schema(message: &str, schema: Option<&str>) -> Value {
 
 fn answer(tool: &Tool, result: Result<Value, String>) -> Value {
     match result {
-        Ok(value) if tool.answer.is_some() => {
+        Ok(value) if tool.answer.is_some() && value.get("data").is_some() => {
             content(content_for(tool.answer.as_deref(), &value), false)
         }
         Ok(value) => content(

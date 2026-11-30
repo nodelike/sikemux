@@ -12,7 +12,7 @@ Every agent Sikemux starts gets these tools through the `sikemux-tools` MCP serv
 | Tool | What it does |
 |---|---|
 | `browser_navigate` | Go to a URL, back, forward or reload. |
-| `browser_state` | Read the tab: numbered elements, text, tabs, downloads. |
+| `browser_state` | Read tab elements, text, tabs, downloads. |
 | `browser_find` | Find elements by visible text or accessible name. |
 | `browser_click` | Click by number, text, selector or point. |
 | `browser_type` | Type into a field or pick a \<select> option. |
@@ -65,7 +65,7 @@ Every agent Sikemux starts gets these tools through the `sikemux-tools` MCP serv
 
 | Tool | What it does |
 |---|---|
-| `setup_check` | Prove sikemux.json's setup on two fresh checkouts: steps, processes' ports, check, removal. |
+| `setup_check` | Prove sikemux.json setup on two fresh checkouts. |
 
 ## process
 
@@ -212,3 +212,9 @@ Every agent Sikemux starts gets these tools through the `sikemux-tools` MCP serv
 | `vault_list` | List Vault entries. |
 | `vault_request` | Request Vault info. |
 | `vault_fill` | Blind-fill Vault ref. |
+
+## desktop
+
+| Tool | What it does |
+|---|---|
+| `desktop_drive` | Drive desktop apps with async JS. |

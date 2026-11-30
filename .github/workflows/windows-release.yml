@@ -88,10 +88,28 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
         run: packaging\windows\resources.ps1 -Version $env:VERSION -Out "$env:RUNNER_TEMP\resources"
 
+      - name: Build sikemux-desktop helper before the app so its hash is pinned
+        if: matrix.part.name == 'App'
+        run: |
+          if [ -f helpers/desktop/Cargo.toml ]; then
+            cargo build --locked --release -p sikemux-desktop-helper --bin sikemux-desktop
+            target="$(rustc -vV | sed -n 's/^host: //p')"
+            mkdir -p packaging/binaries
+            cp target/release/sikemux-desktop.exe "packaging/binaries/sikemux-desktop-${target}.exe"
+          fi
+
       - name: Build ${{ matrix.part.bin }}.exe
         env:
           SIKEMUX_USAGE_REPORTING: app
         run: cargo rustc --locked --release -p ${{ matrix.part.package }} --bin ${{ matrix.part.bin }} -- -C "link-arg=$RUNNER_TEMP\resources\${{ matrix.part.bin }}.res"
+
+      - name: Keep the Windows desktop helper
+        if: matrix.part.name == 'App'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-desktop-helper-${{ matrix.target.arch }}
+          if-no-files-found: ignore
+          path: packaging/binaries/sikemux-desktop-*.exe
 
       - name: Keep it
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -300,6 +318,13 @@ jobs:
           pattern: windows-installer-*
           merge-multiple: true
           path: target/windows
+
+      - name: Fetch the Windows desktop helpers
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: windows-desktop-helper-*
+          merge-multiple: true
+          path: target/windows/helpers
 
       - name: Sign them
         env:

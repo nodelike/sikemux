@@ -43,7 +43,7 @@ const ownCore = onMac
 const coreLink = join(macos, "sikemux-host");
 const notchApp = join(contents, "Helpers", "Sikemux Notch.app");
 const socket = coreSocket("core.dev.sock");
-const appHelpers = ["sikemux-voice", "sikemux-sim"];
+const appHelpers = ["sikemux-voice", "sikemux-sim", "sikemux-desktop"];
 
 function fail(message) {
   console.error(message);

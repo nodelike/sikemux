@@ -44,6 +44,8 @@ pub const SIM_METHODS: &[&str] = &[
     "sim.detach",
 ];
 
+pub const DESKTOP_METHODS: &[&str] = &["desktop.drive"];
+
 pub const HARNESS_METHODS: &[&str] = &[
     "workspace.inspect",
     "setup.check",

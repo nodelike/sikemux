@@ -2,9 +2,10 @@
 //! Running it is `dispatch`.
 
 use crate::cli::protocol::{
-    COMMIT_FOOTER_METHOD, COMMIT_MADE_METHOD, GIT_GUARD_METHOD, OUTSIDE_CALL_METHOD,
-    OUTSIDE_SIGN_IN_METHOD, OUTSIDE_SIGN_IN_WAIT_METHOD, PLUGINS_CHANGED_METHOD, SHIP_CHECK_METHOD,
-    SHIP_RAN_METHOD, SIM_CANCEL_METHOD, SIM_OFFERED_METHOD, TOOLS_MANIFEST_METHOD,
+    COMMIT_FOOTER_METHOD, COMMIT_MADE_METHOD, DESKTOP_CANCEL_METHOD, GIT_GUARD_METHOD,
+    OUTSIDE_CALL_METHOD, OUTSIDE_SIGN_IN_METHOD, OUTSIDE_SIGN_IN_WAIT_METHOD,
+    PLUGINS_CHANGED_METHOD, SHIP_CHECK_METHOD, SHIP_RAN_METHOD, SIM_CANCEL_METHOD,
+    SIM_OFFERED_METHOD, TOOLS_MANIFEST_METHOD,
 };
 
 pub(super) struct Method {
@@ -75,6 +76,8 @@ const METHODS: &[Method] = &[
     plumbing(on_desk(SIM_OFFERED_METHOD, SIMULATOR)),
     plumbing(on_desk(SIM_CANCEL_METHOD, SIMULATOR)),
     on_desk("sim.", SIMULATOR),
+    plumbing(on_desk(DESKTOP_CANCEL_METHOD, "drive desktop apps")),
+    on_desk("desktop.", "drive desktop apps"),
     acting("plugins.call"),
     acting("plugins.signin"),
     plumbing_for_anyone("plugins.tools"),
