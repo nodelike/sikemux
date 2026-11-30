@@ -105,7 +105,12 @@ pub fn open(bench: &mut Workbench, plugin: &str, window: &mut Window, cx: &mut C
             fields.push((field.name.clone(), input));
         }
     }
-    let first = fields.first().filter(|_| !plugin.browser_sign_in);
+    let has_default_host = form.is_some_and(|form| form.default_server.is_some());
+    let first = fields
+        .iter()
+        .find(|(name, _)| !(has_default_host && name == "host"))
+        .or_else(|| fields.first())
+        .filter(|_| !plugin.browser_sign_in);
     if let Some((_, first)) = first {
         first.update(cx, |first, cx| first.focus(window, cx));
     }
@@ -195,7 +200,11 @@ fn sign_in_with_token(bench: &mut Workbench, cx: &mut Context<Workbench>) {
                 true => typed.to_string(),
                 false => typed.trim().to_owned(),
             };
-            let value = (!value.is_empty()).then_some(Value::String(value));
+            let value = if value.is_empty() && field.name == "host" {
+                form.default_server.clone().map(Value::String)
+            } else {
+                (!value.is_empty()).then_some(Value::String(value))
+            };
             Some((field.name.clone(), value.unwrap_or(Value::Null)))
         })
         .collect();
@@ -416,9 +425,10 @@ pub fn dialog(bench: &Workbench, this: &Entity<Workbench>, cx: &mut App) -> Opti
                 ),
             );
         }
-        let filled = boxes
-            .iter()
-            .all(|(_, input)| !input.read(cx).value().trim().is_empty());
+        let filled = boxes.iter().all(|(field, input)| {
+            !input.read(cx).value().trim().is_empty()
+                || (field.name == "host" && form.default_server.is_some())
+        });
         screen = screen.child(
             ui::Button::new(
                 "connector-token",
