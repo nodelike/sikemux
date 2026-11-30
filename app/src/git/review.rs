@@ -26,8 +26,6 @@ use std::time::Duration;
 
 use super::pane::{decoration, DiffMode, GitPane};
 
-const TITLE_HEIGHT: Pixels = px(22.);
-const CARD_GAP: Pixels = px(8.);
 /// Cards past the first one showing whose diffs are read ahead of being scrolled to.
 const READ_AHEAD: usize = 6;
 const FLASH_DURATION: Duration = Duration::from_millis(1100);
@@ -49,16 +47,8 @@ struct Card {
     diff: Option<Result<Diff, String>>,
     asked: bool,
     colours: Colours,
-    /// Each row's note, such as the agent that wrote it.
     notes: Vec<Option<SharedString>>,
     scrolled: Pixels,
-}
-
-struct Card {
-    path: String,
-    /// How git sees the file, for a working change; none for a commit's file.
-    file: Option<GitFile>,
-    sections: Vec<Section>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -86,7 +76,6 @@ impl Item {
     }
 }
 
-/// What a card compares: its file, how git sees it, and each of its diffs.
 struct Wanted {
     path: String,
     status: GitChange,
@@ -113,7 +102,6 @@ pub struct Review {
     asked: Vec<AskAnchor>,
     items: Vec<Item>,
     list: Option<ListState>,
-    focus: Option<String>,
 }
 
 impl Review {
@@ -185,12 +173,6 @@ impl Review {
 
     /// Lists working-tree changes (HEAD → working tree) in one clean card per file.
     pub fn show_changes(&mut self, repo: &str, files: &[GitFile]) {
-        let compared = |path: &str, base: &str, head: Option<&str>| Compared {
-            repo: repo.to_owned(),
-            path: path.to_owned(),
-            base: base.to_owned(),
-            head: head.map(str::to_owned),
-        };
         let wanted = files
             .iter()
             .map(|file| {
@@ -237,7 +219,6 @@ impl Review {
 
     /// Lists what commit `rev` changed in `paths`.
     pub fn show_commit(&mut self, repo: &str, rev: &str, paths: &[String]) {
-        let fresh = self.commit.as_deref() != Some(rev);
         let base = format!("{rev}~1");
         let wanted = paths
             .iter()
@@ -373,8 +354,6 @@ impl Review {
         self.lay_out();
     }
 
-    /// Works out the list's items again and tells the list only the run that changed,
-    /// so the reader stays where they were.
     fn lay_out(&mut self) {
         let mut items = Vec::new();
         for commit_ix in 0..self.commits.len() {
@@ -432,8 +411,6 @@ impl Review {
         self.items = items;
     }
 
-    /// Reads the diffs of the open cards from the one at the top of the list on, so a
-    /// card has its diff by the time it is scrolled to.
     fn read(&mut self, core: &Target, cx: &mut Context<GitPane>) {
         let top = self.list().logical_scroll_top().item_ix;
         let first = self
@@ -640,15 +617,6 @@ fn draw(
 ) -> AnyElement {
     let review = &pane.review;
     let t = Tokens::get(cx).clone();
-    let body = |inner: Div| {
-        div().child(
-            inner
-                .border_l(crate::theme::border())
-                .border_r(crate::theme::border())
-                .border_color(t.border)
-                .bg(t.surface),
-        )
-    };
     match item {
         Item::Commit(commit_ix) => {
             let Some(subject) = review.commits.get(commit_ix) else {
@@ -1010,19 +978,4 @@ fn header(
         .when(!open && !sticky, |wrap| wrap.pb(px(0.)))
         .child(head)
         .into_any_element()
-}
-
-/// A file's status letters: one for each side that changed, or one for an untracked or
-/// conflicted file, whose sides say the same.
-fn badges(file: &GitFile, cx: &App) -> Vec<Div> {
-    if file.index == GitChange::Unmerged || file.worktree == GitChange::Unmerged {
-        return status_mark(GitChange::Unmerged, cx).into_iter().collect();
-    }
-    if file.index == GitChange::Untracked && file.worktree == GitChange::Untracked {
-        return status_mark(GitChange::Untracked, cx).into_iter().collect();
-    }
-    [status_mark(file.index, cx), status_mark(file.worktree, cx)]
-        .into_iter()
-        .flatten()
-        .collect()
 }

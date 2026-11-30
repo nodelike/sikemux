@@ -2,8 +2,6 @@
 //! (checkout switcher, Changes N ⌄ file-jump popover, ↑M to-push scope, Unified/Split icon
 //! toggles, fold all, Fetch, Pull, Push, PR) and a PR-style stacked diffs stream underneath.
 
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::f32::consts::FRAC_PI_2;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -28,29 +26,16 @@ use sikemux_view::workspace::{ProjectCodeHost, ProjectPull};
 
 mod bar;
 mod owners;
-mod pulls;
-mod view;
 
 use super::first_line;
 use super::review::{review, AskAnchor, Review};
 use crate::core::Target;
-use crate::editor::OpenAt;
 use crate::files::Mark;
 use crate::send_to::{self, Recipient};
 use crate::theme::{self, Tokens, SPACE_1H, SPACE_2H, TEXT_2XS};
 use crate::toast;
 use crate::ui;
 use crate::workbench::Workbench;
-use actions::*;
-use keys::*;
-use serde::Serialize;
-use sikemux_calls::git::call as git_call;
-use sikemux_calls::Call;
-use sikemux_view::owners::{
-    AgentOwner, CheckoutParams, CommitLines, CommitParams, CommitsParams, Owners,
-};
-use view::*;
-pub(super) use view::{file_actions, hover};
 
 const NARROW_900: f32 = 900.;
 const NARROW_760: f32 = 760.;
@@ -116,12 +101,9 @@ pub(super) fn decoration(
 
 pub struct GitPane {
     pub(super) core: Target,
-    /// The host the pane asks, while it is out of reach: the pane shows what it last said
-    /// and takes no changes.
     out_of_reach: Option<SharedString>,
     pub(super) project_repo: String,
     pub repo: String,
-    /// The repository's code host and the account chosen for it, as the workbench last said.
     code_host: Option<(ProjectCodeHost, Option<String>)>,
     status: Option<Result<GitStatus, String>>,
     pub(super) worktrees: Vec<GitWorktree>,
@@ -133,9 +115,6 @@ pub struct GitPane {
     pub(super) review: Review,
     pub(super) bench: WeakEntity<Workbench>,
     owners: Owners,
-    /// Who wrote the staged lines, read while a file has both staged and unstaged changes.
-    staged_owners: Owners,
-    /// Who wrote the lines of the commit shown, as its note says.
     commit_lines: CommitLines,
     asked_commit: Option<String>,
     pane_width: f32,
@@ -143,11 +122,9 @@ pub struct GitPane {
     pub(super) asked: Vec<AskedNote>,
     pub(super) flash_card: Option<(String, Instant)>,
     focus: FocusHandle,
-    _drafting: Subscription,
 }
 
 impl GitPane {
-    /// The host whose core the pane asks.
     pub fn place(&self) -> &crate::hosts::Place {
         self.core.place()
     }
@@ -172,14 +149,12 @@ impl GitPane {
             self.code_host = host;
             cx.notify();
         }
-        cx.notify();
     }
 
     pub fn new(
         core: Target,
         repo: String,
         bench: WeakEntity<Workbench>,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut pane = Self {
@@ -196,29 +171,8 @@ impl GitPane {
             busy: None,
             fetched_at: None,
             review: Review::default(),
-            review_folded: false,
-            page: Page::Changes,
-            slide: Slide::default(),
-            range: None,
-            commit: 0,
-            graph: Rc::new(graph(&[])),
-            hashes: Vec::new(),
-            commit_rows: ListState::new(0, ListAlignment::Top, px(400.)),
-            asked_commit: None,
-            reviewing_list: false,
-            branches: Branches::default(),
-            pulls: Pulls::default(),
-            stashes: Vec::new(),
-            writers: Vec::new(),
-            writer: None,
-            commits: Vec::new(),
-            filters: Default::default(),
-            branch_rows: ListState::new(0, ListAlignment::Top, px(400.)),
-            draft,
-            written: None,
             bench,
             owners: Owners::default(),
-            staged_owners: Owners::default(),
             commit_lines: CommitLines::default(),
             asked_commit: None,
             pane_width: 0.,
@@ -250,7 +204,6 @@ impl GitPane {
             self.scope = Scope::Changes;
             self.to_push = None;
         }
-        self.read_stashes(cx);
         self.read_owners(cx);
         self.sync_review(cx);
         cx.notify();
@@ -355,9 +308,7 @@ impl GitPane {
                     self.ask_commit(hash, cx);
                 }
             }
-            Page::Pulls => self.pulls.chosen = 0,
         }
-        cx.notify();
     }
 
     pub(super) fn changed_files(&self) -> &[GitFile] {
@@ -365,7 +316,6 @@ impl GitPane {
             Some(Ok(status)) => &status.files,
             _ => &[],
         }
-        cx.notify();
     }
 
     pub(super) fn status_ok(&self) -> Option<&GitStatus> {
@@ -1083,7 +1033,6 @@ impl GitPane {
         } else {
             open_compare(self, cx);
         }
-        self.synced = kept;
     }
 
     fn open_url_in_desk_or_browser(&self, url: &str, number: u64, cx: &mut Context<Self>) {
