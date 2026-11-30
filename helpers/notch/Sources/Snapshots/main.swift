@@ -233,7 +233,7 @@ let demoCalls = [
                context: "The API sends decimals but the ledger table uses integers.", assumption: nil,
                options: [CallOption(id: "1", label: "Cents", detail: nil, picture: nil), CallOption(id: "2", label: "Decimals", detail: nil, picture: nil)],
                pick: "1", against: "every import converts what the API sends.", evidence: nil, action: nil, brief: nil, place: nil,
-               canHandBack: false, multi: nil, secret: nil, raisedAt: now - 60_000, state: .open, answer: nil, outcome: nil),
+               canHandBack: false, multi: nil, secret: nil, raisedAt: now - 60_000, state: .open, snoozedUntil: nil, answer: nil, outcome: nil),
     PersonCall(id: "7", project: "/Users/me/storefront", kind: .production, asker: asker("a12", "Kite", "claude"), joined: nil, about: nil, page: nil, morePages: nil, shownIn: nil,
                question: "Ship the new welcome screen to everyone?", headline: nil,
                context: "You asked for a friendlier welcome screen. It's on staging, and sign-ups there held at 4.1% over two days.", assumption: nil,
@@ -244,13 +244,13 @@ let demoCalls = [
                evidence: [CallEvidence(what: "Now", picture: welcomePicture(file: "welcome-now", now: true)),
                           CallEvidence(what: "New", picture: welcomePicture(file: "welcome"))],
                action: "vercel deploy --prod", brief: nil,
-               place: CallPlace(id: "production", name: "production"), canHandBack: false, multi: nil, secret: nil, raisedAt: now - 720_000, state: .open, answer: nil, outcome: nil),
+               place: CallPlace(id: "production", name: "production"), canHandBack: false, multi: nil, secret: nil, raisedAt: now - 720_000, state: .open, snoozedUntil: nil, answer: nil, outcome: nil),
     PersonCall(id: "m1", project: "/Users/me/storefront", kind: .money, asker: asker("a12", "Kite", "claude"), joined: nil, about: nil, page: nil, morePages: nil, shownIn: nil,
                question: "Buy the display font, $40?", headline: nil, context: "The welcome screen's heading uses it. The licence covers the web and the app for good.", assumption: nil,
                options: [CallOption(id: "buy", label: "Buy it", detail: "$40 once", picture: nil),
                          CallOption(id: "free", label: "Use a free font instead", detail: nil, picture: nil)],
                pick: "buy", against: "a free font is close enough that most people won't see the difference.", evidence: nil, action: nil, brief: nil,
-               place: nil, canHandBack: false, multi: nil, secret: nil, raisedAt: now - 180_000, state: .open, answer: nil, outcome: nil),
+               place: nil, canHandBack: false, multi: nil, secret: nil, raisedAt: now - 180_000, state: .open, snoozedUntil: nil, answer: nil, outcome: nil),
     PersonCall(id: "w1", project: "/Users/me/server", kind: .production, asker: asker("a13", "Yuki", "claude"), joined: nil, about: nil, page: nil, morePages: nil, shownIn: nil,
                question: "Ship bank transfer on invoices to everyone?", headline: nil, context: nil, assumption: nil,
                options: [CallOption(id: "allow", label: "Ship it to everyone", detail: nil, picture: nil),
@@ -263,14 +263,14 @@ let demoCalls = [
                                 shows: "On staging since Tuesday, 41 test invoices paid and none failed.",
                                 cannotUndo: "If it is rolled back, invoices already paid by transfer stay paid."),
                place: CallPlace(id: "production", name: "production"), canHandBack: false, multi: nil, secret: nil,
-               raisedAt: now - 120_000, state: .open, answer: nil, outcome: nil),
+               raisedAt: now - 120_000, state: .open, snoozedUntil: nil, answer: nil, outcome: nil),
     PersonCall(id: "t1", project: "/Users/me/server", kind: .taste, asker: asker("a9", "Maple", "codex"), joined: nil, about: nil, page: nil, morePages: nil, shownIn: nil,
                question: "What do we call the new way to pay?", headline: nil, context: "It sits beside Card on every invoice. Testers asked when the money arrives.", assumption: nil,
                options: [CallOption(id: "1", label: "Bank transfer (2–3 days)", detail: nil, picture: invoicePicture("Bank transfer (2–3 days)", file: "name-1")),
                          CallOption(id: "2", label: "Pay by bank", detail: nil, picture: invoicePicture("Pay by bank", file: "name-2")),
                          CallOption(id: "3", label: "Bank transfer", detail: nil, picture: invoicePicture("Bank transfer", file: "name-3"))],
                pick: "1", against: "it is the longest, and on a phone it takes two lines beside Card.", evidence: nil, action: nil, brief: nil,
-               place: nil, canHandBack: false, multi: nil, secret: nil, raisedAt: now - 3_600_000, state: .open, answer: nil, outcome: nil),
+               place: nil, canHandBack: false, multi: nil, secret: nil, raisedAt: now - 3_600_000, state: .open, snoozedUntil: nil, answer: nil, outcome: nil),
 ]
 
 /// A call for a secret, which takes no words on the island: the person answers it in Sikemux.
@@ -278,7 +278,7 @@ let secretCalls = [
     PersonCall(id: "s1", project: "/Users/me/server", kind: .access, asker: asker("a15", "Rowan", "claude"), joined: nil, about: nil, page: nil, morePages: nil, shownIn: nil,
                question: "Paste the npm token so the package can publish", headline: nil, context: nil, assumption: nil, options: [], pick: nil,
                against: nil, evidence: nil, action: nil, brief: nil, place: nil, canHandBack: false, multi: nil, secret: true,
-               raisedAt: now - 60_000, state: .open, answer: nil, outcome: nil),
+               raisedAt: now - 60_000, state: .open, snoozedUntil: nil, answer: nil, outcome: nil),
 ]
 
 /// The workspace with each project standing as the core would put it, for the agents and calls shown.
@@ -292,7 +292,7 @@ let chiefCalls = [
                options: [CallOption(id: "name", label: "Greet them by name", detail: nil, picture: nil),
                          CallOption(id: "same", label: "Keep one greeting", detail: nil, picture: nil)],
                pick: "name", against: "a name typed in a hurry reads back wrong on the first screen.", evidence: nil, action: nil,
-               brief: nil, place: nil, canHandBack: false, multi: nil, secret: nil, raisedAt: now - 180_000, state: .open,
+               brief: nil, place: nil, canHandBack: false, multi: nil, secret: nil, raisedAt: now - 180_000, state: .open, snoozedUntil: nil,
                answer: nil, outcome: nil),
     PersonCall(id: "c1md", project: "/Users/me/sikemux", kind: .look,
                asker: CallAsker(agentId: "c1", name: "Chief", cli: "claude", chief: true), joined: nil,
@@ -308,13 +308,13 @@ let chiefCalls = [
                assumption: nil,
                options: [CallOption(id: "seen", label: "Seen", detail: nil, picture: nil)],
                pick: nil, against: nil, evidence: nil, action: nil,
-               brief: nil, place: nil, canHandBack: false, multi: nil, secret: nil, raisedAt: now - 90_000, state: .open,
+               brief: nil, place: nil, canHandBack: false, multi: nil, secret: nil, raisedAt: now - 90_000, state: .open, snoozedUntil: nil,
                answer: nil, outcome: nil),
 ]
 
 func standing(_ workspace: Workspace, agents: [AgentShown], calls: [PersonCall]) -> Workspace {
     let projects = workspace.projects.map { project in
-        let open = calls.filter { $0.project == project.path && $0.state == .open }.count
+        let open = calls.filter { $0.project == project.path && $0.state == .open && $0.snoozedUntil == nil }.count
         let states = agents.filter { $0.project == project.id }.compactMap { $0.turn?.state }
         let standing: ProjectStanding =
             open > 0 || states.contains(.needsYou) ? .needsYou

@@ -32,14 +32,21 @@ pub(crate) fn project_of(bench: &Workbench, agent: &str) -> Option<String> {
         .map(|project| project.path.to_string_lossy().into_owned())
 }
 
-/// How many calls wait on the person in agent `agent`'s chat.
+/// How many active calls wait on the person in agent `agent`'s chat.
 pub(crate) fn waiting_on_desk(bench: &Workbench, agent: &str) -> usize {
     bench.open_calls(&bench.place(), agent).len()
 }
 
-/// The calls waiting on the person in agent `agent`'s chat, oldest first.
+/// The active calls waiting on the person in agent `agent`'s chat, oldest first.
 pub(crate) fn on_desk(bench: &Workbench, agent: &str) -> Vec<PersonCall> {
     (bench.open_calls(&bench.place(), agent).into_iter())
+        .cloned()
+        .collect()
+}
+
+/// The snoozed calls in agent `agent`'s chat, soonest to resurface first.
+pub(crate) fn snoozed_on_desk(bench: &Workbench, agent: &str) -> Vec<PersonCall> {
+    (bench.snoozed_calls(&bench.place(), agent).into_iter())
         .cloned()
         .collect()
 }
@@ -51,6 +58,8 @@ pub struct Page {
     agent: String,
     /// The call shown last, so the one after it opens once it is answered.
     last: Option<(String, u64)>,
+    /// Whether the collapsed Snoozed section at the bottom is expanded.
+    snoozed_open: bool,
     scroll: ScrollHandle,
     focus: FocusHandle,
     select: DocSelect,
@@ -70,6 +79,7 @@ impl Page {
                 cards,
                 agent,
                 last: None,
+                snoozed_open: false,
                 scroll: ScrollHandle::new(),
                 focus: cx.focus_handle(),
                 select: DocSelect::default(),
@@ -81,13 +91,21 @@ impl Page {
 }
 
 impl Page {
-    /// Of `calls`, oldest first, the one open on the page: the one picked, else the one shown
-    /// last, else the next one after it, else the oldest.
-    pub(crate) fn shown<'a>(&self, calls: &'a [PersonCall], cx: &App) -> Option<&'a PersonCall> {
+    /// Of `calls` (active, oldest first) and `snoozed`, the one open on the page: the one picked
+    /// (including a snoozed ask if clicked), else the one shown last among active calls, else the
+    /// next one after it, else the oldest active call.
+    pub(crate) fn shown_among<'a>(
+        &self,
+        calls: &'a [PersonCall],
+        snoozed: &'a [PersonCall],
+        cx: &App,
+    ) -> Option<&'a PersonCall> {
         let by_id = |id: &str| calls.iter().find(|call| call.id == id);
         let opened = self.cards.read(cx).opened.clone();
-        if let Some(call) = opened.as_deref().and_then(by_id) {
-            return Some(call);
+        if let Some(id) = opened.as_deref() {
+            if let Some(call) = by_id(id).or_else(|| snoozed.iter().find(|call| call.id == id)) {
+                return Some(call);
+            }
         }
         match &self.last {
             Some((id, _)) if by_id(id).is_some() => by_id(id),
@@ -105,12 +123,49 @@ impl Render for Page {
         let Some(bench) = self.bench.upgrade() else {
             return div().into_any_element();
         };
-        let (calls, target) = {
+        let (calls, snoozed, target) = {
             let read = bench.read(cx);
-            (on_desk(read, &self.agent), read.target())
+            (
+                on_desk(read, &self.agent),
+                snoozed_on_desk(read, &self.agent),
+                read.target(),
+            )
         };
-        let shown = self.shown(&calls, cx).cloned();
-        self.last = shown.as_ref().map(|call| (call.id.clone(), call.raised_at));
+        let shown = self.shown_among(&calls, &snoozed, cx).cloned();
+        self.last = shown
+            .as_ref()
+            .filter(|call| !call.snoozed())
+            .map(|call| (call.id.clone(), call.raised_at));
+        let snoozed_block = (!snoozed.is_empty()).then(|| {
+            let rows: Vec<AnyElement> = snoozed
+                .iter()
+                .map(|call| {
+                    super::snoozed_row(
+                        "call-page-snoozed",
+                        &self.cards,
+                        call,
+                        None,
+                        &target,
+                        &self.bench,
+                        cx,
+                    )
+                })
+                .collect();
+            let this = cx.entity().downgrade();
+            super::snoozed_disclosure(
+                "calls-page-snoozed",
+                snoozed.len(),
+                self.snoozed_open,
+                move |cx| {
+                    let _ = this.update(cx, |page, cx| {
+                        page.snoozed_open = !page.snoozed_open;
+                        cx.notify();
+                    });
+                },
+                rows,
+                cx,
+            )
+        });
         let Some(open) = shown else {
             self.rendered = None;
             self.select.clear();
@@ -129,6 +184,17 @@ impl Render for Page {
                         .child(ui::icon(Icon::Bell, 18.).text_color(t.text_disabled))
                         .child(ui::meta(t!("Nothing waits on you"), cx)),
                 )
+                .when_some(snoozed_block, |page, block| {
+                    page.child(
+                        div()
+                            .w_full()
+                            .max_w(px(COLUMN + 2. * SIDE))
+                            .mx_auto()
+                            .px(px(SIDE))
+                            .pb(px(SIDE))
+                            .child(block),
+                    )
+                })
                 .into_any_element();
         };
         let through = Through {
@@ -168,7 +234,10 @@ impl Render for Page {
                     .pt(px(SIDE))
                     .flex()
                     .flex_col()
-                    .child(ui::pinned_foot(question, answering.choices)),
+                    .child(ui::pinned_foot(question, answering.choices))
+                    .when_some(snoozed_block, |col, block| {
+                        col.child(div().pb(px(16.)).child(block))
+                    }),
             );
         let body = div()
             .relative()
@@ -434,12 +503,23 @@ fn question(
                 .ok();
         })
     };
+    let snooze = super::snooze_control(call, through.bench, "call-page", 24., cx);
     let tail = div()
         .flex_1()
         .flex()
         .items_center()
+        .gap(SPACE_1H)
         .children(changes(call, &t))
-        .child(div().ml_auto().child(open_chat));
+        .children(super::snoozed_pill(call, &t))
+        .child(
+            div()
+                .ml_auto()
+                .flex()
+                .items_center()
+                .gap(SPACE_1)
+                .child(snooze)
+                .child(open_chat),
+        );
     let who = who(call, through, Some(tail.into_any_element()), cx);
     let tab = call.tab.as_ref().map(|tab| {
         div().mt(px(16.)).child(tab_tile(

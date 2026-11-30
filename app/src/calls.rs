@@ -21,7 +21,7 @@ use gpui_transcript::DocSelect;
 use sikemux_calls::call;
 use sikemux_view::calls::{
     AnswerCallParams, CallAnswer, CallClient, CallKind, CallParams, CallResult, CallState, CallTab,
-    CallWhy, PersonCall, DO_DONE, DO_NOT_DOING, LOOK_SEEN,
+    CallWhy, PersonCall, SnoozeCallParams, DO_DONE, DO_NOT_DOING, LOOK_SEEN,
 };
 use sikemux_view::device::DeviceView;
 
@@ -37,7 +37,7 @@ use crate::workbench::Workbench;
 mod page;
 mod prose;
 pub(crate) mod reply;
-pub(crate) use page::{on_desk, project_of, waiting_on_desk, Foot, Page};
+pub(crate) use page::{on_desk, project_of, snoozed_on_desk, waiting_on_desk, Foot, Page};
 pub(crate) use prose::{install, plain_line, plain_name};
 
 /// Whether agent `agent`'s chat lists `call`, as the core places it.
@@ -45,13 +45,22 @@ pub(crate) fn listed_in(call: &PersonCall, agent: &str) -> bool {
     call.shown_in.iter().any(|chat| chat == agent)
 }
 
-/// Of `calls`, those waiting on the person that agent `agent`'s chat lists, oldest first.
+/// Of `calls`, those actively waiting on the person that agent `agent`'s chat lists, oldest first.
 fn open_in<'a>(calls: &'a [PersonCall], agent: &str) -> Vec<&'a PersonCall> {
     let mut open: Vec<&PersonCall> = (calls.iter())
-        .filter(|call| call.state == CallState::Open && listed_in(call, agent))
+        .filter(|call| call.state == CallState::Open && !call.snoozed() && listed_in(call, agent))
         .collect();
     open.sort_by_key(|call| call.raised_at);
     open
+}
+
+/// Of `calls`, those snoozed out of active asks that agent `agent`'s chat lists, soonest first.
+fn snoozed_in<'a>(calls: &'a [PersonCall], agent: &str) -> Vec<&'a PersonCall> {
+    let mut snoozed: Vec<&PersonCall> = (calls.iter())
+        .filter(|call| call.snoozed() && listed_in(call, agent))
+        .collect();
+    snoozed.sort_by_key(|call| (call.snoozed_until, call.raised_at));
+    snoozed
 }
 
 /// The mark of a call of `kind`, as its tab shows it.
@@ -98,6 +107,8 @@ pub struct Cards {
     /// The call picked in the popover, shown open there and answered by its agent's chat; with
     /// none picked the popover shows the newest and a chat answers its agent's oldest.
     opened: Option<String>,
+    /// Whether the collapsed Snoozed section in the popover is expanded.
+    snoozed_open: bool,
     /// Each evidence picture's width over its height, read once off the UI thread (LRU bounded).
     ratios: HashMap<String, Option<f32>>,
     ratios_order: VecDeque<String>,
@@ -498,13 +509,13 @@ impl Workbench {
         }
     }
 
-    /// The calls waiting on the person on every core this window reaches, each with where it
-    /// waits, newest first.
+    /// The calls actively waiting on the person on every core this window reaches, each with where
+    /// it waits, newest first.
     pub(crate) fn calls_everywhere(&self) -> Vec<(Place, &PersonCall)> {
         let mut open: Vec<(Place, &PersonCall)> = (self.reached_views())
             .flat_map(|(place, view)| {
                 (view.calls.iter())
-                    .filter(|call| call.state == CallState::Open)
+                    .filter(|call| call.state == CallState::Open && !call.snoozed())
                     .map(move |call| (place.clone(), call))
             })
             .collect();
@@ -512,11 +523,32 @@ impl Workbench {
         open
     }
 
-    /// How many calls wait on the person on every core this window reaches.
+    /// The snoozed calls on every core this window reaches, soonest to resurface first.
+    pub(crate) fn snoozed_everywhere(&self) -> Vec<(Place, &PersonCall)> {
+        let mut snoozed: Vec<(Place, &PersonCall)> = (self.reached_views())
+            .flat_map(|(place, view)| {
+                (view.calls.iter())
+                    .filter(|call| call.snoozed())
+                    .map(move |call| (place.clone(), call))
+            })
+            .collect();
+        snoozed.sort_by_key(|(_, call)| (call.snoozed_until, call.raised_at));
+        snoozed
+    }
+
+    /// How many active calls wait on the person on every core this window reaches.
     fn count_everywhere(&self) -> usize {
         (self.reached_views())
             .flat_map(|(_, view)| &view.calls)
-            .filter(|call| call.state == CallState::Open)
+            .filter(|call| call.state == CallState::Open && !call.snoozed())
+            .count()
+    }
+
+    /// How many calls are snoozed on every core this window reaches.
+    fn snoozed_count_everywhere(&self) -> usize {
+        (self.reached_views())
+            .flat_map(|(_, view)| &view.calls)
+            .filter(|call| call.snoozed())
             .count()
     }
 
@@ -544,11 +576,17 @@ impl Workbench {
         CallPlace { project, host }
     }
 
-    /// The calls on the host at `place` that wait on the person and that agent `agent`'s chat
-    /// lists, oldest first.
+    /// The calls on the host at `place` that actively wait on the person and that agent `agent`'s
+    /// chat lists, oldest first.
     pub(crate) fn open_calls(&self, place: &Place, agent: &str) -> Vec<&PersonCall> {
         self.view_at(place)
             .map_or_else(Vec::new, |view| open_in(&view.calls, agent))
+    }
+
+    /// The snoozed calls on the host at `place` that agent `agent`'s chat lists, soonest first.
+    pub(crate) fn snoozed_calls(&self, place: &Place, agent: &str) -> Vec<&PersonCall> {
+        self.view_at(place)
+            .map_or_else(Vec::new, |view| snoozed_in(&view.calls, agent))
     }
 
     /// The calls agent `agent`'s chat lists, as the core places them, oldest first, and those
@@ -560,7 +598,8 @@ impl Workbench {
         let mut of = CallsOf::default();
         for call in (view.calls.iter()).filter(|call| listed_in(call, agent)) {
             match call.state {
-                CallState::Open => of.open.push(call.clone()),
+                CallState::Open if !call.snoozed() => of.open.push(call.clone()),
+                CallState::Open => {}
                 _ if settled_at(call) >= last_row => of.settled.push(call.clone()),
                 _ => {}
             }
@@ -576,11 +615,11 @@ impl Workbench {
     pub(crate) fn waiting_call(&self, place: &Place, agent: &str, cx: &App) -> Option<&PersonCall> {
         let opened = self.calls.read(cx).opened.clone();
         let open = (self.view_at(place)?.calls.iter())
-            .filter(|call| call.state == CallState::Open && waits(call, agent));
+            .filter(|call| call.state == CallState::Open && !call.snoozed() && waits(call, agent));
         answered_in_chat(open, opened.as_deref())
     }
 
-    /// The calls on the host at `place` that agent `agent` waits on or its chat lists.
+    /// The calls on the host at `place` that agent `agent` actively waits on or its chat lists.
     pub(crate) fn calls_held<'a>(
         &'a self,
         place: &Place,
@@ -589,7 +628,9 @@ impl Workbench {
         (self.view_at(place).into_iter())
             .flat_map(|view| &view.calls)
             .filter(move |call| {
-                call.state == CallState::Open && (waits(call, agent) || listed_in(call, agent))
+                call.state == CallState::Open
+                    && !call.snoozed()
+                    && (waits(call, agent) || listed_in(call, agent))
             })
     }
 
@@ -741,6 +782,72 @@ impl Workbench {
                     }
                 })
                 .ok();
+        })
+        .detach();
+    }
+
+    /// Snoozes call `id` until `until`, or unsnoozes it immediately with none.
+    pub(crate) fn snooze_call(&mut self, id: &str, until: Option<u64>, cx: &mut Context<Self>) {
+        let Some((place, _)) = self.call_at(id) else {
+            return;
+        };
+        self.snooze_call_at(place, id.to_owned(), until, true, cx);
+    }
+
+    fn snooze_call_at(
+        &mut self,
+        place: Place,
+        id: String,
+        until: Option<u64>,
+        notify: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if until.is_some() && self.calls.read(cx).opened.as_deref() == Some(id.as_str()) {
+            self.calls.update(cx, |cards, cx| {
+                cards.opened = None;
+                cx.notify();
+            });
+        }
+        let asked = Target::new(&self.asks, place.clone()).request_typed::<call::SnoozeCall>(
+            SnoozeCallParams {
+                id: id.clone(),
+                until,
+            },
+        );
+        if notify {
+            match until {
+                Some(until) => {
+                    let (handle, undo_place, undo_id) =
+                        (cx.entity().downgrade(), place.clone(), id.clone());
+                    self.notify(
+                        crate::toast::undoable(
+                            t!("Snoozed until {time}", time = ui::time::clock(until)),
+                            move |_, cx| {
+                                let _ = handle.update(cx, |bench, cx| {
+                                    bench.snooze_call_at(
+                                        undo_place.clone(),
+                                        undo_id.clone(),
+                                        None,
+                                        false,
+                                        cx,
+                                    );
+                                });
+                            },
+                        ),
+                        cx,
+                    );
+                }
+                None => self.notify(crate::toast::info(t!("Unsnoozed")), cx),
+            }
+        }
+        cx.spawn(async move |bench, cx| {
+            if let Err(error) = asked.await {
+                bench
+                    .update(cx, |bench, cx| {
+                        bench.notify(crate::toast::error(error), cx);
+                    })
+                    .ok();
+            }
         })
         .detach();
     }
@@ -1070,7 +1177,12 @@ fn card(
     let typed = field
         .as_ref()
         .is_some_and(|field| !field.read(cx).value().trim().is_empty());
-    let who = who(call, through, None, cx);
+    let who = who(
+        call,
+        through,
+        snoozed_pill(call, &t).map(|pill| div().ml_auto().child(pill).into_any_element()),
+        cx,
+    );
     let question = prose
         .question("call", &call.id, SPACE_2, None, window, cx)
         .mt(SPACE_2)
@@ -1316,11 +1428,14 @@ fn card(
             .child(open_chat)
             .child(go),
     };
+    let snooze = snooze_control(call, bench, "call-card", 26., cx);
     let foot = div()
         .mt(px(14.))
         .flex()
         .items_center()
-        .justify_end()
+        .justify_between()
+        .gap(SPACE_2)
+        .child(snooze)
         .child(buttons);
     div()
         .p(px(10.))
@@ -2025,20 +2140,30 @@ fn answered_in_chat<'a>(
 }
 
 /// The top bar's bell over the calls waiting on the person in every project on every host this
-/// window reaches, with their count, which opens them; none while nothing waits.
+/// window reaches, with their count, which opens them; dimmed with no badge when only snoozed
+/// calls exist, and none while nothing is open.
 pub(crate) fn chip(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement> {
     let count = bench.count_everywhere();
-    if count == 0 {
+    let snoozed = bench.snoozed_count_everywhere();
+    if count == 0 && snoozed == 0 {
         return None;
     }
     let t = Tokens::get(cx).clone();
     let this = cx.entity().downgrade();
     let cards = bench.calls.clone();
-    let words = match count {
-        1 => t!("1 ask").to_owned(),
-        count => t!("{count} asks", count = count),
+    let words = match (count, snoozed) {
+        (1, _) => t!("1 ask").to_owned(),
+        (count, _) if count > 1 => t!("{count} asks", count = count),
+        (0, 1) => t!("1 snoozed ask").to_owned(),
+        (0, snoozed) => t!("{count} snoozed asks", count = snoozed),
+        _ => t!("Asks").to_owned(),
     };
     let hover = t.surface_hover;
+    let bell_color = if count > 0 {
+        t.text_primary
+    } else {
+        t.text_tertiary
+    };
     let chip = Popover::new("calls-chip")
         .anchor(Anchor::TopRight)
         .offset(SPACE_1H)
@@ -2061,11 +2186,13 @@ pub(crate) fn chip(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<Any
                     true => chip.bg(t.surface_chosen),
                     false => chip.hover(move |style| style.bg(hover)),
                 })
-                .child(crate::ui::icon(Icon::Bell, 14.).text_color(t.text_primary));
+                .child(crate::ui::icon(Icon::Bell, 14.).text_color(bell_color));
             div()
                 .relative()
                 .child(button)
-                .child(crate::ui::count_badge(count, cx))
+                .when(count > 0, |chip| {
+                    chip.child(crate::ui::count_badge(count, cx))
+                })
                 .into_any_element()
         })
         .content(move |_, window, cx| {
@@ -2079,7 +2206,7 @@ pub(crate) fn chip(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<Any
 }
 
 /// The calls waiting everywhere: the open one as its card, the rest a line each under it, each
-/// answered through the core it waits on.
+/// answered through the core it waits on, followed by a collapsed Snoozed section when any exist.
 fn popover(
     bench: &Entity<Workbench>,
     cards: &Entity<Cards>,
@@ -2089,24 +2216,104 @@ fn popover(
 ) -> AnyElement {
     let t = Tokens::get(cx).clone();
     let asks = bench.read(cx).asks.clone();
-    let calls: Vec<(Target, CallPlace, PersonCall)> = {
+    let (calls, snoozed) = {
         let read = bench.read(cx);
-        (read.calls_everywhere().into_iter())
+        let active: Vec<_> = (read.calls_everywhere().into_iter())
             .map(|(place, call)| {
                 let named = read.call_place(&place, call);
                 (Target::new(&asks, place), named, call.clone())
             })
-            .collect()
+            .collect();
+        let deferred: Vec<_> = (read.snoozed_everywhere().into_iter())
+            .map(|(place, call)| {
+                let named = read.call_place(&place, call);
+                (Target::new(&asks, place), named, call.clone())
+            })
+            .collect();
+        (active, deferred)
     };
-    let opened = cards.read(cx).opened.clone();
-    let Some((target, name, open)) = (opened.as_ref())
-        .and_then(|id| calls.iter().find(|(_, _, call)| &call.id == id))
-        .or(calls.first())
-        .cloned()
-    else {
+    if calls.is_empty() && snoozed.is_empty() {
         return div().into_any_element();
+    }
+    let (opened, snoozed_open) = {
+        let read = cards.read(cx);
+        (read.opened.clone(), read.snoozed_open)
     };
+    let current = (opened.as_ref())
+        .and_then(|id| {
+            calls
+                .iter()
+                .chain(snoozed.iter())
+                .find(|(_, _, call)| &call.id == id)
+        })
+        .or(calls.first())
+        .cloned();
     let weak = bench.downgrade();
+    let snoozed_block = (!snoozed.is_empty()).then(|| {
+        let rows: Vec<AnyElement> = snoozed
+            .iter()
+            .map(|(target, named, call)| {
+                let elsewhere = current
+                    .as_ref()
+                    .is_some_and(|(_, current_name, _)| named != current_name)
+                    .then_some(named);
+                snoozed_row(
+                    "call-pop-snoozed",
+                    cards,
+                    call,
+                    elsewhere,
+                    target,
+                    &weak,
+                    cx,
+                )
+            })
+            .collect();
+        let cards_toggle = cards.clone();
+        snoozed_disclosure(
+            "calls-popover-snoozed",
+            snoozed.len(),
+            snoozed_open,
+            move |cx| {
+                cards_toggle.update(cx, |cards, cx| {
+                    cards.snoozed_open = !cards.snoozed_open;
+                    cx.notify();
+                });
+            },
+            rows,
+            cx,
+        )
+    });
+    let Some((target, name, open)) = current else {
+        let head = div()
+            .px(px(10.))
+            .pt(SPACE_1H)
+            .pb(SPACE_1)
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .child(ui::caps(t!("Asks"), cx))
+            .child(div().flex_1().h(px(1.)).bg(t.line));
+        return div()
+            .id("calls-popover")
+            .w(px(CARD_WIDTH))
+            .p(SPACE_1H)
+            .bg(t.surface_overlay)
+            .border(crate::theme::border())
+            .border_color(t.line)
+            .rounded(radius_4())
+            .shadow(t.shadow_float())
+            .child(head)
+            .child(
+                div()
+                    .px(px(10.))
+                    .py(SPACE_3_PX)
+                    .text_size(theme::ui_text(12.5))
+                    .text_color(t.text_tertiary)
+                    .child(t!("Nothing waits on you")),
+            )
+            .children(snoozed_block)
+            .into_any_element();
+    };
     let through = Through {
         target: &target,
         cards,
@@ -2157,8 +2364,214 @@ fn popover(
         pop.child(div().mx(px(10.)).my(SPACE_1).h(px(1.)).bg(t.line))
             .children(rest)
     })
+    .when_some(snoozed_block, |pop, block| {
+        pop.child(div().mx(px(10.)).my(SPACE_1).h(px(1.)).bg(t.line))
+            .child(block)
+    })
     .child(prose.drag_overlay(scroll))
     .into_any_element()
+}
+
+/// Quiet snooze preset menu on an active ask, or 1-click Unsnooze button on a snoozed ask.
+fn snooze_control(
+    call: &PersonCall,
+    bench: &WeakEntity<Workbench>,
+    id_prefix: &str,
+    height: f32,
+    cx: &App,
+) -> AnyElement {
+    let (bench, id) = (bench.clone(), call.id.clone());
+    if call.snoozed() {
+        return Button::new(
+            SharedString::from(format!("{id_prefix}-unsnooze-{id}")),
+            t!("Unsnooze"),
+            Variant::Ghost,
+        )
+        .icon(Icon::Clock)
+        .sized(height, 8., 12.)
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            let _ = bench.update(cx, |bench, cx| bench.snooze_call(&id, None, cx));
+        })
+        .into_any_element();
+    }
+    let trigger = Button::new(
+        SharedString::from(format!("{id_prefix}-snooze-btn-{id}")),
+        t!("Snooze"),
+        Variant::Ghost,
+    )
+    .icon(Icon::Clock)
+    .sized(height, 8., 12.);
+    let _ = cx;
+    ui::menu_button(
+        SharedString::from(format!("{id_prefix}-snooze-{id}")),
+        Anchor::TopRight,
+        trigger,
+        move |mut popup, _, cx| {
+            for preset in sikemux_calls::settling::ask_presets() {
+                let (bench, id, until) = (bench.clone(), id.clone(), preset.until);
+                popup = popup.item(
+                    ui::MenuRow::new(preset.label)
+                        .hint(ui::time::clock(until))
+                        .item(cx)
+                        .on_click(move |_, _, cx| {
+                            let _ = bench
+                                .update(cx, |bench, cx| bench.snooze_call(&id, Some(until), cx));
+                        }),
+                );
+            }
+            popup
+        },
+    )
+    .into_any_element()
+}
+
+/// Subtle badge naming when a snoozed ask resurfaces.
+fn snoozed_pill(call: &PersonCall, t: &Tokens) -> Option<gpui_kit::Div> {
+    let until = call.snoozed_until.filter(|_| call.snoozed())?;
+    Some(
+        div()
+            .h(px(19.))
+            .px(px(7.))
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(4.))
+            .rounded(radius_2())
+            .bg(t.surface_hover)
+            .text_size(theme::ui_text(11.5))
+            .text_color(t.text_tertiary)
+            .child(ui::icon(Icon::Clock, 10.5).text_color(t.text_tertiary))
+            .child(t!("Until {time}", time = ui::time::clock(until))),
+    )
+}
+
+/// Collapsed-by-default `Snoozed (N)` disclosure section shared between the Asks page and popover.
+fn snoozed_disclosure(
+    id: &'static str,
+    count: usize,
+    open: bool,
+    on_toggle: impl Fn(&mut App) + 'static,
+    rows: Vec<AnyElement>,
+    cx: &App,
+) -> AnyElement {
+    let t = Tokens::get(cx);
+    let hover = t.surface_hover;
+    let label = t!("Snoozed ({count})", count = count);
+    let chevron = ui::icon(Icon::Chevron, 10.)
+        .text_color(t.text_tertiary)
+        .when(open, |icon| {
+            icon.with_transformation(gpui_kit::Transformation::rotate(gpui_kit::Radians(
+                std::f32::consts::FRAC_PI_2,
+            )))
+        });
+    let head = BaseButton::new(id)
+        .w_full()
+        .h(px(28.))
+        .px(SPACE_2)
+        .flex()
+        .items_center()
+        .gap(SPACE_1H)
+        .rounded(radius_2())
+        .hover(move |style| style.bg(hover))
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            on_toggle(cx);
+        })
+        .child(chevron)
+        .child(ui::caps(&label, cx))
+        .child(div().flex_1().h(px(1.)).bg(t.line));
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(SPACE_1)
+        .child(head)
+        .when(open, |section| {
+            section.child(div().flex().flex_col().gap(px(2.)).children(rows))
+        })
+        .into_any_element()
+}
+
+/// One snoozed ask row in dimmed treatment: opens the ask on click, shows `Until <time>` and
+/// a 1-click `Unsnooze` button.
+fn snoozed_row(
+    id_prefix: &str,
+    cards: &Entity<Cards>,
+    call: &PersonCall,
+    elsewhere: Option<&CallPlace>,
+    target: &Target,
+    bench: &WeakEntity<Workbench>,
+    cx: &App,
+) -> AnyElement {
+    let t = Tokens::get(cx);
+    let asker = (bench.upgrade())
+        .map(|strong| asker_mark(strong.read(cx), call, 12., cx))
+        .unwrap_or_else(|| ui::mark(&call.asker.cli, 12., cx));
+    let (cards_open, id_open) = (cards.clone(), call.id.clone());
+    let (bench_wake, id_wake) = (bench.clone(), call.id.clone());
+    let hover = t.surface_hover;
+    let until_label = call.snoozed_until.map(|until| {
+        div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .text_size(theme::ui_text(11.5))
+            .font_features(theme::tabular())
+            .text_color(t.text_tertiary)
+            .child(ui::icon(Icon::Clock, 10.5).text_color(t.text_tertiary))
+            .child(t!("Until {time}", time = ui::time::clock(until)))
+    });
+    let unsnooze = Button::new(
+        SharedString::from(format!("{id_prefix}-unsnooze-{}", call.id)),
+        t!("Unsnooze"),
+        Variant::Ghost,
+    )
+    .sized(22., 7., 11.5)
+    .on_click(move |_, _, cx| {
+        cx.stop_propagation();
+        let _ = bench_wake.update(cx, |bench, cx| bench.snooze_call(&id_wake, None, cx));
+    });
+    BaseButton::new(SharedString::from(format!("{id_prefix}-{}", call.id)))
+        .w_full()
+        .h(px(32.))
+        .pl(SPACE_2)
+        .pr(SPACE_1H)
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .rounded(radius_2())
+        .text_size(theme::ui_text(12.5))
+        .text_color(t.text_secondary)
+        .opacity(0.76)
+        .hover(move |style| style.bg(hover).opacity(1.))
+        .on_click(move |_, _, cx| {
+            cards_open.update(cx, |cards, cx| {
+                cards.opened = Some(id_open.clone());
+                cx.notify();
+            });
+        })
+        .child(crate::chat::agent_pill_of(
+            &call.asker.agent_id,
+            &call.asker.name,
+            asker,
+            11.5,
+            target.clone(),
+            bench,
+            cx,
+        ))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .child(prose::plain_headline(call)),
+        )
+        .children(elsewhere.map(|named| named.tag(11., cx).flex_none().max_w(px(120.))))
+        .children(until_label)
+        .child(unsnooze)
+        .into_any_element()
 }
 
 /// A call waiting behind the one open: who asks, the question, where it waits when that is not

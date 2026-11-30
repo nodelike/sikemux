@@ -216,7 +216,7 @@ final class NotchStore {
     /// The open calls, newest first, each with its card's draft; what was done on a card goes
     /// once its call does.
     private func keepCalls(_ view: DeviceView) {
-        calls = (view.calls ?? []).filter { $0.state == .open }.sorted { $0.raisedAt > $1.raisedAt }
+        calls = (view.calls ?? []).filter { $0.state == .open && $0.snoozedUntil == nil }.sorted { $0.raisedAt > $1.raisedAt }
         let openIds = Set(calls.map(\.id))
         drafts = Dictionary(uniqueKeysWithValues: calls.map { ($0.id, drafts[$0.id] ?? CallDraft()) })
         seen.formIntersection(openIds)

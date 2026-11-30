@@ -5371,7 +5371,11 @@ fn calls_desk(bench: &Workbench, agent: &str, cx: &mut Context<Workbench>) -> An
     let row = format!("{agent}/calls");
     let mut tabs = tab_row(bench, &row, cx);
     let calls = crate::calls::on_desk(bench, agent);
-    let opened = page.read(cx).shown(&calls, cx).map(|call| call.id.clone());
+    let snoozed = crate::calls::snoozed_on_desk(bench, agent);
+    let opened = page
+        .read(cx)
+        .shown_among(&calls, &snoozed, cx)
+        .map(|call| call.id.clone());
     let front = calls
         .iter()
         .position(|call| Some(&call.id) == opened.as_ref());
