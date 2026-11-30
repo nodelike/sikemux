@@ -100,7 +100,7 @@ impl Default for TerminalColors {
     fn default() -> Self {
         Self {
             foreground: [0xd8, 0xd8, 0xe0],
-            background: [0x15, 0x14, 0x1b],
+            background: [0x0b, 0x0b, 0x0d],
             cursor: None,
             ansi: [
                 [0x00, 0x00, 0x00],

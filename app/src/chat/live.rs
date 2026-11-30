@@ -318,7 +318,7 @@ pub fn dock(
         .bg(linear_gradient(
             180.,
             linear_color_stop(t.surface_composer, 0.),
-            linear_color_stop(t.surface_sunken, 1.),
+            linear_color_stop(t.surface, 1.),
         ))
         .children(ruled);
     Some(

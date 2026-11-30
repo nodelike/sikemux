@@ -142,16 +142,16 @@
   "name": "Aura Noir",
   "dark": true,
   "chrome": {
-   "bg": "#0f0f13",
-   "bgDim": "#09090b",
-   "bgRaised": "#19191e",
+   "bg": "#0b0b0d",
+   "bgDim": "#060607",
+   "bgRaised": "#151517",
    "ink": "#e7e5ef",
    "inkDim": "#8b8898",
    "inkMuted": "#736f80",
    "acc": "#a277ff",
    "accLine": "rgba(162,119,255,0.30)",
    "accDim": "rgba(162,119,255,0.10)",
-   "line": "#24242b",
+   "line": "#1e1e21",
    "hl": "rgba(162,119,255,0.055)",
    "danger": "#ff6767"
   },
@@ -163,8 +163,8 @@
    "activeLine": "rgba(162,119,255,0.055)",
    "gutter": "#48464f",
    "gutterActive": "#a277ff",
-   "indent": "#24242b",
-   "indentActive": "#34343d"
+   "indent": "#1e1e21",
+   "indentActive": "#333336"
   },
   "highlight": {
    "keyword": "#a277ff",
@@ -183,10 +183,10 @@
    "heading": "#a277ff"
   },
   "terminal": {
-   "background": "#0f0f13",
+   "background": "#0b0b0d",
    "foreground": "#edecee",
    "cursor": "#a277ff",
-   "cursorAccent": "#0f0f13",
+   "cursorAccent": "#0b0b0d",
    "selectionBackground": "#3d375e",
    "black": "#1f1f25",
    "red": "#ff6767",

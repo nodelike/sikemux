@@ -18,13 +18,13 @@ use crate::theme::{
 /// How far an agent pane's contents sit inside its frame, as on the Mac.
 pub const AGENT_INSET: f32 = 6.;
 
-/// A pane's frame over the pane field. Panes paint no ground of their own: the shell's shows
-/// through.
+/// A pane's frame over the pane field.
 pub fn pane(cx: &App) -> Div {
     pane_frame(cx).children(super::grain::field(cx))
 }
 
-/// A pane's frame with nothing behind what it shows.
+/// A pane's frame, filled with the theme's surface on the ground layer behind any backdrop,
+/// clearing when the window is see-through.
 pub fn pane_frame(cx: &App) -> Div {
     div()
         .relative()
@@ -33,6 +33,7 @@ pub fn pane_frame(cx: &App) -> Div {
         .border(crate::theme::border())
         .border_color(Tokens::get(cx).border)
         .rounded(radius_3())
+        .children(super::grain::pane_fill(cx))
 }
 
 /// A bar across the top of a pane saying something about what it shows, in `tone`, with the

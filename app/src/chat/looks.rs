@@ -123,8 +123,9 @@ pub(super) struct Tints {
     pub(super) deleted_mark: Hsla,
     pub(super) spine: Hsla,
     pub(super) tick: Hsla,
-    /// The ground under a diff or what a command printed, and the printed text.
+    /// The ground and border under a diff or what a command printed, and the printed text.
     pub(super) sunken: Hsla,
+    pub(super) well_border: Hsla,
     pub(super) printed: Hsla,
     /// A diff's changed text and line numbers, and the numbers of the lines around them.
     pub(super) added_ink: Hsla,
@@ -168,6 +169,7 @@ impl Tints {
             spine: t.tree_spine,
             tick: t.tree_tick,
             sunken: t.surface_sunken,
+            well_border: t.border,
             printed: t.text_secondary,
             added_ink: theme::mix(t.git_added, t.text_primary, 0.22),
             deleted_ink: theme::mix(t.git_deleted, t.text_primary, 0.25),
@@ -329,7 +331,7 @@ impl Looks {
                     a: 0.1,
                     ..theme::mix(t.accent, t.text_primary, 0.25)
                 },
-                t.surface_sunken,
+                t.surface,
             ),
             asked: t.surface_composer,
             quiet: t.text_tertiary,

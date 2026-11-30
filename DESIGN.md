@@ -7,6 +7,11 @@ made for other apps.
 
 ## Settled
 
+- Rails and centre panes share `--surface` (`#0b0b0d` in Aura Noir), separated by
+  `--border` hairlines (`#1e1e21`) over the window's `--surface-sunken` ground
+  (`#060607`). The composer and lifted controls step up to `--surface-composer`
+  (`#131316`) and `--surface-raised` (`#171719`); code and diff wells sink to
+  `--surface-sunken` framed by `--border`.
 - A chosen row, tab or menu item gets `--surface-chosen` across the whole item;
   hover is `--surface-hover`. Never a coloured stripe down the left edge.
 - Agent and provider marks keep their brand colour everywhere, whatever the
@@ -27,7 +32,7 @@ made for other apps.
 
 | Group    | Tokens                                                                                                                                                               |
 | -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Surfaces | `--surface-sunken`, `--surface`, `--surface-raised`, `--surface-overlay`                                                                                             |
+| Surfaces | `--surface-sunken`, `--surface`, `--surface-composer`, `--surface-raised`, `--surface-overlay`                                                                       |
 | States   | `--surface-hover` (6%), `--surface-chosen` (9%), `--surface-active` (10%), `--surface-selected` (accent, checked only)                                               |
 | Text     | `--text-primary`, `--text-secondary` (body), `--text-tertiary` (meta), `--text-disabled`                                                                             |
 | Borders  | `--border`, `--border-strong` (hover), `--border-selected` (a focused field)                                                                                         |
@@ -46,8 +51,12 @@ or one the person made; the app wears the palette the core resolves from it
 
 ## Things that are easy to break
 
-- **Window transparency.** Below full opacity the shell's ground takes the theme's
-  colour at that opacity and the rails clear (`see_through.rs`). A new opaque
-  surface must clear with them, or it shows as a dark slab over the desktop.
+- **Window transparency & pane backdrops.** Below full opacity the shell's ground
+  takes the theme's colour at that opacity and both the rails (`ui::panel`) and
+  centre panes (`ui::pane_frame` / `pane_fill.wgsl`) clear (`see_through.rs`).
+  When opaque, panes paint `--surface` on the window's ground layer *under* the
+  grain and picture shaders so backdrops never vanish behind an opaque scene
+  layer; any new opaque surface must clear with `see_through::clear`, or it shows
+  as a dark slab over the desktop.
 - **Blur on large surfaces.** Blur on the rails or the stage costs frame time
   next to busy terminals. Keep it to small floating surfaces.

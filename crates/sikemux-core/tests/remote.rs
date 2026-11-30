@@ -761,7 +761,7 @@ async fn a_device_lists_the_app_s_chats_and_wakes_a_sleeping_one() {
     let workspace = workspace_of(&client).await;
     assert_eq!(
         workspace.palette.get("ground").map(String::as_str),
-        Some("#0f0f13"),
+        Some("#0b0b0d"),
         "a device draws in the core's own colours for the person's theme"
     );
     #[cfg(target_os = "macos")]

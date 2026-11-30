@@ -163,12 +163,12 @@ pub struct CodeCard {
 impl Default for CodeCard {
     fn default() -> Self {
         CodeCard {
-            ground: rgb(0x131317).into(),
-            edge: rgb(0x22222a).into(),
+            ground: rgb(0x060607).into(),
+            edge: rgb(0x1e1e21).into(),
             radius: px(12.),
             gutter: rgb(0x3b3a44).into(),
             pill: rgb(0x1e1e25).into(),
-            pill_edge: rgb(0x2a2a32).into(),
+            pill_edge: rgb(0x1e1e21).into(),
             button: rgb(0xb4b1c0).into(),
             hover: rgba(0xffffff0f).into(),
             held: rgba(0xffffff17).into(),
@@ -273,9 +273,9 @@ impl Default for Style {
             selection: rgba(0xa277ff4d).into(),
             found: rgba(0xa277ff47).into(),
             found_current: rgba(0xa277ffff).into(),
-            line: rgba(0x24242bcc).into(),
-            line_soft: rgb(0x19191e).into(),
-            table_ground: rgba(0x19191eb8).into(),
+            line: rgba(0x1e1e21cc).into(),
+            line_soft: rgb(0x151517).into(),
+            table_ground: rgba(0x151517b8).into(),
             table_head: rgba(0xe7e5ef0a).into(),
             radius: px(5.),
             link: rgb(0xa277ff).into(),

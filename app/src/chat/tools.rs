@@ -958,6 +958,9 @@ fn detail(call: &Call, looks: &Drawn, cx: &mut App) -> AnyElement {
 fn well(looks: &Drawn) -> Div {
     div()
         .rounded(px(8.))
+        .overflow_hidden()
+        .border(crate::theme::border())
+        .border_color(looks.tints.well_border)
         .bg(looks.tints.sunken)
         .font_family(theme::mono_font())
         .text_size(crate::theme::ui_text(TEXT_XS))

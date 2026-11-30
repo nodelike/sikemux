@@ -37,6 +37,7 @@ macro_rules! program {
     };
 }
 
+static PANE_FILL: RawShaderProgram = program!("pane_fill");
 static FIELD: RawShaderProgram = program!("field");
 static KIND: RawShaderProgram = program!("kind");
 static PICTURE: RawShaderProgram = program!("picture");
@@ -714,6 +715,30 @@ pub fn field(cx: &App) -> Option<AnyElement> {
     field_at(None, cx).map(|draw| draw(1.))
 }
 
+/// The pane's own surface painted on the window's ground layer under any grain or picture
+/// backdrop, clearing when the window is see-through.
+pub fn pane_fill(cx: &App) -> Option<AnyElement> {
+    if crate::see_through::clear(cx) {
+        return None;
+    }
+    let surface = Tokens::get(cx).surface.to_rgb();
+    let radius = inner_radius();
+    Some(
+        canvas(
+            |_, _, _| {},
+            move |bounds, (), window, _| {
+                let mut params = [0.; gpui::RAW_SHADER_PARAMS];
+                params[..2].copy_from_slice(&[window.ground_scale(), radius]);
+                params[4..8].copy_from_slice(&[surface.r, surface.g, surface.b, surface.a]);
+                let _ = window.paint_ground_shader(bounds, &PANE_FILL, params, None);
+            },
+        )
+        .absolute()
+        .inset_0()
+        .into_any_element(),
+    )
+}
+
 /// What fills the frame of `agent`'s pane: its usual field, crossing over to a new chat's
 /// welcome as `glow` runs from 0 to 1, with its edge lit while the agent waits on the person.
 /// The welcome is the pane picture, strongly dithered, when one is set, and the glow when
@@ -882,7 +907,7 @@ fn picture_field(
 }
 
 fn inner_radius() -> f32 {
-    f32::from(radius_3()) - 1.
+    f32::from(theme::inside_pane_radius())
 }
 
 /// The pane's field drawn as solid as the number it is given, from 0 to 1.

@@ -66,14 +66,14 @@ pub(crate) fn reading_style(text_size: f32, cx: &App) -> Style {
     }
 }
 
-/// How the app draws a fenced code block: one card a step above the text, headed by its
+/// How the app draws a fenced code block: a sunken well framed by a hairline border, headed by its
 /// language's icon and its file's name, with line numbers and a Copy pill.
 pub(crate) fn code_card(t: &Tokens) -> CodeCard {
     CodeCard {
-        ground: t.surface_raised,
+        ground: t.surface_sunken,
         edge: t.border,
         radius: px(12.),
-        gutter: theme::mix(t.text_disabled, t.surface_raised, 0.5),
+        gutter: theme::mix(t.text_disabled, t.surface_sunken, 0.5),
         pill: t.surface_hover,
         pill_edge: t.border,
         button: t.text_secondary,
