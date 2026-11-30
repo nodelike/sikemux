@@ -98,4 +98,28 @@ class ComposerMentionsTest {
         assertEquals(32, draft.attachments.size)
         assertEquals("a message takes at most 32 files", notice)
     }
+
+    @Test
+    fun `typing via syncFromField does not bump externalVersion while external edits do`() {
+        val draft = draft()
+        val start = draft.externalVersion
+        draft.syncFromField("h")
+        draft.syncFromField("he")
+        draft.syncFromField("hello")
+        assertEquals("hello", draft.text)
+        assertEquals(start, draft.externalVersion)
+
+        draft.write("")
+        assertEquals("", draft.text)
+        assertEquals(start + 1, draft.externalVersion)
+    }
+
+    @Test
+    fun `takeIn does not wipe a local draft when host still reports null draft`() {
+        val draft = draft()
+        draft.putBack(listOf("typed before host echo"), emptyList())
+        // Simulate edits == 0 right after save() completes while host view has not arrived yet.
+        draft.takeIn()
+        assertEquals("typed before host echo", draft.text)
+    }
 }

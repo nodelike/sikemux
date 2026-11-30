@@ -2,6 +2,7 @@ package com.nodelike.sikemux.chat.composer
 
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.nodelike.sikemux.core.ChatContext
@@ -43,6 +44,8 @@ class ComposerDraft(
 ) {
     var text by mutableStateOf("")
         private set
+    var externalVersion by mutableIntStateOf(0)
+        private set
     var attachments by mutableStateOf(emptyList<Attachment>())
     var chips by mutableStateOf(emptyList<ChatContext>())
         private set
@@ -71,6 +74,18 @@ class ComposerDraft(
 
     fun write(next: String) {
         if (next == text) return
+        applyEdit(next)
+        externalVersion += 1
+    }
+
+    // Applies an edit coming directly from the text field without triggering an async echo-back into the field.
+    internal fun syncFromField(next: String): String {
+        if (next == text) return text
+        applyEdit(next)
+        return text
+    }
+
+    private fun applyEdit(next: String) {
         val tagged = tokens.map { it.id }.filter { it.startsWith(Mentions.IMAGE) }.toSet()
         val edited = Mentions.edit(text, next, tokens)
         text = edited.text
@@ -96,6 +111,7 @@ class ComposerDraft(
         tokens = kept
         if (context != null && id == null && chips.none { it.uri == context.uri }) chips = chips + context
         text = if (written.isEmpty()) before else "$before$written "
+        externalVersion += 1
         edited()
     }
 
@@ -148,6 +164,7 @@ class ComposerDraft(
         val moved = Mentions.edit(text, next, tokens).tokens
         text = next
         tokens = (moved + placed).sortedBy { it.start }
+        externalVersion += 1
     }
 
     fun removeChip(uri: String) {
@@ -158,7 +175,9 @@ class ComposerDraft(
     // Answers whether it could, which it cannot while a file is going up.
     fun removeAttachment(id: String): Boolean {
         if (uploading) return false
+        val before = text
         detach(id)
+        if (text != before) externalVersion += 1
         edited()
         return true
     }
@@ -221,18 +240,23 @@ class ComposerDraft(
         texts: List<String>,
         files: List<Attachment>,
     ) {
-        text = (texts + text).filter { it.isNotEmpty() }.joinToString("\n\n")
+        val next = (texts + text).filter { it.isNotEmpty() }.joinToString("\n\n")
+        val changed = next != text
+        text = next
         tokens = emptyList()
         attachments = files + attachments
+        if (changed) externalVersion += 1
     }
 
     // Empties the draft once the host holds it elsewhere, such as in the stash.
     fun clear() {
+        val changed = text.isNotEmpty()
         text = ""
         attachments = emptyList()
         chips = emptyList()
         tokens = emptyList()
         tracked = emptyMap()
+        if (changed) externalVersion += 1
     }
 
     // Saves the draft on the host now, answering whether everything written here is saved.
@@ -312,9 +336,10 @@ class ComposerDraft(
     fun takeIn() {
         if (edits != 0) return
         val host = held()
-        if (host != null && host.rev == rev) return
+        if (host?.rev == rev) return
         val extra = host?.extra
         val kept = attachments.mapNotNull { file -> file.path?.let { it to file } }.toMap()
+        val previous = text
         rev = host?.rev
         text = host?.text.orEmpty()
         tracked = extra?.tracked.orEmpty()
@@ -328,6 +353,7 @@ class ComposerDraft(
                 val id = byPath[token.id.removePrefix(Mentions.IMAGE)]
                 if (token.id.startsWith(Mentions.IMAGE) && id != null) token.copy(id = Mentions.IMAGE + id) else token
             }
+        if (text != previous) externalVersion += 1
     }
 
     companion object {

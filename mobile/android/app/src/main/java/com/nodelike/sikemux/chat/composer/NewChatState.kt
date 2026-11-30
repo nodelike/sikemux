@@ -2,6 +2,7 @@ package com.nodelike.sikemux.chat.composer
 
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -71,6 +72,8 @@ class NewChatState(
     private val connection: () -> ConnectionInterface?,
 ) {
     var draft by mutableStateOf(TextFieldValue(""))
+    var externalVersion by mutableIntStateOf(0)
+        private set
     var attachments by mutableStateOf(emptyList<Attachment>())
     var chips by mutableStateOf(emptyList<ChatContext>())
     var projectId by mutableStateOf<String?>(null)
@@ -126,6 +129,7 @@ class NewChatState(
 
     fun write(value: TextFieldValue) {
         draft = value
+        externalVersion += 1
     }
 
     fun pickAgent(
@@ -169,7 +173,7 @@ class NewChatState(
         if (numbers.isEmpty()) return
         val text = ImageTags.written(draft.text, draft.selection.end, numbers)
         val caret = draft.selection.end + text.length - draft.text.length
-        draft = TextFieldValue(text, TextRange(caret.coerceIn(0, text.length)))
+        write(TextFieldValue(text, TextRange(caret.coerceIn(0, text.length))))
     }
 
     fun removeAttachment(id: String) {
@@ -190,14 +194,14 @@ class NewChatState(
     // Empties the composer for its prompt to be stashed, answering what it held.
     fun takeForStash(): NewChatKept {
         val held = NewChatKept(draft.text, attachments, chips)
-        draft = TextFieldValue("")
+        write(TextFieldValue(""))
         attachments = emptyList()
         chips = emptyList()
         return held
     }
 
     fun putBack(held: NewChatKept) {
-        draft = TextFieldValue(listOf(held.text, draft.text).filter { it.isNotEmpty() }.joinToString("\n\n"))
+        write(TextFieldValue(listOf(held.text, draft.text).filter { it.isNotEmpty() }.joinToString("\n\n")))
         attachments = held.attachments + attachments
         chips = held.chips + chips.filter { chip -> held.chips.none { it.uri == chip.uri } }
     }
@@ -205,7 +209,7 @@ class NewChatState(
     fun restore() {
         if (draft.text.isNotEmpty() || attachments.isNotEmpty() || chips.isNotEmpty()) return
         val held = drafts.load(keptKey) ?: return
-        draft = TextFieldValue(held.text, TextRange(held.text.length))
+        write(TextFieldValue(held.text, TextRange(held.text.length)))
         attachments = held.attachments.filter { File(it.uri).exists() }
         chips = held.chips
     }
@@ -255,7 +259,7 @@ class NewChatState(
                 sentAt = since,
             )
         sending = NewChatSending(message, draft.text, attachments, since)
-        draft = TextFieldValue("")
+        write(TextFieldValue(""))
         attachments = emptyList()
         problem = null
         return try {
@@ -326,11 +330,19 @@ class NewChatState(
         problem = said
         val held = sending
         if (held != null) {
-            draft = TextFieldValue(held.text, TextRange(held.text.length))
+            write(TextFieldValue(held.text, TextRange(held.text.length)))
             attachments = files ?: held.attachments
         }
         sending = null
         step = null
         return null
     }
+}
+
+fun NewChatState.syncFromField(
+    text: String,
+    selection: TextRange,
+) {
+    if (draft.text == text && draft.selection == selection) return
+    draft = TextFieldValue(text, selection)
 }

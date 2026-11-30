@@ -20,7 +20,6 @@ import androidx.compose.foundation.text.input.InputTransformation
 import androidx.compose.foundation.text.input.OutputTransformation
 import androidx.compose.foundation.text.input.TextFieldBuffer
 import androidx.compose.foundation.text.input.TextFieldState
-import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -144,9 +143,7 @@ private class DraftInput(
 ) : InputTransformation {
     override fun TextFieldBuffer.transformInput() {
         val typed = asCharSequence().toString()
-        val target = draft()
-        target.write(typed)
-        val kept = target.text
+        val kept = draft().syncFromField(typed)
         if (kept == typed) return
         var same = 0
         while (same < kept.length && same < typed.length && kept[same] == typed[same]) same++
@@ -198,7 +195,7 @@ fun ComposerInput(
 ) {
     val palette = SikemuxTheme.palette
     val style = SikemuxTheme.typography.ui(14.5f).copy(lineHeight = 20.sp, color = palette.ink)
-    val field = rememberTextFieldState(draft.text)
+    val field = remember(draft) { TextFieldState(draft.text) }
     val scroll = rememberScrollState()
     val focusManager = LocalFocusManager.current
     val current by rememberUpdatedState(draft)
@@ -212,8 +209,14 @@ fun ComposerInput(
     focus.release = { focusManager.clearFocus() }
 
     LaunchedEffect(draft, field) {
-        snapshotFlow { draft.text }.collect { next ->
-            if (field.text.toString() != next) field.edit { replace(0, length, next) }
+        snapshotFlow { draft.externalVersion }.collect {
+            val next = draft.text
+            if (field.text.toString() != next) {
+                field.edit {
+                    replace(0, length, next)
+                    selection = TextRange(length)
+                }
+            }
         }
     }
     LaunchedEffect(focusOnShow) { if (focusOnShow) focus.request() }

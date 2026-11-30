@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -17,11 +18,12 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.nodelike.sikemux.chat.composer.AgentLooks
@@ -37,6 +39,7 @@ import com.nodelike.sikemux.chat.composer.NewChatScreen
 import com.nodelike.sikemux.chat.composer.NewChatState
 import com.nodelike.sikemux.chat.composer.YoloToggle
 import com.nodelike.sikemux.chat.composer.rememberNewChatState
+import com.nodelike.sikemux.chat.composer.syncFromField
 import com.nodelike.sikemux.chat.transcript.AccountMoveRow
 import com.nodelike.sikemux.chat.transcript.ActivityStatusLine
 import com.nodelike.sikemux.chat.transcript.AgentMarkIcon
@@ -178,10 +181,9 @@ private fun rememberNewChatParts(
             mark = { provider, size -> AgentMarkIcon(provider = provider, chief = false, sizeDp = size.value) },
             input = { chatState, placeholder, enabled ->
                 NewChatInputField(
-                    value = chatState.draft,
+                    state = chatState,
                     placeholder = placeholder,
                     enabled = enabled,
-                    onValueChange = chatState::write,
                     onFocusChanged = { chatState.focused = it },
                 )
             },
@@ -331,17 +333,32 @@ private fun applyStashItem(
 
 @Composable
 private fun NewChatInputField(
-    value: TextFieldValue,
+    state: NewChatState,
     placeholder: String,
     enabled: Boolean,
-    onValueChange: (TextFieldValue) -> Unit,
     onFocusChanged: (Boolean) -> Unit,
 ) {
     val palette = SikemuxTheme.palette
     val style = SikemuxTheme.typography.ui(14.5f).copy(lineHeight = 20.sp, color = palette.ink)
+    val field = remember(state) { TextFieldState(state.draft.text, state.draft.selection) }
+    LaunchedEffect(state, field) {
+        snapshotFlow { field.text.toString() to field.selection }.collect { (text, selection) ->
+            state.syncFromField(text, selection)
+        }
+    }
+    LaunchedEffect(state, field) {
+        snapshotFlow { state.externalVersion }.collect {
+            val next = state.draft
+            if (field.text.toString() != next.text) {
+                field.edit {
+                    replace(0, length, next.text)
+                    selection = TextRange(next.selection.end.coerceIn(0, length))
+                }
+            }
+        }
+    }
     BasicTextField(
-        value = value,
-        onValueChange = onValueChange,
+        state = field,
         enabled = enabled,
         textStyle = style,
         cursorBrush = SolidColor(palette.accent),
@@ -350,9 +367,9 @@ private fun NewChatInputField(
                 .fillMaxWidth()
                 .heightIn(max = 160.dp)
                 .onFocusChanged { onFocusChanged(it.isFocused) },
-        decorationBox = { inner ->
+        decorator = { inner ->
             Box(Modifier.padding(horizontal = 8.dp, vertical = 12.dp)) {
-                if (value.text.isEmpty()) {
+                if (field.text.isEmpty()) {
                     Text(placeholder, style = style.copy(color = palette.inkFaint), maxLines = 1)
                 }
                 inner()

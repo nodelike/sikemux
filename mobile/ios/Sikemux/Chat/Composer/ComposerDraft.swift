@@ -293,7 +293,7 @@ final class ComposerDraft {
     func takeIn() {
         guard edits == 0 else { return }
         let host = held()
-        if let host, host.rev == rev { return }
+        if host?.rev == rev { return }
         let extra = host?.extra
         let kept = Dictionary(
             attachments.compactMap { attachment in attachment.path.map { ($0, attachment) } },
