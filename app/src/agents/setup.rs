@@ -111,6 +111,7 @@ pub struct Sheet {
     /// The command the sheet runs, in /bin/sh on macOS and Linux and in the login shell on
     /// Windows; the sheet ends with its exit code.
     command: String,
+    env: HashMap<String, String>,
     session: Option<SessionId>,
     /// The core has listed its session, so its leaving the list means it ended.
     seen: bool,
@@ -648,7 +649,14 @@ pub fn status_label(status: &AgentStatus) -> &'static str {
 
 /// `word` as the shell reads it back whole.
 fn quoted(word: &str) -> String {
-    format!("'{}'", word.replace('\'', "'\\''"))
+    #[cfg(windows)]
+    {
+        format!("'{}'", word.replace('\'', "''"))
+    }
+    #[cfg(not(windows))]
+    {
+        format!("'{}'", word.replace('\'', "'\\''"))
+    }
 }
 
 pub fn installing(agent: &Found) -> Option<Sheet> {
@@ -663,6 +671,7 @@ pub fn installer(kind: &str, label: &str, command: String) -> Sheet {
         label: label.to_owned(),
         shown: command.clone(),
         command,
+        env: HashMap::new(),
         session: None,
         seen: false,
         phase: Phase::Running,
@@ -743,22 +752,26 @@ pub fn signing_in(
         .chain(args)
         .map(|word| quoted(&word))
         .collect();
-    let account = match (variable, folder) {
-        (Some(variable), Some(folder)) => {
-            format!(
-                "{variable}={} ",
-                quoted(&sikemux_process::paths::account_dir(folder).to_string_lossy())
-            )
-        }
-        _ => String::new(),
-    };
-    let command = format!("{account}{}", words.join(" "));
+    let mut env = HashMap::new();
+    if let (Some(variable), Some(folder)) = (variable, folder) {
+        env.insert(
+            variable.to_owned(),
+            sikemux_process::paths::account_dir(folder)
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
+    #[cfg(windows)]
+    let command = format!("& {}", words.join(" "));
+    #[cfg(not(windows))]
+    let command = words.join(" ");
     Some(Sheet {
         install: false,
         kind: agent.kind.clone(),
         label: agent.label.clone(),
         shown,
         command,
+        env,
         session: None,
         seen: false,
         phase: Phase::Running,
@@ -835,7 +848,10 @@ fn sheet_startup(command: &str) -> (String, HashMap<String, String>) {
 
 #[cfg(windows)]
 fn sheet_startup(command: &str) -> (String, HashMap<String, String>) {
-    (format!("{command}\nexit $?"), HashMap::new())
+    (
+        format!("$ErrorActionPreference = 'Stop'\n{command}"),
+        HashMap::new(),
+    )
 }
 
 /// What the box leaves its terminal, inside its edge.
@@ -845,7 +861,8 @@ fn terminal_room() -> Size<Pixels> {
 }
 
 fn start(bench: &mut Workbench, sheet: Sheet, cx: &mut Context<Workbench>) {
-    let (startup, env) = sheet_startup(&sheet.command);
+    let (startup, mut env) = sheet_startup(&sheet.command);
+    env.extend(sheet.env);
     let spawn = TerminalSpawn {
         cwd: sikemux_process::paths::home().map(|home| home.to_string_lossy().into_owned()),
         startup: Some(startup),

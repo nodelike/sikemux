@@ -110,7 +110,7 @@
         "auto": false,
         "commitModels": [],
         "efforts": [],
-        "install": "curl -fsSL https://opencode.ai/install | bash",
+        "install": "curl -fsSL https://opencode.ai/v2/install | bash",
         "login": ["auth", "login"],
         "chat": "opencode"
     },

@@ -93,6 +93,13 @@ fn link(folder: &Path, name: &str) -> std::io::Result<()> {
     let binary = std::env::current_exe()?;
     std::fs::create_dir_all(folder)?;
     let path = folder.join(program_file(name));
+    #[cfg(windows)]
+    let mirror_dir = folder.parent().unwrap_or(folder);
+    #[cfg(windows)]
+    if crate::os::is_shim_linked(&path, &binary, mirror_dir) {
+        return Ok(());
+    }
+    #[cfg(not(windows))]
     if std::fs::read_link(&path).is_ok_and(|target| target == binary)
         || crate::os::is_hard_link_of(&path, &binary)
     {
@@ -100,8 +107,22 @@ fn link(folder: &Path, name: &str) -> std::io::Result<()> {
     }
     let fresh = folder.join(format!("{name}.{}", std::process::id()));
     let _ = std::fs::remove_file(&fresh);
+    #[cfg(windows)]
+    crate::os::link_shim(&binary, mirror_dir, &fresh)?;
+    #[cfg(not(windows))]
     crate::os::symlink(&binary, &fresh)?;
-    std::fs::rename(&fresh, &path)
+    match std::fs::rename(&fresh, &path) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            let _ = std::fs::remove_file(&path);
+            std::fs::rename(&fresh, &path)
+        }
+        Err(error) => {
+            let _ = std::fs::remove_file(&fresh);
+            Err(error)
+        }
+    }
 }
 
 fn program_file(name: &str) -> String {

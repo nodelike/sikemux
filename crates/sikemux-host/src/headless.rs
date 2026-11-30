@@ -83,6 +83,13 @@ pub(crate) fn runtime() -> Result<tokio::runtime::Runtime, String> {
 }
 
 fn starts_at_boot() -> Option<PathBuf> {
+    #[cfg(windows)]
+    if sikemux_trust::service::auto_starts() {
+        return Some(PathBuf::from(format!(
+            "Windows service ({})",
+            sikemux_trust::service::NAME
+        )));
+    }
     login_item::path(IDENTIFIER).filter(|path| path.exists())
 }
 
@@ -578,9 +585,11 @@ fn print_status(status: &Status) {
                 .as_ref()
                 .is_some_and(|updates| updates["automatic"] == Value::Bool(false));
             let how = match off {
+                true if cfg!(windows) => "updates are off; turn them on in Sikemux",
                 true => {
                     "updates are off; turn them on in Sikemux or with `sudo sikemux update --on`"
                 }
+                false if cfg!(windows) => "update with the Sikemux installer",
                 false => "update with `sikemux update`",
             };
             format!("off: this release is older than {minimum}, the oldest your account works with; {how}")
@@ -626,10 +635,17 @@ fn print_status(status: &Status) {
 fn updates_row(updates: &Value) -> String {
     let text = |key: &str| updates[key].as_str().unwrap_or_default().to_owned();
     if updates["automatic"] == Value::Bool(false) {
-        return format!(
-            "off, staying on {}; only you turn them on, in Sikemux or with `sudo sikemux update --on`",
-            text("current")
-        );
+        return if cfg!(windows) {
+            format!(
+                "off, staying on {}; only you turn them on, in Sikemux",
+                text("current")
+            )
+        } else {
+            format!(
+                "off, staying on {}; only you turn them on, in Sikemux or with `sudo sikemux update --on`",
+                text("current")
+            )
+        };
     }
     let newest = updates
         .get("available")

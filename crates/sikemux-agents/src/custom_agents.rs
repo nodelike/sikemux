@@ -226,6 +226,7 @@ fn entry(raw: CustomAgentConfig) -> (AgentEntry, BTreeMap<String, String>) {
         careful_model: None,
         efforts: &[],
         install: None,
+        install_windows: None,
         login: None,
         update: None,
         models_since: &[],

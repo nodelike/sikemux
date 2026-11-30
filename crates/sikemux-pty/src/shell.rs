@@ -23,7 +23,9 @@ pub fn configure_startup(
             let script = if stay {
                 startup.to_string()
             } else {
-                format!("{startup}\nexit $LASTEXITCODE")
+                format!(
+                    "$global:LASTEXITCODE = 0\n{startup}\nif (-not $?) {{ if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }} else {{ exit 1 }} }}\nif ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\nexit 0"
+                )
             };
             if stay {
                 cmd.arg("-NoExit");

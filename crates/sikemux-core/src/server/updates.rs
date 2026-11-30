@@ -54,6 +54,9 @@ const PROGRESS_EVERY: Duration = Duration::from_millis(250);
 /// How long a host's core waits after `sikemux update` hears what root put in
 /// place, so the answer reaches it before the core hands itself over.
 const ANSWER_GRACE: Duration = Duration::from_secs(1);
+#[cfg(windows)]
+const UPDATES_OFF: &str = "updates are off for this host; turn them on in Sikemux";
+#[cfg(not(windows))]
 const UPDATES_OFF: &str =
     "updates are off for this host; turn them on in Sikemux, or with `sudo sikemux update --on`";
 /// The Arch packages the Linux app is published as: Sikemux's own, stable and

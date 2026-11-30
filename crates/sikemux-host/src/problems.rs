@@ -49,10 +49,16 @@ pub(crate) fn find(found: &Found) -> Vec<Problem> {
         .updates
         .is_some_and(|updates| updates["automatic"] == Value::Bool(false));
     if let Some(minimum) = found.update_required {
+        let fix = match (updates_off, cfg!(windows)) {
+            (true, true) => "turn updates on in Sikemux",
+            (true, false) => "sudo sikemux update --on",
+            (false, true) => "update with the Sikemux installer",
+            (false, false) => "sikemux update",
+        };
         add(
             "too-old-for-account",
             format!("this release is older than {minimum}, the oldest the account works with, so remote access and the account are off"),
-            if updates_off { "sudo sikemux update --on" } else { "sikemux update" },
+            fix,
         );
     }
     match (found.running, found.account, found.account_connection) {

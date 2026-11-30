@@ -196,7 +196,7 @@ fn check_install_platform(
 ) -> Result<(), String> {
     let host_arch = canonical_arch(host_arch)
         .ok_or_else(|| format!("Remote install is not supported on {os}/{host_arch}"))?;
-    if !matches!(os, "linux" | "macos") {
+    if !matches!(os, "linux" | "macos" | "windows") {
         return Err(format!(
             "Remote install is not supported on {os}/{host_arch}"
         ));
@@ -214,13 +214,39 @@ fn check_install_platform(
     Ok(())
 }
 
+fn installer_command(script: &str) -> sikemux_process::command::AsyncCommand {
+    #[cfg(windows)]
+    {
+        let wrapped = format!(
+            "$ErrorActionPreference = 'Stop'\n$global:LASTEXITCODE = 0\n{script}\nif (-not $?) {{ if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }} else {{ exit 1 }} }}\nif ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\nexit 0"
+        );
+        let mut command = Command::into_async(user_environment::agent_command("powershell.exe"));
+        command.args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            &wrapped,
+        ]);
+        command
+    }
+    #[cfg(not(windows))]
+    {
+        let mut command = Command::into_async(user_environment::agent_command("/bin/sh"));
+        command.args(["-c", script]);
+        command
+    }
+}
+
 /// Queues a zero-sudo install of `asked.kind` on this host, streaming progress through
 /// `Updating::Running { said }`.
 pub(super) async fn install(core: &Arc<Core>, asked: InstallAgent) -> super::CoreResult<()> {
     let Some(def) = agent_catalog::agent(&asked.kind) else {
         return Err(format!("{} is not an agent Sikemux knows", asked.kind).into());
     };
-    let Some(script) = def.install else {
+    let Some(script) = def.install_command() else {
         return Err(format!("{} has no installer", def.label).into());
     };
     check_install_platform(
@@ -243,8 +269,7 @@ pub(super) async fn install(core: &Arc<Core>, asked: InstallAgent) -> super::Cor
     tokio::spawn(async move {
         let _turn = TURN.lock().await;
         set(&core, def.kind, Some(Updating::Running { said: None }));
-        let mut command = Command::into_async(user_environment::agent_command("/bin/sh"));
-        command.args(["-c", script]);
+        let command = installer_command(script);
         let ended = run_command(&core, def.kind, command, "installer").await;
         discovery::forget_failures();
         crate::agent_accounts::status::forget(Some(def.kind), None);
@@ -348,17 +373,13 @@ fn set(core: &Core, kind: &str, updating: Option<Updating>) {
 
 /// Runs the agent's own updater, or its installer when it has none, passing on what it prints.
 async fn run(core: &Core, def: &AgentEntry, program: &Path) -> Result<(), String> {
-    let command = match (def.update, def.install) {
+    let command = match (def.update, def.install_command()) {
         (Some(args), _) => {
             let mut command = Command::into_async(user_environment::agent_command(program));
             command.args(args);
             command
         }
-        (None, Some(install)) => {
-            let mut command = Command::into_async(user_environment::agent_command("/bin/sh"));
-            command.args(["-c", install]);
-            command
-        }
+        (None, Some(install)) => installer_command(install),
         (None, None) => return Err(format!("{} has no updater", def.label)),
     };
     run_command(core, def.kind, command, "updater").await
@@ -476,7 +497,9 @@ mod tests {
         assert!(check_install_platform("linux", "x86_64", Some("amd64")).is_ok());
         assert!(check_install_platform("macos", "aarch64", Some("arm64")).is_ok());
         assert!(check_install_platform("linux", "aarch64", Some("x86_64")).is_err());
-        assert!(check_install_platform("windows", "x86_64", None).is_err());
+        assert!(check_install_platform("windows", "x86_64", None).is_ok());
+        assert!(check_install_platform("windows", "aarch64", Some("arm64")).is_ok());
+        assert!(check_install_platform("freebsd", "x86_64", None).is_err());
         assert!(check_install_platform("linux", "riscv64", None).is_err());
     }
 }

@@ -26,6 +26,21 @@ pub fn new_password() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
 
+/// Percent-encodes a directory path for `x-opencode-directory` the way OpenCode's own clients
+/// call `encodeURIComponent`, so Windows paths, spaces, `%` and non-ASCII bytes decode cleanly.
+fn encode_directory(value: &str) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
 /// Where the server listens, from the one line it prints once it does.
 pub fn ready_url(line: &Value) -> Result<String, String> {
     Ok(line["url"]
@@ -130,7 +145,7 @@ impl Client {
             .basic_auth("opencode", Some(&self.0.password))
             .header(
                 "x-opencode-directory",
-                self.0.directory.to_string_lossy().as_ref(),
+                encode_directory(&self.0.directory.to_string_lossy()),
             )
     }
 

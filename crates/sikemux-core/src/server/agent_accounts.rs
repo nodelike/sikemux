@@ -1247,7 +1247,9 @@ fn setup_list(mut agents: Vec<Installed>) -> Vec<Installed> {
     let missing: Vec<&AgentEntry> = catalog
         .iter()
         .copied()
-        .filter(|def| def.install.is_some() && !agents.iter().any(|agent| agent.kind == def.kind))
+        .filter(|def| {
+            def.install_command().is_some() && !agents.iter().any(|agent| agent.kind == def.kind)
+        })
         .collect();
     agents.extend(missing.into_iter().map(|def| Installed {
         kind: def.kind.to_owned(),
@@ -1307,7 +1309,7 @@ mod tests {
     fn setup_adds_every_agent_it_can_install_but_did_not_find() {
         let ready = status::AgentStatus::Ready { account: None };
         let all = setup_list(vec![agent("claude", ready.clone(), true)]);
-        let installable = AGENTS.iter().filter(|def| def.install.is_some());
+        let installable = AGENTS.iter().filter(|def| def.install_command().is_some());
         for def in installable {
             let listed = all
                 .iter()

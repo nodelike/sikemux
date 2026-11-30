@@ -39,7 +39,7 @@ pub fn view() -> Vec<CatalogAgent> {
                 .iter()
                 .map(|effort| (*effort).to_owned())
                 .collect(),
-            install: agent.install.map(str::to_owned),
+            install: agent.install_command().map(str::to_owned),
             login: agent
                 .login
                 .map(|login| login.iter().map(|arg| (*arg).to_owned()).collect()),

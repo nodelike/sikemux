@@ -2,12 +2,16 @@
 //! session would show.
 
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::acp::pickers;
 use crate::sessions::opencode_server::{Client, Server};
+
+const PLUGIN_WAIT: Duration = Duration::from_secs(10);
+const PLUGIN_POLL: Duration = Duration::from_millis(50);
 
 /// What OpenCode runs a model at when no effort is picked: the provider's own default.
 pub const DEFAULT_EFFORT: &str = "default";
@@ -103,20 +107,50 @@ pub struct Catalog {
 }
 
 impl Catalog {
-    pub async fn read(client: &Client) -> Result<Self, String> {
-        let (listed, default) =
-            tokio::try_join!(client.get("/api/model"), client.get("/api/model/default"))
-                .map_err(String::from)?;
-        // A server just started lists no agents until it has loaded its config, which
-        // answering for the models waits on.
-        let modes = client.get("/api/agent").await.map_err(String::from)?;
+    async fn read_models(client: &Client) -> Result<Vec<Listed>, String> {
+        let listed = client.get("/api/model").await.map_err(String::from)?;
         let mut listed: Vec<Listed> = serde_json::from_value(listed).map_err(|error| {
             format!("OpenCode listed its models in a shape Sikemux cannot read: {error}")
         })?;
         listed.retain(|model| model.enabled);
+        Ok(listed)
+    }
+
+    /// OpenCode activates built-in plugins (including the free OpenCode provider) asynchronously
+    /// after opening its HTTP socket, so the first `/api/model` read on a cold start can arrive
+    /// empty before plugins finish loading.
+    async fn wait_for_models(client: &Client) -> Result<Vec<Listed>, String> {
+        let mut listed = Self::read_models(client).await?;
+        if !listed.is_empty() {
+            return Ok(listed);
+        }
+        let deadline = Instant::now() + PLUGIN_WAIT;
+        let mut plugins_ready = false;
+        while Instant::now() < deadline {
+            match client.get("/api/plugin").await {
+                Ok(Value::Array(plugins)) if !plugins.is_empty() => {
+                    plugins_ready = true;
+                }
+                Ok(Value::Array(_)) => {}
+                Ok(_) | Err(_) => break,
+            }
+            listed = Self::read_models(client).await?;
+            if !listed.is_empty() || plugins_ready {
+                break;
+            }
+            tokio::time::sleep(PLUGIN_POLL).await;
+        }
+        Ok(listed)
+    }
+
+    pub async fn read(client: &Client) -> Result<Self, String> {
+        let mut listed = Self::wait_for_models(client).await?;
         if listed.is_empty() {
             return Err("OpenCode has no models it can run".to_owned());
         }
+        let (default, modes) =
+            tokio::try_join!(client.get("/api/model/default"), client.get("/api/agent"))
+                .map_err(String::from)?;
         listed.sort_by(|a, b| (&a.provider_id, &a.name).cmp(&(&b.provider_id, &b.name)));
         Ok(Self {
             listed,

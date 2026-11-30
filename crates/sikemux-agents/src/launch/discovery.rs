@@ -36,10 +36,30 @@ const TIMED_OUT: &str = "version check timed out";
 const NOT_INSTALLED: &str = "a mise shim for a tool mise has not installed";
 
 fn push_agent_candidate(candidates: &mut Vec<PathBuf>, candidate: PathBuf) {
-    if candidate.is_file() && !candidates.contains(&candidate) {
-        candidates.push(candidate);
+    if candidate.is_file() {
+        if !candidates.contains(&candidate) {
+            candidates.push(candidate);
+        }
+    } else {
+        push_windows_agent_candidates(candidates, &candidate);
     }
 }
+
+#[cfg(windows)]
+fn push_windows_agent_candidates(candidates: &mut Vec<PathBuf>, candidate: &Path) {
+    if candidate.extension().is_some() {
+        return;
+    }
+    for extension in ["exe", "cmd", "bat"] {
+        let with_ext = candidate.with_extension(extension);
+        if with_ext.is_file() && !candidates.contains(&with_ext) {
+            candidates.push(with_ext);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn push_windows_agent_candidates(_candidates: &mut Vec<PathBuf>, _candidate: &Path) {}
 
 fn automatic_candidates(def: &AgentEntry) -> Vec<PathBuf> {
     if def.command.contains(['/', '\\']) || def.command.starts_with('~') {
@@ -59,6 +79,24 @@ fn automatic_candidates(def: &AgentEntry) -> Vec<PathBuf> {
         home.join(".bun/bin").join(def.command),
     ] {
         push_agent_candidate(&mut candidates, candidate);
+    }
+    #[cfg(windows)]
+    {
+        if let Some(local_app_data) = user_environment::var_os("LOCALAPPDATA").map(PathBuf::from) {
+            for dir in [
+                local_app_data.join("agy").join("bin"),
+                local_app_data.join("hermes").join("bin"),
+                local_app_data
+                    .join("Microsoft")
+                    .join("WinGet")
+                    .join("Links"),
+            ] {
+                push_agent_candidate(&mut candidates, dir.join(def.command));
+            }
+        }
+        if let Some(app_data) = user_environment::var_os("APPDATA").map(PathBuf::from) {
+            push_agent_candidate(&mut candidates, app_data.join("npm").join(def.command));
+        }
     }
     for path in def.install_paths {
         push_agent_candidate(&mut candidates, expand_home(path));

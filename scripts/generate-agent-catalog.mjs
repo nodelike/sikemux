@@ -92,6 +92,17 @@ for (const agent of agents) {
       `${agent.type} install must be null or "curl -fsSL https://… | sh"`,
     );
   if (
+    agent.installWindows !== null &&
+    !(
+      typeof agent.installWindows === "string" &&
+      (/^irm https:\/\/\S+\.ps1 \| iex$/.test(agent.installWindows) ||
+        agent.installWindows.includes("https://opencode.ai/update/api/latest/cli/opencode/"))
+    )
+  )
+    throw new Error(
+      `${agent.type} installWindows must be null or an official PowerShell install command`,
+    );
+  if (
     agent.login !== null &&
     !(
       Array.isArray(agent.login) &&
@@ -433,6 +444,7 @@ ${rustList(8, "commit_models", agent.commitMessages?.models ?? [])}
         careful_model: ${rustOption(agent.commitMessages?.careful, rustString)},
 ${rustList(8, "efforts", agent.efforts)}
         install: ${rustOption(agent.install, rustString)},
+        install_windows: ${rustOption(agent.installWindows, rustString)},
         login: ${rustOption(agent.login, (login) => `&[${login.map(rustString).join(", ")}]`)},
         update: ${rustOption(agent.update, (update) => `&[${update.map(rustString).join(", ")}]`)},
 ${rustModelsSince(agent.modelsSince)}
@@ -672,8 +684,10 @@ ${FLAGS.map((flag) => `    pub ${snake(flag)}: bool,`).join("\n")}
     pub careful_model: Option<&'static str>,
     /// The reasoning efforts the CLI's own flag takes.
     pub efforts: &'static [&'static str],
-    /// Its official install command, which puts it where its own updater expects.
+    /// Its official install command on Unix, which puts it where its own updater expects.
     pub install: Option<&'static str>,
+    /// Its official PowerShell install command on Windows.
+    pub install_windows: Option<&'static str>,
     /// The arguments that start its own sign-in.
     pub login: Option<&'static [&'static str]>,
     /// The arguments of its own updater; without one, its installer updates it.
@@ -698,6 +712,20 @@ ${FLAGS.map((flag) => `    pub ${snake(flag)}: bool,`).join("\n")}
 pub const AGENTS: &[AgentEntry] = &[
 ${agents.map(rustEntry).join("\n")}
 ];
+
+impl AgentEntry {
+    /// Its official install command for the host's operating system.
+    pub const fn install_command(&self) -> Option<&'static str> {
+        #[cfg(windows)]
+        {
+            self.install_windows
+        }
+        #[cfg(not(windows))]
+        {
+            self.install
+        }
+    }
+}
 
 impl AgentKind {
     pub const ALL: [AgentKind; ${agents.length}] = [
