@@ -39,6 +39,9 @@ import java.util.concurrent.LinkedBlockingQueue;
  */
 public final class Main {
     private static final int MAX_DEPTH = 128;
+    private static final int PREFETCH_STRATEGY =
+            AccessibilityNodeInfo.FLAG_PREFETCH_DESCENDANTS_BREADTH_FIRST
+                    | AccessibilityNodeInfo.FLAG_PREFETCH_UNINTERRUPTIBLE;
 
     private final UiAutomation automation;
     private final PrintStream out;
@@ -200,6 +203,33 @@ public final class Main {
         return pkg == null ? "" : pkg.toString();
     }
 
+    private AccessibilityNodeInfo activeRoot() {
+        if (Build.VERSION.SDK_INT >= 33) {
+            try {
+                List<AccessibilityWindowInfo> windows = automation.getWindows();
+                if (windows != null) {
+                    for (AccessibilityWindowInfo window : windows) {
+                        if (window != null && window.isActive()) {
+                            AccessibilityNodeInfo root = window.getRoot(PREFETCH_STRATEGY);
+                            if (root != null) {
+                                return root;
+                            }
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return automation.getRootInActiveWindow();
+    }
+
+    private static AccessibilityNodeInfo childOf(AccessibilityNodeInfo node, int index) {
+        if (Build.VERSION.SDK_INT >= 33) {
+            return node.getChild(index, PREFETCH_STRATEGY);
+        }
+        return node.getChild(index);
+    }
+
     private WindowTree fallbackWindowTree(String preferredPkg) {
         try {
             List<AccessibilityWindowInfo> windows = automation.getWindows();
@@ -215,11 +245,15 @@ public final class Main {
             apps.sort((a, b) -> Integer.compare(b.getLayer(), a.getLayer()));
             WindowTree any = null;
             for (AccessibilityWindowInfo window : apps) {
-                AccessibilityNodeInfo candidate = window.getRoot();
+                AccessibilityNodeInfo candidate = Build.VERSION.SDK_INT >= 33
+                        ? window.getRoot(PREFETCH_STRATEGY)
+                        : window.getRoot();
                 if (candidate == null) {
                     continue;
                 }
-                candidate.refresh();
+                if (Build.VERSION.SDK_INT < 33) {
+                    candidate.refresh();
+                }
                 JSONArray candidateNodes = new JSONArray();
                 if (!walk(candidate, candidateNodes, 0)) {
                     continue;
@@ -241,15 +275,15 @@ public final class Main {
         if (refresh) {
             clearCache();
         }
-        AccessibilityNodeInfo root = automation.getRootInActiveWindow();
+        AccessibilityNodeInfo root = activeRoot();
         for (int tries = 0; root == null && tries < 30; tries++) {
             if (tries == 0) {
                 clearCache();
             }
             Thread.sleep(50);
-            root = automation.getRootInActiveWindow();
+            root = activeRoot();
         }
-        if (refresh && root != null) {
+        if (refresh && root != null && Build.VERSION.SDK_INT < 33) {
             root.refresh();
         }
         JSONArray nodes = new JSONArray();
@@ -257,9 +291,11 @@ public final class Main {
         if (!useful) {
             if (!refresh) {
                 clearCache();
-                AccessibilityNodeInfo fresh = automation.getRootInActiveWindow();
+                AccessibilityNodeInfo fresh = activeRoot();
                 if (fresh != null) {
-                    fresh.refresh();
+                    if (Build.VERSION.SDK_INT < 33) {
+                        fresh.refresh();
+                    }
                     JSONArray freshNodes = new JSONArray();
                     if (walk(fresh, freshNodes, 0)) {
                         root = fresh;
@@ -383,7 +419,7 @@ public final class Main {
             }
         }
         for (int i = 0; i < node.getChildCount(); i++) {
-            if (walk(node.getChild(i), nodes, depth + 1)) {
+            if (walk(childOf(node, i), nodes, depth + 1)) {
                 useful = true;
             }
         }
@@ -485,7 +521,7 @@ public final class Main {
         MotionEvent event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, fingers, properties, coords,
                 0, 0, 1, 1, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0);
         try {
-            automation.injectInputEvent(event, true);
+            automation.injectInputEvent(event, false);
         } finally {
             event.recycle();
         }

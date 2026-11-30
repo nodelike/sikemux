@@ -48,12 +48,15 @@ const KEYBOARD_READS: usize = 20;
 /// How many pictures, a step apart, to wait for a turn to come round: three seconds.
 const TURN_READS: usize = 20;
 
-/// How long to wait between two looks at a device.
+/// How long to wait between two looks at a device, and wall-clock caps on waiting
+/// for a change or for a continuously animating screen to settle.
 #[derive(Clone, Copy)]
 pub(crate) struct Steps {
     pub settle: Duration,
     pub turn: Duration,
     pub empty: Duration,
+    pub change_budget: Duration,
+    pub settle_budget: Duration,
 }
 
 impl Steps {
@@ -61,6 +64,8 @@ impl Steps {
         settle: Duration::from_millis(300),
         turn: Duration::from_millis(150),
         empty: Duration::from_millis(100),
+        change_budget: Duration::from_millis(1500),
+        settle_budget: Duration::from_millis(2500),
     };
     /// For a stand-in helper in tests, whose screen never moves.
     #[cfg(all(test, unix))]
@@ -68,6 +73,8 @@ impl Steps {
         settle: Duration::from_millis(10),
         turn: Duration::from_millis(10),
         empty: Duration::from_millis(10),
+        change_budget: Duration::from_secs(5),
+        settle_budget: Duration::from_secs(5),
     };
 }
 
@@ -2303,13 +2310,18 @@ async fn settle_read(
     device: &Device,
     before: Option<&Read>,
 ) -> Result<Read, String> {
+    let steps = manager.steps();
     let mut latest = read_screen(manager, device).await?;
     if let Some(before) = before {
+        let change_started = Instant::now();
         for _ in 0..CHANGE_READS {
-            if &latest != before || near_deadline() {
+            if &latest != before
+                || near_deadline()
+                || change_started.elapsed() >= steps.change_budget
+            {
                 break;
             }
-            pause(manager.steps().settle).await?;
+            pause(steps.settle).await?;
             latest = read_screen(manager, device).await?;
         }
     }
@@ -2320,13 +2332,14 @@ async fn settle_read(
             && !is_launching(read)
             && before.is_none_or(|before| !before.elements.is_empty() || before.app != read.app)
     };
+    let settle_started = Instant::now();
     let mut reads = 1;
     let mut empty_reads = 0;
     while !near_deadline() {
         let step = if retry_empty(&latest) && empty_reads < EMPTY_READS {
-            manager.steps().empty
+            steps.empty
         } else {
-            manager.steps().settle
+            steps.settle
         };
         pause(step).await?;
         let next = read_screen(manager, device).await?;
@@ -2338,7 +2351,11 @@ async fn settle_read(
         let settled = next == latest && !opening && !waiting_empty;
         latest = next;
         reads += 1;
-        if settled || (reads >= SETTLE_READS && !opening) {
+        if settled
+            || (!opening
+                && !waiting_empty
+                && (reads >= SETTLE_READS || settle_started.elapsed() >= steps.settle_budget))
+        {
             break;
         }
     }

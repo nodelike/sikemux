@@ -11,11 +11,15 @@ use super::SimulatorManager;
 static REAL_DEVICE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn helper(script: &str) -> (TempDir, Arc<SimulatorManager>) {
+    helper_with_steps(script, Steps::STAND_IN)
+}
+
+fn helper_with_steps(script: &str, steps: Steps) -> (TempDir, Arc<SimulatorManager>) {
     let dir = tempfile::tempdir().expect("temp dir");
     let path = dir.path().join("sikemux-sim");
     std::fs::write(&path, script).expect("write helper");
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-    (dir, SimulatorManager::with_helper(path, Steps::STAND_IN))
+    (dir, SimulatorManager::with_helper(path, steps))
 }
 
 /// The helper built beside the tests, as `SIKEMUX_SIM_EXECUTABLE` names it. The manager throws
@@ -2914,6 +2918,119 @@ done
         )
         .unwrap_err()
         .contains("inside the project"));
+    }
+
+    #[test]
+    fn settle_read_caps_continuously_animating_screens_without_snapping_transitions() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("requests");
+        let mode = dir.path().join("mode");
+        let tick = dir.path().join("tick");
+        std::fs::write(&mode, "practice").unwrap();
+        std::fs::write(&tick, "0").unwrap();
+        let script = format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> '{log}'
+  id=$(printf '%s' "$line" | sed -E 's/.*"id":([0-9]+).*/\1/')
+  case "$line" in
+    *'"type":"devices"'*) echo "{{\"id\":$id,\"type\":\"result\",\"devices\":[{{\"udid\":\"U1\",\"name\":\"iPhone 17\",\"runtime\":\"iOS 27.0\",\"state\":\"booted\"}}]}}" ;;
+    *'"type":"screen"'*) echo "{{\"id\":$id,\"type\":\"result\",\"width\":402,\"height\":874,\"scale\":3}}" ;;
+    *'"type":"tap"'*)
+      cur=$(cat '{mode}')
+      if [ "$cur" = "practice" ]; then
+        printf 'animating' > '{mode}'
+        printf '0' > '{tick}'
+      else
+        printf 'transition' > '{mode}'
+        printf '0' > '{tick}'
+      fi
+      echo "{{\"id\":$id,\"type\":\"result\"}}"
+      ;;
+    *'"type":"tree"'*)
+      cur=$(cat '{mode}')
+      if [ "$cur" = "practice" ]; then
+        echo "{{\"id\":$id,\"type\":\"result\",\"elements\":[{{\"type\":\"Application\",\"label\":\"Academy\",\"frame\":{{\"x\":0,\"y\":0,\"width\":402,\"height\":874}},\"children\":[{{\"type\":\"Button\",\"label\":\"Rehearse\",\"enabled\":true,\"frame\":{{\"x\":150,\"y\":800,\"width\":100,\"height\":44}}}}]}}]}}"
+      elif [ "$cur" = "animating" ]; then
+        sleep 0.05
+        n=$(cat '{tick}')
+        n=$((n + 1))
+        printf '%s' "$n" > '{tick}'
+        echo "{{\"id\":$id,\"type\":\"result\",\"elements\":[{{\"type\":\"Application\",\"label\":\"Academy\",\"frame\":{{\"x\":0,\"y\":0,\"width\":402,\"height\":874}},\"children\":[{{\"type\":\"StaticText\",\"label\":\"0:$n\",\"enabled\":true,\"frame\":{{\"x\":300,\"y\":150,\"width\":60,\"height\":24}}}},{{\"type\":\"Button\",\"label\":\"Set up a call\",\"enabled\":true,\"frame\":{{\"x\":40,\"y\":480,\"width\":320,\"height\":48}}}}]}}]}}"
+      else
+        n=$(cat '{tick}')
+        n=$((n + 1))
+        printf '%s' "$n" > '{tick}'
+        if [ "$n" -le 2 ]; then
+          y=$((300 + n * 40))
+          echo "{{\"id\":$id,\"type\":\"result\",\"elements\":[{{\"type\":\"Application\",\"label\":\"Academy\",\"frame\":{{\"x\":0,\"y\":0,\"width\":402,\"height\":874}},\"children\":[{{\"type\":\"StaticText\",\"label\":\"Opening\",\"enabled\":true,\"frame\":{{\"x\":40,\"y\":$y,\"width\":200,\"height\":32}}}}]}}]}}"
+        else
+          echo "{{\"id\":$id,\"type\":\"result\",\"elements\":[{{\"type\":\"Application\",\"label\":\"Academy\",\"frame\":{{\"x\":0,\"y\":0,\"width\":402,\"height\":874}},\"children\":[{{\"type\":\"StaticText\",\"label\":\"Call Setup Ready\",\"enabled\":true,\"frame\":{{\"x\":40,\"y\":120,\"width\":260,\"height\":32}}}}]}}]}}"
+        fi
+      fi
+      ;;
+    *) echo "{{\"id\":$id,\"type\":\"result\"}}" ;;
+  esac
+done
+"#,
+            log = log.display(),
+            mode = mode.display(),
+            tick = tick.display(),
+        );
+        let steps = crate::tools::Steps {
+            settle: std::time::Duration::from_millis(20),
+            turn: std::time::Duration::from_millis(10),
+            empty: std::time::Duration::from_millis(10),
+            change_budget: std::time::Duration::from_millis(200),
+            settle_budget: std::time::Duration::from_millis(180),
+        };
+        let (helper_dir, manager) = super::helper_with_steps(&script, steps);
+        let _keep = (dir, helper_dir);
+        let call = |method: &str, params: serde_json::Value| {
+            run_now(&manager, "agent-anim", "/tmp", method, &params)
+        };
+        let tree_reads = || {
+            std::fs::read_to_string(&log)
+                .unwrap()
+                .lines()
+                .filter(|line| line.contains(r#""type":"tree""#))
+                .count()
+        };
+
+        call("sim.attach", json!({ "device": "iPhone 17" })).expect("attach");
+
+        // 1. Tapping onto a continuously animating screen caps settle reads by wall-clock budget.
+        let before_anim = tree_reads();
+        let rehearse = call("sim.tap", json!({ "label": "Rehearse", "report": "full" }))
+            .expect("tap onto animating screen");
+        let anim_reads = tree_reads() - before_anim;
+        assert!(
+            anim_reads < 8,
+            "continuous animation must stop at settle_budget instead of burning all 12 reads (saw {anim_reads})"
+        );
+        assert!(
+            rehearse["elements"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|el| el.as_str().is_some_and(|s| s.contains("Set up a call"))),
+            "animating screen should still return its live elements: {rehearse}"
+        );
+
+        // 2. Normal multi-frame transition settles onto the final screen instead of snapping mid-animation.
+        let setup = call(
+            "sim.tap",
+            json!({ "label": "Set up a call", "report": "full" }),
+        )
+        .expect("tap onto transitioning screen");
+        assert!(
+            setup["elements"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|el| el.as_str().is_some_and(|s| s.contains("Call Setup Ready"))),
+            "normal animated transition should settle onto final screen: {setup}"
+        );
     }
 
     /// An agent's whole round on a real simulator:
