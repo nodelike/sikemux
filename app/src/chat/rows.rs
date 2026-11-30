@@ -203,10 +203,25 @@ pub(super) fn row(
             .letters
             .iter()
             .all(|letter| letter.kind == LetterKind::Trigger);
+    let follows_team_letter = team_open
+        && opens_run.is_none()
+        && before.is_some_and(|before| {
+            let before_shown = team.is_none_or(|team| {
+                looks.reading.team_all(&team.id)
+                    || team::line_of(from_here, &team.id).is_none_or(|line| message.id != line.from)
+            });
+            before_shown
+                && !before.message.letters.is_empty()
+                && before
+                    .message
+                    .letters
+                    .iter()
+                    .any(|letter| letter.kind != LetterKind::Answer && letter.trigger.is_none())
+        });
     let content = if triggered {
         fired(row, pen, looks, window, cx)
     } else if lettered {
-        letters(row, pen, looks, window, cx)
+        letters(row, follows_team_letter, pen, looks, window, cx)
     } else if user {
         let editing = looks
             .reading
@@ -416,7 +431,7 @@ pub(super) fn fired(
         .children(drawn)
 }
 
-/// A trigger that came due: a line with its name, which opens onto its prompt in a bubble
+/// A trigger that came due: a line with its name, which opens onto its prompt
 /// and the webhook request that fired it.
 fn trigger_letter(
     row: &ChatRow,
@@ -445,10 +460,7 @@ fn trigger_letter(
     let opened = unfolding(&key, open, window, cx, |window, cx| {
         let prompt = row.doc(&letter_doc(ix)).map(|doc| {
             let look = looks.styles.borrow().user.clone();
-            sent_bubble(
-                pen.markdown_with(&look, id.clone(), &doc.markdown, window, cx),
-                looks,
-            )
+            pen.markdown_with(&look, id.clone(), &doc.markdown, window, cx)
         });
         let request = trigger.request.as_ref().map(|request| {
             let body = row.doc(&request_doc(ix)).map(|doc| {
@@ -458,15 +470,24 @@ fn trigger_letter(
             });
             fired_request(&format!("request:{id}"), request, body, looks, &t)
         });
-        div()
-            .flex()
-            .flex_col()
-            .items_start()
-            .gap(SPACE_1H)
-            .children(prompt)
-            .children(request)
+        div().w_full().min_w_0().pt(SPACE_1).child(letter_frame(
+            looks,
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(SPACE_1H)
+                .children(prompt)
+                .children(request),
+        ))
     });
-    from(line, row, None, looks)
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .child(letter_header(line, row, looks))
         .children(opened)
         .into_any_element()
 }
@@ -500,8 +521,7 @@ fn unfolding(
     })
 }
 
-/// A message a turn came to, folded to a line saying who it went to, which opens onto it in a
-/// bubble.
+/// A message a turn came to, folded to a line saying who it went to, which opens onto it flatly.
 fn sent_letter(
     row: &ChatRow,
     part: &str,
@@ -544,10 +564,10 @@ fn sent_letter(
             pen.markdown_with(&look, id.clone(), &doc.markdown, window, cx)
         });
         div()
-            .flex()
-            .max_w(relative(0.78))
+            .w_full()
+            .min_w_0()
             .pt(SPACE_1H)
-            .children(text.map(|text| sent_bubble(text, looks)))
+            .children(text.map(|text| letter_frame(looks, text)))
     });
     div()
         .flex()
@@ -558,9 +578,7 @@ fn sent_letter(
         .into_any_element()
 }
 
-/// What another agent or a trigger sent: who over its bubble at the left, and when at the
-/// line's end.
-fn from(who: impl IntoElement, row: &ChatRow, body: Option<AnyElement>, looks: &Looks) -> Div {
+fn letter_header(who: impl IntoElement, row: &ChatRow, looks: &Looks) -> Div {
     let when = row.message.sent_at.and_then(meta::clock).map(|when| {
         div()
             .ml_auto()
@@ -570,38 +588,54 @@ fn from(who: impl IntoElement, row: &ChatRow, body: Option<AnyElement>, looks: &
             .child(when)
     });
     div()
-        .max_w(relative(0.78))
+        .w_full()
+        .min_w_0()
+        .h(px(22.))
         .flex()
-        .flex_col()
-        .items_start()
-        .gap(SPACE_1H)
-        .child(
-            div()
-                .w_full()
-                .h(px(22.))
-                .flex()
-                .items_center()
-                .gap(SPACE_2)
-                .text_size(crate::theme::ui_text(TEXT_XS_H))
-                .text_color(looks.quiet)
-                .child(who)
-                .children(when),
-        )
-        .children(body.map(|body| sent_bubble(body, looks)))
+        .items_center()
+        .gap(SPACE_2)
+        .text_size(crate::theme::ui_text(TEXT_XS_H))
+        .text_color(looks.quiet)
+        .child(who)
+        .children(when)
 }
 
-/// What another agent or a trigger said, in a bubble at the left.
-fn sent_bubble(body: AnyElement, looks: &Looks) -> Div {
-    div()
-        .max_w_full()
-        .px(px(14.))
-        .py(SPACE_2H)
-        .rounded(BUBBLE_RADIUS)
-        .rounded_bl(SPACE_1H)
-        .border(crate::theme::border())
-        .border_color(looks.line)
-        .bg(looks.asked)
-        .child(body)
+fn letter_frame(looks: &Looks, body: impl IntoElement) -> Div {
+    div().w_full().min_w_0().pl(SPACE_1).child(
+        div()
+            .w_full()
+            .min_w_0()
+            .pl(SPACE_3)
+            .py(SPACE_0)
+            .border_l(crate::theme::border())
+            .border_color(looks.rule)
+            .child(body),
+    )
+}
+
+/// What another agent sent: sender and timestamp over a flat indented body.
+fn from(
+    who: impl IntoElement,
+    row: &ChatRow,
+    body: Option<AnyElement>,
+    separated: bool,
+    looks: &Looks,
+) -> Div {
+    let entry = div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(SPACE_1)
+        .when(separated, |entry| {
+            entry
+                .pt(SPACE_2)
+                .border_t(crate::theme::border())
+                .border_color(looks.rule)
+        })
+        .child(letter_header(who, row, looks))
+        .children(body);
+    letter_frame(looks, entry)
 }
 
 /// The webhook request that fired a trigger: one line saying what it was, which opens onto
@@ -721,6 +755,7 @@ pub(super) fn fired_request(
 /// the agent as one message: each drawn as what it is rather than as the text the agent reads.
 pub(super) fn letters(
     row: &ChatRow,
+    follows_letter: bool,
     pen: &Pen,
     looks: &Drawn,
     window: &mut Window,
@@ -729,6 +764,7 @@ pub(super) fn letters(
     let letters = &row.message.letters;
     let mut drawn = Vec::with_capacity(letters.len());
     let mut ix = 0;
+    let mut prev_was_message = follows_letter;
     while let Some(letter) = letters.get(ix) {
         let letter_row = match letter.kind {
             LetterKind::Answer => {
@@ -740,12 +776,14 @@ pub(super) fn letters(
                     .count();
                 let answers = rest.get(..run).unwrap_or_default();
                 drawn.push(answer_thread(row, answers, ix, pen, looks, window, cx));
+                prev_was_message = false;
                 ix += run;
                 continue;
             }
             LetterKind::Message | LetterKind::Trigger => {
                 if let Some(trigger) = &letter.trigger {
                     drawn.push(trigger_letter(row, ix, trigger, pen, looks, window, cx));
+                    prev_was_message = false;
                     ix += 1;
                     continue;
                 }
@@ -774,7 +812,9 @@ pub(super) fn letters(
                     )),
                     None => div(),
                 };
-                from(who, row, text, looks).into_any_element()
+                let separated = prev_was_message;
+                prev_was_message = true;
+                from(who, row, text, separated, looks).into_any_element()
             }
         };
         drawn.push(letter_row);
@@ -784,7 +824,7 @@ pub(super) fn letters(
         .w_full()
         .flex()
         .flex_col()
-        .gap(SPACE_3H)
+        .gap(SPACE_2)
         .min_w_0()
         .children(drawn)
 }

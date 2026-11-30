@@ -67,7 +67,7 @@ fn sent(at: u64, mine: bool) -> Option<String> {
     })
 }
 
-/// When a message came, as the line over a teammate's bubble says it.
+/// When a message came, as the line over a teammate's message says it.
 pub fn clock(at: u64) -> Option<String> {
     sent(at, true)
 }
