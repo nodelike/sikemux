@@ -2,7 +2,6 @@ import { initWasm, Resvg } from "@resvg/resvg-wasm";
 import wasm from "@resvg/resvg-wasm/index_bg.wasm";
 
 import markSvg from "../../../../../brand/mark/mark-white.svg";
-import lockupSvg from "../../../../../brand/wordmark/lockup-white.svg";
 import regular from "../../../../../helpers/notch/Fonts/Figtree_400Regular.ttf";
 import medium from "../../../../../helpers/notch/Fonts/Figtree_500Medium.ttf";
 import semibold from "../../../../../helpers/notch/Fonts/Figtree_600SemiBold.ttf";
@@ -19,10 +18,12 @@ export interface Card {
 }
 
 const LEFT = 70;
-const TITLE = { width: 530, height: 340, sizes: [92, 76, 64, 54, 46] };
-const TITLE_MIDDLE = 330;
-const BY_LINE = 562;
+const TITLE = { width: 530, height: 370, sizes: [92, 76, 64, 54, 46] };
+const BY_GAP = 48;
 const BY_SIZE = 27;
+const AVATAR_RADIUS = 19;
+const AVATAR_OFFSET = 9;
+const CAP_RATIO = 0.72;
 const NAME_WIDTH = 300;
 const INK = "#fff";
 const NAME_INK = "#eeecf4";
@@ -56,38 +57,39 @@ function place(svg: string, x: number, y: number, height: number): string {
   return `<svg x="${x}" y="${y}" width="${(wide / tall) * height}" height="${height}" viewBox="${box}">${drawing}</svg>`;
 }
 
-function titleLines(title: string): string {
-  const { size, lines } = layTitle(fonts[600], title, TITLE);
-  const apart = size * LINE_HEIGHT;
-  const first = TITLE_MIDDLE - ((lines.length - 1) * apart) / 2 + size * 0.3;
-  const spacing = `letter-spacing="${size * TITLE_SPACING}"`;
-  return lines
-    .map((line, i) =>
-      text(line, LEFT, first + i * apart, size, 600, INK, spacing),
-    )
-    .join("");
-}
-
-function byLine(sharedBy: string | null): string {
-  const drawn = sharedBy && fonts[500].drawable(sharedBy);
-  if (!drawn) return text(KIND, LEFT, BY_LINE, BY_SIZE, 400, KIND_INK);
-  const name = shorten(fonts[500], drawn, BY_SIZE, NAME_WIDTH);
+function byLine(author: string | null, y: number): string {
+  if (!author) return text(KIND, LEFT, y, BY_SIZE, 400, KIND_INK);
+  const name = shorten(fonts[500], author, BY_SIZE, NAME_WIDTH);
   const initial = (Array.from(name)[0] ?? "").toUpperCase();
   const after = 124 + fonts[500].width(name, BY_SIZE) + 14;
   return [
-    `<circle cx="91" cy="${BY_LINE - 9}" r="19" fill="#23232a"/>`,
-    text(
-      initial,
-      91,
-      BY_LINE - 1.5,
-      21,
-      600,
-      "#cdb6ff",
-      'text-anchor="middle"',
-    ),
-    text(name, 124, BY_LINE, BY_SIZE, 500, NAME_INK),
-    text(`·  ${KIND}`, after, BY_LINE, BY_SIZE, 400, KIND_INK),
+    `<circle cx="91" cy="${y - AVATAR_OFFSET}" r="${AVATAR_RADIUS}" fill="#23232a"/>`,
+    text(initial, 91, y - 1.5, 21, 600, "#cdb6ff", 'text-anchor="middle"'),
+    text(name, 124, y, BY_SIZE, 500, NAME_INK),
+    text(`·  ${KIND}`, after, y, BY_SIZE, 400, KIND_INK),
   ].join("");
+}
+
+function leftColumn(title: string, sharedBy: string | null): string {
+  const { size, lines } = layTitle(fonts[600], title, TITLE);
+  const apart = size * LINE_HEIGHT;
+  const cap = size * CAP_RATIO;
+  const titleHeight = cap + (lines.length - 1) * apart;
+  const author = sharedBy ? fonts[500].drawable(sharedBy) : null;
+  const byAbove = author ? AVATAR_RADIUS + AVATAR_OFFSET : BY_SIZE * CAP_RATIO;
+  const byBelow = author ? AVATAR_RADIUS - AVATAR_OFFSET : 0;
+  const totalHeight = titleHeight + BY_GAP + byAbove + byBelow;
+  const first = (HEIGHT - totalHeight) / 2 + cap;
+  const last = first + (lines.length - 1) * apart;
+  const byY = last + BY_GAP + byAbove;
+  const spacing = `letter-spacing="${size * TITLE_SPACING}"`;
+  return (
+    lines
+      .map((line, i) =>
+        text(line, LEFT, first + i * apart, size, 600, INK, spacing),
+      )
+      .join("") + byLine(author, byY)
+  );
 }
 
 /** What stands over the figure, and where the figure is: with the mark alone when the title is in letters Figtree lacks. */
@@ -99,11 +101,7 @@ function compose({ title, sharedBy }: Card) {
       at: { x: WIDTH / 2, y: HEIGHT / 2, radius: 285 },
     };
   return {
-    over:
-      place(markSvg, 856, 271, 88) +
-      place(lockupSvg, LEFT, 60, 36) +
-      titleLines(drawn) +
-      byLine(sharedBy),
+    over: place(markSvg, 856, 271, 88) + leftColumn(drawn, sharedBy),
     at: { x: 900, y: HEIGHT / 2, radius: 270 },
   };
 }
