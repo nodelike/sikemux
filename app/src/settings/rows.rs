@@ -68,11 +68,6 @@ pub fn section_with(
 ) -> AnyElement {
     let t = Tokens::get(cx);
     let title: SharedString = title.into();
-    let revealed = (cx
-        .try_global::<Reveal>()
-        .and_then(|reveal| reveal.0.clone()))
-    .filter(|(section, _)| !title.is_empty() && *section == title.as_ref())
-    .map(|(_, at)| at);
     let named = !title.is_empty()
         && cx
             .try_global::<Shown>()
@@ -135,20 +130,26 @@ pub fn section_with(
         .when(flash, |sheet| sheet.bg(t.surface_chosen))
         .when(headed, |sheet| sheet.child(heading))
         .child(div().mb(px(-1.)).flex().flex_col().child(body))
-        .when_some(revealed, |sheet, at| {
-            sheet.child(
-                canvas(
-                    move |bounds, window, _| {
-                        at.set(Some(bounds));
-                        window.refresh();
-                    },
-                    |_, _, _, _| {},
-                )
-                .absolute()
-                .size_full(),
-            )
-        })
+        .children(reveal_mark(&title, cx))
         .into_any_element()
+}
+
+/// Marks where `section` is drawn when a search wants it scrolled to, for a
+/// part of a page that has no heading of its own.
+pub fn reveal_mark(section: &str, cx: &App) -> Option<AnyElement> {
+    if section.is_empty() {
+        return None;
+    }
+    let (_, at) =
+        (cx.try_global::<Reveal>()?.0.clone()).filter(|(wanted, _)| *wanted == section)?;
+    let mark = canvas(
+        move |bounds, window, _| {
+            at.set(Some(bounds));
+            window.refresh();
+        },
+        |_, _, _, _| {},
+    );
+    Some(mark.absolute().size_full().into_any_element())
 }
 
 /// A section with no heading, for one that is one picture of itself.

@@ -1002,6 +1002,11 @@ fn knob(state: &Entity<SliderState>) -> gpui_kit::Div {
     div().w(px(220.)).child(Slider::new(state))
 }
 
+/// Whether this desktop is Omarchy, so the Picture view offers to follow its background.
+pub(in crate::settings) fn on_omarchy(bench: &Workbench) -> bool {
+    omarchy(bench).0
+}
+
 /// Whether this desktop is Omarchy, and whether the panes show its background.
 fn omarchy(bench: &Workbench) -> (bool, bool) {
     let on = (bench.reads.themes.iter()).any(|summary| summary.source == ThemeSource::Omarchy);
@@ -1305,7 +1310,11 @@ pub fn render(
             access,
             cx,
         ),
-        rows::card(lit("Reset appearance"), reset_row, cx),
+        div()
+            .relative()
+            .child(rows::card(lit("Reset appearance"), reset_row, cx))
+            .children(rows::reveal_mark("Reset appearance", cx))
+            .into_any_element(),
     ]
 }
 

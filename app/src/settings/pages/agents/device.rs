@@ -6,8 +6,8 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::Disableable;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, AnyElement, App, Context, Div, Entity, InteractiveElement, ParentElement,
-    SharedString, Styled, Window,
+    div, AnyElement, App, Context, Div, Entity, InteractiveElement, ParentElement, SharedString,
+    Styled, Window,
 };
 use serde_json::Value;
 use sikemux_simulator::SimStatus;
@@ -15,13 +15,16 @@ use sikemux_view::notch::NotchSettings;
 use sikemux_view::notch::{NotchDisplays, NotchFullScreen, NotchOpenWith, NotchPeeks};
 use sikemux_view::prefs::PreferenceChange;
 use std::cell::Cell;
+use std::path::Path;
+use std::time::{Duration, Instant};
 
+use crate::icons::Icon;
 use crate::settings::index::Page::{Developer, General};
 use crate::settings::index::Sub::Notch;
 use crate::settings::index::{row, section, within, Entry};
 use crate::settings::rows::{self, Choice};
-use crate::theme::{Tokens, SPACE_2, SPACE_4, TEXT_2XS_H};
-use crate::ui::{self, Clicks};
+use crate::theme::SPACE_4;
+use crate::ui::{self, Clicks, Tone};
 use crate::voice::Phase;
 use crate::workbench::Workbench;
 
@@ -43,23 +46,22 @@ pub(in crate::settings) const ENTRIES: &[Entry] = &[
     section(Developer, "Phones and simulators", "ios simulator android emulator iphone ipad xcode devicehub phone mobile avd pixel sdk adb"),
     row(Developer, "Phones and simulators", "Let agents drive simulators and Android devices", "iphone android tap swipe app test mobile simulator"),
     row(Developer, "Phones and simulators", "Show the device's frame", "bezel frame buttons"),
-    row(Developer, "Phones and simulators", "iPhone and iPad", "ios simulator xcode runtime idb helper"),
-    row(Developer, "Phones and simulators", "Android", "android emulator sdk avd adb"),
-    row(Developer, "Phones and simulators", "Xcode", "iphone and ipad xcode-select developer tools"),
-    row(Developer, "Phones and simulators", "iOS runtimes", "iphone and ipad ios version runtime"),
-    row(Developer, "Phones and simulators", "Simulator helper", "iphone and ipad download idb"),
-    row(Developer, "Phones and simulators", "Android SDK", "android emulator sdk android_home set up install download"),
-    row(Developer, "Phones and simulators", "Virtual devices", "android emulator avd pixel"),
+    row(Developer, "iPhone and iPad", "iPhone and iPad", "phones and simulators ios simulator xcode runtime idb helper"),
+    row(Developer, "Android", "Android", "phones and simulators android emulator sdk avd adb"),
+    row(Developer, "iPhone and iPad", "Xcode", "phones and simulators xcode-select developer tools"),
+    row(Developer, "iPhone and iPad", "iOS runtimes", "phones and simulators ios version runtime"),
+    row(Developer, "iPhone and iPad", "Simulator helper", "phones and simulators download idb"),
+    row(Developer, "Android", "Android SDK", "phones and simulators emulator sdk android_home set up install download"),
+    row(Developer, "Android", "Virtual devices", "phones and simulators emulator avd pixel"),
 ];
 
 pub struct Fields {
-    /// Whether the island's Advanced fold is open; a search that leads into it opens it.
-    advanced: Cell<bool>,
     /// Whether Phones and simulators shows what iPhone and iPad, and Android, run with.
     ios_open: Cell<bool>,
     android_open: Cell<bool>,
+    /// Whether a Sikemux Dev island runs, and when that was last looked at.
+    dev_island: Cell<Option<(Instant, bool)>>,
     displays: Choice,
-    open_with: Choice,
     full_screen: Choice,
     peeks: Choice,
     /// Whether the simulator can run here, once asked.
@@ -119,7 +121,21 @@ fn set_notch(bench: &Workbench, edit: impl FnOnce(&mut NotchSettings)) {
     crate::settings::set(bench, PreferenceChange::Notch(notch));
 }
 
+/// How long a look at whether Sikemux Dev runs holds.
+const DEV_ISLAND_FRESH: Duration = Duration::from_secs(2);
+
 impl Fields {
+    fn dev_island_runs(&self) -> bool {
+        if let Some((at, runs)) = self.dev_island.get() {
+            if at.elapsed() < DEV_ISLAND_FRESH {
+                return runs;
+            }
+        }
+        let runs = dev_island_holds_lock();
+        self.dev_island.set(Some((Instant::now(), runs)));
+        runs
+    }
+
     pub fn new(bench: &Workbench, window: &mut Window, cx: &mut Context<Workbench>) -> Self {
         let notch = bench.preferences().notch.clone();
         let choice = |labels: Vec<&'static str>,
@@ -136,9 +152,9 @@ impl Fields {
             )
         };
         Self {
-            advanced: Cell::new(false),
             ios_open: Cell::new(false),
             android_open: Cell::new(false),
+            dev_island: Cell::new(Some((Instant::now(), dev_island_holds_lock()))),
             sim_status: None,
             sim_setup: None,
             android: None,
@@ -162,20 +178,6 @@ impl Fields {
                     .get(at)
                     {
                         notch.displays = displays;
-                    }
-                },
-                window,
-                cx,
-            ),
-            open_with: choice(
-                vec![t!("Resting the pointer"), t!("Clicking")],
-                match notch.open_with {
-                    NotchOpenWith::Hover => 0,
-                    NotchOpenWith::Click => 1,
-                },
-                |notch, at| {
-                    if let Some(&open_with) = [NotchOpenWith::Hover, NotchOpenWith::Click].get(at) {
-                        notch.open_with = open_with;
                     }
                 },
                 window,
@@ -229,6 +231,46 @@ impl Fields {
             ),
         }
     }
+}
+
+/// Whether a Sikemux Dev build's island runs, so this one's can step aside for it. A dev build
+/// never offers to step aside for itself.
+pub(in crate::settings) fn dev_island_runs(bench: &Workbench, cx: &App) -> bool {
+    match super::fields(bench, cx) {
+        Some(fields) => fields.device.dev_island_runs(),
+        None => dev_island_holds_lock(),
+    }
+}
+
+/// Whether the dev island holds its lock in the core's state folder, as the core and the
+/// island itself tell.
+#[cfg(unix)]
+fn dev_island_holds_lock() -> bool {
+    use std::os::fd::AsRawFd;
+    if cfg!(debug_assertions) {
+        return false;
+    }
+    let Some(socket) = sikemux_corekit::default_socket_path() else {
+        return false;
+    };
+    let folder = socket
+        .parent()
+        .map_or_else(std::env::temp_dir, Path::to_path_buf);
+    let Ok(file) = std::fs::File::open(folder.join("notch.dev.lock")) else {
+        return false;
+    };
+    // SAFETY: flock only reads the descriptor of a file this function owns.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
+        // SAFETY: as above; releases the lock just taken.
+        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+        return false;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EWOULDBLOCK)
+}
+
+#[cfg(not(unix))]
+fn dev_island_holds_lock() -> bool {
+    false
 }
 
 /// A switch for one of the island's settings, off while the island is.
@@ -505,6 +547,27 @@ pub fn notch(
             ),
             cx,
         ));
+    let open_by = {
+        let this = this.clone();
+        ui::Segmented::words(
+            "notch-open-by",
+            vec![
+                (t!("Resting the pointer").into(), None),
+                (t!("Clicking").into(), None),
+            ],
+            usize::from(notch.open_with == NotchOpenWith::Click),
+        )
+        .disabled_because((!on).then(|| t!("The island is off.")))
+        .on_select(move |at: &usize, _, cx| {
+            let open_with = match at {
+                0 => NotchOpenWith::Hover,
+                _ => NotchOpenWith::Click,
+            };
+            this.update(cx, |bench, _| {
+                set_notch(bench, |notch| notch.open_with = open_with)
+            })
+        })
+    };
     let advanced = div()
         .child(rows::row(
             t!("Show on"),
@@ -512,12 +575,7 @@ pub fn notch(
             dimmed(&fields.displays),
             cx,
         ))
-        .child(rows::row(
-            t!("Open by"),
-            None,
-            dimmed(&fields.open_with),
-            cx,
-        ))
+        .child(rows::row(t!("Open by"), None, open_by, cx))
         .child(rows::row(
             t!("In full-screen apps"),
             None,
@@ -536,7 +594,7 @@ pub fn notch(
             ),
             cx,
         ))
-        .children((!cfg!(debug_assertions)).then(|| {
+        .children(fields.dev_island_runs().then(|| {
             rows::row(
                 t!("Step aside for Sikemux Dev"),
                 Some(t!("While a dev build runs, its island takes the notch.")),
@@ -550,71 +608,26 @@ pub fn notch(
                 cx,
             )
         }));
-    if lit("Advanced") {
-        fields.advanced.set(true);
-    }
+    let unfolded =
+        super::fields(bench, cx).is_some_and(|fields| fields.unfolded.contains(&ADVANCED.key));
     vec![
         rows::section(n!("Island"), None, None, lit("Island"), island, cx),
-        fold(
-            fields.advanced.get(),
-            t!("Display, opening, full screen, trackpad"),
-            lit("Advanced"),
+        super::fold(
+            ADVANCED,
+            t!("Display, opening, full screen, trackpad").into(),
+            unfolded,
             advanced,
+            lit,
             this,
             cx,
         ),
     ]
 }
 
-/// The island's Advanced section, folded to its name and what it holds until clicked.
-fn fold(
-    open: bool,
-    hint: &'static str,
-    flash: bool,
-    body: Div,
-    this: &Entity<Workbench>,
-    cx: &App,
-) -> AnyElement {
-    let t = Tokens::get(cx);
-    let this = this.clone();
-    let heading = div()
-        .id("notch-advanced")
-        .flex()
-        .items_center()
-        .gap(SPACE_2)
-        .min_h(px(22.))
-        .px(SPACE_4)
-        .pb(SPACE_2)
-        .border_b(crate::theme::border())
-        .border_color(t.border)
-        .cursor_pointer()
-        .clicks(move |_, _, cx| {
-            this.update(cx, |bench, cx| {
-                super::change_fields(bench, cx, |fields, _| {
-                    fields.device.advanced.set(!fields.device.advanced.get())
-                });
-            })
-        })
-        .child(rows::chevron("notch-advanced-chevron", open, cx))
-        .child(ui::caps(crate::i18n::tr(n!("Advanced")), cx))
-        .when(!open, |heading| {
-            heading.child(
-                div()
-                    .ml_auto()
-                    .text_size(crate::theme::ui_text(TEXT_2XS_H))
-                    .text_color(t.text_tertiary)
-                    .child(hint),
-            )
-        });
-    rows::section(
-        "",
-        None,
-        None,
-        flash,
-        div().child(heading).when(open, |shown| shown.child(body)),
-        cx,
-    )
-}
+const ADVANCED: super::Fold = super::Fold {
+    key: "notch-advanced",
+    title: n!("Advanced"),
+};
 
 /// Developer's Phones and simulators: whether agents may drive them, and what they run with.
 pub fn simulators(
@@ -625,6 +638,12 @@ pub fn simulators(
     cx: &App,
 ) -> AnyElement {
     let preferences = bench.preferences();
+    if lit(IOS) {
+        fields.ios_open.set(true);
+    }
+    if lit(ANDROID) {
+        fields.android_open.set(true);
+    }
     let body = div()
         .child(rows::row(
             t!("Let agents drive simulators and Android devices"),
@@ -641,7 +660,9 @@ pub fn simulators(
             ))
             .child(platform(
                 "simulators-ios",
-                t!("iPhone and iPad"),
+                IOS,
+                Icon::Apple,
+                ios_summary(fields),
                 &fields.ios_open,
                 |fields| &fields.ios_open,
                 simulator_rows(fields, cx),
@@ -650,7 +671,9 @@ pub fn simulators(
             ))
             .child(platform(
                 "simulators-android",
-                t!("Android"),
+                ANDROID,
+                Icon::Android,
+                android_summary(bench, fields, cx),
                 &fields.android_open,
                 |fields| &fields.android_open,
                 android_rows(bench, fields, this, cx),
@@ -662,16 +685,86 @@ pub fn simulators(
         n!("Phones and simulators"),
         None,
         None,
-        lit("Phones and simulators"),
+        lit("Phones and simulators") || lit(IOS) || lit(ANDROID),
         body,
         cx,
     )
 }
 
-/// A phone platform's row, folded to its name until clicked open on what it runs with.
+const IOS: &str = n!("iPhone and iPad");
+const ANDROID: &str = n!("Android");
+
+/// How the iPhone and iPad simulators stand, in a line.
+fn ios_summary(fields: &Fields) -> (Tone, String) {
+    if let Some(status) = fields.sim_status.as_ref().filter(|status| !status.usable()) {
+        let reason = status.reason.clone();
+        return (
+            Tone::Failed,
+            reason.unwrap_or_else(|| t!("The iOS Simulator is not available here.").to_owned()),
+        );
+    }
+    let setup = match (&fields.sim_status, &fields.sim_setup) {
+        (None, _) | (_, None) => return (Tone::Idle, t!("Checking…").to_owned()),
+        (_, Some(None)) => {
+            return (
+                Tone::Failed,
+                t!("Could not read the developer tools.").to_owned(),
+            )
+        }
+        (_, Some(Some(setup))) => setup,
+    };
+    let Some(xcode) = setup["xcode"]
+        .as_str()
+        .filter(|path| !path.contains("CommandLineTools"))
+    else {
+        return (Tone::Pending, t!("Needs Xcode.").to_owned());
+    };
+    let app = Path::new(xcode)
+        .ancestors()
+        .find_map(|folder| folder.to_str()?.strip_suffix(".app"))
+        .and_then(|app| Path::new(app).file_name()?.to_str())
+        .unwrap_or("Xcode");
+    let runtimes = setup["runtimes"].as_array().map_or(0, Vec::len);
+    match runtimes {
+        0 => (Tone::Pending, t!("{app} · No iOS versions yet", app = app)),
+        1 => (Tone::Ok, t!("{app} · 1 iOS version", app = app)),
+        count => (
+            Tone::Ok,
+            t!("{app} · {count} iOS versions", app = app, count = count),
+        ),
+    }
+}
+
+/// How the Android emulator stands, in a line.
+fn android_summary(bench: &Workbench, fields: &Fields, cx: &App) -> (Tone, String) {
+    if let Some((_, fraction)) = bench.sims.read(cx).android_setup() {
+        let percent = (fraction * 100.).round();
+        return (
+            Tone::Pending,
+            t!("Setting up… {percent}%", percent = percent),
+        );
+    }
+    let Some(android) = &fields.android else {
+        return (Tone::Idle, t!("Checking…").to_owned());
+    };
+    if android["sdk"].as_str().is_none() {
+        return (Tone::Pending, t!("Needs the Android SDK.").to_owned());
+    }
+    let devices = android["devices"].as_array().map_or(0, Vec::len);
+    match devices {
+        0 => (Tone::Pending, t!("No virtual devices yet").to_owned()),
+        1 => (Tone::Ok, t!("1 virtual device").to_owned()),
+        count => (Tone::Ok, t!("{count} virtual devices", count = count)),
+    }
+}
+
+/// A phone platform's row with how it stands, folded until clicked open on what it runs with.
+#[allow(clippy::too_many_arguments)]
 fn platform(
     id: &'static str,
     label: &'static str,
+    brand: Icon,
+    (tone, summary): (Tone, String),
     open: &Cell<bool>,
     cell: fn(&Fields) -> &Cell<bool>,
     details: Vec<Div>,
@@ -680,6 +773,7 @@ fn platform(
 ) -> Div {
     let shown = open.get();
     let this = this.clone();
+    let mark = super::lead(Some(tone), super::tile(brand, false, cx), cx);
     let toggle = div()
         .id(id)
         .cursor_pointer()
@@ -691,13 +785,18 @@ fn platform(
                 });
             })
         })
-        .child(rows::row(
-            label,
-            None,
+        .child(rows::row_with(
+            Some(mark),
+            crate::i18n::tr(label),
+            Some(summary.into()),
             rows::chevron(format!("{id}-chevron"), shown, cx),
             cx,
         ));
-    div().child(toggle).when(shown, |platform| {
-        platform.child(div().pl(SPACE_4).children(details))
-    })
+    div()
+        .relative()
+        .child(toggle)
+        .when(shown, |platform| {
+            platform.child(div().pl(SPACE_4).children(details))
+        })
+        .children(rows::reveal_mark(label, cx))
 }

@@ -76,7 +76,11 @@ impl Sub {
 
 /// Sections only the Mac has, on pages every system has: dictation, the notch and the
 /// simulators. Other systems neither show them nor find them.
-const MAC_ONLY_SECTIONS: &[(Page, &str)] = &[(Developer, "Phones and simulators")];
+const MAC_ONLY_SECTIONS: &[(Page, &str)] = &[
+    (Developer, "Phones and simulators"),
+    (Developer, "iPhone and iPad"),
+    (Developer, "Android"),
+];
 
 /// Rows only the Mac has, on pages every system has.
 const MAC_ONLY_ROWS: &[(Page, &str)] = &[
@@ -275,13 +279,27 @@ fn entries() -> impl Iterator<Item = &'static Entry> {
     .flatten()
 }
 
-/// Whether `entry` is on this system, and its page draws it for this account.
-fn here(entry: &Entry, has_orgs: bool) -> bool {
+/// Whether `entry` is on this system, and its page draws it for this account and host now.
+fn here(entry: &Entry, has_orgs: bool, bench: &Workbench, cx: &App) -> bool {
     let mac_only = entry.sub.is_some_and(|sub| !sub.here())
         || MAC_ONLY_SECTIONS.contains(&(entry.page, entry.section))
         || MAC_ONLY_ROWS.contains(&(entry.page, entry.label));
     (has_orgs || (entry.page, entry.label) != (Account, "Orgs"))
         && (cfg!(target_os = "macos") || !mac_only)
+        && drawn_now(entry, bench, cx)
+}
+
+/// Whether the page draws `entry` now, for the rows only some hosts or settings show.
+fn drawn_now(entry: &Entry, bench: &Workbench, cx: &App) -> bool {
+    match (entry.page, entry.section, entry.label) {
+        (Appearance, _, "Follow Omarchy background") => pages::appearance::on_omarchy(bench),
+        (General, _, "Step aside for Sikemux Dev") => {
+            pages::agents::device::dev_island_runs(bench, cx)
+        }
+        (Developer, "iPhone and iPad" | "Android", _)
+        | (Developer, _, "Show the device's frame") => bench.preferences().ios_simulator,
+        _ => true,
+    }
 }
 
 /// Whether a section of `page` is drawn on this system.
@@ -313,7 +331,7 @@ pub fn search(query: &str, bench: &Workbench, cx: &App) -> Vec<Entry> {
         (entry, format!("shortcut {keys}"))
     });
     let mut found: Vec<(usize, usize, Entry)> = entries()
-        .filter(|entry| here(entry, has_orgs))
+        .filter(|entry| here(entry, has_orgs, bench, cx))
         .map(|entry| (*entry, String::new()))
         .chain(shortcuts)
         .enumerate()

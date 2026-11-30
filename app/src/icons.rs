@@ -149,6 +149,7 @@ icons!(
     PanelLeft => "panel-left",
     PanelRight => "panel-right",
     Pencil => "pencil",
+    Android => "android",
     Phone => "phone",
     Pinch => "pinch",
     Plug => "plug",
