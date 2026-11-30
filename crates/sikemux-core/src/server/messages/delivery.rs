@@ -464,7 +464,10 @@ pub(crate) fn from_person(core: &Arc<Core>, agent_id: &str, text: String) -> Cor
     worked(core, agent_id);
     person_wrote(core, agent_id);
     crate::server::now::asks::asked(core, agent_id, &text, &[], None);
-    let text = match core.harness().questions.open_calls_note(agent_id) {
+    let text = match core.harness().questions.open_calls_note(agent_id, |id| {
+        use crate::server::repo_state::RepoParts as _;
+        core.person_calls().question_snoozed_until(id)
+    }) {
         Some(note) => format!("{text}\n\n{note}"),
         None => text,
     };

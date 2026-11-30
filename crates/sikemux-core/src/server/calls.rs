@@ -579,6 +579,11 @@ calls! { core, client, method, params;
     "refuseShip" = RefuseShip: Full, counted => person_calls::answer_hold(&core, &client.peer, params, person_calls::HOLD_REFUSE).await?,
     "letShipGo" = LetShipGo: Full => Err("this action can't be always allowed; its place's level is set on the Playbook")?,
     "answerCall" = AnswerCall: Full, counted => person_calls::answer(&core, &client.peer, params).await?,
+    "snoozeCall" = SnoozeCall: Full, counted => {
+        person_calls::snooze(&core, &client.peer, params)?;
+        core.settling().notify();
+        core.harness().questions.wake.now();
+    },
     "liveActivity" = LiveActivity: Watch => super::notify::live_activity(&core, &client.peer, params)?,
     "callSeen" = CallSeen: Watch => person_calls::seen(&core, &client.peer, params)?,
     "callNotMine" = CallNotMine: Full, counted => person_calls::not_mine(&core, &client.peer, params).await?,

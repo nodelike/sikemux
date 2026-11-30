@@ -1233,7 +1233,17 @@ fn needs(core: &Core, agents: &[Agent], sessions: &[SessionInfo]) -> Vec<InboxIt
         item.choices = Some(attention.choices);
         items.push(item);
     }
-    let questions = core.harness().questions.for_person();
+    let questions: Vec<_> = core
+        .harness()
+        .questions
+        .for_person()
+        .into_iter()
+        .filter(|question| {
+            core.person_calls()
+                .question_snoozed_until(&question.id)
+                .is_none()
+        })
+        .collect();
     for question in &questions {
         let case = Case::Question {
             secret: question.secret,
@@ -1268,6 +1278,13 @@ fn needs(core: &Core, agents: &[Agent], sessions: &[SessionInfo]) -> Vec<InboxIt
         items.push(item);
     }
     for waiting in core.ship().waiting() {
+        if core
+            .person_calls()
+            .hold_snoozed_until(&waiting.hold.id)
+            .is_some()
+        {
+            continue;
+        }
         let what = match waiting.hold.kind {
             _ if waiting.writes_to.is_some() => "Wants to write",
             ShipKind::Push => "Wants to push",

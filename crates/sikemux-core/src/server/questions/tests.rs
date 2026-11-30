@@ -681,3 +681,306 @@ async fn reachable_lead_falls_back_to_highest_reachable_ancestor_and_guards_cycl
     crate::server::workspace::close(&core, &["cyc-b".to_owned()]).expect("closed");
     assert_eq!(super::reachable_lead(&core, "cyc-a"), None);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn snooze_persists_excludes_from_active_counts_and_resurfaces_on_expiry() {
+    use crate::cli::protocol::HarnessRequest;
+    use crate::server::access::Peer;
+    use crate::server::device_view::DeviceViewCore;
+    use crate::server::parts::Parts;
+    use crate::server::person_calls;
+    use crate::server::repo_state::RepoParts;
+    use crate::server::workspace::{AddProjectParams, AddProjectParamsExt};
+    use crate::server::workspace_state::WorkspaceParts;
+    use crate::server::{Core, ServerCore};
+    use sikemux_process::clock::epoch_ms;
+    use sikemux_view::calls::{CallState, SnoozeCallParams};
+    use sikemux_view::workspace::ProjectStanding;
+
+    let data = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let core = Core::new(Default::default(), Some(data.path())).unwrap();
+    let project =
+        crate::server::workspace::add_project(&core, AddProjectParams::at(dir.path().to_owned()))
+            .await
+            .expect("the project");
+    let path = project.path.to_string_lossy().into_owned();
+    let draft: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_value(serde_json::json!({
+            "id": "agent-snooze",
+            "provider": "claude",
+            "project": project.id,
+            "cwd": dir.path(),
+            "title": "Snooze test",
+            "permissionMode": "auto",
+        }))
+        .expect("draft");
+    core.workspaces().put_agent_draft(draft).expect("agent");
+    core.names().give(
+        crate::server::names::Starting {
+            agent_id: "agent-snooze",
+            project: path.clone(),
+            provider: None,
+            resume_id: None,
+        },
+        std::collections::HashSet::new(),
+    );
+
+    let asked = super::ask(
+        &core,
+        &HarnessRequest {
+            id: "req-1".into(),
+            project: path.clone(),
+            agent_id: Some("agent-snooze".into()),
+            method: "ask".into(),
+            params: serde_json::json!({
+                "title": "Pick a colour",
+                "question": "Blue or green?",
+                "choices": ["Blue", "Green"],
+            }),
+        },
+    )
+    .await
+    .expect("asked");
+    let call_id = asked["questionId"].as_str().expect("id").to_owned();
+    super::settle(&core);
+
+    assert!(core.needs_person("agent-snooze"));
+    assert!(core.person_calls().of_agent("agent-snooze").is_some());
+    let (view_before, _) = core.build_device_view();
+    assert_eq!(view_before.workspace.projects[0].calls, 1);
+    assert_eq!(
+        view_before.workspace.projects[0].standing,
+        ProjectStanding::NeedsYou
+    );
+    assert_eq!(view_before.inbox.needed, 1);
+
+    let until = epoch_ms() + 3_600_000;
+    person_calls::snooze(
+        &core,
+        &Peer::App,
+        SnoozeCallParams {
+            id: call_id.clone(),
+            until: Some(until),
+        },
+    )
+    .expect("snoozed");
+    super::settle(&core);
+
+    // Ask remains open so waiting agent is not cancelled, but excluded from active Needs You counts.
+    assert!(core.harness().questions.has_open("agent-snooze"));
+    assert!(core.harness().questions.waits_on_answer("agent-snooze"));
+    assert!(!core.needs_person("agent-snooze"));
+    assert!(core.person_calls().of_agent("agent-snooze").is_none());
+    let (view_snoozed, _) = core.build_device_view();
+    assert_eq!(view_snoozed.workspace.projects[0].calls, 0);
+    assert_ne!(
+        view_snoozed.workspace.projects[0].standing,
+        ProjectStanding::NeedsYou
+    );
+    assert_eq!(view_snoozed.inbox.needed, 0);
+    let shown = view_snoozed
+        .calls
+        .iter()
+        .find(|call| call.id == call_id)
+        .expect("call still present for Snoozed section");
+    assert_eq!(shown.state, CallState::Open);
+    assert_eq!(shown.snoozed_until, Some(until));
+    assert!(shown.snoozed());
+
+    // open-calls context notes that the call is snoozed so agents do not duplicate it.
+    let note = super::open_calls(&core, "agent-snooze").expect("open-calls note");
+    assert!(note.text.contains("snoozed until"));
+
+    // Persists across core restart.
+    drop(core);
+    let restarted = Core::new(Default::default(), Some(data.path())).unwrap();
+    let persisted = person_calls::shown(&restarted)
+        .into_iter()
+        .find(|call| call.id == call_id)
+        .expect("persisted call");
+    assert_eq!(persisted.state, CallState::Open);
+    assert_eq!(persisted.snoozed_until, Some(until));
+
+    // Automatically resurfaces once `until` passes.
+    let (resurfaced, next) = person_calls::sweep_snoozes_at(&restarted, until + 1);
+    assert!(resurfaced);
+    assert_eq!(next, None);
+    let active_again = person_calls::shown(&restarted)
+        .into_iter()
+        .find(|call| call.id == call_id)
+        .expect("resurfaced call");
+    assert_eq!(active_again.snoozed_until, None);
+    assert!(!active_again.snoozed());
+    assert!(restarted.needs_person("agent-snooze"));
+    assert!(restarted.person_calls().of_agent("agent-snooze").is_some());
+
+    // Unsnoozing manually clears immediately.
+    let later = epoch_ms() + 7_200_000;
+    person_calls::snooze(
+        &restarted,
+        &Peer::App,
+        SnoozeCallParams {
+            id: call_id.clone(),
+            until: Some(later),
+        },
+    )
+    .expect("re-snoozed");
+    person_calls::snooze(
+        &restarted,
+        &Peer::App,
+        SnoozeCallParams {
+            id: call_id.clone(),
+            until: None,
+        },
+    )
+    .expect("unsnoozed");
+    assert_eq!(
+        person_calls::shown(&restarted)
+            .into_iter()
+            .find(|call| call.id == call_id)
+            .unwrap()
+            .snoozed_until,
+        None
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn snooze_clears_on_edit_answer_and_withdraw() {
+    use crate::cli::protocol::HarnessRequest;
+    use crate::server::access::Peer;
+    use crate::server::person_calls;
+    use crate::server::workspace::{AddProjectParams, AddProjectParamsExt};
+    use crate::server::workspace_state::WorkspaceParts;
+    use crate::server::{Core, ServerCore};
+    use sikemux_process::clock::epoch_ms;
+    use sikemux_view::calls::{AnswerCallParams, CallState, SnoozeCallParams};
+
+    let core = Core::new(Default::default(), None).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let project =
+        crate::server::workspace::add_project(&core, AddProjectParams::at(dir.path().to_owned()))
+            .await
+            .expect("the project");
+    let path = project.path.to_string_lossy().into_owned();
+    let draft: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_value(serde_json::json!({
+            "id": "agent-clear",
+            "provider": "claude",
+            "project": project.id,
+            "cwd": dir.path(),
+            "title": "Clear snooze test",
+            "permissionMode": "auto",
+        }))
+        .expect("draft");
+    core.workspaces().put_agent_draft(draft).expect("agent");
+
+    let raise_one = |req_id: &str, title: &str, q: &str| HarnessRequest {
+        id: req_id.into(),
+        project: path.clone(),
+        agent_id: Some("agent-clear".into()),
+        method: "ask".into(),
+        params: serde_json::json!({
+            "title": title,
+            "question": q,
+            "choices": ["Yes", "No"],
+        }),
+    };
+
+    let first = super::ask(&core, &raise_one("r1", "First", "Ship it?"))
+        .await
+        .unwrap();
+    let first_id = first["questionId"].as_str().unwrap().to_owned();
+    let second = super::ask(&core, &raise_one("r2", "Second", "Run tests?"))
+        .await
+        .unwrap();
+    let second_id = second["questionId"].as_str().unwrap().to_owned();
+    super::settle(&core);
+
+    let until = epoch_ms() + 3_600_000;
+    for id in [&first_id, &second_id] {
+        person_calls::snooze(
+            &core,
+            &Peer::App,
+            SnoozeCallParams {
+                id: id.clone(),
+                until: Some(until),
+            },
+        )
+        .unwrap();
+    }
+
+    // Editing a snoozed ask clears snoozed_until so updated/urgent asks resurface.
+    super::ask(
+        &core,
+        &HarnessRequest {
+            id: "r3".into(),
+            project: path.clone(),
+            agent_id: Some("agent-clear".into()),
+            method: "ask".into(),
+            params: serde_json::json!({
+                "edit": first_id,
+                "question": "Urgent: ship it now?",
+            }),
+        },
+    )
+    .await
+    .unwrap();
+    super::settle(&core);
+    let edited = person_calls::shown(&core)
+        .into_iter()
+        .find(|call| call.id == first_id)
+        .unwrap();
+    assert_eq!(edited.snoozed_until, None);
+
+    // Answering a snoozed ask clears snoozed_until.
+    person_calls::snooze(
+        &core,
+        &Peer::App,
+        SnoozeCallParams {
+            id: first_id.clone(),
+            until: Some(until),
+        },
+    )
+    .unwrap();
+    let _ = person_calls::answer(
+        &core,
+        &Peer::App,
+        AnswerCallParams {
+            id: first_id.clone(),
+            option: Some("1".into()),
+            ..AnswerCallParams::default()
+        },
+    )
+    .await;
+    let answered = person_calls::shown(&core)
+        .into_iter()
+        .find(|call| call.id == first_id)
+        .unwrap();
+    assert_eq!(answered.state, CallState::Answered);
+    assert_eq!(answered.snoozed_until, None);
+
+    // Withdrawing a snoozed ask clears snoozed_until.
+    super::ask(
+        &core,
+        &HarnessRequest {
+            id: "r4".into(),
+            project: path.clone(),
+            agent_id: Some("agent-clear".into()),
+            method: "ask".into(),
+            params: serde_json::json!({
+                "edit": second_id,
+                "withdraw": true,
+            }),
+        },
+    )
+    .await
+    .unwrap();
+    super::settle(&core);
+    let withdrawn = person_calls::shown(&core)
+        .into_iter()
+        .find(|call| call.id == second_id)
+        .unwrap();
+    assert_eq!(withdrawn.state, CallState::Closed);
+    assert_eq!(withdrawn.snoozed_until, None);
+}

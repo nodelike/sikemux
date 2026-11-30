@@ -223,8 +223,21 @@ impl DeviceViewCore for Core {
     }
 
     fn needs_person(&self, agent_id: &str) -> bool {
-        self.harness().questions.blocks_on_person(agent_id)
-            || self.ship().holds(agent_id)
+        let active_question = self
+            .harness()
+            .questions
+            .blocks_on_person_active(agent_id, |id| {
+                self.person_calls().question_snoozed_until(id).is_none()
+            });
+        let active_hold = self.ship().waiting().into_iter().any(|waiting| {
+            waiting.agent_id == agent_id
+                && self
+                    .person_calls()
+                    .hold_snoozed_until(&waiting.hold.id)
+                    .is_none()
+        });
+        active_question
+            || active_hold
             || super::sign_in_asks::waiting(self, agent_id).is_some()
             || self
                 .chats()
@@ -688,8 +701,9 @@ fn stand_projects(
     }
     for project in projects {
         let path = project.path.to_string_lossy();
-        let open =
-            (calls.iter()).filter(|call| call.project == path && call.state == CallState::Open);
+        let open = (calls.iter()).filter(|call| {
+            call.project == path && call.state == CallState::Open && !call.snoozed()
+        });
         project.calls = open.clone().count() as u32;
         project.shared = super::shares::shared_org(core, &path);
         let asks_you = open.clone().any(|call| call.kind != CallKind::Look);

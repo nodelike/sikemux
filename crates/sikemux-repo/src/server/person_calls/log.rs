@@ -64,6 +64,14 @@ pub enum Entry {
     /// Its asker changed what it asks while it was open.
     #[serde(rename_all = "camelCase")]
     Edited { id: String, call: Box<PersonCall> },
+    /// The person snoozed it until `until`, or unsnoozed it with none.
+    #[serde(rename_all = "camelCase")]
+    Snoozed {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<u64>,
+        at: u64,
+    },
     /// What came of it; with no answer, it closes.
     #[serde(rename_all = "camelCase")]
     Came { id: String, outcome: CallOutcome },
@@ -80,6 +88,7 @@ impl Entry {
             | Entry::Left { id, .. }
             | Entry::Quit { id, .. }
             | Entry::Started { id, .. }
+            | Entry::Snoozed { id, .. }
             | Entry::Came { id, .. } => id,
         }
     }

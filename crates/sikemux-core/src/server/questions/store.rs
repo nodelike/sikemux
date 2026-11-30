@@ -188,6 +188,7 @@ impl Question {
             secret: self.secret,
             raised_at: self.at,
             state: CallState::Open,
+            snoozed_until: None,
             answer: None,
             outcome: None,
         }
@@ -466,9 +467,16 @@ impl Questions {
             .collect()
     }
 
-    pub(crate) fn blocks_on_person(&self, agent_id: &str) -> bool {
+    pub(crate) fn blocks_on_person_active(
+        &self,
+        agent_id: &str,
+        active: impl Fn(&str) -> bool,
+    ) -> bool {
         self.state.locked().open.iter().any(|question| {
-            question.agent_id == agent_id && question.blocked && question.asks_person()
+            question.agent_id == agent_id
+                && question.blocked
+                && question.asks_person()
+                && active(&question.id)
         })
     }
 
@@ -626,20 +634,43 @@ impl Questions {
 
     /// What `agent` is told with the person's message while calls of its own, or of others about
     /// its work, wait on them.
-    pub(crate) fn open_calls_note(&self, agent: &str) -> Option<String> {
-        let own = self.asks_person(agent);
+    pub(crate) fn open_calls_note(
+        &self,
+        agent: &str,
+        snoozed: impl Fn(&str) -> Option<u64>,
+    ) -> Option<String> {
+        let now = epoch_ms();
+        let mut any_snoozed = false;
+        let state = self.state.locked();
+        let mut describe = |call: &Question| {
+            let base = call.listed();
+            match snoozed(&call.id) {
+                Some(until) => {
+                    any_snoozed = true;
+                    format!(
+                        "{base} (snoozed until {})",
+                        crate::server::settling::format_until(until, now)
+                    )
+                }
+                None => base,
+            }
+        };
+        let own: Vec<String> = (state.open.iter())
+            .filter(|call| call.agent_id == agent && call.asks_person())
+            .map(&mut describe)
+            .collect();
         let own = (!own.is_empty()).then(|| {
             format!(
                 "Your calls still open to the person: {}. If this message settles one, withdraw it with ask, edit: its id and withdraw: true.",
                 own.join("; ")
             )
         });
-        let others: Vec<String> = (self.state.locked().open.iter())
+        let others: Vec<String> = (state.open.iter())
             .filter(|call| call.asks_person() && call.agent_id != agent && call.is_about(agent))
             .map(|call| {
                 format!(
                     "{} from {}",
-                    call.listed(),
+                    describe(call),
                     crate::server::names::at_name(&call.name)
                 )
             })
@@ -650,7 +681,11 @@ impl Questions {
                 others.join("; ")
             )
         });
-        let notes: Vec<String> = own.into_iter().chain(others).collect();
+        let deferred = any_snoozed.then(|| {
+            "Snoozed calls were intentionally deferred by the person; do not nag or duplicate them."
+                .to_owned()
+        });
+        let notes: Vec<String> = own.into_iter().chain(others).chain(deferred).collect();
         (!notes.is_empty()).then(|| notes.join("\n"))
     }
 

@@ -5,11 +5,12 @@
 use crate::server::parts::Parts;
 use crate::server::workspace_state::WorkspaceParts;
 pub use sikemux_calls::settling::SnoozePreset;
-pub use sikemux_calls::settling::{parse_time, presets, HOUR_MS, MINUTE_MS};
+pub use sikemux_calls::settling::{ask_presets, parse_time, presets, HOUR_MS, MINUTE_MS};
 pub use sikemux_calls::settling::{SettleParams, SnoozeParams};
 use std::sync::Arc;
 use std::time::Duration;
 
+use sikemux_corekit::wall_clock::{calendar, Zone};
 use sikemux_process::clock::epoch_ms;
 use sikemux_view::inbox::AgentShown;
 use tokio::sync::Notify;
@@ -24,6 +25,12 @@ const SWEEP_MS: u64 = 5 * MINUTE_MS;
 pub(crate) struct Settling {
     /// A snooze changed, so the next wake-up may be sooner.
     changed: Notify,
+}
+
+impl Settling {
+    pub(crate) fn notify(&self) {
+        self.changed.notify_one();
+    }
 }
 
 impl super::part::Part for Settling {
@@ -53,12 +60,38 @@ async fn sweep(core: &Arc<Core>) -> u64 {
         .collect();
     core.workspaces()
         .move_places(&due, |place| place.snooze = None);
-    let next_wake = (places.values())
+    let next_agent = (places.values())
         .filter_map(|(place, _)| place.snooze)
         .map(|snooze| snooze.until)
         .filter(|&until| until > now)
         .min();
-    next_wake.map_or(SWEEP_MS, |until| (until - now).min(SWEEP_MS))
+    let (resurfaced, next_call) = super::person_calls::sweep_snoozes(core);
+    if resurfaced {
+        core.harness().questions.wake.now();
+    }
+    let next_wake = match (next_agent, next_call) {
+        (Some(agent), Some(call)) => Some(agent.min(call)),
+        (agent, call) => agent.or(call),
+    };
+    next_wake.map_or(SWEEP_MS, |until| until.saturating_sub(now).min(SWEEP_MS))
+}
+
+/// Formats a future snooze timestamp concisely on the host's local clock for agent notes
+/// (`14:30` today, `Tue 09:00` on another day).
+pub(crate) fn format_until(until: u64, now: u64) -> String {
+    const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    let Some(target) = calendar(until, Zone::Host) else {
+        return format!("{until}");
+    };
+    let time = format!("{:02}:{:02}", target.tm_hour, target.tm_min);
+    let same_day = calendar(now, Zone::Host)
+        .is_some_and(|today| today.tm_year == target.tm_year && today.tm_yday == target.tm_yday);
+    if same_day {
+        time
+    } else {
+        let day = DAYS.get(target.tm_wday as usize).copied().unwrap_or("");
+        format!("{day} {time}")
+    }
 }
 
 /// The agent asked the person something or ran into a problem, so it comes back to the

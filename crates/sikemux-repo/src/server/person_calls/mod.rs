@@ -28,7 +28,7 @@ use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
 use sikemux_view::calls::{
     CallAnswer, CallAsker, CallBrief, CallClient, CallEvidence, CallKind, CallOption, CallOutcome,
-    CallParams, CallPlace, CallResult, CallState, CallWhy, PersonCall,
+    CallParams, CallPlace, CallResult, CallState, CallWhy, PersonCall, SnoozeCallParams,
 };
 use sikemux_wire::protocol::ErrorKind;
 
@@ -212,6 +212,7 @@ impl Raise {
             secret: false,
             raised_at: epoch_ms(),
             state: CallState::Open,
+            snoozed_until: None,
             answer: None,
             outcome: None,
         };
@@ -400,6 +401,12 @@ fn apply_with(book: &mut Book, entry: Entry, prune: bool) {
             call.page = edited.page;
             call.more_pages = edited.more_pages;
             call.link = edited.link;
+            call.snoozed_until = None;
+        }
+        Entry::Snoozed { until, .. } => {
+            if call.state == CallState::Open {
+                call.snoozed_until = until;
+            }
         }
         Entry::Shown { by, at, .. } => {
             if !kept.seen.iter().any(|(seer, _)| *seer == by) {
@@ -408,10 +415,12 @@ fn apply_with(book: &mut Book, entry: Entry, prune: bool) {
         }
         Entry::Answered { answer, .. } => {
             call.state = CallState::Answered;
+            call.snoozed_until = None;
             call.answer = Some(answer);
         }
         Entry::Reopened { .. } => {
             call.state = CallState::Open;
+            call.snoozed_until = None;
             call.answer = None;
             call.outcome = None;
             kept.started = None;
@@ -420,6 +429,7 @@ fn apply_with(book: &mut Book, entry: Entry, prune: bool) {
             if call.state == CallState::Open {
                 call.state = CallState::Closed;
             }
+            call.snoozed_until = None;
             call.outcome = Some(outcome);
         }
     }
@@ -513,6 +523,7 @@ impl PersonCalls {
         for entry in log.read_all() {
             apply(&mut book, entry);
         }
+        let now = epoch_ms();
         let mut after_start = AfterStart::default();
         let mut closing = Vec::new();
         for kept in book
@@ -536,6 +547,12 @@ impl PersonCalls {
             if dead {
                 let outcome = outcome(CallResult::Withdrawn);
                 closing.push(Entry::Came { id, outcome });
+            } else if kept.call.snoozed_until.is_some_and(|until| until <= now) {
+                closing.push(Entry::Snoozed {
+                    id,
+                    until: None,
+                    at: now,
+                });
             }
         }
         for kept in book.iter() {
@@ -657,7 +674,11 @@ impl PersonCalls {
         let book = self.book.locked();
         let mut open: Vec<PersonCall> = (book.iter())
             .filter(|kept| kept.call.state == CallState::Open)
-            .map(|kept| kept.call.clone())
+            .map(|kept| {
+                let mut call = kept.call.clone();
+                call.snoozed_until = snoozed_until_at(&call, now);
+                call
+            })
             .collect();
         open.sort_by_key(|call| call.raised_at);
         let mut closed: Vec<PersonCall> = (book.iter())
@@ -671,12 +692,15 @@ impl PersonCalls {
     }
 
     /// The open call `agent_id` has waited on longest, and how many it waits on; a look call
-    /// waits on nothing.
+    /// or a snoozed call waits on nothing active.
     pub fn of_agent(&self, agent_id: &str) -> Option<AgentCall> {
+        let now = epoch_ms();
         let book = self.book.locked();
         let open: Vec<&PersonCall> = (book.iter())
             .map(|kept| &kept.call)
-            .filter(|call| call.state == CallState::Open && waits_on(call, agent_id))
+            .filter(|call| {
+                call.state == CallState::Open && !is_snoozed(call, now) && waits_on(call, agent_id)
+            })
             .filter(|call| call.kind != CallKind::Look)
             .collect();
         let top = open.iter().min_by_key(|call| call.raised_at)?;
@@ -686,6 +710,22 @@ impl PersonCalls {
             waiting_since: top.raised_at,
             count: open.len(),
         })
+    }
+
+    /// When the open call raised or joined by `source` resurfaces, if it is currently snoozed.
+    pub fn source_snoozed_until(&self, source: &Source) -> Option<u64> {
+        let now = epoch_ms();
+        (self.book.locked().iter())
+            .find(|kept| kept.call.state == CallState::Open && raised_by(kept, source))
+            .and_then(|kept| snoozed_until_at(&kept.call, now))
+    }
+
+    pub fn question_snoozed_until(&self, id: &str) -> Option<u64> {
+        self.source_snoozed_until(&Source::Question(id.to_owned()))
+    }
+
+    pub fn hold_snoozed_until(&self, id: &str) -> Option<u64> {
+        self.source_snoozed_until(&Source::Hold(id.to_owned()))
     }
 
     /// What came of the newest production call `agent_id` asked or joined that has an outcome.
@@ -1279,6 +1319,86 @@ pub fn seen(core: &Core, peer: &Peer, params: CallParams) -> CoreResult<()> {
     Ok(())
 }
 
+fn snoozed_until_at(call: &PersonCall, now: u64) -> Option<u64> {
+    (call.state == CallState::Open)
+        .then_some(call.snoozed_until)
+        .flatten()
+        .filter(|&until| until > now)
+}
+
+fn is_snoozed(call: &PersonCall, now: u64) -> bool {
+    snoozed_until_at(call, now).is_some()
+}
+
+/// Snoozes the open call `params.id` until `params.until`, or unsnoozes it when `until` is none.
+pub fn snooze(core: &Core, peer: &Peer, params: SnoozeCallParams) -> CoreResult<()> {
+    let _ = client_of(peer).ok_or(NOT_A_CLIENT)?;
+    let now = epoch_ms();
+    if params.until.is_some_and(|until| until <= now) {
+        return Err("that time has already passed".into());
+    }
+    let calls = core.person_calls();
+    let (project, entry, open_entries) = {
+        let book = calls.book.locked();
+        let kept = open(&book, &params.id)?;
+        let project = kept.call.project.clone();
+        let open_entries = still_open(&book, &project);
+        let entry = Entry::Snoozed {
+            id: params.id,
+            until: params.until,
+            at: now,
+        };
+        (project, entry, open_entries)
+    };
+    calls.append_sure_off_lock(project, entry.clone(), open_entries)?;
+    {
+        let mut book = calls.book.locked();
+        calls.apply_recorded(&mut book, entry);
+    }
+    calls.changed(core);
+    Ok(())
+}
+
+/// Clears expired snoozes on open calls, returning whether any resurfaced and the earliest
+/// remaining `snoozed_until` timestamp across open calls.
+pub fn sweep_snoozes(core: &Core) -> (bool, Option<u64>) {
+    sweep_snoozes_at(core, epoch_ms())
+}
+
+pub fn sweep_snoozes_at(core: &Core, now: u64) -> (bool, Option<u64>) {
+    let (resurfaced, next) = {
+        let mut book = core.person_calls().book.locked();
+        let due: Vec<String> = (book.iter())
+            .filter(|kept| {
+                kept.call.state == CallState::Open
+                    && kept.call.snoozed_until.is_some_and(|until| until <= now)
+            })
+            .map(|kept| kept.call.id.clone())
+            .collect();
+        let resurfaced = !due.is_empty();
+        for id in due {
+            core.person_calls().write(
+                &mut book,
+                Entry::Snoozed {
+                    id,
+                    until: None,
+                    at: now,
+                },
+            );
+        }
+        let next = (book.iter())
+            .filter(|kept| kept.call.state == CallState::Open)
+            .filter_map(|kept| kept.call.snoozed_until)
+            .filter(|&until| until > now)
+            .min();
+        (resurfaced, next)
+    };
+    if resurfaced {
+        core.person_calls().changed(core);
+    }
+    (resurfaced, next)
+}
+
 /// The call `id` while it waits on the person.
 pub fn open_call(core: &Core, id: &str) -> Option<PersonCall> {
     call_of(core, id).ok()
@@ -1294,8 +1414,13 @@ pub fn asked_by(core: &Core, id: &str) -> Option<PersonCall> {
 /// The open calls only this module tells the person of: those not raised by a question or a
 /// held action, which are told of as they always were.
 pub fn raised_open(core: &Core) -> Vec<PersonCall> {
+    let now = epoch_ms();
     (core.person_calls().book.locked().iter())
-        .filter(|kept| kept.source == Source::Raised && kept.call.state == CallState::Open)
+        .filter(|kept| {
+            kept.source == Source::Raised
+                && kept.call.state == CallState::Open
+                && !is_snoozed(&kept.call, now)
+        })
         .map(|kept| kept.call.clone())
         .collect()
 }

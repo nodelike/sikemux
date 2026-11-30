@@ -340,6 +340,9 @@ pub struct PersonCall {
     pub secret: bool,
     pub raised_at: u64,
     pub state: CallState,
+    /// Snoozed out of active asks until then, in Unix milliseconds; none when active or settled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snoozed_until: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer: Option<CallAnswer>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -362,6 +365,11 @@ impl PersonCall {
     /// Every page the call names, the first one first.
     pub fn pages(&self) -> impl Iterator<Item = &CallPage> {
         self.page.iter().chain(&self.more_pages)
+    }
+
+    /// Whether the call is open and snoozed out of active asks.
+    pub fn snoozed(&self) -> bool {
+        self.state == CallState::Open && self.snoozed_until.is_some()
     }
 }
 
@@ -394,4 +402,13 @@ pub struct AnswerCallParams {
 #[serde(rename_all = "camelCase")]
 pub struct CallParams {
     pub id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnoozeCallParams {
+    pub id: String,
+    /// When the call resurfaces, in Unix milliseconds; none unsnoozes it immediately.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<u64>,
 }

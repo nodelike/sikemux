@@ -574,7 +574,11 @@ pub(super) fn board_above() -> BoardAbove {
             })
         },
         questions_blocks_on_person: |core, agent| {
-            core.harness().questions.blocks_on_person(agent)
+            core.harness()
+                .questions
+                .blocks_on_person_active(agent, |id| {
+                    core.person_calls().question_snoozed_until(id).is_none()
+                })
                 || super::sign_in_asks::waiting(core, agent).is_some()
         },
         questions_blocking: |core, agent| core.harness().questions.blocking(agent),

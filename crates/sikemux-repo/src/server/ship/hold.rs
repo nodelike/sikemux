@@ -344,6 +344,7 @@ fn held_call(core: &Core, hold: &Hold) -> PersonCall {
         secret: false,
         raised_at: hold.at,
         state: CallState::Open,
+        snoozed_until: None,
         answer: None,
         outcome: None,
     }

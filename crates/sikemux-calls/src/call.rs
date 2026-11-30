@@ -269,6 +269,7 @@ crate::calls! {
     "forgetHeldRemote" ForgetHeldRemote (crate::params::NoParams) -> sikemux_wire::protocol::RemoteStatus;
     "questions" Questions (crate::params::NoParams) -> Vec<sikemux_view::questions::AgentQuestion>;
     "answerCall" AnswerCall (sikemux_view::calls::AnswerCallParams) -> ();
+    "snoozeCall" SnoozeCall (sikemux_view::calls::SnoozeCallParams) -> ();
     "callSeen" CallSeen (sikemux_view::calls::CallParams) -> ();
     "callNotMine" CallNotMine (sikemux_view::calls::CallParams) -> ();
     "placePin" PlacePin (sikemux_view::pins::PlacePinParams) -> sikemux_view::pins::PlacedPin;

@@ -438,6 +438,11 @@ pub(super) fn tell_phones(core: &Core) {
         let now: HashMap<String, Asking> = (state.open.iter())
             .filter(|question| question.listed_for_devices())
             .filter(|question| question.kind != Some(CallKind::Look))
+            .filter(|question| {
+                core.person_calls()
+                    .question_snoozed_until(&question.id)
+                    .is_none()
+            })
             .map(|question| {
                 let asking = Asking::new(
                     &question.agent_id,
@@ -552,7 +557,10 @@ pub(super) fn tell_window(core: &Arc<Core>) {
 
 /// The note on `agent`'s open calls that goes with the person's message to its chat.
 pub(crate) fn open_calls(core: &Core, agent: &str) -> Option<sikemux_wire::protocol::ChatContext> {
-    let text = core.harness().questions.open_calls_note(agent)?;
+    let text = core
+        .harness()
+        .questions
+        .open_calls_note(agent, |id| core.person_calls().question_snoozed_until(id))?;
     Some(sikemux_wire::protocol::ChatContext {
         uri: format!("{}open-calls", sikemux_wire::protocol::FOR_AGENT_URI),
         title: "Open calls".into(),
