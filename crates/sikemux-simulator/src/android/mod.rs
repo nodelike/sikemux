@@ -78,7 +78,7 @@ struct Display {
 pub struct Android {
     data_dir: Option<PathBuf>,
     #[cfg(all(test, unix))]
-    sdk_override: Option<PathBuf>,
+    sdk_override: Option<Option<PathBuf>>,
     #[cfg(all(test, unix))]
     avds_override: Option<Vec<sdk::Avd>>,
     #[cfg(all(test, unix))]
@@ -110,9 +110,21 @@ impl Android {
     }
 
     #[cfg(all(test, unix))]
+    pub(crate) fn isolated() -> Self {
+        Self {
+            sdk_override: Some(None),
+            avds_override: Some(Vec::new()),
+            running_override: Some(Vec::new()),
+            ..Self::default()
+        }
+    }
+
+    #[cfg(all(test, unix))]
     pub(crate) fn with_sdk(sdk_root: PathBuf) -> Self {
         Self {
-            sdk_override: Some(sdk_root),
+            sdk_override: Some(Some(sdk_root)),
+            avds_override: Some(Vec::new()),
+            running_override: Some(Vec::new()),
             ..Self::default()
         }
     }
@@ -124,7 +136,7 @@ impl Android {
         running: Vec<sdk::Running>,
     ) -> Self {
         Self {
-            sdk_override: Some(sdk_root),
+            sdk_override: Some(Some(sdk_root)),
             avds_override: Some(avds),
             running_override: Some(running),
             ..Self::default()
@@ -163,10 +175,16 @@ impl Android {
         sdk::running()
     }
 
+    fn emulator_running(&self, serial: &str) -> bool {
+        self.list_running()
+            .iter()
+            .any(|running| running.serial == serial)
+    }
+
     pub fn sdk(&self) -> Option<PathBuf> {
         #[cfg(all(test, unix))]
         if let Some(root) = &self.sdk_override {
-            return Some(root.clone());
+            return root.clone();
         }
         sdk::root(self.data_dir.as_deref())
     }
@@ -569,6 +587,14 @@ impl Android {
                 self.reset_session_caches(serial);
                 let previous_pid = self.system_server_pids.locked().get(serial).copied();
                 let probe = self.probe_runtime(serial).await;
+                if probe.is_none()
+                    && serial.starts_with("emulator-")
+                    && !self.emulator_running(serial)
+                {
+                    guard.armed = false;
+                    self.forget(serial);
+                    return Err(emulator_stopped_error(serial, kind));
+                }
                 let services_down = probe.as_ref().is_some_and(RuntimeProbe::services_missing);
                 let pid_changed = previous_pid.is_some()
                     && probe
@@ -641,6 +667,13 @@ impl Android {
                             || is_runtime_restart_error(&retry_err) =>
                     {
                         let after = self.probe_runtime(serial).await;
+                        if after.is_none()
+                            && serial.starts_with("emulator-")
+                            && !self.emulator_running(serial)
+                        {
+                            self.forget(serial);
+                            return Err(emulator_stopped_error(serial, kind));
+                        }
                         let after_down = after.as_ref().is_some_and(RuntimeProbe::services_missing);
                         let after_changed = previous_pid.is_some()
                             && after
@@ -2333,6 +2366,10 @@ fn runtime_restarted_warning(serial: &str, space: Option<DataSpace>) -> String {
         "Android runtime (system_server) restarted on {serial}; helper reconnected, so the foreground app may have reset.{}",
         low_data_restart_hint(space)
     )
+}
+
+fn emulator_stopped_error(serial: &str, kind: &str) -> String {
+    format!("{serial} stopped while running `{kind}`; call sim attach to restart it")
 }
 
 fn low_storage_warning_for(
@@ -4202,6 +4239,60 @@ esac
             .expect("tree should transparently respawn helper across LMK/UiAutomation contention");
         assert_eq!(tree["elements"][0]["label"], json!("com.swishx.academy"));
         assert_eq!(std::fs::read_to_string(&starts).unwrap(), "3");
+        android.drain();
+    }
+
+    #[tokio::test]
+    async fn reports_emulator_exit_instead_of_helper_stopped_when_emulator_dies_mid_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let starts = dir.path().join("starts");
+        std::fs::write(&starts, "0").unwrap();
+        let script = format!(
+            r#"#!/bin/sh
+if [ "$1" = "-s" ]; then shift 2; fi
+case "$1" in
+  get-state) echo "device" ;;
+  exec-in) cat >/dev/null ;;
+  shell)
+    shift
+    case "$*" in
+      *"service check window"*)
+        echo "error: device 'emulator-5554' not found" >&2
+        exit 1
+        ;;
+      *"com.sikemux.device.Main"*)
+        c=$(cat '{starts}')
+        c=$((c + 1))
+        printf '%s' "$c" > '{starts}'
+        exit 1
+        ;;
+    esac
+    ;;
+esac
+"#,
+            starts = starts.display(),
+        );
+        let (_sdk, android) = fake_sdk(&script);
+
+        let error = android
+            .device(
+                "emulator-5554",
+                "gesture",
+                Map::new(),
+                Duration::from_secs(5),
+            )
+            .await
+            .expect_err("dead emulator must report emulator stop");
+        assert!(
+            error.contains("emulator-5554 stopped while running `gesture`")
+                && error.contains("sim attach"),
+            "{error}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&starts).unwrap(),
+            "1",
+            "must fail fast without retry loops once emulator process is gone"
+        );
         android.drain();
     }
 }

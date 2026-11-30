@@ -269,7 +269,7 @@ impl SimulatorManager {
         Self::made(
             Arc::new(NoHost),
             Some(path),
-            android::Android::new(None),
+            android::Android::isolated(),
             steps,
             Claims::at(claims, std::process::id()),
         )

@@ -3033,6 +3033,31 @@ done
         );
     }
 
+    #[test]
+    fn with_helper_isolates_unit_tests_from_host_android_emulators() {
+        let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -E 's/.*"id":([0-9]+).*/\1/')
+  case "$line" in
+    *'"type":"devices"'*)
+      echo "{\"id\":$id,\"type\":\"result\",\"devices\":[{\"udid\":\"U-IOS\",\"name\":\"iPhone 17\",\"runtime\":\"iOS 27.0\",\"state\":\"booted\"}]}"
+      ;;
+    *) echo "{\"id\":$id,\"type\":\"result\"}" ;;
+  esac
+done
+"#;
+        let (_dir, manager) = helper(script);
+        assert!(
+            manager.android().sdk().is_none(),
+            "isolated test helper must never touch the host Android SDK"
+        );
+        let listed = run_now(&manager, "agent-iso", "/tmp", "sim.devices", &json!({}))
+            .expect("list devices");
+        let devices = listed["devices"].as_array().expect("devices array");
+        assert_eq!(devices.len(), 1, "host Android devices leaked: {listed}");
+        assert_eq!(devices[0]["udid"], json!("U-IOS"));
+    }
+
     /// An agent's whole round on a real simulator:
     /// `SIKEMUX_SIM_EXECUTABLE=… cargo test --lib simulator -- --ignored`.
     #[test]
