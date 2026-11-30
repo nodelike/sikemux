@@ -149,9 +149,11 @@ jobs:
       - name: Build the app
         run: cargo build --locked -p sikemux-app --bin sikemux
 
-      - name: Check the embedded icon
+      - name: Check the embedded icon and static CRT
         shell: pwsh
-        run: packaging\windows\check-icon.ps1 -Path target\debug\sikemux.exe -RequireId1
+        run: |
+          packaging\windows\check-icon.ps1 -Path target\debug\sikemux.exe -RequireId1
+          packaging\windows\check-runtime.ps1 -Path target\debug\sikemux.exe
 
       # Windows PowerShell, which carries System.Drawing for the picture.
       - name: Open the app in a real window and take a picture
@@ -220,9 +222,11 @@ jobs:
           cargo build --locked -p sikemux-host --bin sikemux-host --example sign --example probe
           cargo build --locked -p sikemux-core --example remote
 
-      - name: Check the embedded icon
+      - name: Check the embedded icon and static CRT
         shell: pwsh
-        run: packaging\windows\check-icon.ps1 -Path target\debug\sikemux-host.exe -RequireId1
+        run: |
+          packaging\windows\check-icon.ps1 -Path target\debug\sikemux-host.exe -RequireId1
+          packaging\windows\check-runtime.ps1 -Path target\debug\sikemux-host.exe
 
       - name: Install the service and check the core it starts
         shell: powershell

@@ -7,8 +7,13 @@ param(
 )
 $ErrorActionPreference = "Stop"
 $Here = $PSScriptRoot
-$Icon = Join-Path $Here "..\..\brand\windows\sikemux.ico"
-if (-not (Test-Path $Icon)) { throw "$Icon is missing" }
+$BrandWin = Join-Path $Here "..\..\brand\windows"
+$Icon = Join-Path $BrandWin "sikemux.ico"
+$WizardBanner = Join-Path $BrandWin "wizard-banner.bmp"
+$WizardSmall = Join-Path $BrandWin "wizard-small.bmp"
+foreach ($Asset in $Icon, $WizardBanner, $WizardSmall) {
+  if (-not (Test-Path $Asset)) { throw "$Asset is missing" }
+}
 
 if ($Version -notmatch '^(\d+)\.(\d+)\.(\d+)(-nightly\.(\d+))?$') {
   throw "$Version is neither a stable nor a nightly version"
@@ -19,13 +24,14 @@ $Numeric = "$($Matches[1]).$($Matches[2]).$($Matches[3]).$Build"
 $Stage = Join-Path $env:RUNNER_TEMP "sikemux-stage-$Arch"
 Remove-Item -Recurse -Force $Stage -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force $Stage, $Out | Out-Null
-Copy-Item $Icon $Stage
+Copy-Item $Icon, $WizardBanner, $WizardSmall $Stage
 Copy-Item (Join-Path $Here "..\ThirdPartyNotices.txt") $Stage
 
 foreach ($Name in "sikemux.exe", "sikemux-host.exe") {
   $Built = Join-Path $Binaries $Name
   if (-not (Test-Path $Built)) { throw "$Built was not built" }
   & "$Here\check-icon.ps1" -Path $Built -RequireId1
+  & "$Here\check-runtime.ps1" -Path $Built
   Copy-Item $Built $Stage
 }
 

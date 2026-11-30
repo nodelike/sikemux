@@ -99,14 +99,28 @@ jobs:
             echo "built=false" >>"$GITHUB_OUTPUT"
           fi
 
+      - name: Check sikemux-desktop runtime imports
+        if: matrix.part.name == 'App' && steps.desktop_helper.outputs.built == 'true'
+        shell: pwsh
+        run: |
+          Get-Item packaging\binaries\sikemux-desktop-*.exe | ForEach-Object {
+            packaging\windows\check-runtime.ps1 -Path $_.FullName
+          }
+
       - name: Build ${{ matrix.part.bin }}.exe
         env:
           SIKEMUX_USAGE_REPORTING: app
+          BITBUCKET_OAUTH_SECRET: ${{ secrets.BITBUCKET_OAUTH_SECRET }}
+          JIRA_OAUTH_SECRET: ${{ secrets.JIRA_OAUTH_SECRET }}
+          VERCEL_OAUTH_SECRET: ${{ secrets.VERCEL_OAUTH_SECRET }}
+          KLIPY_API_KEY: ${{ secrets.KLIPY_API_KEY }}
         run: cargo build --locked --release -p ${{ matrix.part.package }} --bin ${{ matrix.part.bin }}
 
-      - name: Check the embedded icon
+      - name: Check the embedded icon and static CRT
         shell: pwsh
-        run: packaging\windows\check-icon.ps1 -Path "target\release\${{ matrix.part.bin }}.exe" -RequireId1
+        run: |
+          packaging\windows\check-icon.ps1 -Path "target\release\${{ matrix.part.bin }}.exe" -RequireId1
+          packaging\windows\check-runtime.ps1 -Path "target\release\${{ matrix.part.bin }}.exe"
 
       - name: Keep the Windows desktop helper
         if: matrix.part.name == 'App' && steps.desktop_helper.outputs.built == 'true'

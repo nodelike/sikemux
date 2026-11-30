@@ -242,6 +242,67 @@ for (const size of winSizes) {
       : await renderSvgPng(browser, svgs["icon/icon-dark-rounded.svg"], size);
   winFrames.push(size >= 256 ? png : dibFrameFromPng(png));
 }
+const writeBmp24 = (outPath, width, height, rgb) => {
+  const rowStride = (width * 3 + 3) & ~3;
+  const pixelBytes = rowStride * height;
+  const buf = Buffer.alloc(54 + pixelBytes);
+  buf.write("BM", 0, "ascii");
+  buf.writeUInt32LE(54 + pixelBytes, 2);
+  buf.writeUInt32LE(54, 10);
+  buf.writeUInt32LE(40, 14);
+  buf.writeInt32LE(width, 18);
+  buf.writeInt32LE(height, 22);
+  buf.writeUInt16LE(1, 26);
+  buf.writeUInt16LE(24, 28);
+  buf.writeUInt32LE(0, 30);
+  buf.writeUInt32LE(pixelBytes, 34);
+  buf.writeInt32LE(2835, 38);
+  buf.writeInt32LE(2835, 42);
+  for (let y = 0; y < height; y++) {
+    const srcRow = (height - 1 - y) * width * 3;
+    const dstRow = 54 + y * rowStride;
+    for (let x = 0; x < width; x++) {
+      buf[dstRow + x * 3] = rgb[srcRow + x * 3 + 2];
+      buf[dstRow + x * 3 + 1] = rgb[srcRow + x * 3 + 1];
+      buf[dstRow + x * 3 + 2] = rgb[srcRow + x * 3];
+    }
+  }
+  writeFileSync(outPath, buf);
+};
+
+const blendOver = (dst, dstW, dstH, src, ox, oy) => {
+  for (let y = 0; y < src.height; y++) {
+    const dy = oy + y;
+    if (dy < 0 || dy >= dstH) continue;
+    for (let x = 0; x < src.width; x++) {
+      const dx = ox + x;
+      if (dx < 0 || dx >= dstW) continue;
+      const si = (y * src.width + x) * 4;
+      const a = src.pixels[si + 3] / 255;
+      if (a === 0) continue;
+      const di = (dy * dstW + dx) * 3;
+      dst[di] = Math.round(src.pixels[si] * a + dst[di] * (1 - a));
+      dst[di + 1] = Math.round(src.pixels[si + 1] * a + dst[di + 1] * (1 - a));
+      dst[di + 2] = Math.round(src.pixels[si + 2] * a + dst[di + 2] * (1 - a));
+    }
+  }
+};
+
+const winWizardSmallPng = await renderSvgPng(
+  browser,
+  svgs["icon/icon-dark-rounded.svg"],
+  102,
+);
+const winWizardIconPng = await renderSvgPng(
+  browser,
+  svgs["icon/icon-dark-rounded.svg"],
+  144,
+);
+const winWizardWordmarkPng = await renderSvgPng(
+  browser,
+  svgs["wordmark/wordmark-white.svg"],
+  176,
+);
 await browser.close();
 
 const icoHeader = Buffer.alloc(6 + 16 * winFrames.length);
@@ -265,6 +326,52 @@ writeFileSync(
   join(OUT, "windows/sikemux.ico"),
   Buffer.concat([icoHeader, ...winFrames]),
 );
+const smallRgb = Buffer.alloc(110 * 110 * 3, 255);
+blendOver(smallRgb, 110, 110, decodePngRgba(winWizardSmallPng), 4, 4);
+writeBmp24(join(OUT, "windows/wizard-small.bmp"), 110, 110, smallRgb);
+
+const [bw, bh] = [328, 628];
+const bannerRgb = Buffer.alloc(bw * bh * 3);
+const [top, mid, bot] = [
+  [0x1a, 0x1a, 0x26],
+  [0x0c, 0x0b, 0x14],
+  [0x04, 0x04, 0x08],
+];
+for (let y = 0; y < bh; y++) {
+  const t = y / (bh - 1);
+  const [c0, c1, f] =
+    t <= 0.55 ? [top, mid, t / 0.55] : [mid, bot, (t - 0.55) / 0.45];
+  const r = Math.round(c0[0] + (c1[0] - c0[0]) * f);
+  const g = Math.round(c0[1] + (c1[1] - c0[1]) * f);
+  const b = Math.round(c0[2] + (c1[2] - c0[2]) * f);
+  for (let x = 0; x < bw; x++) {
+    const i = (y * bw + x) * 3;
+    bannerRgb[i] = r;
+    bannerRgb[i + 1] = g;
+    bannerRgb[i + 2] = b;
+  }
+}
+const bannerIcon = decodePngRgba(winWizardIconPng);
+const bannerWordmark = decodePngRgba(winWizardWordmarkPng);
+const startY =
+  Math.round((bh - (bannerIcon.height + 28 + bannerWordmark.height)) / 2) - 16;
+blendOver(
+  bannerRgb,
+  bw,
+  bh,
+  bannerIcon,
+  Math.round((bw - bannerIcon.width) / 2),
+  startY,
+);
+blendOver(
+  bannerRgb,
+  bw,
+  bh,
+  bannerWordmark,
+  Math.round((bw - bannerWordmark.width) / 2),
+  startY + bannerIcon.height + 28,
+);
+writeBmp24(join(OUT, "windows/wizard-banner.bmp"), bw, bh, bannerRgb);
 
 const APP = process.env.SIKEMUX_APP ?? "/Applications/Sikemux.app";
 const renderAppIcon = `

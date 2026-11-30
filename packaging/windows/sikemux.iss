@@ -40,6 +40,9 @@ SourceDir={#Stage}
 OutputDir={#Output}
 OutputBaseFilename=Sikemux_{#Version}_{#Arch}-setup
 SetupIconFile=sikemux.ico
+WizardImageFile=wizard-banner.bmp
+WizardSmallImageFile=wizard-small.bmp
+WizardImageStretch=yes
 UninstallDisplayIcon={app}\{#Exe},0
 UninstallDisplayName={#Name}
 Compression=lzma2/ultra64
@@ -117,7 +120,7 @@ end;
 
 procedure InitializeWizard();
 begin
-  PrivacyPage := CreateOutputMsgPage(wpWelcome, 'Privacy',
+  PrivacyPage := CreateOutputMsgPage(wpSelectDir, 'Privacy',
     'What Sikemux sends, and how to turn it off',
     'Sikemux can send usage data and crash reports, and nothing you write or open. ' +
     'The privacy policy is at {#PrivacyUrl}.' + #13#10#13#10 +

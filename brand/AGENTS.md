@@ -12,7 +12,7 @@ The root `AGENTS.md` applies here too.
     the mark, in white, black, or purple mark with white name, as SVG and PNG at 2048 wide.
   - `brand/macos/`: the real Dock icon (Liquid Glass) at 128 to 1024.
   - `brand/linux/`: the icon the Linux packages install, at 32 to 512.
-  - `brand/windows/sikemux.ico`: multi-size Windows icon (16, 24, 32, 48, 64, 128, 256) embedded into the binaries and installer.
+  - `brand/windows/`: `sikemux.ico` (16, 24, 32, 48, 64, 128, 256) plus the Inno Setup wizard BMPs (`wizard-banner.bmp`, `wizard-small.bmp`).
   - `brand/social/avatar-400.png`: profile picture.
 - The source is `packaging/icons/sikemux.icon`. After changing it, run `pnpm brand` to
   redraw everything; the Dock icon is taken from the installed `/Applications/Sikemux.app`

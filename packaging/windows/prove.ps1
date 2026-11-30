@@ -101,7 +101,9 @@ switch ($Part) {
     Check (Test-Path $App) "the app is in $Dir"
     Check (Test-Path $Shortcut) "the Start menu has Sikemux"
     & "$PSScriptRoot\check-icon.ps1" -Path $App -RequireId1
+    & "$PSScriptRoot\check-runtime.ps1" -Path $App
     & "$PSScriptRoot\check-icon.ps1" -Path $Core -RequireId1
+    & "$PSScriptRoot\check-runtime.ps1" -Path $Core
     & "$PSScriptRoot\check-icon.ps1" -Path "$Dir\unins000.exe"
     $Shell = New-Object -ComObject WScript.Shell
     $Link = $Shell.CreateShortcut($Shortcut)

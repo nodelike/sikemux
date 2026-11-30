@@ -220,6 +220,23 @@ const iss = fs.readFileSync("packaging/windows/sikemux.iss", "utf8");
 if (!iss.includes("SetupIconFile=sikemux.ico") || !iss.includes("UninstallDisplayIcon={app}\\{#Exe},0") || !iss.includes('IconFilename: "{app}\\{#Exe}"; IconIndex: 0')) {
   fail("packaging/windows/sikemux.iss lost its installer, uninstall or Start Menu icon wiring");
 }
+if (!iss.includes("WizardImageFile=wizard-banner.bmp") || !iss.includes("WizardSmallImageFile=wizard-small.bmp")) {
+  fail("packaging/windows/sikemux.iss lost its branded wizard images");
+}
+if (!iss.includes("CreateOutputMsgPage(wpSelectDir,")) {
+  fail("packaging/windows/sikemux.iss Privacy page must immediately precede the tasks page (after wpSelectDir)");
+}
+for (const [bmpPath, expW, expH] of [["brand/windows/wizard-small.bmp", 110, 110], ["brand/windows/wizard-banner.bmp", 328, 628]]) {
+  const bmp = fs.readFileSync(bmpPath);
+  if (bmp.length < 54 || bmp.subarray(0, 2).toString("ascii") !== "BM" || bmp.readInt32LE(18) !== expW || bmp.readInt32LE(22) !== expH || bmp.readUInt16LE(28) !== 24) {
+    fail(`${bmpPath} is not a valid ${expW}x${expH} 24-bit BMP`);
+  }
+}
+const cargoConfig = fs.readFileSync(".cargo/config.toml", "utf8");
+for (const target of ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"]) {
+  const re = new RegExp(`\\[target\\.${target}\\][\\s\\S]*?target-feature=\\+crt-static`);
+  if (!re.test(cargoConfig)) fail(`.cargo/config.toml does not enable +crt-static for ${target}`);
+}
 for (const buildRs of ["app/build.rs", "crates/sikemux-host/build.rs"]) {
   if (!fs.readFileSync(buildRs, "utf8").includes("brand/windows/sikemux.ico")) {
     fail(`${buildRs} no longer embeds brand/windows/sikemux.ico`);
@@ -227,8 +244,14 @@ for (const buildRs of ["app/build.rs", "crates/sikemux-host/build.rs"]) {
 }
 const winReleaseWorkflow = fs.readFileSync(".github/workflows/windows-release.yml", "utf8");
 if (!winReleaseWorkflow.includes("packaging\\windows\\check-icon.ps1")) fail("Windows download workflow no longer checks embedded binary icons");
+if (!winReleaseWorkflow.includes("packaging\\windows\\check-runtime.ps1")) fail("Windows download workflow no longer checks static CRT linkage");
+for (const secret of ["BITBUCKET_OAUTH_SECRET", "JIRA_OAUTH_SECRET", "VERCEL_OAUTH_SECRET", "KLIPY_API_KEY"]) {
+  if (!winReleaseWorkflow.includes(`secrets.${secret}`)) fail(`Windows download workflow does not pass ${secret}`);
+}
 if (!fs.readFileSync("packaging/windows/build.ps1", "utf8").includes("check-icon.ps1")) fail("Windows installer build no longer checks the setup exe icon");
+if (!fs.readFileSync("packaging/windows/build.ps1", "utf8").includes("check-runtime.ps1")) fail("Windows installer build no longer checks static CRT linkage");
 if (!fs.readFileSync("packaging/windows/prove.ps1", "utf8").includes("check-icon.ps1")) fail("Windows installer proof no longer checks installed icons");
+if (!fs.readFileSync("packaging/windows/prove.ps1", "utf8").includes("check-runtime.ps1")) fail("Windows installer proof no longer checks static CRT linkage");
 NODE
 
 # Shipped clients resolve this exact URL, so the endpoint is a fixed contract.
