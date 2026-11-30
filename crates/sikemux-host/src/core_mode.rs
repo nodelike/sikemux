@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// `sikemux core`: runs the background process that owns terminals in the
 /// foreground, as the service and the app start it. See

@@ -14,6 +14,7 @@ use crate::server::changed::What;
 use crate::server::chat_state::ChatParts;
 use crate::server::parts::Parts;
 use crate::server::remote_state::RemoteParts;
+use crate::server::serving::ServeParts;
 #[cfg(windows)]
 use crate::server::workspace_state::WorkspaceCore;
 use crate::server::workspace_state::WorkspaceParts;
@@ -119,10 +120,9 @@ fn own_app() -> Option<OwnApp> {
     if cfg!(target_os = "linux")
         && (super::usage::Install::Host.published() || super::usage::Install::App.published())
         && installed_host()
+        && (super::usage::Install::Host.published() || host_update::socket_available())
     {
-        if super::usage::Install::Host.published() || host_update::socket_available() {
-            return Some(OwnApp::Host);
-        }
+        return Some(OwnApp::Host);
     }
     if pacman_package().is_some() {
         return None;

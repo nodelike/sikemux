@@ -41,21 +41,37 @@ else
     -p "$(host_core "$TO")" -p "$(host_core "$TO").sig"
 fi
 
-# The feed a stable machine reads, naming only the host core: what root's updater looks for.
+# The feed a stable machine reads: host core, plus native Linux tarball when present.
 feed() {
-  local version="$1" file
+  local version="$1" file tar_file="" deb_arch
   file="$(host_core "$version")"
-  python3 - "$version" "$ARCH" "$RELEASES/download/v$version/$file.sig" "$file" <<'PY'
+  case "$ARCH" in
+    x86_64) deb_arch=amd64 ;;
+    aarch64) deb_arch=arm64 ;;
+    *) deb_arch="$ARCH" ;;
+  esac
+  if [[ -f "$RELEASES/download/v$version/Sikemux_${version}_${deb_arch}.tar.gz.sig" ]]; then
+    tar_file="Sikemux_${version}_${deb_arch}.tar.gz"
+  fi
+  python3 - "$version" "$ARCH" "$RELEASES/download/v$version/$file.sig" "$file" "$RELEASES/download/v$version" "$tar_file" <<'PY'
 import json, pathlib, sys
-version, arch, signature, file = sys.argv[1:]
+version, arch, signature, file, base, tar_file = sys.argv[1:]
+platforms = {
+    f"host-linux-{arch}": {
+        "signature": pathlib.Path(signature).read_text().strip(),
+        "url": f"https://github.com/nodelike/sikemux/releases/download/v{version}/{file}",
+    }
+}
+if tar_file:
+    platforms[f"linux-tar-{arch}"] = {
+        "signature": (pathlib.Path(base) / f"{tar_file}.sig").read_text().strip(),
+        "url": f"https://github.com/nodelike/sikemux/releases/download/v{version}/{tar_file}",
+    }
 print(json.dumps({
     "version": version,
     "notes": "Update rehearsal",
     "pub_date": "2026-01-01T00:00:00Z",
-    "platforms": {f"host-linux-{arch}": {
-        "signature": pathlib.Path(signature).read_text().strip(),
-        "url": f"https://github.com/nodelike/sikemux/releases/download/v{version}/{file}",
-    }},
+    "platforms": platforms,
 }, indent=2))
 PY
 }

@@ -168,7 +168,8 @@ pub fn socket_available() -> bool {
 pub fn active_core_path() -> PathBuf {
     let current = Path::new(CURRENT_CORE);
     if current.is_file() {
-        return std::fs::canonicalize(current).unwrap_or_else(|_| current.to_path_buf());
+        return sikemux_process::files::real_path(current)
+            .unwrap_or_else(|_| current.to_path_buf());
     }
     PathBuf::from(INSTALLED_CORE)
 }

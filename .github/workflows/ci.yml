@@ -766,7 +766,21 @@ jobs:
               test -g /usr/lib/sikemux/sikemux-host
               test "$(stat -c %G /usr/lib/sikemux/sikemux-host)" = sikemux
               test "$(stat -c %G:%a /var/lib/sikemux)" = sikemux:770
+              test "$(stat -c %U:%G:%a /usr/local/lib/sikemux)" = root:root:755
               test -f /usr/lib/sikemux/sikemux_pi_tools.ts
+              test -f /usr/lib/sikemux/VERSION
+              test -x /usr/lib/sikemux/launcher
+              test -f /usr/lib/systemd/system/sikemux-update.socket
+              test -f /usr/lib/systemd/system/sikemux-update@.service
+              mkdir -p /usr/local/lib/sikemux/versions/99.0.0
+              printf "99.0.0\n" >/usr/local/lib/sikemux/versions/99.0.0/VERSION
+              printf "#!/bin/sh\necho overlay-99\n" >/usr/local/lib/sikemux/versions/99.0.0/sikemux-host
+              chmod +x /usr/local/lib/sikemux/versions/99.0.0/sikemux-host
+              ln -sfn versions/99.0.0 /usr/local/lib/sikemux/current
+              test "$(sikemux-host --version)" = "overlay-99"
+              printf "0.0.1\n" >/usr/local/lib/sikemux/versions/99.0.0/VERSION
+              sikemux-host --version | grep -q "^sikemux "
+              rm -rf /usr/local/lib/sikemux/current /usr/local/lib/sikemux/versions
             '
           done
 

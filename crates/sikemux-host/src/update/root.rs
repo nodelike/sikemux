@@ -114,7 +114,7 @@ pub fn install(
 }
 
 fn detect_installed(dir: &Path) -> Result<(Version, u64, Option<Checked>), String> {
-    let running = fs::canonicalize("/proc/self/exe")
+    let running = sikemux_process::files::real_path(Path::new("/proc/self/exe"))
         .map_err(|error| format!("cannot locate running core: {error}"))?;
     if !host_update::is_installed_core(&running) {
         return Err(format!(
@@ -442,7 +442,7 @@ fn stage_host_core(work: &Path, archive: &Path, staged: &Path) -> Result<(), Fai
     install_setgid_core(&unpacked, &staged.join(CORE))
 }
 
-fn copy_root_file(src: &Path, dest: &Path, mode: u32) -> io::Result<()> {
+fn copy_root_file(src: &Path, dest: &Path, mode: libc::mode_t) -> io::Result<()> {
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -452,7 +452,7 @@ fn copy_root_file(src: &Path, dest: &Path, mode: u32) -> io::Result<()> {
     io::copy(&mut from.take(MAX_BINARY_BYTES), &mut file)?;
     let fd = file.as_raw_fd();
     // SAFETY: fd is the open file above; fchown/fchmod only change owner and mode.
-    if unsafe { libc::fchown(fd, 0, 0) != 0 || libc::fchmod(fd, mode as libc::mode_t) != 0 } {
+    if unsafe { libc::fchown(fd, 0, 0) != 0 || libc::fchmod(fd, mode) != 0 } {
         return Err(io::Error::last_os_error());
     }
     file.sync_all()

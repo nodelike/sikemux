@@ -16,7 +16,7 @@ const CORE: &str = sikemux_process::names::CORE_PROGRAM;
 const APP: &str = sikemux_process::names::APP_EXECUTABLE;
 
 /// Which release artifact(s) to fetch and place into `versions/<ver>/`.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) enum InstallPlan {
     LinuxTar(Asset),
     AppImageWithCore { app: Asset, core: Asset },
@@ -281,21 +281,26 @@ mod tests {
         ]);
         assert!(matches!(
             select_install_plan(&platforms, "x86_64", true, false),
-            Some(InstallPlan::LinuxTar(_))
+            Some(InstallPlan::LinuxTar(tar)) if tar.url.ends_with("Sikemux_0.6.4_amd64.tar.gz")
         ));
         assert!(matches!(
             select_install_plan(&platforms, "x86_64", false, true),
-            Some(InstallPlan::AppImageWithCore { .. })
+            Some(InstallPlan::AppImageWithCore { app, core })
+                if app.url.ends_with("Sikemux_0.6.4_amd64.AppImage")
+                    && core.url.ends_with("sikemux-host-0.6.4-linux-x86_64.tar.gz")
         ));
         assert!(matches!(
             select_install_plan(&platforms, "x86_64", false, false),
-            Some(InstallPlan::HostCore(_))
+            Some(InstallPlan::HostCore(core))
+                if core.url.ends_with("sikemux-host-0.6.4-linux-x86_64.tar.gz")
         ));
 
         platforms.remove("linux-tar-x86_64");
         assert!(matches!(
             select_install_plan(&platforms, "x86_64", true, false),
-            Some(InstallPlan::AppImageWithCore { .. })
+            Some(InstallPlan::AppImageWithCore { app, core })
+                if app.url.ends_with("Sikemux_0.6.4_amd64.AppImage")
+                    && core.url.ends_with("sikemux-host-0.6.4-linux-x86_64.tar.gz")
         ));
     }
 
