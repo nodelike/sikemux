@@ -171,9 +171,7 @@ fn hold_auth(
     request.connect_cancelled(move |cancelled| {
         let next = OPEN_AUTH.with(|open| {
             let mut open = open.borrow_mut();
-            let Some(queue) = open.get_mut(&cancel_tab) else {
-                return None;
-            };
+            let queue = open.get_mut(&cancel_tab)?;
             let was_front = queue.front().is_some_and(|item| item.request == *cancelled);
             queue.retain(|item| item.request != *cancelled);
             let next = queue.front().map(OpenAuth::page_dialog);
