@@ -119,7 +119,7 @@ fun SubagentCardRow(
                     },
                 mark = {
                     val icon = PhoneIcons.agentMark(provider) ?: PhoneIcons.Agent
-                    val tint = if (PhoneIcons.isMulticolor(provider)) null else palette.secondary
+                    val tint = if (PhoneIcons.isMulticolor(icon.name)) null else palette.secondary
                     BrandMark(vector = icon, size = 13.dp, tint = tint)
                 },
                 modifier = Modifier.widthIn(max = 140.dp),

@@ -27,6 +27,7 @@ import com.nodelike.sikemux.design.ButtonKind
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
+import com.nodelike.sikemux.haptics.LocalHaptics
 import kotlinx.coroutines.launch
 
 @Composable
@@ -35,6 +36,7 @@ fun SignInScreen(
     onLeave: () -> Unit,
 ) {
     val flow = remember(store) { EmailSignIn(store) }
+    val haptics = LocalHaptics.current
     val scope = rememberCoroutineScope()
     var step by remember { mutableStateOf<SignInStep>(SignInStep.Email) }
     var email by remember { mutableStateOf("") }
@@ -54,6 +56,7 @@ fun SignInScreen(
         clearingCode: Boolean = false,
         work: suspend () -> SignInStep?,
     ) {
+        haptics.select()
         busy = true
         problem = null
         scope.launch {
@@ -61,7 +64,11 @@ fun SignInScreen(
             val done = attempt({ problem = it }) { next = work() }
             busy = false
             if (clearingCode) code = ""
-            if (done) next?.let(::go)
+            if (done) {
+                next?.let(::go)
+            } else if (problem != null) {
+                haptics.errorReject()
+            }
         }
     }
 

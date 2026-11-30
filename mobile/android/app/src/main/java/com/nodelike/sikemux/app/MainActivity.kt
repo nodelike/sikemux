@@ -2,6 +2,7 @@ package com.nodelike.sikemux.app
 
 import android.content.Intent
 import android.graphics.Color
+import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.SystemBarStyle
@@ -31,6 +32,10 @@ class MainActivity : FragmentActivity() {
             statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
         )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+            window.frameRateBoostOnTouchEnabled = true
+            window.isFrameRatePowerSavingsBalanced = true
+        }
         handleIncomingIntent(intent)
         observeWindowSecurity()
 

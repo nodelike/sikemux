@@ -1,7 +1,8 @@
 package com.nodelike.sikemux.artifacts
 
 import android.widget.Toast
-import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -26,7 +27,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
@@ -37,6 +38,7 @@ import com.nodelike.sikemux.design.ActionButton
 import com.nodelike.sikemux.design.IconActionButton
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.ShimmerText
+import com.nodelike.sikemux.design.SikemuxMotion
 import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.haptics.Haptics
@@ -50,7 +52,6 @@ fun ArtifactScreen(
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    BackHandler(onBack = onBack)
     val lists by store.lists.collectAsStateWithLifecycle()
     val live =
         remember(lists, item.key) {
@@ -62,8 +63,15 @@ fun ArtifactScreen(
     val shown = live ?: item
     val page by remember(item.key) { store.page(item.core, item.id) }.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
+    val reduced = SikemuxTheme.reducedMotion
     var revealed by remember(item.key) { mutableStateOf(false) }
     var sharing by remember { mutableStateOf(false) }
+    val revealAlpha =
+        animateFloatAsState(
+            targetValue = if (revealed) 1f else 0f,
+            animationSpec = if (reduced) SikemuxMotion.snappy(true) else tween(SikemuxMotion.DUR_2_MS),
+            label = "artifactReveal",
+        )
     LaunchedEffect(item.key) { store.open(item.core, item.id, item.versions) }
     LaunchedEffect(page) {
         if (page is ArtifactPage.Ready && !revealed) {
@@ -87,7 +95,7 @@ fun ArtifactScreen(
                     ArtifactWebView(
                         page = current,
                         onShown = { revealed = true },
-                        modifier = Modifier.fillMaxSize().alpha(if (revealed) 1f else 0f),
+                        modifier = Modifier.fillMaxSize().graphicsLayer { alpha = revealAlpha.value },
                     )
                 is ArtifactPage.Failed ->
                     PageProblem(current.problem) { scope.launch { store.open(item.core, item.id, null) } }

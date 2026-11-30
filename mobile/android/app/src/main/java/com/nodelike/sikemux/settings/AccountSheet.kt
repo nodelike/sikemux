@@ -1,10 +1,15 @@
 package com.nodelike.sikemux.settings
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -18,17 +23,20 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
 import com.nodelike.sikemux.BuildConfig
 import com.nodelike.sikemux.auth.AccountProfile
 import com.nodelike.sikemux.auth.Registration
 import com.nodelike.sikemux.design.ActionButton
 import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.ButtonKind
-import com.nodelike.sikemux.design.Hairline
 import com.nodelike.sikemux.design.ListRow
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxChip
+import com.nodelike.sikemux.design.SikemuxRadius
 import com.nodelike.sikemux.design.SikemuxSheet
 import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
@@ -83,8 +91,17 @@ fun AccountSheet(
     SikemuxSheet(onDismissRequest = onClose) {
         Header(profile)
         PhoneRow(phone, registration, actions::retryRegistration)
-        Hairline()
-        ListRow(title = "Notifications", onClick = onNotifications, mark = { BrandMark(PhoneIcons.Bell) })
+        CardRow {
+            ListRow(
+                title = "Notifications",
+                onClick = {
+                    engine.tabSwitch()
+                    onNotifications()
+                },
+                mark = { BrandMark(PhoneIcons.Bell, tint = SikemuxTheme.palette.secondary) },
+                end = { BrandMark(PhoneIcons.Chevron, size = 14.dp, tint = SikemuxTheme.palette.tertiary) },
+            )
+        }
         LockRow(store = lock)
         SwitchListRow(
             title = "Haptics",
@@ -99,18 +116,37 @@ fun AccountSheet(
             SwitchListRow(
                 title = "Send crash reports",
                 checked = sharing,
-                onCheckedChange = crashReports::share,
+                onCheckedChange = { next ->
+                    engine.select()
+                    crashReports.share(next)
+                },
                 icon = { BrandMark(PhoneIcons.Shield) },
                 detail = { Meta("What broke and on which phone; never your chats or name.") },
             )
         }
         UpdateRow(update, onUpdate)
-        Hairline()
-        SignOut(leaving, ::signOut) {
-            leaving = Leaving.Going
-            scope.launch { actions.signOutAnyway() }
-        }
-        ActionButton(title = "Delete account…", onClick = onDelete, kind = ButtonKind.Neutral)
+        Spacer(Modifier.height(SikemuxSpace.s4))
+        SignOut(
+            leaving = leaving,
+            signOut = {
+                engine.askDeny()
+                signOut()
+            },
+            anyway = {
+                engine.askDeny()
+                leaving = Leaving.Going
+                scope.launch { actions.signOutAnyway() }
+            },
+        )
+        Spacer(Modifier.height(SikemuxSpace.s1))
+        ActionButton(
+            title = "Delete account…",
+            onClick = {
+                engine.select()
+                onDelete()
+            },
+            kind = ButtonKind.Text,
+        )
         Footer(staff)
     }
     LaunchedEffect(leaving) { if (leaving is Leaving.Unconfirmed) engine.errorReject() }
@@ -131,19 +167,40 @@ private fun Header(profile: AccountProfile) {
 }
 
 @Composable
+private fun CardRow(
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit,
+) {
+    val palette = SikemuxTheme.palette
+    val shape = RoundedCornerShape(SikemuxRadius.rowPress)
+    Column(
+        modifier =
+            modifier
+                .fillMaxWidth()
+                .padding(top = SikemuxSpace.s2)
+                .clip(shape)
+                .background(palette.raised)
+                .border(1.dp, palette.border, shape)
+                .padding(horizontal = SikemuxSpace.s1, vertical = SikemuxSpace.s0),
+    ) { content() }
+}
+
+@Composable
 private fun PhoneRow(
     phone: ThisPhone?,
     registration: Registration,
     retry: () -> Unit,
 ) {
     val failed = registration as? Registration.Failed
-    ListRow(
-        title = phone?.name ?: "This phone",
-        detail = phone?.let { "This phone · ${it.shortKey}" } ?: "This phone",
-        mark = { BrandMark(PhoneIcons.Phone) },
-        end = failed?.let { { SikemuxChip(title = "Try again", onClick = retry, busy = it.retrying) } },
-        after = failed?.let { { Meta("Not on your account yet: ${it.problem}", danger = true) } },
-    )
+    CardRow {
+        ListRow(
+            title = phone?.name ?: "This phone",
+            detail = phone?.let { "This phone · ${it.shortKey}" } ?: "This phone",
+            mark = { BrandMark(PhoneIcons.Phone, tint = SikemuxTheme.palette.secondary) },
+            end = failed?.let { { SikemuxChip(title = "Try again", onClick = retry, busy = it.retrying) } },
+            after = failed?.let { { Meta("Not on your account yet: ${it.problem}", danger = true) } },
+        )
+    }
 }
 
 @Composable
@@ -158,11 +215,13 @@ private fun UpdateRow(
             is UpdateState.ReadyToInstall -> "Restart to update"
             else -> return
         }
-    ListRow(
-        title = words,
-        onClick = onUpdate.takeIf { update !is UpdateState.Downloading },
-        mark = { BrandMark(PhoneIcons.Refresh) },
-    )
+    CardRow {
+        ListRow(
+            title = words,
+            onClick = onUpdate.takeIf { update !is UpdateState.Downloading },
+            mark = { BrandMark(PhoneIcons.Refresh, tint = SikemuxTheme.palette.accent) },
+        )
+    }
 }
 
 @Composable
@@ -175,7 +234,7 @@ private fun SignOut(
         ActionButton(
             title = if (leaving == Leaving.Going) "Signing out…" else "Sign out",
             onClick = signOut,
-            kind = ButtonKind.Neutral,
+            kind = ButtonKind.Danger,
             busy = leaving == Leaving.Going,
             leadingIcon = { BrandMark(PhoneIcons.LogOut) },
         )
@@ -203,7 +262,13 @@ private fun Footer(staff: Boolean) {
             commit,
             "staff".takeIf { staff },
         ).joinToString(" · ")
-    Meta(words, modifier = Modifier.fillMaxWidth().padding(vertical = SikemuxSpace.s3))
+    Text(
+        text = words,
+        style = SikemuxTheme.typography.meta,
+        color = SikemuxTheme.palette.tertiary,
+        textAlign = TextAlign.Center,
+        modifier = Modifier.fillMaxWidth().padding(vertical = SikemuxSpace.s2),
+    )
 }
 
 @Composable

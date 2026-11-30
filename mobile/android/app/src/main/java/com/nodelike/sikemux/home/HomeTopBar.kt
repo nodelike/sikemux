@@ -1,6 +1,5 @@
 package com.nodelike.sikemux.home
 
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
@@ -13,6 +12,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -153,7 +153,6 @@ internal fun HomePanesContainer(
     )?,
     modifier: Modifier = Modifier,
 ) {
-    val ground = SikemuxTheme.palette.ground
     val singleAsksSlot: (@Composable (String, ProjectInfo?) -> Unit)? =
         asksTabContent?.let { slot -> { core, scope -> slot(hostEntries, core, scope) } }
     val singleArtifactsSlot: (@Composable (String, ProjectInfo?) -> Unit)? =
@@ -179,7 +178,7 @@ internal fun HomePanesContainer(
     }
 
     Box(modifier = modifier) {
-        KeptPaneSlot(active = selectedCore == null, ground = ground) {
+        KeptPaneSlot(active = selectedCore == null) {
             UnifiedHome(
                 hosts = hostEntries,
                 unpaired = unpaired,
@@ -197,7 +196,7 @@ internal fun HomePanesContainer(
         keptCores.forEach { core ->
             val entry = hostEntries.firstOrNull { it.core == core } ?: return@forEach
             val active = selectedCore == core
-            KeptPaneSlot(active = active, ground = ground) {
+            KeptPaneSlot(active = active) {
                 HostBody(
                     entry = entry,
                     hub = hub,
@@ -219,7 +218,6 @@ internal fun HomePanesContainer(
 @Composable
 private fun KeptPaneSlot(
     active: Boolean,
-    ground: androidx.compose.ui.graphics.Color,
     content: @Composable () -> Unit,
 ) {
     val slotModifier =
@@ -227,8 +225,13 @@ private fun KeptPaneSlot(
             .fillMaxSize()
             .zIndex(if (active) 1f else 0f)
             .alpha(if (active) 1f else 0f)
-            .background(if (active) ground else ground.copy(alpha = 0f))
-            .then(if (!active) Modifier.clearAndSetSemantics {} else Modifier)
+            .then(
+                if (active) {
+                    Modifier.pointerInput(Unit) {}
+                } else {
+                    Modifier.clearAndSetSemantics {}
+                },
+            )
     val parentActive = LocalAnimationsActive.current
     Box(modifier = slotModifier) {
         CompositionLocalProvider(LocalAnimationsActive provides (parentActive && active)) {

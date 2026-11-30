@@ -114,6 +114,16 @@ private object NoOpSink : HapticSink {
 private class AndroidHapticSink(
     private val vibrator: Vibrator,
 ) : HapticSink {
+    private val touchAttributes: VibrationAttributes? by lazy {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            VibrationAttributes.Builder()
+                .setUsage(VibrationAttributes.USAGE_TOUCH)
+                .build()
+        } else {
+            null
+        }
+    }
+
     override fun playComposition(pattern: HapticPattern) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             playFallback(pattern.fallback)
@@ -169,11 +179,8 @@ private class AndroidHapticSink(
 
     private fun vibrateEffect(effect: VibrationEffect) {
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                val attrs =
-                    VibrationAttributes.Builder()
-                        .setUsage(VibrationAttributes.USAGE_TOUCH)
-                        .build()
+            val attrs = touchAttributes
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && attrs != null) {
                 vibrator.vibrate(effect, attrs)
             } else {
                 vibrator.vibrate(effect)

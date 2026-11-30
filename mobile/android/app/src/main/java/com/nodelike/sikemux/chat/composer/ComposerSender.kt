@@ -64,11 +64,13 @@ internal class ComposerSender(
         scope.launch {
             try {
                 val id = session.stashPrompt()
+                haptics.askApprove()
                 focus.clear()
                 onStashed(id)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
+                haptics.errorReject()
                 session.notice = "Could not stash the prompt: ${problemOf(error)}"
             }
         }

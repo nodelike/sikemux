@@ -28,6 +28,7 @@ import com.nodelike.sikemux.core.HostPhase
 import com.nodelike.sikemux.core.Hub
 import com.nodelike.sikemux.core.SubagentCard
 import com.nodelike.sikemux.design.Hairline
+import com.nodelike.sikemux.design.LocalAnimationsActive
 import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.haptics.Haptics
 
@@ -255,9 +256,10 @@ private fun ChatSessionEffects(
         onDispose { hold.close() }
     }
     LaunchedEffect(info) { session.hostSaw(info) }
+    val active = LocalAnimationsActive.current
     var wasRunning by remember { mutableStateOf(running) }
     LaunchedEffect(running) {
-        if (wasRunning && !running) Haptics.streamDone()
+        if (wasRunning && !running && active) Haptics.streamDone()
         wasRunning = running
     }
 }

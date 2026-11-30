@@ -198,9 +198,23 @@ function gradients(svg) {
         color: normalizeColor(attrs["stop-color"]),
       };
     });
-    const turned = own.gradientTransform?.startsWith("matrix(0");
-    const start = turned ? [0.5, 0] : [fraction(own.x1), fraction(own.y1)];
-    const end = turned ? [0.5, 1] : [fraction(own.x2, 1), fraction(own.y2)];
+    const rawStart = [fraction(own.x1), fraction(own.y1)];
+    const rawEnd = [fraction(own.x2, 1), fraction(own.y2)];
+    const matrixMatch = own.gradientTransform?.match(/matrix\(([^)]+)\)/);
+    let start = rawStart;
+    let end = rawEnd;
+    if (matrixMatch) {
+      const [a, b, c, d, e, f] = matrixMatch[1]
+        .trim()
+        .split(/[\s,]+/)
+        .map(Number);
+      const apply = ([x, y]) => [
+        fixed(a * x + c * y + e),
+        fixed(b * x + d * y + f),
+      ];
+      start = apply(rawStart);
+      end = apply(rawEnd);
+    }
     found[own.id] = {
       stops,
       start,
@@ -244,8 +258,57 @@ const PATH_ARGS = {
   z: 0,
 };
 
+const SVG_NUMBER_RE = /^[-+]?(?:\d*\.\d+|\d+\.?)(?:e[-+]?\d+)?/i;
+
+// Tokenizes an SVG path string per the SVG 1.1 path grammar so arc command
+// flags (large-arc-flag, sweep-flag) are always emitted as separate 0/1 tokens
+// for Android Compose's PathParser.
+function tokenizeSvgPath(d) {
+  const out = [];
+  let i = 0;
+  let cmd = "";
+  let argIndex = 0;
+  const len = d.length;
+  while (i < len) {
+    const ch = d[i];
+    if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === ",") {
+      i += 1;
+      continue;
+    }
+    if (/[a-zA-Z]/.test(ch)) {
+      cmd = ch;
+      argIndex = 0;
+      out.push(ch);
+      i += 1;
+      continue;
+    }
+    const lower = cmd.toLowerCase();
+    const count = PATH_ARGS[lower];
+    const at = count ? argIndex % count : 0;
+    if (lower === "a" && (at === 3 || at === 4) && (ch === "0" || ch === "1")) {
+      out.push(ch);
+      argIndex += 1;
+      i += 1;
+      continue;
+    }
+    const match = SVG_NUMBER_RE.exec(d.slice(i));
+    if (!match) {
+      i += 1;
+      continue;
+    }
+    out.push(match[0]);
+    argIndex += 1;
+    i += match[0].length;
+  }
+  return out;
+}
+
+function normalizeSvgPath(d) {
+  return tokenizeSvgPath(d).join(" ");
+}
+
 function scaledPath(d, { sx, sy, tx, ty }) {
-  const tokens = d.match(/[a-zA-Z]|[-+]?(?:\d*\.\d+|\d+\.?)(?:e[-+]?\d+)?/gi);
+  const tokens = tokenizeSvgPath(d);
   const out = [];
   let command = "";
   let index = 0;
@@ -557,7 +620,7 @@ function emitVectorBuilder(name, spec) {
     const ty = fixed(shape.translate[1] - box.y);
     const hasOffset = tx !== 0 || ty !== 0;
     const indent = hasOffset ? "                " : "            ";
-    const args = [`pathData = parsePath(${JSON.stringify(shape.d)})`];
+    const args = [`pathData = parsePath(${JSON.stringify(normalizeSvgPath(shape.d))})`];
     if (shape.evenOdd) args.push("pathFillType = PathFillType.EvenOdd");
     const fill = brushExpr(shape.fill, shape.gradient);
     if (fill) {

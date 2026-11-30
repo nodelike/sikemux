@@ -69,7 +69,7 @@ object BrandMarks {
                             "-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 " +
                             "1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 " +
                             "1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 " +
-                            "1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0016 8c0-4.42-3.58-8-8-8z",
+                            "1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8z",
                     ).toNodes(),
                 fill = SolidColor(Color.White),
             )
@@ -112,7 +112,7 @@ object BrandMarks {
             addPath(
                 pathData =
                     PathParser().parsePathString(
-                        "M17.64 9.2c0-.64-.06-1.25-.16-1.84H9v3.48h4.84a4.14 4.14 0 01-1.8 2.72v2.26h2.91" +
+                        "M17.64 9.2c0-.64-.06-1.25-.16-1.84H9v3.48h4.84a4.14 4.14 0 0 1 -1.8 2.72v2.26h2.91" +
                             "c1.7-1.57 2.69-3.88 2.69-6.62z",
                     ).toNodes(),
                 fill = SolidColor(Color(0xFF4285F4)),
@@ -121,14 +121,14 @@ object BrandMarks {
                 pathData =
                     PathParser().parsePathString(
                         "M9 18c2.43 0 4.47-.81 5.96-2.18l-2.91-2.26c-.81.54-1.84.86-3.05.86-2.34 " +
-                            "0-4.33-1.58-5.04-3.71H.96v2.33A9 9 0 009 18z",
+                            "0-4.33-1.58-5.04-3.71H.96v2.33A9 9 0 0 0 9 18z",
                     ).toNodes(),
                 fill = SolidColor(Color(0xFF34A853)),
             )
             addPath(
                 pathData =
                     PathParser().parsePathString(
-                        "M3.96 10.71A5.41 5.41 0 013.68 9c0-.59.1-1.17.28-1.71V4.96H.96A9 9 0 000 " +
+                        "M3.96 10.71A5.41 5.41 0 0 1 3.68 9c0-.59.1-1.17.28-1.71V4.96H.96A9 9 0 0 0 0 " +
                             "9c0 1.45.35 2.83.96 4.04l3-2.33z",
                     ).toNodes(),
                 fill = SolidColor(Color(0xFFFBBC05)),
@@ -136,7 +136,7 @@ object BrandMarks {
             addPath(
                 pathData =
                     PathParser().parsePathString(
-                        "M9 3.58c1.32 0 2.51.45 3.44 1.35l2.58-2.58A8.98 8.98 0 009 0 9 9 0 00.96 " +
+                        "M9 3.58c1.32 0 2.51.45 3.44 1.35l2.58-2.58A8.98 8.98 0 0 0 9 0 9 9 0 0 0 .96 " +
                             "4.96l3 2.33C4.67 5.16 6.66 3.58 9 3.58z",
                     ).toNodes(),
                 fill = SolidColor(Color(0xFFEA4335)),
@@ -170,6 +170,7 @@ object BrandMarks {
             )
         }.build()
     }
+    val multicolorNames: Set<String> = setOf("GoogleMark", "MicrosoftMark")
 }
 
 @Composable
@@ -195,7 +196,8 @@ fun BrandMark(
     tint: Color? = LocalContentColor.current,
     contentDescription: String? = null,
 ) {
-    val filter = remember(tint) { tint?.let { ColorFilter.tint(it) } }
+    val effectiveTint = if (vector.name in BrandMarks.multicolorNames) null else tint
+    val filter = remember(effectiveTint) { effectiveTint?.let { ColorFilter.tint(it) } }
     Image(
         imageVector = vector,
         contentDescription = contentDescription,

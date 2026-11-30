@@ -80,7 +80,7 @@ fun ArtifactShareSheet(
     SikemuxSheet(onDismissRequest = onDismiss) {
         Column(
             verticalArrangement = Arrangement.spacedBy(SikemuxSpace.s3),
-            modifier = Modifier.padding(horizontal = SikemuxSpace.s4, vertical = SikemuxSpace.s2),
+            modifier = Modifier.padding(vertical = SikemuxSpace.s2),
         ) {
             if (shared != null) LinkRow(context, shared)
             SheetLabel(ArtifactWords.LASTS)

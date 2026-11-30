@@ -87,6 +87,7 @@ fun NotifySettingsSheet(
             enabled = !busy,
             onCheckedChange = { next ->
                 if (!next) {
+                    haptics.select()
                     busy = true
                     scope.launch {
                         switch.turnOff()
@@ -107,17 +108,26 @@ fun NotifySettingsSheet(
         SwitchListRow(
             title = "An agent needs you",
             checked = current.needsYou,
-            onCheckedChange = { next -> change { it.copy(needsYou = next) } },
+            onCheckedChange = { next ->
+                haptics.select()
+                change { it.copy(needsYou = next) }
+            },
         )
         SwitchListRow(
             title = "An agent finishes",
             checked = current.finished,
-            onCheckedChange = { next -> change { it.copy(finished = next) } },
+            onCheckedChange = { next ->
+                haptics.select()
+                change { it.copy(finished = next) }
+            },
         )
         SwitchListRow(
             title = "Something goes wrong",
             checked = current.problems,
-            onCheckedChange = { next -> change { it.copy(problems = next) } },
+            onCheckedChange = { next ->
+                haptics.select()
+                change { it.copy(problems = next) }
+            },
         )
 
         SheetLabel("Only while")
@@ -141,6 +151,7 @@ fun NotifySettingsSheet(
                         ?: "Until it stops",
                 end = {
                     SikemuxChip(title = "Unmute", onClick = {
+                        haptics.select()
                         prefs.unmute(mute.agentId)
                         scope.launch { switch.shareAll() }
                     })

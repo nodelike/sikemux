@@ -1,5 +1,11 @@
 package com.nodelike.sikemux.asks
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -15,6 +21,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -31,6 +38,7 @@ import com.nodelike.sikemux.design.AgentInlinePill
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SectionLabel
 import com.nodelike.sikemux.design.SikemuxChip
+import com.nodelike.sikemux.design.SikemuxMotion
 import com.nodelike.sikemux.design.SikemuxRadius
 import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
@@ -199,21 +207,36 @@ private fun WhatRuns(
 ) {
     val palette = SikemuxTheme.palette
     val typography = SikemuxTheme.typography
+    val reduced = SikemuxTheme.reducedMotion
+    val rotation by animateFloatAsState(
+        targetValue = if (open) 90f else 0f,
+        animationSpec = SikemuxMotion.snappy(reduced),
+        label = "whatRunsChevron",
+    )
     Column(verticalArrangement = Arrangement.spacedBy(SikemuxSpace.s1h)) {
         Row(
             horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s1),
             verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.clickable(role = Role.Button, onClick = onToggle).padding(vertical = SikemuxSpace.s1),
+            modifier =
+                Modifier
+                    .clickable(role = Role.Button) {
+                        Haptics.treeFold(opening = !open)
+                        onToggle()
+                    }.padding(vertical = SikemuxSpace.s1),
         ) {
             Icon(
                 imageVector = PhoneIcons.Chevron,
                 contentDescription = null,
                 tint = palette.tertiary,
-                modifier = Modifier.size(14.dp).rotate(if (open) 90f else 0f),
+                modifier = Modifier.size(14.dp).rotate(rotation),
             )
             Text(text = CallWords.WHAT_RUNS, style = typography.ui(14f, FontWeight.Medium), color = palette.secondary)
         }
-        if (open) {
+        AnimatedVisibility(
+            visible = open,
+            enter = fadeIn(SikemuxMotion.snappy(reduced)) + expandVertically(SikemuxMotion.snappy(reduced)),
+            exit = fadeOut(SikemuxMotion.snappy(reduced)) + shrinkVertically(SikemuxMotion.snappy(reduced)),
+        ) {
             SelectionContainer {
                 Text(
                     text = action,

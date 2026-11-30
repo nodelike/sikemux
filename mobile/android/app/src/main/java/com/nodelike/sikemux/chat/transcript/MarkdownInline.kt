@@ -166,7 +166,7 @@ private class InlineMarkdownBuilder(
                                 val tint =
                                     when {
                                         agent.chief -> palette.accent
-                                        PhoneIcons.isMulticolor(agent.provider) -> null
+                                        PhoneIcons.isMulticolor(icon.name) -> null
                                         else -> palette.secondary
                                     }
                                 BrandMark(vector = icon, size = 13.dp, tint = tint)

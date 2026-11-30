@@ -36,10 +36,10 @@ private fun DevicePlatform.label(): String =
         DevicePlatform.Macos -> "macOS"
         DevicePlatform.Linux -> "Linux"
         DevicePlatform.Web -> "A browser"
-        DevicePlatform.Unknown -> "A computer"
+        DevicePlatform.Unknown -> "A host"
     }
 
-// Adds the computer that `sikemux login` is signing in, from the code it shows.
+// Adds the host that `sikemux login` is signing in, from the code it shows.
 @Composable
 fun HostSignInScreen(
     store: AccountStore,
@@ -98,7 +98,7 @@ private fun EnterCode(
     onContinue: () -> Unit,
 ) {
     AuthScreen(onBack) {
-        Prompt(PhoneIcons.Server, "Add a host with a code", "Enter the code sikemux login shows on the computer.")
+        Prompt(PhoneIcons.Server, "Add a host with a code", "Enter the code sikemux login shows on the host.")
         Column(
             verticalArrangement = Arrangement.spacedBy(SikemuxSpace.s3),
             modifier = Modifier.fillMaxWidth().padding(SikemuxSpace.s6),
@@ -144,7 +144,7 @@ private fun CheckHost(
         Prompt(
             PhoneIcons.Laptop,
             "Add ${host.name} to your account?",
-            "${host.platform.label()} · ${host.channel}. Only add a computer you are setting up right now.",
+            "${host.platform.label()} · ${host.channel}. Only add a host you are setting up right now.",
         )
         Column(Modifier.fillMaxWidth().padding(horizontal = SikemuxSpace.s4).padding(top = SikemuxSpace.s6)) {
             ListRow(title = agoOf(host.requestedAt), mark = { RowIcon(PhoneIcons.Clock) })

@@ -10,14 +10,12 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.unit.dp
 import com.nodelike.sikemux.core.ConfigPicker
 import com.nodelike.sikemux.core.LauncherInfo
@@ -28,6 +26,7 @@ import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxRadius
 import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
+import com.nodelike.sikemux.haptics.LocalHaptics
 
 @Composable
 internal fun NewChatBox(
@@ -42,10 +41,11 @@ internal fun NewChatBox(
     onHoldStart: () -> Unit,
 ) {
     val palette = SikemuxTheme.palette
+    val haptics = LocalHaptics.current
     val shape = RoundedCornerShape(SikemuxRadius.control)
     val edge =
         when {
-            state.mode(launcher) == PermissionMode.BYPASS -> palette.accent
+            state.mode(launcher) == PermissionMode.BYPASS -> palette.accent.copy(alpha = YOLO_EDGE_ALPHA)
             state.focused -> palette.borderSelected
             else -> palette.border
         }
@@ -67,14 +67,20 @@ internal fun NewChatBox(
         ) {
             val canAdd = !state.starting && state.room > 0
             IconActionButton(
-                onClick = onAttach,
+                onClick = {
+                    haptics.select()
+                    onAttach()
+                },
                 contentDescription = "Add photos or files",
                 enabled = canAdd,
                 tint = palette.inkDim,
                 modifier = Modifier.size(width = 32.dp, height = 34.dp).alpha(if (canAdd) 1f else 0.4f),
             ) { BrandMark(PhoneIcons.Plus, size = 17.dp) }
             IconActionButton(
-                onClick = onStash,
+                onClick = {
+                    haptics.select()
+                    onStash()
+                },
                 contentDescription = "Stash",
                 tint = palette.inkDim,
                 modifier = Modifier.size(width = 32.dp, height = 34.dp),
@@ -87,17 +93,24 @@ internal fun NewChatBox(
                 ) {
                     state.chosenMode = it
                 }
-                Box(Modifier.widthIn(max = 260.dp).weight(1f, fill = false)) {
+                Box(
+                    contentAlignment = Alignment.CenterStart,
+                    modifier = Modifier.weight(1f),
+                ) {
                     parts.modelChip(
                         launcher.provider,
                         state.routed?.model ?: label(state.picked(launcher.model)),
                         label(state.picked(launcher.effort)),
                         state.started == null,
-                        onModel,
+                        {
+                            haptics.select()
+                            onModel()
+                        },
                     )
                 }
+            } else {
+                Spacer(Modifier.weight(1f))
             }
-            Spacer(Modifier.weight(1f))
             NewChatStartButton(sendable, state.starting, state.stashable, onStart, onHoldStart)
         }
     }

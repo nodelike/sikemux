@@ -22,6 +22,7 @@ import com.nodelike.sikemux.core.formatAgeShort
 import com.nodelike.sikemux.design.ListRow
 import com.nodelike.sikemux.design.LocalAnimationsActive
 import com.nodelike.sikemux.design.PhoneIcons
+import com.nodelike.sikemux.design.SikemuxMotion
 import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.terminals.TerminalHostInput
@@ -44,10 +45,23 @@ fun UnifiedHome(
 ) {
     val scope = rememberCoroutineScope()
     val nowMs = rememberMinuteClockMs()
+    val reduced = SikemuxTheme.reducedMotion
     val pagerState = rememberPagerState(initialPage = initialTab.ordinal, pageCount = { HomeTab.entries.size })
+    var programmaticPage by remember { mutableStateOf<Int?>(null) }
     androidx.compose.runtime.LaunchedEffect(initialTab) {
         if (pagerState.currentPage != initialTab.ordinal) {
+            programmaticPage = initialTab.ordinal
             pagerState.scrollToPage(initialTab.ordinal)
+        }
+    }
+    PagerTabSwipeHaptics(pagerState) { settled ->
+        val expected = programmaticPage
+        if (expected == settled) {
+            programmaticPage = null
+            true
+        } else {
+            programmaticPage = null
+            false
         }
     }
     var refreshing by remember { mutableStateOf(false) }
@@ -77,8 +91,16 @@ fun UnifiedHome(
         HostTabs(
             selectedTab = HomeTab.entries[pagerState.currentPage],
             openAsksCount = totalOpenAsks,
+            indicatorPosition = pagerState.currentPage + pagerState.currentPageOffsetFraction,
             onSelect = { tab ->
-                scope.launch { pagerState.scrollToPage(tab.ordinal) }
+                programmaticPage = tab.ordinal
+                scope.launch {
+                    if (reduced) {
+                        pagerState.scrollToPage(tab.ordinal)
+                    } else {
+                        pagerState.animateScrollToPage(tab.ordinal, animationSpec = SikemuxMotion.snappy(false))
+                    }
+                }
             },
             modifier = Modifier.padding(horizontal = SikemuxSpace.s4, vertical = SikemuxSpace.s1),
         )

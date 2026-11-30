@@ -25,6 +25,7 @@ import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxRadius
 import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
+import com.nodelike.sikemux.haptics.LocalHaptics
 
 /**
  * Over the composer while its prompt goes into the stash, then with Undo to put it back. `stashed` is the new item's
@@ -38,6 +39,7 @@ fun StashedToast(
 ) {
     val palette = SikemuxTheme.palette
     val typography = SikemuxTheme.typography
+    val haptics = LocalHaptics.current
     val shape = RoundedCornerShape(SikemuxRadius.control)
     Row(
         verticalAlignment = Alignment.CenterVertically,
@@ -70,7 +72,10 @@ fun StashedToast(
                 modifier =
                     Modifier
                         .clip(RoundedCornerShape(SikemuxRadius.rowPress))
-                        .clickable(role = Role.Button, onClickLabel = "Undo, put the prompt back") { onUndo(stashed) }
+                        .clickable(role = Role.Button, onClickLabel = "Undo, put the prompt back") {
+                            haptics.select()
+                            onUndo(stashed)
+                        }
                         .padding(horizontal = SikemuxSpace.s2h, vertical = SikemuxSpace.s1h),
             )
         }

@@ -150,7 +150,7 @@ fun AgentPillsRow(
                     val tint =
                         when {
                             isChief -> palette.accent
-                            PhoneIcons.isMulticolor(agentProvider) -> null
+                            PhoneIcons.isMulticolor(icon.name) -> null
                             else -> palette.secondary
                         }
                     BrandMark(vector = icon, size = 12.dp, tint = tint)

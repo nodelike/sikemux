@@ -14,7 +14,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import com.nodelike.sikemux.artifacts.ArtifactHosts
@@ -166,11 +165,12 @@ private fun AuthenticatedApp(
     val stashSheetOpen by container.router.stashSheetOpen.collectAsState()
     val updateState by container.updateController.state.collectAsState()
 
-    val canPop = currentRoute != Route.Home || accountSheetOpen || notifySheetOpen || stashSheetOpen
-    BackHandler(enabled = canPop) { container.router.pop() }
+    val anySheetOpen = accountSheetOpen || notifySheetOpen || stashSheetOpen
+    BackHandler(enabled = anySheetOpen) { container.router.pop() }
 
     RouteContent(
         currentRoute = currentRoute,
+        anySheetOpen = anySheetOpen,
         container = container,
         activity = activity,
         signedIn = signedIn,
@@ -193,6 +193,7 @@ private fun AuthenticatedApp(
 @Composable
 private fun RouteContent(
     currentRoute: Route,
+    anySheetOpen: Boolean,
     container: AppContainer,
     activity: Activity,
     signedIn: AccountState.SignedIn?,
@@ -211,11 +212,14 @@ private fun RouteContent(
                 HomeRoute(container, activity, signedIn, showcaseMode, activeTab, updateState)
             }
         }
-        if (overlay) {
-            Box(Modifier.fillMaxSize().pointerInput(Unit) {}) {
-                OverlayRoute(currentRoute, container, goBack, onCallSecure)
-            }
-        }
+        OverlayRouteContainer(
+            currentRoute = currentRoute,
+            overlay = overlay,
+            predictiveBackEnabled = overlay && !anySheetOpen,
+            container = container,
+            goBack = goBack,
+            onCallSecure = onCallSecure,
+        )
     }
 }
 
@@ -236,9 +240,7 @@ private fun AppOverlays(
     }
 
     if (accountSheetOpen) {
-        val profile =
-            signedIn?.profile
-                ?: AccountProfile("showcase", "Demo User", null, "Showcase", false)
+        val profile = signedIn?.profile ?: AccountProfile("showcase", "Demo User", null, "Showcase", false)
         AccountSheet(
             profile = profile,
             registration = signedIn?.registration ?: Registration.Registered,
@@ -295,9 +297,7 @@ private fun AppOverlays(
             },
         )
     }
-    removeProblem?.let { problem ->
-        RemoveDeviceFailedDialog(problem = problem, onDismiss = { removeProblem = null })
-    }
+    removeProblem?.let { RemoveDeviceFailedDialog(problem = it, onDismiss = { removeProblem = null }) }
 }
 
 @Composable

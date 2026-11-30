@@ -1,9 +1,11 @@
 package com.nodelike.sikemux.artifacts
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -156,7 +158,15 @@ private fun Shelf(
     onOpen: (ArtifactItem) -> Unit,
     modifier: Modifier,
 ) {
-    LazyColumn(modifier = modifier.fillMaxWidth()) {
+    LazyColumn(
+        contentPadding =
+            PaddingValues(
+                start = SikemuxSpace.s4,
+                end = SikemuxSpace.s4,
+                bottom = SikemuxSpace.s6,
+            ),
+        modifier = modifier.fillMaxWidth(),
+    ) {
         shelf.sections.forEach { (section, items) ->
             item(key = "section:${section.name}", contentType = "section") {
                 SectionLabel(text = section.title, count = items.size)
@@ -217,6 +227,7 @@ private fun SearchField(
 ) {
     val palette = SikemuxTheme.palette
     val typography = SikemuxTheme.typography
+    val shape = RoundedCornerShape(SikemuxRadius.control)
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s2),
@@ -224,8 +235,9 @@ private fun SearchField(
             Modifier
                 .padding(horizontal = SikemuxSpace.s4, vertical = SikemuxSpace.s2)
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(SikemuxRadius.control))
+                .clip(shape)
                 .background(palette.raised)
+                .border(1.dp, palette.border, shape)
                 .padding(horizontal = SikemuxSpace.s3, vertical = SikemuxSpace.s2h),
     ) {
         Icon(PhoneIcons.Search, null, tint = palette.tertiary, modifier = Modifier.size(16.dp))

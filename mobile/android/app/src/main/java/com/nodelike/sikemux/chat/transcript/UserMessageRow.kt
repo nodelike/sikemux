@@ -290,25 +290,7 @@ private fun SentChipPill(
                 )
             }
         }
-        SentChipKind.AGENT -> {
-            val agentId = PillWords.agentId(chip.carried)
-            val known = crew.agent(agentId)
-            val handle = known?.written ?: ChatWords.formatHandle(key)
-            AgentInlinePill(
-                agentName = handle,
-                onClick = agentId?.let { target -> { callbacks.onOpenAgent(target) } },
-                mark = {
-                    val isChief = known?.chief == true || handle == "@Chief"
-                    val icon =
-                        if (isChief) {
-                            PhoneIcons.Brand
-                        } else {
-                            known?.provider?.let(PhoneIcons::agentMark) ?: PhoneIcons.Agent
-                        }
-                    BrandMark(vector = icon, size = 12.dp, tint = if (isChief) palette.accent else palette.tertiary)
-                },
-            )
-        }
+        SentChipKind.AGENT -> SentAgentChipPill(chip, key, crew, palette, callbacks)
         else -> {
             val icon = PhoneIcons.named(PillWords.iconName(chip.kind)) ?: PhoneIcons.File
             InlinePill(
@@ -319,4 +301,37 @@ private fun SentChipPill(
             )
         }
     }
+}
+
+@Composable
+private fun SentAgentChipPill(
+    chip: SentChip,
+    key: String,
+    crew: TranscriptCrew,
+    palette: SikemuxPalette,
+    callbacks: MessageRowCallbacks,
+) {
+    val agentId = PillWords.agentId(chip.carried)
+    val known = crew.agent(agentId)
+    val handle = known?.written ?: ChatWords.formatHandle(key)
+    AgentInlinePill(
+        agentName = handle,
+        onClick = agentId?.let { target -> { callbacks.onOpenAgent(target) } },
+        mark = {
+            val isChief = known?.chief == true || handle == "@Chief"
+            val icon =
+                if (isChief) {
+                    PhoneIcons.Brand
+                } else {
+                    known?.provider?.let(PhoneIcons::agentMark) ?: PhoneIcons.Agent
+                }
+            val tint =
+                when {
+                    isChief -> palette.accent
+                    PhoneIcons.isMulticolor(icon.name) -> null
+                    else -> palette.tertiary
+                }
+            BrandMark(vector = icon, size = 12.dp, tint = tint)
+        },
+    )
 }

@@ -3,6 +3,7 @@ package com.nodelike.sikemux.asks
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
@@ -66,7 +67,15 @@ fun CallsTab(
     when {
         shownAsks.isEmpty() && pending.loaded -> NothingWaits(modifier)
         else ->
-            LazyColumn(modifier = modifier.fillMaxSize()) {
+            LazyColumn(
+                contentPadding =
+                    PaddingValues(
+                        start = SikemuxSpace.s4,
+                        end = SikemuxSpace.s4,
+                        bottom = SikemuxSpace.s6,
+                    ),
+                modifier = modifier.fillMaxSize(),
+            ) {
                 if (shownAsks.isNotEmpty()) {
                     item(key = "label", contentType = "section") {
                         SectionLabel(text = CallWords.TAB_TITLE, count = shownAsks.size)

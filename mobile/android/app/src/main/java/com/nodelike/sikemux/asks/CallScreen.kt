@@ -1,6 +1,5 @@
 package com.nodelike.sikemux.asks
 
-import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -66,7 +65,6 @@ fun CallScreen(
     val replyFailure = failures["$core|$callId"]
     val ask = pending.find(core, callId)
     val latestBack by rememberUpdatedState(onBack)
-    BackHandler(onBack = onBack)
     LaunchedEffect(ask == null, pending.loaded) {
         val stillOpen = store.hostCall(core, callId)?.state == CallState.OPEN
         if (ask == null && pending.loaded && !stillOpen) latestBack()
@@ -110,7 +108,6 @@ fun CallScreen(
         val next = ask?.let(pending::after)
         val go = {
             draft.answer(call)?.let { params ->
-                Haptics.select()
                 store.answer(core, call, params)
             }
             Unit

@@ -4,7 +4,6 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -18,7 +17,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -32,7 +30,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -40,8 +37,6 @@ import com.nodelike.sikemux.auth.AccountProblem
 import com.nodelike.sikemux.design.ActionButton
 import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.PhoneIcons
-import com.nodelike.sikemux.design.SheetLabel
-import com.nodelike.sikemux.design.SheetMenuItem
 import com.nodelike.sikemux.design.ShimmerBlock
 import com.nodelike.sikemux.design.SikemuxChip
 import com.nodelike.sikemux.design.SikemuxRadius
@@ -49,10 +44,11 @@ import com.nodelike.sikemux.design.SikemuxSheet
 import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.haptics.LocalHaptics
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
+private const val NOTICE_DISMISS_MS = 2_200L
 private val ROW_SHAPE = RoundedCornerShape(SikemuxRadius.rowPress)
-private val INPUT_SHAPE = RoundedCornerShape(SikemuxRadius.control)
 
 /**
  * The stash, newest first, to pick items from for the next message; `chosen` are numbered in the order picked.
@@ -89,12 +85,20 @@ fun StashPicker(
         fresh = fresh + store.stash.value.fresh.map { it.id }
         store.see()
     }
+    LaunchedEffect(notice) {
+        if (notice != null) {
+            delay(NOTICE_DISMISS_MS)
+            notice = null
+        }
+    }
 
     fun deleteItem(item: StashItem) {
         scope.launch {
             problem =
                 try {
                     store.remove(item.id)
+                    haptics.askDeny()
+                    notice = "Removed from stash"
                     null
                 } catch (failure: AccountProblem) {
                     haptics.errorReject()
@@ -108,10 +112,17 @@ fun StashPicker(
         StashHeader(
             newCount = news.size,
             adding = adding,
-            onAddNew = onAddNew?.let { fn -> { fn(news) } },
+            onAddNew =
+                onAddNew?.let { fn ->
+                    {
+                        haptics.askApprove()
+                        fn(news)
+                    }
+                },
             onToggleAdd =
                 onAddQuickText?.let {
                     {
+                        haptics.select()
                         adding = !adding
                         problem = null
                     }
@@ -130,6 +141,7 @@ fun StashPicker(
                     scope.launch {
                         try {
                             onAddQuickText(trimmed)
+                            haptics.askApprove()
                             draftText = ""
                             adding = false
                             notice = "Saved to stash"
@@ -143,10 +155,13 @@ fun StashPicker(
                 },
             )
         }
-        onStashPrompt?.let {
+        onStashPrompt?.let { stashNow ->
             ActionButton(
                 title = "Stash this prompt",
-                onClick = it,
+                onClick = {
+                    haptics.select()
+                    stashNow()
+                },
                 leadingIcon = { BrandMark(PhoneIcons.Stash, size = 16.dp) },
                 modifier = Modifier.padding(bottom = SikemuxSpace.s2),
             )
@@ -174,7 +189,13 @@ fun StashPicker(
         removing = removing,
         onDismissInspect = { inspecting = null },
         onDismissRemove = { removing = null },
-        onOpenUrl = onOpenUrl,
+        onOpenUrl =
+            onOpenUrl?.let { open ->
+                { url ->
+                    haptics.select()
+                    open(url)
+                }
+            },
         onCopy = { copyText ->
             context.getSystemService(ClipboardManager::class.java)
                 ?.setPrimaryClip(ClipData.newPlainText("Stash", copyText))
@@ -237,87 +258,6 @@ private fun StashPickerBody(
                 SikemuxChip(title = "Try again", onClick = onRetry)
             }
         else -> Empty("Nothing stashed", EMPTY_STASH_DETAIL) {}
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun StashItemDialogs(
-    inspecting: StashItem?,
-    removing: StashItem?,
-    onDismissInspect: () -> Unit,
-    onDismissRemove: () -> Unit,
-    onOpenUrl: ((String) -> Unit)?,
-    onCopy: (String) -> Unit,
-    onDelete: (StashItem) -> Unit,
-) {
-    inspecting?.let { item ->
-        val copyText = item.url?.takeIf { it.isNotBlank() } ?: item.text?.takeIf { it.isNotBlank() } ?: item.title
-        SikemuxSheet(onDismissRequest = onDismissInspect) {
-            SheetLabel(item.title)
-            if (item.kind == StashKind.LINK && !item.url.isNullOrBlank() && onOpenUrl != null) {
-                SheetMenuItem(label = "Open link", onClick = {
-                    onDismissInspect()
-                    onOpenUrl(item.url)
-                })
-            }
-            if (copyText.isNotBlank()) {
-                SheetMenuItem(label = "Copy", onClick = {
-                    onDismissInspect()
-                    onCopy(copyText)
-                })
-            }
-            SheetMenuItem(label = "Remove from stash", danger = true, onClick = {
-                onDismissInspect()
-                onDelete(item)
-            })
-        }
-    }
-    removing?.let { item ->
-        SikemuxSheet(onDismissRequest = onDismissRemove) {
-            SheetLabel("Remove from stash? ${item.title}")
-            SheetMenuItem(label = "Remove", danger = true, onClick = {
-                onDismissRemove()
-                onDelete(item)
-            })
-        }
-    }
-}
-
-@Composable
-private fun QuickAddRow(
-    text: String,
-    saving: Boolean,
-    onTextChange: (String) -> Unit,
-    onSave: () -> Unit,
-) {
-    val palette = SikemuxTheme.palette
-    val typography = SikemuxTheme.typography
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s2),
-        modifier = Modifier.fillMaxWidth().padding(bottom = SikemuxSpace.s2),
-    ) {
-        Box(
-            modifier =
-                Modifier
-                    .weight(1f)
-                    .clip(INPUT_SHAPE)
-                    .background(palette.raised)
-                    .border(1.dp, palette.border, INPUT_SHAPE)
-                    .padding(horizontal = SikemuxSpace.s3, vertical = SikemuxSpace.s2h),
-        ) {
-            if (text.isEmpty()) Text("Link or note…", style = typography.body, color = palette.tertiary)
-            BasicTextField(
-                value = text,
-                onValueChange = onTextChange,
-                singleLine = true,
-                textStyle = typography.body.copy(color = palette.ink),
-                cursorBrush = SolidColor(palette.accent),
-                modifier = Modifier.fillMaxWidth(),
-            )
-        }
-        SikemuxChip(title = if (saving) "Saving…" else "Save", onClick = onSave, primary = text.isNotBlank() && !saving)
     }
 }
 

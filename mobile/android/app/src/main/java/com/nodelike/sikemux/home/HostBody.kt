@@ -28,6 +28,7 @@ import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.ButtonKind
 import com.nodelike.sikemux.design.LocalAnimationsActive
 import com.nodelike.sikemux.design.PhoneIcons
+import com.nodelike.sikemux.design.SikemuxMotion
 import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.haptics.LocalHaptics
@@ -104,9 +105,24 @@ private fun HostBodyLoaded(
 
     val providers = remember(view, projectScope?.id) { collectScopeProviders(view, projectScope) }
     val activeProvider = if (providerFilter in providers) providerFilter else "all"
+    val reduced = SikemuxTheme.reducedMotion
     val pagerState = rememberPagerState(initialPage = initialTab.ordinal, pageCount = { HomeTab.entries.size })
+    var programmaticPage by remember(entry.core) { mutableStateOf<Int?>(null) }
     LaunchedEffect(initialTab) {
-        if (pagerState.currentPage != initialTab.ordinal) pagerState.scrollToPage(initialTab.ordinal)
+        if (pagerState.currentPage != initialTab.ordinal) {
+            programmaticPage = initialTab.ordinal
+            pagerState.scrollToPage(initialTab.ordinal)
+        }
+    }
+    PagerTabSwipeHaptics(pagerState) { settled ->
+        val expected = programmaticPage
+        if (expected == settled) {
+            programmaticPage = null
+            true
+        } else {
+            programmaticPage = null
+            false
+        }
     }
 
     if (searching) {
@@ -163,7 +179,17 @@ private fun HostBodyLoaded(
         HostTabs(
             selectedTab = HomeTab.entries[pagerState.currentPage],
             openAsksCount = openAsksCount,
-            onSelect = { tab -> scope.launch { pagerState.scrollToPage(tab.ordinal) } },
+            indicatorPosition = pagerState.currentPage + pagerState.currentPageOffsetFraction,
+            onSelect = { tab ->
+                programmaticPage = tab.ordinal
+                scope.launch {
+                    if (reduced) {
+                        pagerState.scrollToPage(tab.ordinal)
+                    } else {
+                        pagerState.animateScrollToPage(tab.ordinal, animationSpec = SikemuxMotion.snappy(false))
+                    }
+                }
+            },
             modifier = Modifier.padding(horizontal = SikemuxSpace.s4, vertical = SikemuxSpace.s1),
         )
         HostBodyPager(

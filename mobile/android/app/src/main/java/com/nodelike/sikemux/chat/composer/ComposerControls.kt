@@ -8,6 +8,7 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.defaultMinSize
@@ -332,39 +333,48 @@ fun ModelChip(
     val style = SikemuxTheme.typography.ui(12.5f)
     val named = model ?: agentLabel.takeIf { effort == null }
     val spoken = listOfNotNull(named?.let { "Model, $it" }, effort?.let { "Effort, $it" }).joinToString(", ")
-    Row(
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        modifier =
-            modifier
-                .widthIn(max = 260.dp)
-                .height(34.dp)
-                .pressFill(7.dp, onClick = onClick)
-                .padding(horizontal = 6.dp)
-                .semantics { contentDescription = spoken },
-    ) {
-        if (named != null) {
-            AgentMark(provider)
-            Text(
-                named,
-                style = style,
-                color = palette.accent,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f, fill = false),
+    BoxWithConstraints(modifier = modifier.widthIn(max = 260.dp)) {
+        val avail = maxWidth.value
+        val modelNeed = if (named != null) named.length * 7.2f + 46f else 28f
+        val shownEffort = effort?.takeIf { named == null || avail >= modelNeed + 26f }
+        val showEffortWord =
+            shownEffort != null &&
+                (named == null || avail >= modelNeed + 30f + shownEffort.length * 7.0f)
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            modifier =
+                Modifier
+                    .height(34.dp)
+                    .pressFill(7.dp, onClick = onClick)
+                    .padding(horizontal = 6.dp)
+                    .semantics { contentDescription = spoken },
+        ) {
+            if (named != null) {
+                AgentMark(provider)
+                Text(
+                    named,
+                    style = style,
+                    color = palette.accent,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+            }
+            if (shownEffort != null) {
+                if (named != null) Text("·", style = style, color = palette.inkFaint)
+                Icon(PhoneIcons.Gauge, null, tint = palette.inkDim, modifier = Modifier.size(13.dp))
+                if (showEffortWord) {
+                    Text(shownEffort, style = style, color = palette.inkDim, maxLines = 1)
+                }
+            }
+            Icon(
+                PhoneIcons.Chevron,
+                contentDescription = null,
+                tint = if (named != null) palette.accent else palette.inkDim,
+                modifier = Modifier.size(10.dp).rotate(90f).alpha(0.6f),
             )
         }
-        if (effort != null) {
-            if (named != null) Text("·", style = style, color = palette.inkFaint)
-            Icon(PhoneIcons.Gauge, contentDescription = null, tint = palette.inkDim, modifier = Modifier.size(13.dp))
-            Text(effort, style = style, color = palette.inkDim, maxLines = 1)
-        }
-        Icon(
-            PhoneIcons.Chevron,
-            contentDescription = null,
-            tint = if (named != null) palette.accent else palette.inkDim,
-            modifier = Modifier.size(10.dp).rotate(90f).alpha(0.6f),
-        )
     }
 }
 

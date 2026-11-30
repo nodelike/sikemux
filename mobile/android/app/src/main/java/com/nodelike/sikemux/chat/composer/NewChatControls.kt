@@ -149,6 +149,7 @@ private fun Choices(
     row: @Composable RowScope.(id: String, on: Boolean) -> Unit,
 ) {
     val palette = SikemuxTheme.palette
+    val haptics = LocalHaptics.current
     val shape = RoundedCornerShape(SikemuxRadius.card)
     Column(
         Modifier
@@ -168,7 +169,10 @@ private fun Choices(
                         .fillMaxWidth()
                         .heightIn(min = 52.dp)
                         .background(if (on) palette.active else Color.Transparent)
-                        .clickable(role = Role.Button) { onChoose(id) }
+                        .clickable(role = Role.Button) {
+                            haptics.select()
+                            onChoose(id)
+                        }
                         .padding(horizontal = SikemuxSpace.s3h),
             ) {
                 row(id, on)
@@ -230,6 +234,7 @@ internal fun NewChatPlace(
 ) {
     val palette = SikemuxTheme.palette
     val typography = SikemuxTheme.typography
+    val haptics = LocalHaptics.current
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s1),
@@ -256,7 +261,14 @@ internal fun NewChatPlace(
             modifier =
                 Modifier
                     .heightIn(min = 32.dp)
-                    .combinedClickable(enabled = state.started == null, role = Role.Button, onClick = onProject)
+                    .combinedClickable(
+                        enabled = state.started == null,
+                        role = Role.Button,
+                        onClick = {
+                            haptics.select()
+                            onProject()
+                        },
+                    )
                     .semantics { contentDescription = "Project, ${project.name}" }
                     .padding(horizontal = SikemuxSpace.s1),
         ) {
@@ -275,7 +287,10 @@ internal fun NewChatPlace(
             Text("Worktree", style = typography.ui(12f), color = palette.tertiary)
             SikemuxSwitch(
                 checked = state.worktree(project) || state.inWorktree,
-                onCheckedChange = { state.flipWorktree(project) },
+                onCheckedChange = {
+                    haptics.select()
+                    state.flipWorktree(project)
+                },
                 enabled = !state.starting && !state.inWorktree,
             )
         }

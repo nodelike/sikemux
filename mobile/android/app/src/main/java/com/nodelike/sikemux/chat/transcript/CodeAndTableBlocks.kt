@@ -21,6 +21,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -45,6 +46,9 @@ import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.design.mixedWith
 import com.nodelike.sikemux.haptics.Haptics
+import kotlinx.coroutines.delay
+
+private const val COPIED_RESET_MS = 1_800L
 
 internal fun copyToClipboard(
     context: Context,
@@ -122,6 +126,12 @@ fun CodeBlockCard(
     val typography = SikemuxTheme.typography
     val context = LocalContext.current
     var copied by remember { mutableStateOf(false) }
+    LaunchedEffect(copied) {
+        if (copied) {
+            delay(COPIED_RESET_MS)
+            copied = false
+        }
+    }
     val code = remember(text) { text.removeSuffix("\n") }
     val (title, numbered) = remember(lang, name, code) { resolveCodeHeader(lang, name, code) }
     val folder = remember(name, title) { name?.substringBeforeLast('/', "")?.takeIf { it.isNotEmpty() } }
@@ -249,6 +259,12 @@ internal fun TableBlock(
     val palette = SikemuxTheme.palette
     val context = LocalContext.current
     var copied by remember { mutableStateOf(false) }
+    LaunchedEffect(copied) {
+        if (copied) {
+            delay(COPIED_RESET_MS)
+            copied = false
+        }
+    }
     val scroll = rememberScrollState()
     val widths =
         remember(table) {

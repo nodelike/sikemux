@@ -37,6 +37,7 @@ import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import kotlinx.coroutines.Dispatchers
@@ -275,7 +276,8 @@ private fun PictureShaderLayer(
     palette: SikemuxPalette,
     modifier: Modifier = Modifier,
 ) {
-    val density = LocalDensity.current.density
+    val localDensity = LocalDensity.current
+    val layoutDirection = LocalLayoutDirection.current
     val shader = remember { runCatching { RuntimeShader(BACKDROP_PICTURE_AGSL) }.getOrNull() }
     if (shader == null) {
         StaticFallbackBackdrop(palette = palette, strength = look.strength, modifier = modifier)
@@ -291,60 +293,76 @@ private fun PictureShaderLayer(
             ShaderBrush(shader)
         }
     val layer = rememberGraphicsLayer()
-    val dark = if (look.hasCustomInks) look.inkDark ?: Color.Transparent else Color.Transparent
-    val middle = if (look.hasCustomInks) look.inkMiddle ?: Color.Transparent else palette.accent
-    val light = if (look.hasCustomInks) look.inkLight ?: Color.Transparent else palette.ink
-    var recordedKey by remember { mutableStateOf<PictureCacheKey?>(null) }
+    var boxSize by remember { mutableStateOf(IntSize.Zero) }
     var bakedBitmap by remember { mutableStateOf<ImageBitmap?>(null) }
+    var bakedKey by remember { mutableStateOf<PictureCacheKey?>(null) }
+    val targetKey =
+        if (boxSize.width > 0 && boxSize.height > 0) {
+            PictureCacheKey(picture, look, palette, boxSize)
+        } else {
+            null
+        }
 
-    LaunchedEffect(recordedKey) {
-        if (recordedKey != null) {
-            bakedBitmap = runCatching { layer.toImageBitmap() }.getOrNull()
+    LaunchedEffect(targetKey) {
+        val key = targetKey ?: return@LaunchedEffect
+        if (bakedKey == key && bakedBitmap != null) return@LaunchedEffect
+        layer.compositingStrategy = CompositingStrategy.Offscreen
+        layer.record(density = localDensity, layoutDirection = layoutDirection, size = key.size) {
+            applyPictureShaderUniforms(shader, picture, look, palette, key.size, localDensity.density)
+            drawRect(brush = brush)
+        }
+        val rendered = runCatching { layer.toImageBitmap() }.getOrNull()
+        if (rendered != null) {
+            bakedBitmap = rendered
+            bakedKey = key
         }
     }
 
     Box(
         modifier =
-            modifier.drawWithCache {
-                val targetSize = IntSize(max(size.width.roundToInt(), 1), max(size.height.roundToInt(), 1))
-                layer.compositingStrategy = CompositingStrategy.Offscreen
-                onDrawBehind {
-                    val key = PictureCacheKey(picture, look, palette, targetSize)
-                    if (recordedKey != key) {
-                        recordedKey = key
-                        bakedBitmap = null
-                        layer.record(size = targetSize) {
-                            shader.setFloatUniform("uSize", size.width / density, size.height / density)
-                            shader.setFloatUniform("uDensity", density)
-                            shader.setFloatUniform(
-                                "uAtlasSize",
-                                picture.atlas.width.toFloat(),
-                                picture.atlas.height.toFloat(),
-                            )
-                            shader.setFloatUniform("uAspect", picture.aspect)
-                            shader.setFloatUniform("uDotSize", look.dotSize)
-                            shader.setFloatUniform("uPattern", look.pattern.shaderValue)
-                            shader.setFloatUniform("uContrast", look.contrast)
-                            shader.setFloatUniform("uBrightness", look.brightness)
-                            shader.setFloatUniform("uGlow", look.glow)
-                            shader.setFloatUniform("uOwnColours", if (look.ownColours) 1f else 0f)
-                            shader.setFloatUniform("uFull", if (look.coverage == BackdropCoverage.Full) 1f else 0f)
-                            shader.setFloatUniform("uStrength", min(BackdropClock.PICTURE_OPACITY * look.strength, 1f))
-                            shader.setFloatUniform("uDark", dark.red, dark.green, dark.blue, dark.alpha)
-                            shader.setFloatUniform("uMiddle", middle.red, middle.green, middle.blue, middle.alpha)
-                            shader.setFloatUniform("uLight", light.red, light.green, light.blue, light.alpha)
-                            drawRect(brush = brush)
+            modifier
+                .onSizeChanged { next -> if (next != boxSize) boxSize = next }
+                .drawWithCache {
+                    val targetSize = IntSize(max(size.width.roundToInt(), 1), max(size.height.roundToInt(), 1))
+                    onDrawBehind {
+                        val cached = bakedBitmap
+                        if (cached != null) {
+                            drawImage(image = cached, dstOffset = IntOffset.Zero, dstSize = targetSize)
+                        } else if (targetKey != null) {
+                            drawLayer(layer)
                         }
                     }
-                    val cached = bakedBitmap
-                    if (cached != null) {
-                        drawImage(image = cached, dstOffset = IntOffset.Zero, dstSize = targetSize)
-                    } else {
-                        drawLayer(layer)
-                    }
-                }
-            },
+                },
     )
+}
+
+@RequiresApi(Build.VERSION_CODES.TIRAMISU)
+private fun applyPictureShaderUniforms(
+    shader: RuntimeShader,
+    picture: BakedPicture,
+    look: BackdropLook,
+    palette: SikemuxPalette,
+    size: IntSize,
+    density: Float,
+) {
+    val dark = if (look.hasCustomInks) look.inkDark ?: Color.Transparent else Color.Transparent
+    val middle = if (look.hasCustomInks) look.inkMiddle ?: Color.Transparent else palette.accent
+    val light = if (look.hasCustomInks) look.inkLight ?: Color.Transparent else palette.ink
+    shader.setFloatUniform("uSize", size.width / density, size.height / density)
+    shader.setFloatUniform("uDensity", density)
+    shader.setFloatUniform("uAtlasSize", picture.atlas.width.toFloat(), picture.atlas.height.toFloat())
+    shader.setFloatUniform("uAspect", picture.aspect)
+    shader.setFloatUniform("uDotSize", look.dotSize)
+    shader.setFloatUniform("uPattern", look.pattern.shaderValue)
+    shader.setFloatUniform("uContrast", look.contrast)
+    shader.setFloatUniform("uBrightness", look.brightness)
+    shader.setFloatUniform("uGlow", look.glow)
+    shader.setFloatUniform("uOwnColours", if (look.ownColours) 1f else 0f)
+    shader.setFloatUniform("uFull", if (look.coverage == BackdropCoverage.Full) 1f else 0f)
+    shader.setFloatUniform("uStrength", min(BackdropClock.PICTURE_OPACITY * look.strength, 1f))
+    shader.setFloatUniform("uDark", dark.red, dark.green, dark.blue, dark.alpha)
+    shader.setFloatUniform("uMiddle", middle.red, middle.green, middle.blue, middle.alpha)
+    shader.setFloatUniform("uLight", light.red, light.green, light.blue, light.alpha)
 }
 
 @Composable

@@ -23,7 +23,7 @@ class HostSignInRequest(
 
     suspend fun look(typed: String): HostSignInStep {
         val code = codeOf(typed)
-        if (code.isEmpty()) throw AccountProblem(null, null, "Enter the code the computer shows.")
+        if (code.isEmpty()) throw AccountProblem(null, null, "Enter the code the host shows.")
         return HostSignInStep.Check(code, store.api.pendingHost(code))
     }
 

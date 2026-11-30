@@ -162,7 +162,7 @@ fun AgentMarkIcon(
     val tint =
         when {
             chief -> palette.accent
-            PhoneIcons.isMulticolor(provider) -> null
+            PhoneIcons.isMulticolor(icon.name) -> null
             else -> palette.secondary
         }
     BrandMark(vector = icon, size = sizeDp.dp, tint = tint, modifier = modifier)

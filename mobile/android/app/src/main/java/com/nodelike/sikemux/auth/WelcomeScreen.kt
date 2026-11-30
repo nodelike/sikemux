@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredHeight
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.shape.CircleShape
@@ -56,6 +57,8 @@ import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxMark
 import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
+import com.nodelike.sikemux.design.WorkingSquares
+import com.nodelike.sikemux.haptics.LocalHaptics
 import kotlinx.coroutines.launch
 
 @Composable
@@ -66,6 +69,7 @@ fun WelcomeScreen(
 ) {
     val palette = SikemuxTheme.palette
     val typography = SikemuxTheme.typography
+    val haptics = LocalHaptics.current
     val activity = LocalContext.current.activity()
     val scope = rememberCoroutineScope()
     var busy by remember { mutableStateOf<SignInProvider?>(null) }
@@ -73,10 +77,12 @@ fun WelcomeScreen(
 
     fun start(provider: SignInProvider) {
         if (busy != null || activity == null) return
+        haptics.select()
         busy = provider
         problem = null
         scope.launch {
-            attempt({ problem = it }) { providers.start(activity, provider) }
+            val ok = attempt({ problem = it }) { providers.start(activity, provider) }
+            if (!ok && problem != null) haptics.errorReject()
             busy = null
         }
     }
@@ -119,18 +125,24 @@ fun WelcomeScreen(
                 Provider(SignInProvider.GitHub, "Continue with GitHub", BrandMarks.github, busy, ::start)
                 Provider(SignInProvider.Microsoft, "Continue with Microsoft", BrandMarks.microsoft, busy, ::start)
                 Provider(SignInProvider.Apple, "Continue with Apple", BrandMarks.apple, busy, ::start)
-                Text(
-                    "Continue with email",
-                    style = typography.ui(15f, FontWeight.Medium),
-                    color = palette.secondary,
-                    textAlign = TextAlign.Center,
+                Box(
+                    contentAlignment = Alignment.Center,
                     modifier =
                         Modifier
                             .fillMaxWidth()
                             .heightIn(min = 44.dp)
-                            .clickable(enabled = busy == null, onClick = onEmail)
-                            .padding(top = 12.dp),
-                )
+                            .clickable(enabled = busy == null) {
+                                haptics.select()
+                                onEmail()
+                            },
+                ) {
+                    Text(
+                        "Continue with email",
+                        style = typography.ui(15f, FontWeight.Medium),
+                        color = palette.secondary,
+                        textAlign = TextAlign.Center,
+                    )
+                }
                 problem?.let { ProblemLine(it, centred = true) }
             }
         }
@@ -228,7 +240,9 @@ private fun Reel() {
         } else {
             null
         }
+    val totalHeight = REEL_ROW * reelLines.size * 2
     Box(
+        contentAlignment = Alignment.TopStart,
         modifier =
             Modifier
                 .fillMaxWidth()
@@ -239,9 +253,12 @@ private fun Reel() {
                 .clearAndSetSemantics {},
     ) {
         Column(
-            Modifier.graphicsLayer {
-                translationY = -(progressState?.value ?: 0f) * REEL_ROW.toPx() * reelLines.size
-            },
+            Modifier
+                .fillMaxWidth()
+                .requiredHeight(totalHeight)
+                .graphicsLayer {
+                    translationY = -(progressState?.value ?: 0f) * REEL_ROW.toPx() * reelLines.size
+                },
         ) {
             repeat(2) { reelLines.forEach { ReelRow(it) } }
         }
@@ -296,14 +313,12 @@ private fun ReelRow(line: ReelLine) {
                 )
             }
         }
-        val dot =
-            when (line.state) {
-                ReelState.Working -> palette.live
-                ReelState.Needs -> palette.warn
-                ReelState.Done -> palette.accent
-            }
         Box(Modifier.size(20.dp), contentAlignment = Alignment.Center) {
-            Box(Modifier.size(8.dp).background(dot, CircleShape))
+            when (line.state) {
+                ReelState.Working -> WorkingSquares()
+                ReelState.Needs -> Box(Modifier.size(8.dp).background(palette.warn, CircleShape))
+                ReelState.Done -> Box(Modifier.size(8.dp).background(palette.accent, CircleShape))
+            }
         }
     }
 }
