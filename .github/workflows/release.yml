@@ -768,6 +768,7 @@ jobs:
 
       - name: Check the packages run on the oldest glibc the installer offers them to
         id: linux_desktop_helper
+        shell: bash
         run: |
           shopt -s nullglob
           helpers=(packaging/binaries/sikemux-desktop-*-unknown-linux-gnu)
