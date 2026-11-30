@@ -50,7 +50,7 @@ What you typed but did not send comes with you. A draft in the composer waits at
 | `⌘Enter` in an empty box | Sends the messages that were waiting, now |
 | `Esc` in an empty box | Stops the agent's reply |
 
-To swap the two, set **Settings → Agents → Chats → Sending while an agent works** to **Queue**. An agent that can't be steered always queues. Sending from your phone follows the same setting, and so do the composer of an ask and the one floating over an artifact, where `⌘Enter` does the other. The list of waiting messages above the composer, on the Mac and the phones, also holds what other agents and triggers sent while the agent worked, which reach it with its next turn.
+To swap the two, set **Settings → Agents → Chats → Pressing ↵ while an agent works** to **Waits for the turn**. An agent that can't be steered always queues. Sending from your phone follows the same setting, and so do the composer of an ask and the one floating over an artifact, where `⌘Enter` does the other. The list of waiting messages above the composer, on the Mac and the phones, also holds what other agents and triggers sent while the agent worked, which reach it with its next turn.
 
 Stopping an agent, with Stop, `Esc` or another agent's `agent_stop`, also cancels a chat's resume set for when its usage limit resets.
 
@@ -175,7 +175,7 @@ In such an answer, a sentence of plain words that sits beside sourced claims but
 
 ## Long chats
 
-On a wide window, **Settings → Appearance → Text → Chat width** lets a chat's messages and composer grow wider than their reading width: **Comfortable** keeps them to a reading column, **Wide** to half as wide again, and **Full** to the whole pane.
+On a wide window, **Settings → Appearance → Text and layout → Chat width** lets a chat's messages and composer grow wider than their reading width: **Comfortable** keeps them to a reading column, **Wide** to half as wide again, and **Full** to the whole pane.
 
 A chat holds only the part of its transcript near what you're reading, so a long one stays quick. Scroll up and earlier turns come back as you reach them, and the find bar searches the whole chat. A chat that is asleep, as resumed tabs are until you select them, shows its history, scrolls and finds without starting its agent.
 
@@ -253,7 +253,7 @@ Click the heading of **Pinned** or **Recent** to fold it away. A folded group sh
 
 To put a chat out of the way for a while, right-click it and choose **Snooze**: in an hour, in three hours, this evening, tomorrow morning or next Monday, or **Pick a Time…** and type one, such as `fri 2pm`, `tomorrow 8` or `in 90m`. It moves under **Snoozed** in the tab rail, with how soon it wakes, and comes back to the main list at that time, or earlier as soon as its agent asks you something, needs a permission or runs into a problem. **Wake Now** in its menu brings it back at once.
 
-When you are done with a chat but want to keep it, choose **Settle** in its menu, with **Undo** after. Sikemux never settles a chat by itself. A settled chat leaves the tab rail, the island and your phone's list, and comes back by itself when you write to it, its agent starts a turn or asks you something. **Settings → Agents → Settled chats** lists every settled chat by project, with **Restore** on each, and **Restore** in its menu does the same. Sikemux leaves a lead in the list while any agent it started is still there.
+When you are done with a chat but want to keep it, choose **Settle** in its menu, with **Undo** after. Sikemux never settles a chat by itself. A settled chat leaves the tab rail, the island and your phone's list, and comes back by itself when you write to it, its agent starts a turn or asks you something. **Settings → Agents → Chats → Archived chats** lists every settled chat by project, with **Restore** on each, and **Restore** in its menu does the same. Sikemux leaves a lead in the list while any agent it started is still there.
 
 ## Closing an agent
 
@@ -307,7 +307,7 @@ When an account is refused, because its plan is unpaid or past due or it was sig
 
 When an agent's worker shows an artifact, the agent's own chat gets a row for it: **@Sayuki showed an artifact**, with the top of the page and **Open**, which opens it on this chat's desk. Several shown one after another sit under one line, and one shown again under the same title updates its row. An ask about a worker's work that names no artifact links the one that worker showed last, if it was within the hour.
 
-When an agent needs you signed in to a connector, it puts a card in its chat, and in its lead's, with a row and **Sign in** for each. A row says **Signed in** once that one is, and the agent carries on when every one is settled. The chat shows as needing you while the card is open; **Dismiss**, or your next message, folds it to one line.
+When an agent needs you signed in to a connector, it puts a card in its chat, and in its lead's, with a row and **Sign in** for each. A row says **Signed in** once that one is, and the agent carries on when every one is settled. The chat shows as needing you while the card is open; **Dismiss**, or your next message, folds it to one line. The card stays in view after the turn ends, and moves down to the end of the chat when the agent asks again.
 
 Once you answer, the chat's row gives way to one line saying what you chose and what came of it, such as **You chose “Allow it once” · shipped**.
 

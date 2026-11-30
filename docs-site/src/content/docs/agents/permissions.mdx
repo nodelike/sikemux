@@ -11,7 +11,7 @@ Every agent starts within a launch boundary:
 | **Auto** | The agent's own reviewer, a cheaper model, reads each action it would ask about, approves what is safe and asks you the rest |
 | **YOLO** | Approvals and sandboxing are off: the agent acts without asking |
 
-**Agents start in YOLO by default, on purpose.** Sikemux is built for agents that work on their own while you do something else. Change the default in **Settings → Agents → Launch boundary**, or pick **safe**, **auto** or **yolo** for one launch in the agent palette (`⌘⇧N`).
+**Agents start in YOLO by default, on purpose.** Sikemux is built for agents that work on their own while you do something else. Change the default in **Settings → Agents → Permissions** (**Ask first**, **Auto** or **Full access**), or pick **safe**, **auto** or **yolo** for one launch in the agent palette (`⌘⇧N`).
 
 Auto is Claude Code's `auto` permission mode and Codex's `auto_review` approvals reviewer, in a chat and in a terminal tab. Other agents have no reviewer of their own, so Auto starts them in Normal. The reviewer runs on the agent's own account and counts toward its usage.
 
@@ -70,7 +70,7 @@ Sikemux catches these where agents run commands: it stands in for `git`, the dep
 - in `browser_evaluate`, a write the page's own code makes after it has waited on something, since by then the agent's script is no longer what's running, and a script that sets out to avoid the check, such as by taking `fetch` from a new frame;
 - anything sent by a GET request, including data put in an address, an image or a link the agent opens with `browser_navigate`, and anything sent over a WebSocket, by `browser_upload` or by dragging;
 - a script reading a token or other secret from a page. Only sending is held;
-- connector tools other than a database query, Vercel's promote and redeploy, and Rundeck's run and edit: Jira, Bitbucket and Google Play's upload go without an ask.
+- connector tools other than a database query, Vercel's promote and redeploy, and Rundeck's run, edit and create: Jira, Bitbucket and Google Play's upload go without an ask.
 
 ## Changes to CI
 

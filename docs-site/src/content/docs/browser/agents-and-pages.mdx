@@ -29,7 +29,7 @@ An artifact opens as a tab on the desk of the chat you open it from. From a noti
 An artifact's header on the desk starts with the artifact icon and a dot before its title, with its icons on the right: its history, **Share** and **Keep**. The address and the back and forward buttons come once a link in it takes the tab to a website. Only the composer floats over the artifact, and sends to the desk's agent with the artifact attached. On an artifact an ask links, what you type goes to the asker as a note and leaves the ask open; **Open in Asks** in the artifact's bar opens the ask to answer it.
 
 - **Keep** holds an artifact until you let it go. Its icon is a timer until then, and hovering it says when the artifact goes; kept, it is a lit pin. One you don't keep goes 7 days after it was shown, or a day after its ask settles. An agent can show one already kept.
-- **Share** makes a link, for 1 hour to 30 days, that anyone with it can open or only people signed in to Sikemux, at `app.sikemux.com/p/`. Sharing keeps the artifact, and the link shows its latest version. Sent in a chat app, the link previews with a picture of the artifact's title and the sharer's name; the share dialog says Sikemux's server and chat apps can read those two, while the artifact itself stays sealed. A link shared before keeps the plain preview until it is shared again. An open link checks for a newer version when you come back to its tab, and keeps your place on the page. Small video, audio, scripts and stylesheets beside the page go along, up to 25 MiB in all; Sikemux says so when media is over that or can't be shared.
+- **Share** makes a link, for 1 hour to 30 days, that anyone with it can open or only people signed in to Sikemux, at `app.sikemux.com/p/`. Sharing keeps the artifact, and the link shows its latest version. Sent in a chat app, the link previews with a picture of the artifact's title and the sharer's name; the share dialog says Sikemux's server and chat apps can read those two, while the artifact itself stays sealed. A link shared before keeps the plain preview until it is shared again. An agent can share or stop sharing an artifact for you too, signed-in Sikemux accounts only unless you ask for anyone, and so can your phone. An open link checks for a newer version when you come back to its tab, and keeps your place on the page. Small video, audio, scripts and stylesheets beside the page go along, up to 25 MiB in all; Sikemux says so when media is over that or can't be shared.
 
 Showing the same title again makes a new version. Ask an agent for one you saw before and it finds it with `page_list` and shows it again rather than making it anew.
 
@@ -39,11 +39,13 @@ On a Mac, pinch or double-tap with two fingers to zoom an artifact or an HTML fi
 
 **Settings → Vault** keeps what agents fill into forms for you, encrypted on this host:
 
-- **Details**: your personal or business profile, addresses, tax numbers and fields of your own.
-- **Secrets**: API keys, logins and 2FA seeds, kept in Sikemux's Vault or linked from 1Password by an `op://` reference (see [Secrets from 1Password](/agents/secrets/)). A 2FA code is made on the host as it fills.
-- **Payments**: cards. A card's number and CVC never reach an agent, and a CVC is never saved.
-- **Docs**: files such as an ID or an agreement, up to 25 MB, for a page to upload.
-- **Activity**: every fill, upload, approval and save, without the values.
+- **Contact details**: your personal or business profile, addresses, tax numbers and fields of your own.
+- **Passwords & keys**: API keys, logins and 2FA seeds, kept in Sikemux's Vault or linked from 1Password by an `op://` reference (see [Secrets from 1Password](/agents/secrets/)). A 2FA code is made on the host as it fills.
+- **Cards**: a card's number and CVC never reach an agent, and a CVC is never saved.
+- **Documents**: files such as an ID or an agreement, up to 25 MB, for a page to upload.
+- **History**: every fill, upload, approval and save, without the values.
+
+**Search vault…** looks through every tab at once. Click an item to fold it open: it shows its fields, whether it will **Ask before filling**, and **Who can read it**. **Add custom field** adds a field of your own to any item, and its **More** menu has **Edit…** and **Delete…**.
 
 An agent fills a page from the Vault without seeing what it fills: Sikemux types the values into the page on the host, and uploads a document without the agent reading the file. Each item can name the sites it may go to. When an agent meets a form whose values aren't in the Vault yet, its chat shows a card to enter them, with **Save to Vault & fill** or **Use once**. The agent may fill in what isn't secret ahead, such as a company name or a document's number, and name a file on the host to attach, so saving a document can be one click. Secrets, card details and their fields are always yours to type. The card scrolls with the chat, and its foot says the values are **Sealed on this host**. A fill that needs your yes shows **Approve with Touch ID** in the chat, and a card payment always does; **Always allow on** a site stops asking there.
 
