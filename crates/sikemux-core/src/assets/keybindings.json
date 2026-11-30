@@ -17,14 +17,6 @@
         "otherInTerminal": "Ctrl+Alt+KeyP"
     },
     {
-        "id": "search.global",
-        "label": "Global search",
-        "detail": "Search across the active project",
-        "category": "Workspace",
-        "mac": "Meta+Shift+KeyF",
-        "other": "Ctrl+Shift+KeyF"
-    },
-    {
         "id": "settings.toggle",
         "label": "Open settings",
         "detail": "Open or close this preferences window",
@@ -498,14 +490,6 @@
         "category": "Navigation",
         "mac": "Meta+Alt+Digit4",
         "other": "Ctrl+Alt+Digit4"
-    },
-    {
-        "id": "window.search",
-        "label": "Focus search",
-        "detail": "Jump to the search window",
-        "category": "Navigation",
-        "mac": "Meta+Alt+Digit5",
-        "other": "Ctrl+Alt+Digit5"
     },
     {
         "id": "window.playbook",

@@ -77,12 +77,6 @@ fn choices() -> [Choice; 8] {
             true,
         ),
         Choice::of(
-            PaneKind::Search,
-            actions::FocusSearch::ID,
-            t!("Search across the project"),
-            true,
-        ),
-        Choice::of(
             PaneKind::Hosts,
             actions::FocusHosts::ID,
             t!("Hosts and paired phones"),

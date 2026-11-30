@@ -85,11 +85,6 @@ pub const SURFACES: [Surface; 4] = [
         label: n!("Git"),
         command: actions::FocusGit::ID,
     },
-    Surface {
-        kind: PaneKind::Search,
-        label: n!("Search"),
-        command: actions::FocusSearch::ID,
-    },
 ];
 
 /// The tab rail's pages in the order they sit, left to right.
