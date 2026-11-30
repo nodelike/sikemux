@@ -820,7 +820,7 @@ fn profile_menu(profile: &BrowserProfile, is_global: bool, this: &Entity<Workben
                             }),
                     )
                 }
-                false => popup.label(t!("The default store can’t be deleted")),
+                false => popup.label(t!("The default profile can’t be deleted")),
             }
         },
     )

@@ -121,7 +121,7 @@ pub fn render(
         Some(CliInstallState::NotInstalled) => (t!("Not installed").into(), Tone::Idle),
         Some(CliInstallState::Installed) => (t!("Installed").into(), Tone::Ok),
         Some(CliInstallState::Outdated) => (t!("Outdated").into(), Tone::Pending),
-        Some(CliInstallState::Conflict) => (t!("Conflict").into(), Tone::Failed),
+        Some(CliInstallState::Conflict) => (t!("Name is taken").into(), Tone::Failed),
     };
     let install_dir = status
         .map(|status| status.install_dir.as_str())
@@ -300,7 +300,7 @@ pub fn render(
                     .text_size(theme::ui_text(TEXT_XS))
                     .text_color(t.danger)
                     .child(t!(
-                        "Sikemux will not overwrite {path}. Move the existing file yourself, then refresh.",
+                        "Sikemux will not overwrite {path}. Move the existing file yourself, then check again.",
                         path = status.map_or("", |status| status.cli_path.as_str())
                     )),
             )

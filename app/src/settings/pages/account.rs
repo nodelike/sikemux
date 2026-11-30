@@ -1,12 +1,16 @@
 //! The account this host is signed in to, the hosts linked to it, and what goes between them.
 
+use std::collections::HashMap;
+
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, Anchor, AnyElement, App, ClipboardItem, Entity, IntoElement, ParentElement,
-    SharedString, Styled,
+    div, px, Anchor, AnyElement, App, ClipboardItem, Context, Entity, IntoElement, ParentElement,
+    SharedString, Styled, Window,
 };
+use sikemux_calls::call;
 use sikemux_calls::hosts::{HostRow, Reach as HostReach};
+use sikemux_calls::params::NoParams;
 use sikemux_corekit::accounts;
 use sikemux_view::device::{AccountOrg, OrgRole};
 use sikemux_view::host_stats::HostAbout;
@@ -14,6 +18,7 @@ use sikemux_view::prefs::PreferenceChange;
 use sikemux_wire::accounts::protocol::RevokeReason;
 use sikemux_wire::protocol::{AccountLink, AccountLinkState};
 
+use crate::core::Target;
 use crate::icons::Icon;
 use crate::settings::index::Page::Account;
 use crate::settings::index::{row, section, Entry};
@@ -76,6 +81,28 @@ pub struct Fields {
     transfer: Transfer,
     sending_open: bool,
     adding_host: bool,
+    /// When each linked host, by its key, was last reached, once the core answered.
+    pub(super) seen: Option<HashMap<String, u64>>,
+}
+
+/// Asks the core when each linked host was last reached.
+pub(super) fn read_seen(bench: &mut Workbench, _: &mut Window, cx: &mut Context<Workbench>) {
+    super::change_pages(bench, cx, |pages, _| {
+        pages.account.seen.get_or_insert_default();
+    });
+    let asked = Target::here(&bench.asks).request_typed::<call::RemotePairing>(NoParams {});
+    cx.spawn(async move |bench, cx| {
+        let Ok(pairing) = asked.await else {
+            return;
+        };
+        let seen = (pairing.links.into_iter())
+            .filter_map(|link| Some((link.id, link.last_seen?)))
+            .collect();
+        let _ = bench.update(cx, |bench, cx| {
+            super::change_pages(bench, cx, |pages, _| pages.account.seen = Some(seen));
+        });
+    })
+    .detach();
 }
 
 /// Where the project in front is to go, and how, and what came of the last send.
@@ -330,11 +357,20 @@ fn linked_host(
     let about = (bench.feeds.host(key))
         .and_then(|feed| feed.stats.as_ref())
         .map(|stats| &stats.about);
+    let away = (!reached).then(|| {
+        let seen = super::state(bench, cx)
+            .and_then(|pages| pages.account.seen.as_ref())
+            .and_then(|seen| seen.get(key));
+        match seen {
+            Some(at) => t!("Seen {ago}", ago = crate::ui::time::ago(*at)),
+            None => t!("Out of reach").to_owned(),
+        }
+    });
     let end = div()
         .flex()
         .items_center()
         .gap(SPACE_2H)
-        .when(!reached, |end| end.child(quiet(t!("Out of reach"), cx)))
+        .children(away.map(|away| quiet(away, cx)))
         .child(host_menu(key, &host.name, this));
     rows::row_with(
         Some(host_mark(about, reached, cx)),
@@ -748,7 +784,9 @@ pub fn render(
         rows::section(n!("Account"), None, None, lit("Account"), hero, cx),
         your_hosts(bench, fields, signed_in, lit("Your hosts"), this, cx),
     ];
-    sections.push(between_hosts(bench, fields, lit("Between hosts"), this, cx));
+    if signed_in {
+        sections.push(between_hosts(bench, fields, lit("Between hosts"), this, cx));
+    }
     if !orgs.is_empty() {
         sections.push(orgs_section(&orgs, lit("Orgs"), this, cx));
     }

@@ -56,8 +56,14 @@ pub struct Card {
 
 /// Local midnight six days ago, so the week ends today, and how the card names that span.
 pub fn window() -> (i64, String) {
+    span(7)
+}
+
+/// Local midnight at the start of the last `days` days, today being the last, and how that
+/// span is named.
+pub fn span(days: i64) -> (i64, String) {
     let today = Local::now().date_naive();
-    let first = today - Duration::days(6);
+    let first = today - Duration::days(days - 1);
     let start = Local
         .from_local_datetime(&first.and_time(NaiveTime::MIN))
         .earliest()
