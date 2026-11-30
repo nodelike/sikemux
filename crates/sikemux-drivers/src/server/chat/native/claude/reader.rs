@@ -135,7 +135,7 @@ impl Shared {
 struct Tool {
     name: String,
     input: Value,
-    session: String,
+    parent: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -626,6 +626,30 @@ impl Reader {
         }
     }
 
+    /// Links a subagent's original `parent_tool_use_id` to its session when Claude Code
+    /// resumed it under a different call (such as `SendMessage` after a restart).
+    fn link_child(&mut self, parent: Option<&str>, agent_id: Option<&str>) {
+        let (Some(parent), Some(session)) = (parent, agent_id) else {
+            return;
+        };
+        if self.data.children.contains_key(parent) {
+            return;
+        }
+        let Some(child) = self.data.subagents.get(session) else {
+            return;
+        };
+        let ended = child.ended;
+        self.data
+            .children
+            .insert(parent.to_owned(), session.to_owned());
+        let held = self.data.held.remove(parent).unwrap_or_default();
+        if !ended {
+            for update in held {
+                self.sink.update(session, update);
+            }
+        }
+    }
+
     /// The session a tool call spawned by `parent` belongs to.
     fn session_of(&self, parent: Option<&str>) -> String {
         parent
@@ -657,8 +681,9 @@ impl Reader {
             Message::ControlCancelRequest { request_id } => self.asking.take_back(&request_id),
             Message::StreamEvent {
                 parent_tool_use_id,
+                agent_id,
                 event,
-            } => self.stream_event(parent_tool_use_id, event),
+            } => self.stream_event(parent_tool_use_id, agent_id, event),
             Message::Assistant(message) => self.assistant(&message),
             Message::User(message) => self.user(&message),
             Message::Result(result) => self.result(&result),
@@ -765,13 +790,12 @@ impl Reader {
             .to_owned();
         let name = text(&request, "tool_name").unwrap_or("Tool").to_owned();
         let input = request.get("input").cloned().unwrap_or_else(|| json!({}));
-        let parent = self
+        let tool_parent = self
             .data
             .tools
             .get(&tool_id)
-            .map(|tool| tool.session.clone())
-            .filter(|session| *session != self.data.session_id);
-        let session = parent.unwrap_or_else(|| self.data.session_id.clone());
+            .and_then(|tool| tool.parent.clone());
+        let session = self.session_of(tool_parent.as_deref());
         if name == "AskUserQuestion" && permission::is_claude_code_question(&tool_id) {
             let asked = permission::claude_code_question(&session, &tool_id, &input);
             let reply = Asked {
@@ -797,10 +821,10 @@ impl Reader {
             self.data.tools.entry(tool_id.clone()).or_insert(Tool {
                 name: name.clone(),
                 input: input.clone(),
-                session: session.clone(),
+                parent: tool_parent.clone(),
             });
-            self.sink.update(
-                &session,
+            self.send(
+                tool_parent.as_deref(),
                 tools::tool_call(&tool_id, &name, &input, &self.data.cwd),
             );
         }
@@ -846,7 +870,13 @@ impl Reader {
         }
     }
 
-    fn stream_event(&mut self, parent: Option<String>, event: StreamEvent) {
+    fn stream_event(
+        &mut self,
+        parent: Option<String>,
+        agent_id: Option<String>,
+        event: StreamEvent,
+    ) {
+        self.link_child(parent.as_deref(), agent_id.as_deref());
         match event {
             StreamEvent::MessageStart { message } => {
                 self.data.stream_message_id = message.id;
@@ -927,7 +957,6 @@ impl Reader {
         };
         let name = text(block, "name").unwrap_or("Tool").to_owned();
         let input = block.get("input").cloned().unwrap_or_else(|| json!({}));
-        let session = self.session_of(parent);
         self.data.others_called |= tools::is_subagent_tool(&name);
         let known = self.data.tools.contains_key(&id);
         if !streaming || !known {
@@ -936,7 +965,7 @@ impl Reader {
                 Tool {
                     name: name.clone(),
                     input: input.clone(),
-                    session,
+                    parent: parent.map(str::to_owned),
                 },
             );
         }
@@ -962,6 +991,7 @@ impl Reader {
 
     fn assistant(&mut self, message: &Value) {
         let parent = text(message, "parent_tool_use_id").map(str::to_owned);
+        self.link_child(parent.as_deref(), text(message, "agent_id"));
         if parent.is_none() {
             if let Some(failure) = failure_of(message) {
                 let mut shared = self.shared.locked();
@@ -1069,6 +1099,7 @@ impl Reader {
             }
         }
         let parent = text(message, "parent_tool_use_id").map(str::to_owned);
+        self.link_child(parent.as_deref(), text(message, "agent_id"));
         let content = message.pointer("/message/content");
         let blocks = match content {
             Some(Value::String(said)) => {
@@ -1105,8 +1136,9 @@ impl Reader {
             let Some(tool) = self.data.tools.get(&id) else {
                 continue;
             };
-            let (name, input, session) =
-                (tool.name.clone(), tool.input.clone(), tool.session.clone());
+            let (name, input, tool_parent) =
+                (tool.name.clone(), tool.input.clone(), tool.parent.clone());
+            let owner = parent.as_deref().or(tool_parent.as_deref());
             if tools::is_plan_tool(&name) {
                 if parent.is_none() {
                     if let Some(plan) = self
@@ -1135,7 +1167,7 @@ impl Reader {
                             }
                         }
                     }
-                    self.sink.update(&session, update);
+                    self.send(owner, update);
                 }
                 continue;
             }
@@ -1145,6 +1177,7 @@ impl Reader {
                 Shows::MaybeApp { server, tool }
                     if update.get("status").and_then(Value::as_str) == Some("completed") =>
                 {
+                    let session = self.session_of(owner);
                     let call_result = apps::call_result(structured, result);
                     self.show_app(
                         id.clone(),
@@ -1156,7 +1189,7 @@ impl Reader {
                         call_result,
                     );
                 }
-                _ => self.sink.update(&session, update),
+                _ => self.send(owner, update),
             }
             // Only the call's name and session are read once it has its result, and its input
             // can hold whole files, such as a Write's.
@@ -1653,13 +1686,13 @@ impl Reader {
                 let reason = decision_reason
                     .or(message)
                     .unwrap_or_else(|| "not allowed".to_owned());
-                let session = self
+                let parent = self
                     .data
                     .tools
                     .get(&tool_use_id)
-                    .map_or_else(|| self.data.session_id.clone(), |tool| tool.session.clone());
-                self.sink.update(
-                    &session,
+                    .and_then(|tool| tool.parent.clone());
+                self.send(
+                    parent.as_deref(),
                     json!({
                         "sessionUpdate": UpdateKind::ToolCallUpdate,
                         "toolCallId": tool_use_id,
@@ -1873,15 +1906,12 @@ impl Reader {
     /// The subagent whose tool call started a background task, since the task
     /// is listed with the chat's own and would otherwise look like the chat's.
     fn owner_of(&self, tool_id: Option<&str>) -> Option<String> {
-        let session = &self.data.tools.get(tool_id?)?.session;
-        (session != &self.data.session_id)
-            .then(|| {
-                self.data
-                    .subagents
-                    .get(session)
-                    .map(|child| child.name.clone())
-            })
-            .flatten()
+        let parent = self.data.tools.get(tool_id?)?.parent.as_deref()?;
+        let session = self.data.children.get(parent)?;
+        self.data
+            .subagents
+            .get(session)
+            .map(|child| child.name.clone())
     }
 
     fn spawn_child(&mut self, task_id: &str, spawner: &str, message: &Value) {
@@ -1897,7 +1927,7 @@ impl Reader {
         }
         let (input, parent_session) = self.data.tools.get(spawner).map_or_else(
             || (Value::Null, self.data.session_id.clone()),
-            |tool| (tool.input.clone(), tool.session.clone()),
+            |tool| (tool.input.clone(), self.session_of(tool.parent.as_deref())),
         );
         let name = states::first_text(&[
             text(&input, "name"),
@@ -2344,5 +2374,269 @@ mod tests {
         assert_eq!(names, ["review", "mcp:github:issue"]);
         assert_eq!(update["availableCommands"][0]["input"]["hint"], "[pr]");
         assert!(update["availableCommands"][1]["input"].is_null());
+    }
+
+    struct CaptureSink {
+        updates: Mutex<Vec<(String, Value)>>,
+    }
+
+    impl CaptureSink {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                updates: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn take(&self) -> Vec<(String, Value)> {
+            std::mem::take(&mut *self.updates.locked())
+        }
+    }
+
+    impl super::super::super::session::Told for CaptureSink {
+        fn update(&self, session_id: &str, update: Value) {
+            self.updates.locked().push((session_id.to_owned(), update));
+        }
+        fn keep_app(
+            &self,
+            _id: &str,
+            _record: &crate::server::mcp_apps::Record,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn reloading(&self) -> bool {
+            false
+        }
+        fn hush(&self) {}
+        fn loaded(&self) {}
+        fn reach(&self, _session: &str) -> Option<feed::Reach> {
+            None
+        }
+        fn leave_room(&self) {}
+        fn tell_earlier(&self, _earlier: feed::Earlier) {}
+        fn reached(&self, _session: &str, _reach: feed::Reach) {}
+        fn rotates(&self) -> bool {
+            false
+        }
+        fn compaction_over(&self) {}
+        fn keep_list(&self) -> String {
+            String::new()
+        }
+        fn after_compaction(&self) -> Option<String> {
+            None
+        }
+        fn called(&self, _context: u64) {}
+        fn compacted(&self, _context: u64) {}
+        fn session_used(&self, _calls: Vec<ModelCall>, _compactions: Vec<Compaction>) {}
+    }
+
+    impl super::super::super::session::SinkPort for CaptureSink {
+        fn has_answered(&self) -> bool {
+            false
+        }
+        fn account_moved(&self) -> bool {
+            false
+        }
+        fn running(&self) -> bool {
+            true
+        }
+        fn cli_version(&self, _version: &str) {}
+        fn plan_limits(&self, _live: Vec<crate::agent_accounts::usage::UsageWindow>) {}
+        fn work_started(&self) {}
+        fn work_ended(&self, _stop_reason: StopReason) {}
+        fn end_turn(&self, _turn: u64, _end: TurnEnd) {}
+        fn letter_unread(&self, _text: String) {}
+        fn question(&self, _input: &Value) -> String {
+            String::new()
+        }
+        fn ask_dialog(
+            &self,
+            _dialog: String,
+            _header: &str,
+            _text: &str,
+            _choices: Vec<sikemux_view::questions::QuestionChoice>,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn withdraw_dialogs(&self, _only: Option<&str>) {}
+        fn withdraw_permission(&self, _tool_call_id: &str) {}
+        fn prompted(&self, _text: &str, _paths: &[String], _person: bool) {}
+        fn error_text(&self, _message: String) {}
+        fn needs_sign_in(&self) {}
+        fn broke(&self, _reason: String) {}
+        fn approves(&self) -> bool {
+            false
+        }
+        fn ship_held(
+            &self,
+            _command: String,
+            _cwd: PathBuf,
+        ) -> super::super::super::session::ShipHeld {
+            Box::pin(async { None })
+        }
+        fn hold(&self, _request: Value, _kept: Value, _respond: Respond) {}
+        fn telling(&self) -> &super::super::super::session::Telling {
+            self
+        }
+    }
+
+    fn test_reader() -> (Reader, Arc<CaptureSink>) {
+        let capture = CaptureSink::new();
+        let (writer, _input) = super::super::process::Writer::test_pipe();
+        let reader = Reader::new(
+            Sink::new(capture.clone()),
+            Control::new(writer),
+            PathBuf::from("/repo"),
+            "root-session".to_owned(),
+            Arc::new(Mutex::new(Shared::default())),
+            Apps::default(),
+        );
+        (reader, capture)
+    }
+
+    fn parse_message(value: Value) -> Message {
+        serde_json::from_value(value).expect("valid Claude stream-json message")
+    }
+
+    #[test]
+    fn resumed_subagent_after_restart_routes_updates_and_tool_results_to_subagent() {
+        let (mut reader, capture) = test_reader();
+
+        // Parent calls SendMessage to resume a subagent spawned before a restart.
+        reader.handle(parse_message(json!({
+            "type": "assistant",
+            "parent_tool_use_id": null,
+            "message": {
+                "id": "msg_parent",
+                "content": [{
+                    "type": "tool_use",
+                    "id": "toolu_send",
+                    "name": "SendMessage",
+                    "input": { "to": "sub-a", "message": "Round 3 redesign" }
+                }]
+            }
+        })));
+        reader.handle(parse_message(json!({
+            "type": "system",
+            "subtype": "task_started",
+            "task_id": "sub-a",
+            "task_type": "local_agent",
+            "tool_use_id": "toolu_send",
+            "description": "Polish Option A mockup",
+            "prompt": "Round 3 redesign",
+            "is_backgrounded": true
+        })));
+        capture.take();
+
+        // The resumed subagent emits messages carrying its original Agent tool_use_id
+        // alongside agent_id = "sub-a".
+        reader.handle(parse_message(json!({
+            "type": "assistant",
+            "parent_tool_use_id": "toolu_orig_agent",
+            "agent_id": "sub-a",
+            "message": {
+                "id": "msg_sub",
+                "model": "claude-opus-5-5",
+                "content": [
+                    { "type": "thinking", "thinking": "Reading brief" },
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_sub_read",
+                        "name": "Read",
+                        "input": { "file_path": "/repo/REDESIGN.md" }
+                    }
+                ]
+            }
+        })));
+        reader.handle(parse_message(json!({
+            "type": "user",
+            "parent_tool_use_id": "toolu_orig_agent",
+            "agent_id": "sub-a",
+            "message": {
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "toolu_sub_read",
+                    "content": "brief body"
+                }]
+            }
+        })));
+
+        let updates = capture.take();
+        assert!(
+            !updates
+                .iter()
+                .any(|(session, update)| session == "root-session"
+                    && update["toolCallId"] == "toolu_sub_read"),
+            "subagent tool updates must never leak to the parent session: {updates:#?}"
+        );
+        let sub_updates: Vec<&str> = updates
+            .iter()
+            .filter(|(session, _)| session == "sub-a")
+            .filter_map(|(_, update)| update["sessionUpdate"].as_str())
+            .collect();
+        assert_eq!(
+            sub_updates,
+            ["agent_thought_chunk", "tool_call", "tool_call_update"]
+        );
+        let completed = updates
+            .iter()
+            .find(|(session, update)| {
+                session == "sub-a" && update["sessionUpdate"] == "tool_call_update"
+            })
+            .map(|(_, update)| update)
+            .expect("subagent completion update");
+        assert_eq!(completed["toolCallId"], "toolu_sub_read");
+        assert_eq!(completed["status"], "completed");
+    }
+
+    #[test]
+    fn subagent_tool_result_before_task_started_is_held_not_leaked_to_parent() {
+        let (mut reader, capture) = test_reader();
+
+        reader.handle(parse_message(json!({
+            "type": "assistant",
+            "parent_tool_use_id": "toolu_spawner",
+            "message": {
+                "id": "msg_sub",
+                "content": [{
+                    "type": "tool_use",
+                    "id": "toolu_early",
+                    "name": "Read",
+                    "input": { "file_path": "/repo/a.rs" }
+                }]
+            }
+        })));
+        reader.handle(parse_message(json!({
+            "type": "user",
+            "parent_tool_use_id": "toolu_spawner",
+            "message": {
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "toolu_early",
+                    "content": "fn main() {}"
+                }]
+            }
+        })));
+
+        assert!(
+            capture.take().is_empty(),
+            "held subagent tool call and result must not emit to the parent session"
+        );
+
+        reader.handle(parse_message(json!({
+            "type": "system",
+            "subtype": "task_started",
+            "task_id": "sub-early",
+            "task_type": "local_agent",
+            "tool_use_id": "toolu_spawner",
+            "description": "Early subagent"
+        })));
+
+        let flushed = capture.take();
+        let sub_updates: Vec<&str> = flushed
+            .iter()
+            .filter(|(session, _)| session == "sub-early")
+            .filter_map(|(_, update)| update["sessionUpdate"].as_str())
+            .collect();
+        assert_eq!(sub_updates, ["tool_call", "tool_call_update"]);
     }
 }

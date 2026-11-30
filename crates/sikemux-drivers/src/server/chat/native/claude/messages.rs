@@ -21,6 +21,8 @@ pub enum Message {
     },
     StreamEvent {
         parent_tool_use_id: Option<String>,
+        #[serde(default)]
+        agent_id: Option<String>,
         event: StreamEvent,
     },
     Assistant(Value),

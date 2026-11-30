@@ -2572,6 +2572,14 @@ impl Fold {
             return false;
         };
         if self.cards.contains_key(session) {
+            self.patch_card(session, |card| {
+                if card.state != SubagentState::Running {
+                    card.state = SubagentState::Running;
+                    if let Some(can_stop) = update.get("canStop").and_then(Value::as_bool) {
+                        card.can_stop = can_stop;
+                    }
+                }
+            });
             return false;
         }
         let card = SubagentCard {

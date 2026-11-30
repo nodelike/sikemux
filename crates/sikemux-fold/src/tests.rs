@@ -1330,6 +1330,26 @@ mod reducer {
     }
 
     #[test]
+    fn re_spawning_a_completed_subagent_wakes_its_card_back_to_running() {
+        let mut chat = Chat::new();
+        chat.update(json!({ "sessionUpdate": "subagent_spawned", "subagentSessionId": "sub-1", "name": "Option A", "task": "Round 1" }))
+            .update(json!({ "sessionUpdate": "subagent_state_update", "subagentSessionId": "sub-1", "state": "completed" }));
+        assert!(chat.head().running_subagents.is_empty());
+
+        chat.update(json!({ "sessionUpdate": "subagent_spawned", "subagentSessionId": "sub-1", "name": "Option A", "task": "Round 3", "canStop": true }))
+            .update_in("sub-1", json!({ "sessionUpdate": "tool_call", "toolCallId": "t1", "title": "Read", "status": "pending" }))
+            .update_in("sub-1", json!({ "sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "completed" }));
+        let view = chat.view();
+        assert_eq!(view.rows.len(), 1);
+        let card = card_of(&view.rows[0].parts[0]);
+        assert_eq!(card.state, SubagentState::Running);
+        assert!(card.can_stop);
+        assert_eq!(card.calls, 1);
+        assert_eq!(chat.head().running_subagents.len(), 1);
+        assert_eq!(chat.head().running_subagents[0].session_id, "sub-1");
+    }
+
+    #[test]
     fn ignores_a_subagent_state_it_does_not_know_or_for_a_session_it_never_saw() {
         let mut chat = Chat::new();
         chat.update(json!({ "sessionUpdate": "subagent_spawned", "subagentSessionId": "sub-1" }));
