@@ -89,6 +89,7 @@ jobs:
         run: packaging\windows\resources.ps1 -Version $env:VERSION -Out "$env:RUNNER_TEMP\resources"
 
       - name: Build sikemux-desktop helper before the app so its hash is pinned
+        id: desktop_helper
         if: matrix.part.name == 'App'
         run: |
           if [ -f helpers/desktop/Cargo.toml ]; then
@@ -98,6 +99,9 @@ jobs:
             out="packaging/binaries/sikemux-desktop-${target}.exe"
             cp target/release/sikemux-desktop.exe "$out"
             test -s "$out"
+            echo "built=true" >>"$GITHUB_OUTPUT"
+          else
+            echo "built=false" >>"$GITHUB_OUTPUT"
           fi
 
       - name: Build ${{ matrix.part.bin }}.exe
@@ -106,7 +110,7 @@ jobs:
         run: cargo rustc --locked --release -p ${{ matrix.part.package }} --bin ${{ matrix.part.bin }} -- -C "link-arg=$RUNNER_TEMP\resources\${{ matrix.part.bin }}.res"
 
       - name: Keep the Windows desktop helper
-        if: matrix.part.name == 'App'
+        if: matrix.part.name == 'App' && steps.desktop_helper.outputs.built == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-desktop-helper-${{ matrix.target.arch }}

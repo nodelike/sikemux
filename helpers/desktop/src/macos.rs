@@ -743,21 +743,39 @@ impl Backend {
                 Ok(json!({ "ok": true, "delivery": "background", "route": "ax_frame" }))
             }
             "click" | "double_click" | "right_click" => {
-                // Tier 1: semantic AXPress for left single click on a resolved element in background
-                if req.kind == "click" && delivery == Delivery::Background {
-                    if let Some(path) = req.node_path.as_deref() {
-                        let el = resolve_element_by_path(&window, path)?;
-                        verify_element_identity(&el, req)?;
-                        if perform_ax_action(&el, "AXPress") {
-                            return Ok(json!({
-                                "ok": true,
-                                "delivery": "background",
-                                "route": "ax_press"
-                            }));
+                // Verify live element identity whenever a token/nodePath was supplied, even for
+                // foreground or double/right clicks, before falling back to coordinates.
+                let mut verified_center: Option<(f64, f64)> = None;
+                if let Some(path) = req.node_path.as_deref() {
+                    let el = resolve_element_by_path(&window, path)?;
+                    verify_element_identity(&el, req)?;
+                    if req.kind == "click"
+                        && delivery == Delivery::Background
+                        && perform_ax_action(&el, "AXPress")
+                    {
+                        return Ok(json!({
+                            "ok": true,
+                            "delivery": "background",
+                            "route": "ax_press"
+                        }));
+                    }
+                    let pos = ax_copy_attr(&el, "AXPosition")
+                        .and_then(|v| read_ax_point(v.as_CFTypeRef()));
+                    let sz =
+                        ax_copy_attr(&el, "AXSize").and_then(|v| read_ax_size(v.as_CFTypeRef()));
+                    if let (Some(p), Some(s)) = (pos, sz) {
+                        if s.width > 0.0 && s.height > 0.0 {
+                            verified_center = Some((p.x + s.width * 0.5, p.y + s.height * 0.5));
                         }
                     }
                 }
-                let (x, y) = resolve_action_point(&window, req)?;
+                let (x, y) = match (req.x, req.y) {
+                    (Some(x), Some(y)) => (x, y),
+                    _ => match verified_center {
+                        Some(pt) => pt,
+                        None => resolve_action_point(&window, req)?,
+                    },
+                };
                 let (cx, cy) = clamp_to_displays(x, y);
                 let clicks = if req.kind == "double_click" { 2 } else { 1 };
                 let right = req.kind == "right_click";
@@ -1132,8 +1150,23 @@ fn verify_foreground_point(window: &WindowInfo, x: f64, y: f64) -> HelperResult<
                 .and_then(|v| v.downcast::<CFNumber>())
                 .and_then(|n| n.to_f64())
         };
-        if number("kCGWindowLayer").unwrap_or(1.0) != 0.0
-            || number("kCGWindowAlpha").unwrap_or(0.0) <= 0.0
+        if number("kCGWindowAlpha").unwrap_or(0.0) <= 0.0 {
+            continue;
+        }
+        let layer = number("kCGWindowLayer").unwrap_or(0.0).round() as i64;
+        let owner = info
+            .find(CFString::from_static_string("kCGWindowOwnerName"))
+            .and_then(|v| v.downcast::<CFString>())
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        let win_name = info
+            .find(CFString::from_static_string("kCGWindowName"))
+            .and_then(|v| v.downcast::<CFString>())
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        let security_owner = is_security_or_password_owner(&owner);
+        if !security_owner
+            && (layer < 0 || is_clickthrough_system_overlay(&owner, &win_name, layer))
         {
             continue;
         }
@@ -1162,15 +1195,15 @@ fn verify_foreground_point(window: &WindowInfo, x: f64, y: f64) -> HelperResult<
             if top_wid == window.window_id {
                 return Ok(());
             }
-            let owner = info
-                .find(CFString::from_static_string("kCGWindowOwnerName"))
-                .and_then(|v| v.downcast::<CFString>())
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| "another app".into());
+            let label = if owner.is_empty() {
+                "another app"
+            } else {
+                owner.as_str()
+            };
             return Err(HelperError::new(
                 "target_occluded",
                 format!(
-                    "point ({x:.0},{y:.0}) is occluded by '{owner}' (window {top_wid}); refusing global HID input"
+                    "point ({x:.0},{y:.0}) is occluded by '{label}' (window {top_wid}, layer {layer}); refusing global HID input"
                 ),
             ));
         }
@@ -1182,6 +1215,51 @@ fn verify_foreground_point(window: &WindowInfo, x: f64, y: f64) -> HelperResult<
             window.window_id
         ),
     ))
+}
+
+fn is_security_or_password_owner(owner: &str) -> bool {
+    let lower = owner.to_lowercase();
+    [
+        "securityagent",
+        "coreservicesuiagent",
+        "usernotificationcenter",
+        "localauthentication",
+        "keychain",
+        "1password",
+        "bitwarden",
+        "keepass",
+        "dashlane",
+        "lastpass",
+        "proton pass",
+        "protonpass",
+        "enpass",
+        "passwords",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn is_clickthrough_system_overlay(owner: &str, win_name: &str, layer: i64) -> bool {
+    if layer == 0 || (1..=19).contains(&layer) {
+        return false;
+    }
+    if owner.eq_ignore_ascii_case("Window Server")
+        && (win_name.contains("StatusIndicator") || win_name.contains("Cursor"))
+    {
+        return true;
+    }
+    if layer >= 100 {
+        return false;
+    }
+    matches!(
+        owner,
+        "Dock"
+            | "Control Center"
+            | "Control Centre"
+            | "Notification Center"
+            | "Notification Centre"
+            | "SystemUIServer"
+    )
 }
 
 fn is_electron_like(window: &WindowInfo) -> bool {

@@ -45,7 +45,7 @@ shopt -u nullglob
 [[ ${#PACMAN_PACKAGES[@]} -eq 1 ]] || fail "expected exactly one Arch package, found ${#PACMAN_PACKAGES[@]}"
 [[ ${#HOSTS[@]} -eq 2 ]] || fail "expected the x86_64 and aarch64 host cores, found ${#HOSTS[@]}"
 [[ ${#SYMBOLS[@]} -eq 3 ]] || fail "expected the Mac app's, core's and notch helper's symbols, found ${#SYMBOLS[@]}"
-[[ ${#LINUX_HELPERS[@]} -eq 2 ]] || fail "expected the x86_64 and aarch64 Linux desktop helpers, found ${#LINUX_HELPERS[@]}"
+[[ ${#LINUX_HELPERS[@]} -eq 0 || ${#LINUX_HELPERS[@]} -eq 2 ]] || fail "expected 0 or 2 (x86_64 and aarch64) Linux desktop helpers, found ${#LINUX_HELPERS[@]}"
 HOST_SIGS=("${HOSTS[@]/%/.sig}")
 DMG="${DMGS[0]}"
 HELPERS=("${PUBLISHED_HELPER_FILES[@]/#/$ROOT/packaging/binaries/}" ${LINUX_HELPERS[@]+"${LINUX_HELPERS[@]}"})

@@ -14,7 +14,7 @@ INSTALLERS=(target/windows/Sikemux_"$VERSION"_*-setup.exe)
 DESKTOP_HELPERS=(target/windows/helpers/sikemux-desktop-*.exe)
 shopt -u nullglob
 [[ ${#INSTALLERS[@]} -eq 2 ]] || { echo "expected the x64 and arm64 installers, found ${#INSTALLERS[@]}" >&2; exit 1; }
-[[ ${#DESKTOP_HELPERS[@]} -eq 2 ]] || { echo "expected the x64 and arm64 desktop helpers, found ${#DESKTOP_HELPERS[@]}" >&2; exit 1; }
+[[ ${#DESKTOP_HELPERS[@]} -eq 0 || ${#DESKTOP_HELPERS[@]} -eq 2 ]] || { echo "expected 0 or 2 (x64 and arm64) desktop helpers, found ${#DESKTOP_HELPERS[@]}" >&2; exit 1; }
 for installer in "${INSTALLERS[@]}"; do
   node scripts/verify-updater-signature.mjs "$installer" "$installer.sig" "$VERSION"
 done

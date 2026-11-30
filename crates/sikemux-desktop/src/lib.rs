@@ -17,15 +17,17 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Map, Value};
 use sikemux_process::sync::Locked;
+use tokio::sync::Notify;
 
 use crate::helper::{executable, HelperClient};
 use crate::screenshot::ScreenshotCache;
-use crate::tree::{AxNode, StoredSnapshot, TreeSnapshot};
+use crate::tree::{AxNode, Rect, StoredSnapshot, TreeSnapshot};
 
 const MAX_SNAPSHOTS_PER_AGENT: usize = 16;
 const MAX_AGENTS_CACHED: usize = 32;
 
 pub type DesktopResult<T> = Result<T, String>;
+type CancelHandle = (Arc<AtomicBool>, Arc<Notify>);
 
 pub trait Host: Send + Sync + 'static {
     fn data_dir(&self) -> Option<PathBuf>;
@@ -36,11 +38,14 @@ pub struct DesktopManager {
     host: Arc<dyn Host>,
     helper: HelperClient,
     next_gen: AtomicU64,
+    next_touch: AtomicU64,
+    /// Monotonic access tick per agent for bounded cross-agent LRU eviction.
+    agent_last_used: Mutex<HashMap<String, u64>>,
     /// Per-(agent_id, window_id) last stored AX snapshot for token resolution and incremental diffs.
     snapshots: Mutex<HashMap<(String, u64), StoredSnapshot>>,
     pub(crate) screenshots: Mutex<HashMap<String, ScreenshotCache>>,
     blind_secrets: Mutex<HashMap<String, Vec<String>>>,
-    cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    cancels: Mutex<HashMap<String, CancelHandle>>,
 }
 
 impl DesktopManager {
@@ -49,6 +54,8 @@ impl DesktopManager {
             host,
             helper: HelperClient::default(),
             next_gen: AtomicU64::new(0),
+            next_touch: AtomicU64::new(0),
+            agent_last_used: Mutex::default(),
             snapshots: Mutex::default(),
             screenshots: Mutex::default(),
             blind_secrets: Mutex::default(),
@@ -62,42 +69,95 @@ impl DesktopManager {
 
     pub fn drain(&self) {
         self.helper.drain();
+        self.agent_last_used.locked().clear();
         self.snapshots.locked().clear();
         self.screenshots.locked().clear();
         self.blind_secrets.locked().clear();
-        for flag in self.cancels.locked().values() {
+        for (flag, notify) in self.cancels.locked().values() {
             flag.store(true, Ordering::Release);
+            notify.notify_waiters();
         }
     }
 
     pub fn cancel(&self, agent_id: &str) {
-        if let Some(flag) = self.cancels.locked().get(agent_id) {
+        if let Some((flag, notify)) = self.cancels.locked().get(agent_id) {
             flag.store(true, Ordering::Release);
+            notify.notify_waiters();
         }
         self.helper.cancel_agent_if_running(agent_id);
     }
 
     pub fn evict_agent(&self, agent_id: &str) {
+        self.agent_last_used.locked().remove(agent_id);
         self.snapshots.locked().retain(|(a, _), _| a != agent_id);
         self.screenshots.locked().remove(agent_id);
         self.blind_secrets.locked().remove(agent_id);
-        if let Some(flag) = self.cancels.locked().remove(agent_id) {
+        if let Some((flag, notify)) = self.cancels.locked().remove(agent_id) {
             flag.store(true, Ordering::Release);
+            notify.notify_waiters();
         }
     }
 
-    pub(crate) fn begin_agent_run(&self, agent_id: &str) -> Arc<AtomicBool> {
-        let flag = Arc::new(AtomicBool::new(false));
-        let mut map = self.cancels.locked();
-        if map.len() >= MAX_AGENTS_CACHED && !map.contains_key(agent_id) {
-            map.retain(|_, v| !v.load(Ordering::Acquire));
+    fn touch_agent(&self, agent_id: &str) {
+        let tick = self.next_touch.fetch_add(1, Ordering::Relaxed) + 1;
+        let victims: Vec<String> = {
+            let mut lru = self.agent_last_used.locked();
+            lru.insert(agent_id.to_owned(), tick);
+            let mut evict = Vec::new();
+            while lru.len() > MAX_AGENTS_CACHED {
+                let Some(oldest) = lru
+                    .iter()
+                    .filter(|(k, _)| k.as_str() != agent_id)
+                    .min_by_key(|(_, &t)| t)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                lru.remove(&oldest);
+                evict.push(oldest);
+            }
+            evict
+        };
+        for victim in victims {
+            self.evict_agent(&victim);
         }
-        map.insert(agent_id.to_owned(), Arc::clone(&flag));
-        flag
+    }
+
+    pub(crate) fn begin_agent_run(&self, agent_id: &str) -> (Arc<AtomicBool>, Arc<Notify>) {
+        self.touch_agent(agent_id);
+        let flag = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(Notify::new());
+        self.cancels.locked().insert(
+            agent_id.to_owned(),
+            (Arc::clone(&flag), Arc::clone(&notify)),
+        );
+        (flag, notify)
+    }
+
+    pub(crate) fn agent_cancel(&self, agent_id: &str) -> Option<(Arc<AtomicBool>, Arc<Notify>)> {
+        self.cancels.locked().get(agent_id).cloned()
     }
 
     pub(crate) fn agent_cancel_flag(&self, agent_id: &str) -> Option<Arc<AtomicBool>> {
-        self.cancels.locked().get(agent_id).cloned()
+        self.cancels
+            .locked()
+            .get(agent_id)
+            .map(|(flag, _)| Arc::clone(flag))
+    }
+
+    pub(crate) fn check_and_record_screenshot(
+        &self,
+        agent_id: &str,
+        window_id: u64,
+        crop: Option<Rect>,
+        sha: &str,
+    ) -> bool {
+        self.touch_agent(agent_id);
+        self.screenshots
+            .locked()
+            .entry(agent_id.to_owned())
+            .or_default()
+            .check_and_record(window_id, crop, sha)
     }
 
     pub async fn call_helper(&self, request: Map<String, Value>) -> DesktopResult<Value> {
@@ -128,6 +188,7 @@ impl DesktopManager {
         agent_id: &str,
         snapshot: TreeSnapshot,
     ) -> (Option<StoredSnapshot>, StoredSnapshot) {
+        self.touch_agent(agent_id);
         let generation = self.next_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let window_id = snapshot.window.window_id;
         let stored = StoredSnapshot {
@@ -388,6 +449,7 @@ mod tests {
     #[tokio::test]
     async fn desktop_drive_executes_ax_first_flow_in_one_turn() {
         let cancel = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(Notify::new());
         let res = run_drive(
             &StubBackend,
             r#"
@@ -401,6 +463,7 @@ mod tests {
             "#,
             Duration::from_secs(5),
             cancel,
+            notify,
             None,
         )
         .await;
@@ -427,6 +490,7 @@ mod tests {
             }
         }
         let cancel = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(Notify::new());
         let res = run_drive(
             &TakeoverBackend,
             r#"
@@ -439,11 +503,105 @@ mod tests {
             "#,
             Duration::from_secs(5),
             cancel,
+            notify,
             None,
         )
         .await;
         assert_eq!(res["ok"], json!(false));
         assert!(res["heldAt"].is_object());
+        assert!(res["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("[human_takeover]"));
+    }
+
+    #[test]
+    fn turn2_diff_never_emits_turn1_blind_secret() {
+        struct NullHost;
+        impl Host for NullHost {
+            fn data_dir(&self) -> Option<PathBuf> {
+                None
+            }
+            fn emit(&self, _event: &str, _payload: Value) {}
+        }
+
+        let manager = DesktopManager::new(Arc::new(NullHost));
+        let agent = "agent-secret-test";
+        let secret = "SuperSecretVaultToken99!";
+        let win = sample_window("Notes", Some("com.apple.Notes"));
+
+        // Turn 1: blind-fill adds secret, then state snapshot is redacted before caching.
+        manager.add_blind_secrets(agent, vec![secret.into()]);
+        let mut turn1 = TreeSnapshot {
+            window: win.clone(),
+            nodes: vec![
+                AxNode {
+                    description: Some(format!("Field holding {secret}")),
+                    ..sample_node(
+                        1,
+                        "textfield",
+                        &format!("Input {secret}"),
+                        Some(secret),
+                        vec![0],
+                    )
+                },
+                sample_node(2, "button", "Submit", None, vec![1]),
+            ],
+            truncated: false,
+            truncation_reason: None,
+            elapsed_ms: 2,
+        };
+        let secrets = manager.blind_secrets(agent);
+        crate::tree::redact_snapshot(&mut turn1, &secrets);
+        let (_, stored1) = manager.record_snapshot(agent, turn1);
+        manager.clear_blind_secrets(agent);
+
+        // Stored Turn 1 snapshot must never retain the plaintext secret.
+        let stored1_json = serde_json::to_string(&stored1.snapshot).unwrap_or_default();
+        assert!(!stored1_json.contains(secret));
+        assert!(stored1_json.contains("[REDACTED]"));
+
+        // Turn 2: field is cleared; diff_snapshots runs after Turn 1's blind secrets were cleared.
+        let turn2 = TreeSnapshot {
+            window: win,
+            nodes: vec![
+                sample_node(1, "textfield", "Input [REDACTED]", Some("cleared"), vec![0]),
+                sample_node(2, "button", "Submit", None, vec![1]),
+            ],
+            truncated: false,
+            truncation_reason: None,
+            elapsed_ms: 2,
+        };
+        let (prev, curr) = manager.record_snapshot(agent, turn2);
+        let diff = diff_snapshots(prev.as_ref().expect("previous snapshot"), &curr);
+        let diff_str = diff.to_string();
+        assert!(!diff_str.contains(secret));
+        assert!(diff_str.contains("[REDACTED]"));
+    }
+
+    #[tokio::test]
+    async fn cancel_wakes_sleeping_drive_script_immediately() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(Notify::new());
+        let cancel_bg = Arc::clone(&cancel);
+        let notify_bg = Arc::clone(&notify);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            cancel_bg.store(true, Ordering::Release);
+            notify_bg.notify_waiters();
+        });
+        let started = std::time::Instant::now();
+        let res = run_drive(
+            &StubBackend,
+            "await sleep(30000); return 'finished';",
+            Duration::from_secs(10),
+            cancel,
+            notify,
+            None,
+        )
+        .await;
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(res["ok"], json!(false));
         assert!(res["error"]
             .as_str()
             .unwrap_or_default()

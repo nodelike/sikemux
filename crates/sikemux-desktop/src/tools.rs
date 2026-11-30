@@ -4,7 +4,6 @@ use std::sync::atomic::Ordering;
 
 use serde_json::{json, Map, Value};
 use sikemux_base::cli::protocol::{HarnessRequest, DESKTOP_CANCEL_METHOD};
-use sikemux_process::sync::Locked;
 
 use crate::drive;
 use crate::safety::{
@@ -12,8 +11,8 @@ use crate::safety::{
     is_vault_ref, CheckWrite, ResolveVault, VaultResolved,
 };
 use crate::tree::{
-    diff_snapshots, format_tree_text, nodes_to_json, redact_text, redact_value, Rect,
-    StoredSnapshot, TreeSnapshot, WindowInfo,
+    diff_snapshots, format_tree_text, nodes_to_json, redact_snapshot, redact_text, redact_value,
+    Rect, StoredSnapshot, TreeSnapshot, WindowInfo,
 };
 use crate::DesktopManager;
 
@@ -233,7 +232,11 @@ async fn handle_state(
     params: &Value,
 ) -> Result<Value, String> {
     let window = resolve_target_window(manager, params).await?;
-    let snapshot = fetch_raw_snapshot(manager, agent_id, escape_gen, &window, params).await?;
+    let mut snapshot = fetch_raw_snapshot(manager, agent_id, escape_gen, &window, params).await?;
+    let secrets = manager.blind_secrets(agent_id);
+    if !secrets.is_empty() {
+        redact_snapshot(&mut snapshot, &secrets);
+    }
 
     let (previous, current) = manager.record_snapshot(agent_id, snapshot);
     let want_diff = params.get("diff").and_then(Value::as_bool) == Some(true);
@@ -489,12 +492,8 @@ async fn handle_screenshot(
     let mut shot = manager.call_helper(req).await?;
     if dedup {
         if let Some(sha) = shot.get("sha256").and_then(Value::as_str) {
-            let unchanged = manager
-                .screenshots
-                .locked()
-                .entry(agent_id.to_owned())
-                .or_default()
-                .check_and_record(window.window_id, crop, sha);
+            let unchanged =
+                manager.check_and_record_screenshot(agent_id, window.window_id, crop, sha);
             if unchanged {
                 if let Some(map) = shot.as_object_mut() {
                     map.remove("data");
@@ -532,16 +531,20 @@ async fn handle_wait(
             .unwrap_or(5000)
             .clamp(100, 30_000);
         let started = std::time::Instant::now();
-        let cancel_flag = manager.agent_cancel_flag(agent_id);
+        let cancel = manager.agent_cancel(agent_id);
         loop {
-            if cancel_flag
+            if cancel
                 .as_ref()
-                .is_some_and(|f| f.load(Ordering::Acquire))
+                .is_some_and(|(f, _)| f.load(Ordering::Acquire))
             {
                 return Err("[human_takeover] Desktop wait cancelled.".into());
             }
-            let snapshot =
+            let mut snapshot =
                 fetch_raw_snapshot(manager, agent_id, escape_gen, &window, params).await?;
+            let secrets = manager.blind_secrets(agent_id);
+            if !secrets.is_empty() {
+                redact_snapshot(&mut snapshot, &secrets);
+            }
             if let Some(found) = snapshot.nodes.iter().find(|n| {
                 let role_ok = want_role
                     .as_deref()
@@ -570,7 +573,15 @@ async fn handle_wait(
                     "waitedMs": started.elapsed().as_millis() as u64,
                 }));
             }
-            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            if let Some((_, ref notify)) = cancel {
+                tokio::select! {
+                    biased;
+                    () = notify.notified() => {},
+                    () = tokio::time::sleep(std::time::Duration::from_millis(150)) => {},
+                }
+            } else {
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            }
         }
     }
 

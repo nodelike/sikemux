@@ -1482,6 +1482,7 @@ impl Workbench {
         });
         for agent in &departed {
             self.sims.update(cx, |sims, _| sims.let_go_device(agent));
+            self.desktop.evict_agent(agent);
         }
         for agent in &asleep {
             self.sims.update(cx, |sims, _| sims.sleep_agent(agent));

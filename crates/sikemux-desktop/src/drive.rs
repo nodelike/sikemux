@@ -399,7 +399,7 @@ pub(crate) async fn run_tool(
         .unwrap_or(DEFAULT_DRIVE_TIMEOUT_MS)
         .clamp(100, MAX_DRIVE_TIMEOUT_MS);
 
-    let cancel_flag = manager.begin_agent_run(agent_id);
+    let (cancel_flag, cancel_notify) = manager.begin_agent_run(agent_id);
     let (lease_id, escape_gen) = manager.start_lease().await?;
     let _lease = LeaseGuard { manager, lease_id };
 
@@ -418,6 +418,7 @@ pub(crate) async fn run_tool(
         script,
         Duration::from_millis(timeout_ms),
         cancel_flag,
+        cancel_notify,
         Some(on_abort),
     )
     .await)
@@ -493,6 +494,7 @@ pub(crate) async fn run_drive<'a>(
     script: &str,
     timeout: Duration,
     agent_cancel: Arc<AtomicBool>,
+    abort_notify: Arc<Notify>,
     on_abort: Option<Box<dyn Fn() + Send + Sync + 'a>>,
 ) -> Value {
     let runtime = match AsyncRuntime::new() {
@@ -511,7 +513,6 @@ pub(crate) async fn run_drive<'a>(
     let deadline = Instant::now() + timeout;
     let gate_aborted = Arc::new(AtomicBool::new(false));
     let timed_out = Arc::new(AtomicBool::new(false));
-    let abort_notify = Arc::new(Notify::new());
     {
         let gate_flag = Arc::clone(&gate_aborted);
         let cancel_flag = Arc::clone(&agent_cancel);
@@ -716,6 +717,9 @@ pub(crate) async fn run_drive<'a>(
 
     let sleep_deadline = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline));
     tokio::pin!(sleep_deadline);
+    let cancel_notified = abort_notify.notified();
+    tokio::pin!(cancel_notified);
+    cancel_notified.as_mut().enable();
 
     let mut cancel_guard = CancelOnDrop {
         armed: false,
@@ -727,7 +731,7 @@ pub(crate) async fn run_drive<'a>(
     let mut held_write: Option<HeldWrite> = None;
 
     let js_outcome: Option<Result<String, String>> = std::future::poll_fn(|cx| {
-        if agent_cancel.load(Ordering::Acquire) {
+        if agent_cancel.load(Ordering::Acquire) || cancel_notified.as_mut().poll(cx).is_ready() {
             gate_aborted.store(true, Ordering::Release);
             abort_notify.notify_waiters();
             for (_, cancel) in timers.locked().drain() {

@@ -401,6 +401,24 @@ pub fn redact_text(input: &str, secrets: &[String]) -> String {
     out
 }
 
+pub fn redact_snapshot(snapshot: &mut TreeSnapshot, secrets: &[String]) {
+    if secrets.is_empty() {
+        return;
+    }
+    snapshot.window.title = redact_text(&snapshot.window.title, secrets);
+    for node in &mut snapshot.nodes {
+        if let Some(name) = &mut node.name {
+            *name = redact_text(name, secrets);
+        }
+        if let Some(val) = &mut node.value {
+            *val = redact_text(val, secrets);
+        }
+        if let Some(desc) = &mut node.description {
+            *desc = redact_text(desc, secrets);
+        }
+    }
+}
+
 pub fn redact_value(val: &mut Value, secrets: &[String]) {
     if secrets.is_empty() {
         return;

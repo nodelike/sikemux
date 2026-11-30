@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use image::{DynamicImage, RgbaImage};
 use serde_json::{json, Value};
 use x11rb::connection::Connection;
-use x11rb::protocol::xproto::{AtomEnum, ConnectionExt, ImageFormat as XImageFormat};
+use x11rb::protocol::xproto::{AtomEnum, ConnectionExt, ImageFormat as XImageFormat, MapState};
 use x11rb::protocol::xtest::ConnectionExt as XTestExt;
 use x11rb::rust_connection::RustConnection;
 use zbus::blocking::Connection as DbusConnection;
@@ -918,6 +918,12 @@ fn verify_atspi_identity(
     Ok(())
 }
 
+fn atspi_verify_path(window: &WindowInfo, path: &[usize], req: &ActRequest) -> HelperResult<()> {
+    let conn = atspi_connection()?;
+    let (bus, obj) = resolve_atspi_path(&conn, window, path)?;
+    verify_atspi_identity(&conn, &bus, &obj, req)
+}
+
 fn atspi_do_action(window: &WindowInfo, path: &[usize], req: &ActRequest) -> HelperResult<()> {
     let conn = atspi_connection()?;
     let (bus, obj) = resolve_atspi_path(&conn, window, path)?;
@@ -1216,6 +1222,7 @@ fn x11_verify_foreground_point(
     window: &WindowInfo,
     x: f64,
     y: f64,
+    isolated: bool,
 ) -> HelperResult<()> {
     let b = window.bounds;
     if x < b.x || x > b.x + b.w || y < b.y || y > b.y + b.h {
@@ -1224,19 +1231,46 @@ fn x11_verify_foreground_point(
             b.x, b.y, b.w, b.h
         )));
     }
+    if isolated {
+        return Ok(());
+    }
     let stacking_atom = x11_atom(conn, b"_NET_CLIENT_LIST_STACKING").unwrap_or(0);
     if stacking_atom == 0 {
-        return Ok(());
+        return Err(HelperError::new(
+            "target_occluded",
+            "host X11 window manager does not expose _NET_CLIENT_LIST_STACKING; refusing unverified XTest input",
+        ));
     }
     let Some(reply) = conn
         .get_property(false, root, stacking_atom, AtomEnum::WINDOW, 0, 1024)
         .ok()
         .and_then(|c| c.reply().ok())
     else {
-        return Ok(());
+        return Err(HelperError::new(
+            "target_occluded",
+            "could not read _NET_CLIENT_LIST_STACKING on host display; refusing unverified XTest input",
+        ));
     };
     let ids: Vec<u32> = reply.value32().map(Iterator::collect).unwrap_or_default();
+    let target_wid = window.window_id as u32;
+    if ids.is_empty() || !ids.contains(&target_wid) {
+        return Err(HelperError::new(
+            "target_occluded",
+            format!(
+                "target X11 window {} is absent from _NET_CLIENT_LIST_STACKING; refusing global XTest input",
+                window.window_id
+            ),
+        ));
+    }
     for wid in ids.into_iter().rev() {
+        let viewable = conn
+            .get_window_attributes(wid)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .is_some_and(|a| a.map_state == MapState::VIEWABLE);
+        if !viewable {
+            continue;
+        }
         let Some(geom) = conn.get_geometry(wid).ok().and_then(|c| c.reply().ok()) else {
             continue;
         };
@@ -1260,7 +1294,13 @@ fn x11_verify_foreground_point(
             ));
         }
     }
-    Ok(())
+    Err(HelperError::new(
+        "target_occluded",
+        format!(
+            "target X11 window {} was not viewable at ({x:.0},{y:.0}); refusing global XTest input",
+            window.window_id
+        ),
+    ))
 }
 
 fn x11_capture_window(wid: u32, display: Option<&str>) -> HelperResult<DynamicImage> {
@@ -1344,6 +1384,11 @@ fn x11_dispatch_input(
     match req.kind.as_str() {
         "activate" => Ok(json!({ "ok": true, "delivery": "foreground", "route": "x11_focus" })),
         "click" | "double_click" | "right_click" => {
+            if let Some(path) = req.node_path.as_deref() {
+                if req.expected_role.is_some() || req.expected_name.is_some() {
+                    atspi_verify_path(window, path, req)?;
+                }
+            }
             let (x, y) = req
                 .x
                 .zip(req.y)
@@ -1351,7 +1396,7 @@ fn x11_dispatch_input(
                 .ok_or_else(|| {
                     HelperError::invalid("click requires coordinates or element bounds")
                 })?;
-            x11_verify_foreground_point(&conn, root, window, x, y)?;
+            x11_verify_foreground_point(&conn, root, window, x, y, display.is_some())?;
             let button = if req.kind == "right_click" { 3u8 } else { 1u8 };
             let clicks = if req.kind == "double_click" { 2 } else { 1 };
             let ix = x.round() as i16;
@@ -1376,13 +1421,23 @@ fn x11_dispatch_input(
             Ok(json!({ "ok": true, "delivery": req.delivery, "route": "xtest" }))
         }
         "scroll" => {
+            let (x, y) = req
+                .x
+                .zip(req.y)
+                .or_else(|| req.node_bounds.filter(|b| b.is_valid()).map(Rect::center))
+                .unwrap_or_else(|| window.bounds.center());
+            x11_verify_foreground_point(&conn, root, window, x, y, display.is_some())?;
+            let ix = x.round() as i16;
+            let iy = y.round() as i16;
+            let _ = conn.xtest_fake_input(6, 0, 0, root, ix, iy, 0);
+            let _ = conn.flush();
             let dy = req.delta_y.unwrap_or(-120.0);
             let button = if dy > 0.0 { 4u8 } else { 5u8 };
             let steps = ((dy.abs() / 40.0).round() as usize).clamp(1, 20);
             for _ in 0..steps {
                 abort.check(agent_id, started_tok)?;
-                let _ = conn.xtest_fake_input(4, button, 0, root, 0, 0, 0);
-                let _ = conn.xtest_fake_input(5, button, 0, root, 0, 0, 0);
+                let _ = conn.xtest_fake_input(4, button, 0, root, ix, iy, 0);
+                let _ = conn.xtest_fake_input(5, button, 0, root, ix, iy, 0);
                 let _ = conn.flush();
             }
             Ok(json!({ "ok": true, "delivery": req.delivery, "route": "xtest_scroll" }))

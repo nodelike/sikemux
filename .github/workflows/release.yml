@@ -767,7 +767,17 @@ jobs:
         run: pnpm build:linux
 
       - name: Check the packages run on the oldest glibc the installer offers them to
-        run: scripts/check-glibc.sh app target/release/linux/package target/release/linux/Sikemux.AppDir packaging/binaries/sikemux-desktop-*-unknown-linux-gnu
+        id: linux_desktop_helper
+        run: |
+          shopt -s nullglob
+          helpers=(packaging/binaries/sikemux-desktop-*-unknown-linux-gnu)
+          shopt -u nullglob
+          scripts/check-glibc.sh app target/release/linux/package target/release/linux/Sikemux.AppDir ${helpers[@]+"${helpers[@]}"}
+          if [ ${#helpers[@]} -gt 0 ]; then
+            echo "built=true" >>"$GITHUB_OUTPUT"
+          else
+            echo "built=false" >>"$GITHUB_OUTPUT"
+          fi
 
       - name: Keep the built packages on the run
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -780,6 +790,7 @@ jobs:
             target/release/bundle/tar/*.tar.gz
 
       - name: Keep the Linux desktop helper
+        if: steps.linux_desktop_helper.outputs.built == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: linux-desktop-helper-${{ matrix.arch }}-${{ github.ref_name }}

@@ -401,6 +401,14 @@ impl Backend {
                 }
                 // SAFETY: SetForegroundWindow on valid HWND.
                 let _ = unsafe { SetForegroundWindow(hwnd) };
+                std::thread::sleep(Duration::from_millis(40));
+                // SAFETY: GetForegroundWindow has no preconditions and verifies activation succeeded.
+                if unsafe { GetForegroundWindow() } != hwnd {
+                    return Err(HelperError::new(
+                        "activate_failed",
+                        "Windows denied foreground activation for target window.",
+                    ));
+                }
                 return Ok(
                     json!({ "ok": true, "delivery": "foreground", "route": "win32_foreground" }),
                 );
@@ -412,6 +420,9 @@ impl Backend {
         if req.delivery == Delivery::Background {
             match req.kind.as_str() {
                 "click" | "right_click" => {
+                    if let Some(path) = req.node_path.as_deref() {
+                        verify_uia_path(hwnd, path, req)?;
+                    }
                     let (x, y) = resolve_point(req)?;
                     let mut pt = POINT {
                         x: x.round() as i32,
@@ -488,6 +499,9 @@ impl Backend {
 
         match req.kind.as_str() {
             "click" | "double_click" | "right_click" => {
+                if let Some(path) = req.node_path.as_deref() {
+                    verify_uia_path(hwnd, path, req)?;
+                }
                 let (x, y) = resolve_point(req)?;
                 verify_foreground_point(&window, hwnd, x, y)?;
                 let clicks = if req.kind == "double_click" { 2 } else { 1 };
@@ -505,6 +519,13 @@ impl Backend {
                 Ok(json!({ "ok": true, "delivery": "foreground", "route": "send_input" }))
             }
             "type" | "fill" => {
+                // SAFETY: GetForegroundWindow verifies Windows actually granted focus to hwnd.
+                if unsafe { GetForegroundWindow() } != hwnd {
+                    return Err(HelperError::new(
+                        "target_occluded",
+                        "target window did not gain foreground focus; refusing global SendInput typing",
+                    ));
+                }
                 let text = req
                     .text
                     .as_deref()
@@ -516,6 +537,13 @@ impl Backend {
                 Ok(json!({ "ok": true, "delivery": "foreground", "route": "send_input_unicode" }))
             }
             "key" => {
+                // SAFETY: GetForegroundWindow verifies Windows actually granted focus to hwnd.
+                if unsafe { GetForegroundWindow() } != hwnd {
+                    return Err(HelperError::new(
+                        "target_occluded",
+                        "target window did not gain foreground focus; refusing global SendInput key",
+                    ));
+                }
                 let key = req
                     .key
                     .as_deref()
@@ -524,11 +552,24 @@ impl Backend {
                 Ok(json!({ "ok": true, "delivery": "foreground", "route": "send_input_key" }))
             }
             "scroll" => {
-                if let Ok((x, y)) = resolve_point(req) {
-                    verify_foreground_point(&window, hwnd, x, y)?;
-                }
+                let (x, y) = resolve_point(req).unwrap_or_else(|_| window.bounds.center());
+                verify_foreground_point(&window, hwnd, x, y)?;
+                let (ax, ay) = abs_mouse_coords(x, y);
                 let dy = req.delta_y.unwrap_or(-120.0).round() as i32;
-                let input = INPUT {
+                let mv = INPUT {
+                    r#type: INPUT_MOUSE,
+                    Anonymous: INPUT_0 {
+                        mi: MOUSEINPUT {
+                            dx: ax,
+                            dy: ay,
+                            dwFlags: MOUSEEVENTF_MOVE
+                                | MOUSEEVENTF_ABSOLUTE
+                                | MOUSEEVENTF_VIRTUALDESK,
+                            ..Default::default()
+                        },
+                    },
+                };
+                let wheel = INPUT {
                     r#type: INPUT_MOUSE,
                     Anonymous: INPUT_0 {
                         mi: MOUSEINPUT {
@@ -538,8 +579,8 @@ impl Backend {
                         },
                     },
                 };
-                // SAFETY: sending one well-formed INPUT struct to SendInput.
-                unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) };
+                // SAFETY: sending two well-formed INPUT structs (move + wheel) to SendInput.
+                unsafe { SendInput(&[mv, wheel], std::mem::size_of::<INPUT>() as i32) };
                 Ok(json!({ "ok": true, "delivery": "foreground", "route": "send_input_wheel" }))
             }
             other => Err(HelperError::unsupported(format!(
@@ -942,6 +983,13 @@ fn verify_uia_identity(el: &IUIAutomationElement, req: &ActRequest) -> HelperRes
         }
     }
     Ok(())
+}
+
+fn verify_uia_path(hwnd: HWND, path: &[usize], req: &ActRequest) -> HelperResult<()> {
+    // Declared before COM interfaces so COM objects drop before CoUninitialize.
+    let com = ComGuard::init()?;
+    let el = resolve_uia_element(hwnd, path, &com)?;
+    verify_uia_identity(&el, req)
 }
 
 fn uia_invoke(hwnd: HWND, path: &[usize], req: &ActRequest) -> HelperResult<()> {
