@@ -448,7 +448,7 @@ fn copy_root_file(src: &Path, dest: &Path, mode: libc::mode_t) -> io::Result<()>
         .create_new(true)
         .mode(0o600)
         .open(dest)?;
-    let mut from = File::open(src)?;
+    let from = File::open(src)?;
     io::copy(&mut from.take(MAX_BINARY_BYTES), &mut file)?;
     let fd = file.as_raw_fd();
     // SAFETY: fd is the open file above; fchown/fchmod only change owner and mode.
