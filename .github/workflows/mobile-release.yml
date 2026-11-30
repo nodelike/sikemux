@@ -180,10 +180,10 @@ jobs:
             ./gradlew help --no-daemon --refresh-dependencies
           ./gradlew :app:ktlintCheck :app:detekt :app:checkArchitecture :app:testProdDebugUnitTest --no-daemon
           ./gradlew :app:assembleProdRelease -PversionName="$VERSION" -PversionCode="$BUILD" -PabiFilters=arm64-v8a --no-daemon
-          ./gradlew :app:bundleProdRelease -PversionName="$VERSION" -PversionCode="$BUILD" -PabiFilters=arm64-v8a,x86_64 --no-daemon
+          ./gradlew :app:bundleProdPlay -PversionName="$VERSION" -PversionCode="$BUILD" -PabiFilters=arm64-v8a,x86_64 --no-daemon
           mkdir -p "$RUNNER_TEMP/unsigned"
           cp app/build/outputs/apk/prod/release/app-prod-arm64-v8a-release-unsigned.apk "$RUNNER_TEMP/unsigned/app.apk"
-          cp app/build/outputs/bundle/prodRelease/app-prod-release.aab "$RUNNER_TEMP/unsigned/app.aab"
+          cp app/build/outputs/bundle/prodPlay/app-prod-play.aab "$RUNNER_TEMP/unsigned/app.aab"
 
       - name: Check APK size and 16 KB ELF alignment
         run: node mobile/android/scripts/check-apk-size.mjs "$RUNNER_TEMP/unsigned/app.apk"

@@ -308,6 +308,10 @@ android {
             )
             signingConfig = if (!uploadKeystorePath.isNullOrBlank()) signingConfigs.getByName("upload") else null
         }
+        create("play") {
+            initWith(getByName("release"))
+            matchingFallbacks += listOf("release")
+        }
     }
 
     splits {
@@ -408,6 +412,11 @@ val syncShowcaseFixtures =
     }
 
 androidComponents {
+    beforeVariants { variant ->
+        if (variant.flavorName == "dev" && variant.buildType == "play") {
+            variant.enable = false
+        }
+    }
     onVariants { variant ->
         variant.sources.res?.addGeneratedSourceDirectory(syncFonts, SyncFontsTask::outputDir)
         if (variant.buildType == "debug") {

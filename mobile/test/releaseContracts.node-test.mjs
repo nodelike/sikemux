@@ -53,6 +53,19 @@ test("NightlyUpdater cert pin and manifest URL match mobile-release.yml", () => 
     workflow.includes("gh release upload nightly dist/nightly-android.json --clobber"),
     "mobile-release.yml must upload dist/nightly-android.json to the nightly release",
   );
+  assert.ok(
+    workflow.includes(":app:bundleProdPlay"),
+    "mobile-release.yml must build the Play AAB with the play buildType",
+  );
+  const playManifest = readFileSync(
+    join(root, "mobile/android/app/src/play/AndroidManifest.xml"),
+    "utf8",
+  );
+  assert.match(
+    playManifest,
+    /REQUEST_INSTALL_PACKAGES[\s\S]*tools:node="remove"/,
+    "play AndroidManifest.xml must remove REQUEST_INSTALL_PACKAGES for Google Play",
+  );
 });
 
 test("write-nightly-manifest.mjs produces the exact schema NightlyUpdater decodes", () => {
