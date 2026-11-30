@@ -9,7 +9,7 @@
 
 **Zero Electron. Your own subscriptions. A MacBook notch island and native phone apps.**
 
-*Own your software factory.*
+_Own your software factory._
 
 [![Latest release](https://img.shields.io/github/v/release/nodelike/sikemux?display_name=tag&color=a277ff)](https://github.com/nodelike/sikemux/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-a277ff)](LICENSE)
