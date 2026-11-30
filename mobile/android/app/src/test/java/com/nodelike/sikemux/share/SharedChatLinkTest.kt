@@ -42,7 +42,8 @@ class SharedChatLinkTest {
         assertNotEquals(link.viewerProof, otherLink.viewerProof)
 
         // Tampered ciphertext fails GCM tag check
-        val tampered = sealed.dropLast(1) + if (sealed.last() == 'A') 'B' else 'A'
+        val middle = sealed.length / 2
+        val tampered = sealed.replaceRange(middle, middle + 1, if (sealed[middle] == 'A') "B" else "A")
         assertNull(link.open(tampered))
 
         // Deterministic HMAC-SHA256 viewerProof
