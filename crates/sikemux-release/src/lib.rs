@@ -15,6 +15,7 @@ pub const LARGEST_FILE: u64 = 512 << 20;
 pub enum Product {
     MacApp,
     AppImage,
+    LinuxTar,
     Installer,
     HostCore,
 }
@@ -22,7 +23,10 @@ pub enum Product {
 impl Product {
     /// The file a release ships this as, for this machine's architecture.
     pub fn file(self, version: &Version) -> String {
-        let arch = std::env::consts::ARCH;
+        self.file_for_arch(version, std::env::consts::ARCH)
+    }
+
+    pub fn file_for_arch(self, version: &Version, arch: &str) -> String {
         match self {
             Self::MacApp => "Sikemux.app.tar.gz".into(),
             Self::AppImage => {
@@ -32,6 +36,14 @@ impl Product {
                     other => other,
                 };
                 format!("Sikemux_{version}_{arch}.AppImage")
+            }
+            Self::LinuxTar => {
+                let arch = match arch {
+                    "x86_64" => "amd64",
+                    "aarch64" => "arm64",
+                    other => other,
+                };
+                format!("Sikemux_{version}_{arch}.tar.gz")
             }
             Self::Installer => {
                 let arch = match arch {
@@ -134,5 +146,58 @@ impl Check<'_> {
         self.0
             .finalize()
             .map_err(|_| "the download does not match the release's signature".to_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linux_tar_names_match_release_tarballs() {
+        let stable = Version::parse("0.6.4").unwrap();
+        let nightly = Version::parse("0.6.4-nightly.42").unwrap();
+        assert_eq!(
+            Product::LinuxTar.file_for_arch(&stable, "x86_64"),
+            "Sikemux_0.6.4_amd64.tar.gz"
+        );
+        assert_eq!(
+            Product::LinuxTar.file_for_arch(&nightly, "aarch64"),
+            "Sikemux_0.6.4-nightly.42_arm64.tar.gz"
+        );
+    }
+
+    #[test]
+    fn linux_tar_trusted_comment_checks_file_version_and_channel() {
+        let update = Update {
+            product: Product::LinuxTar,
+            version: Version::parse("0.6.4-nightly.42").unwrap(),
+            running: Version::parse("0.6.4-nightly.41").unwrap(),
+            channel: Channel::Nightly,
+        };
+        let file = update.file();
+        assert!(update
+            .allows(&format!(
+                "timestamp:0\tfile:{file}\tversion:0.6.4-nightly.42"
+            ))
+            .is_ok());
+        assert!(update
+            .allows("timestamp:0\tfile:Sikemux_0.6.4-nightly.42_amd64.AppImage\tversion:0.6.4-nightly.42")
+            .is_err());
+        assert!(update
+            .allows(&format!(
+                "timestamp:0\tfile:{file}\tversion:0.6.4-nightly.41"
+            ))
+            .is_err());
+
+        let stable_only = Update {
+            channel: Channel::Stable,
+            ..update.clone()
+        };
+        assert!(stable_only
+            .allows(&format!(
+                "timestamp:0\tfile:{file}\tversion:0.6.4-nightly.42"
+            ))
+            .is_err());
     }
 }

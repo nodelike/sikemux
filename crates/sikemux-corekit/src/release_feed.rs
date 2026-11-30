@@ -63,6 +63,11 @@ pub fn host_platform() -> String {
     format!("host-{}", platform())
 }
 
+/// What the native Linux tarball for this machine is called in a feed's platforms.
+pub fn linux_tar_platform() -> String {
+    format!("linux-tar-{}", std::env::consts::ARCH)
+}
+
 fn feeds(channel: UpdateChannel) -> &'static [&'static str] {
     match channel {
         UpdateChannel::Stable => &[STABLE_FEED],
