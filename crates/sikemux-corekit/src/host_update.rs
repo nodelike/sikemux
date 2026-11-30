@@ -2,15 +2,45 @@
 //! core asks a root service over [`SOCKET`], which finds the release in the
 //! feeds itself and checks it before putting it in place.
 
+use std::path::{Component, Path, PathBuf};
+
 use serde::{Deserialize, Serialize};
 
 use sikemux_view::prefs::UpdateChannel;
 use sikemux_view::updates::UpdateOutcome;
 
+/// Root directory of the versioned Linux overlay runtime, writable only by root.
+pub const OVERLAY_ROOT: &str = "/usr/local/lib/sikemux";
+/// Versioned directories under [`OVERLAY_ROOT`], one per installed release.
+pub const VERSIONS_DIR: &str = "/usr/local/lib/sikemux/versions";
+/// Symlink pointing atomically at the active version directory (`versions/<ver>`).
+pub const CURRENT_LINK: &str = "/usr/local/lib/sikemux/current";
+/// Active overlay core through [`CURRENT_LINK`].
+pub const CURRENT_CORE: &str = "/usr/local/lib/sikemux/current/sikemux-host";
+/// Active native-tarball app binary through [`CURRENT_LINK`].
+pub const CURRENT_APP: &str = "/usr/local/lib/sikemux/current/sikemux";
+/// Active unpacked AppImage folder through [`CURRENT_LINK`].
+pub const CURRENT_APP_DIR: &str = "/usr/local/lib/sikemux/current/app";
+/// System package root written by `.deb` and Arch packages.
+pub const SYSTEM_ROOT: &str = "/usr/lib/sikemux";
+/// System package core written by `.deb` and Arch packages.
+pub const SYSTEM_CORE: &str = "/usr/lib/sikemux/sikemux-host";
+/// System package desktop app written by `.deb` and Arch packages.
+pub const SYSTEM_APP: &str = "/usr/lib/sikemux/sikemux";
+/// Thin overlay launcher entrypoints installed by `.deb` and Arch packages.
+pub const LAUNCHER_APP: &str = "/usr/bin/sikemux";
+pub const LAUNCHER_CORE: &str = "/usr/bin/sikemux-host";
+/// Version stamp written beside binaries so the launcher compares without forking.
+pub const VERSION_FILE: &str = "VERSION";
+/// Pi browser tools extension bundled beside the core.
+pub const PI_TOOLS_FILE: &str = "sikemux_pi_tools.ts";
+
 /// Where the installer puts the core, setgid to the group that guards its secrets.
+/// On overlay hosts this symlinks to `current/sikemux-host`.
 pub const INSTALLED_CORE: &str = "/usr/local/lib/sikemux/sikemux-host";
 /// Where the installer unpacks the AppImage for that core, so its window runs from
 /// a file only root can change rather than from a mount anyone can make.
+/// On overlay hosts this symlinks to `current/app`.
 pub const INSTALLED_APP: &str = "/usr/local/lib/sikemux/app";
 /// The window's program inside [`INSTALLED_APP`].
 pub const INSTALLED_APP_PROGRAM: &str = "usr/bin/sikemux";
@@ -60,6 +90,99 @@ pub enum HostAction {
 /// How the last update ended, when one was ever recorded.
 pub fn read_outcome() -> Option<UpdateOutcome> {
     serde_json::from_slice(&std::fs::read(OUTCOME_FILE).ok()?).ok()
+}
+
+fn single_normal_component(path: &Path) -> Option<&std::ffi::OsStr> {
+    let mut components = path.components();
+    match (components.next(), components.next()) {
+        (Some(Component::Normal(name)), None) => Some(name),
+        _ => None,
+    }
+}
+
+/// Whether `path` is `<versions_dir>/<ver>/sikemux-host` for a single version segment.
+pub fn is_overlay_core_under(versions_dir: &Path, path: &Path) -> bool {
+    let Ok(relative) = path.strip_prefix(versions_dir) else {
+        return false;
+    };
+    let mut components = relative.components();
+    matches!(
+        (components.next(), components.next(), components.next()),
+        (Some(Component::Normal(_)), Some(Component::Normal(file)), None)
+            if file == sikemux_process::names::CORE_PROGRAM
+    )
+}
+
+/// Whether `path` is `<versions_dir>/<ver>/sikemux` or
+/// `<versions_dir>/<ver>/app/usr/bin/sikemux`.
+pub fn is_overlay_app_under(versions_dir: &Path, path: &Path) -> bool {
+    let Ok(relative) = path.strip_prefix(versions_dir) else {
+        return false;
+    };
+    let Some(first) = relative.components().next() else {
+        return false;
+    };
+    let Component::Normal(version) = first else {
+        return false;
+    };
+    let Ok(after_version) = relative.strip_prefix(version) else {
+        return false;
+    };
+    if single_normal_component(after_version)
+        .is_some_and(|file| file == sikemux_process::names::APP_EXECUTABLE)
+    {
+        return true;
+    }
+    after_version == Path::new("app").join(INSTALLED_APP_PROGRAM)
+}
+
+/// Whether `path` (canonicalized or symlink path) is a system- or overlay-installed Linux core.
+pub fn is_installed_core(path: &Path) -> bool {
+    path == Path::new(INSTALLED_CORE)
+        || path == Path::new(CURRENT_CORE)
+        || path == Path::new(SYSTEM_CORE)
+        || is_overlay_core_under(Path::new(VERSIONS_DIR), path)
+}
+
+/// Reads `<dir>/VERSION`, returning the trimmed version string when present.
+pub fn read_version_file(dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(dir.join(VERSION_FILE)).ok()?;
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+/// Whether `sikemux-update.socket` is listening at [`SOCKET`].
+pub fn socket_available() -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        std::fs::metadata(SOCKET).is_ok_and(|meta| meta.file_type().is_socket())
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+/// The ELF core binary to hand over to after root installs an update.
+pub fn active_core_path() -> PathBuf {
+    let current = Path::new(CURRENT_CORE);
+    if current.is_file() {
+        return std::fs::canonicalize(current).unwrap_or_else(|_| current.to_path_buf());
+    }
+    PathBuf::from(INSTALLED_CORE)
+}
+
+/// Stable ExecStart path for a Linux systemd user service so updates never leave it
+/// pointing at a removed `versions/<ver>` directory.
+pub fn stable_service_core(running: &Path) -> Option<PathBuf> {
+    if !is_installed_core(running) {
+        return None;
+    }
+    if Path::new(LAUNCHER_CORE).is_file() && Path::new(SYSTEM_CORE).is_file() {
+        return Some(PathBuf::from(LAUNCHER_CORE));
+    }
+    Some(PathBuf::from(INSTALLED_CORE))
 }
 
 /// One line the root service writes back for each thing it did, ending with
@@ -133,5 +256,59 @@ pub async fn ask_root(request: &HostRequest, mut seen: impl FnMut(&UpdateStep)) 
 pub async fn ask_root(_request: &HostRequest, _seen: impl FnMut(&UpdateStep)) -> UpdateStep {
     UpdateStep::Failed {
         message: "a Windows host updates through its installer".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlay_path_matchers_require_single_version_segment() {
+        let versions = Path::new("/usr/local/lib/sikemux/versions");
+        assert!(is_overlay_core_under(
+            versions,
+            Path::new("/usr/local/lib/sikemux/versions/0.6.4/sikemux-host")
+        ));
+        assert!(is_overlay_core_under(
+            versions,
+            Path::new("/usr/local/lib/sikemux/versions/0.6.4-nightly.42/sikemux-host")
+        ));
+        assert!(!is_overlay_core_under(
+            versions,
+            Path::new("/usr/local/lib/sikemux/versions/0.6.4/nested/sikemux-host")
+        ));
+        assert!(!is_overlay_core_under(
+            versions,
+            Path::new("/usr/local/lib/sikemux/versions/sikemux-host")
+        ));
+
+        assert!(is_overlay_app_under(
+            versions,
+            Path::new("/usr/local/lib/sikemux/versions/0.6.4/sikemux")
+        ));
+        assert!(is_overlay_app_under(
+            versions,
+            Path::new("/usr/local/lib/sikemux/versions/0.6.4/app/usr/bin/sikemux")
+        ));
+        assert!(!is_overlay_app_under(
+            versions,
+            Path::new("/usr/local/lib/sikemux/versions/0.6.4/app/sikemux")
+        ));
+        assert!(!is_overlay_app_under(
+            versions,
+            Path::new("/tmp/sikemux/versions/0.6.4/sikemux")
+        ));
+    }
+
+    #[test]
+    fn installed_core_recognizes_overlay_legacy_and_system_paths() {
+        assert!(is_installed_core(Path::new(INSTALLED_CORE)));
+        assert!(is_installed_core(Path::new(CURRENT_CORE)));
+        assert!(is_installed_core(Path::new(SYSTEM_CORE)));
+        assert!(is_installed_core(Path::new(
+            "/usr/local/lib/sikemux/versions/0.6.4/sikemux-host"
+        )));
+        assert!(!is_installed_core(Path::new("/home/user/sikemux-host")));
     }
 }

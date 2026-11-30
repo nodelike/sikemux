@@ -381,6 +381,10 @@ mod systemd {
     /// The service is the only thing that starts this core, so it never
     /// stops for being idle.
     pub(super) fn render(_label: &str, launch: &CoreLaunch, path_env: Option<&str>) -> String {
+        let mut launch = launch.clone();
+        if let Some(stable) = sikemux_corekit::host_update::stable_service_core(&launch.binary) {
+            launch.binary = stable;
+        }
         let command: Vec<String> = launch
             .command()
             .chain(["--no-idle-exit".to_owned()])
