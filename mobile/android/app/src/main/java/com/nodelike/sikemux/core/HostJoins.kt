@@ -28,7 +28,7 @@ data class JoinFailure(
 
 @Immutable
 sealed interface HostJoinState {
-    data class Joining(val sinceMs: Long) : HostJoinState
+    data class Joining(val dialingSinceMs: Long? = null) : HostJoinState
 
     data class Stopped(val failure: JoinFailure) : HostJoinState
 }
@@ -104,11 +104,11 @@ class HostJoins(
 
     private fun startJoin(host: AccountHostDescriptor) {
         val activeAccount = accountId ?: return
-        setJoinState(host.key, HostJoinState.Joining(clockMs()))
+        setJoinState(host.key, HostJoinState.Joining())
         running[host.key] =
             scope.launch(ioDispatcher) {
                 try {
-                    performJoin(host)
+                    performJoin(host, activeAccount)
                     if (accountId != activeAccount) return@launch
                     running.remove(host.key)
                     setJoinState(host.key, null)
@@ -126,9 +126,14 @@ class HostJoins(
             }
     }
 
-    private suspend fun performJoin(host: AccountHostDescriptor) {
+    private suspend fun performJoin(
+        host: AccountHostDescriptor,
+        activeAccount: String,
+    ) {
         val ticketJson = fetchTicketOrFail(host)
+        if (accountId != activeAccount) return
         val askedMs = clockMs()
+        setJoinState(host.key, HostJoinState.Joining(dialingSinceMs = askedMs))
         val answer = dialJoinOrFail(host, ticketJson)
         handleJoinAnswer(host, answer, askedMs)
     }
@@ -247,7 +252,7 @@ class HostJoins(
     private class JoinFailedException(val failure: JoinFailure) : Exception(failure.title)
 
     companion object {
-        const val ASKING_AFTER_MS = 5_000L
+        const val ASKING_AFTER_MS = (WAITS.STEP_TIMEOUT_SECONDS + 1L) * 1_000L
 
         fun refusalFailure(
             host: String,

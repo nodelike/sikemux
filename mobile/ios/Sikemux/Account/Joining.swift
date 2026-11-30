@@ -14,7 +14,7 @@ struct JoinFailure: Error, Equatable, Codable {
 @MainActor
 enum Joining {
     /// Joins the account's host `core`; an allowed phone keeps the host as paired.
-    static func join(core: String, name: String) async throws {
+    static func join(core: String, name: String, onDialing: (@MainActor () -> Void)? = nil) async throws {
         let ticket: JoinTicket
         do {
             ticket = try await AccountCalls.joinTicket(host: core)
@@ -23,6 +23,7 @@ enum Joining {
         }
         try Task.checkCancellation()
         let asked = Date()
+        onDialing?()
         let encoded = String(decoding: try JSONEncoder().encode(ticket), as: UTF8.self)
         let answer: JoinAnswer
         do {
@@ -115,7 +116,7 @@ enum Joining {
 @MainActor @Observable
 final class HostJoins {
     enum State: Equatable {
-        case joining(since: Date)
+        case joining(dialingSince: Date?)
         case stopped(JoinFailure)
     }
 
@@ -125,8 +126,8 @@ final class HostJoins {
     }
 
     static let shared = HostJoins()
-    /// A host that has not answered by now is most likely waiting for someone there to allow the phone.
-    static let askingAfter: TimeInterval = 5
+    /// Past the client's dial timeout, any still-open join reached the host and waits for approval there.
+    static let askingAfter: TimeInterval = TimeInterval(WireWaits.stepTimeoutSeconds + 1)
 
     private(set) var states: [String: State] = [:]
     @ObservationIgnored private var account: String?
@@ -169,11 +170,14 @@ final class HostJoins {
 
     private func join(_ host: WireDevice) {
         let account = self.account
-        states[host.key] = .joining(since: .now)
+        states[host.key] = .joining(dialingSince: nil)
         saveHeld()
         running[host.key] = Task {
             do {
-                try await Joining.join(core: host.key, name: host.name)
+                try await Joining.join(core: host.key, name: host.name) {
+                    guard !Task.isCancelled, self.account == account else { return }
+                    self.states[host.key] = .joining(dialingSince: .now)
+                }
                 guard !Task.isCancelled, self.account == account else { return }
                 running[host.key] = nil
                 states[host.key] = nil

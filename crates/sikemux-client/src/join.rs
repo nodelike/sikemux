@@ -15,7 +15,7 @@ pub const JOIN_ALPN: &[u8] = b"sikemux/join/1";
 /// How long a host that asks the person before letting a device in waits
 /// for an answer, whether or not the device stays connected.
 pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(600);
-const STEP_TIMEOUT: Duration = Duration::from_secs(15);
+pub const STEP_TIMEOUT: Duration = Duration::from_secs(15);
 /// Every join message is a few hundred bytes. Either side reads them before
 /// it knows who sent them, so nothing larger is accepted.
 const MAX_MESSAGE_BYTES: usize = 4096;
@@ -85,15 +85,75 @@ pub async fn join(
     host: EndpointAddr,
     hello: &JoinHello,
 ) -> Result<JoinReply, JoinError> {
-    let connection = endpoint
-        .connect(host, JOIN_ALPN)
-        .await
-        .map_err(connection_error)?;
-    let (mut writer, mut reader) = connection.open_bi().await.map_err(connection_error)?;
-    send(&mut writer, hello).await.map_err(connection_error)?;
+    join_within(endpoint, host, hello, STEP_TIMEOUT).await
+}
+
+async fn join_within(
+    endpoint: &Endpoint,
+    host: EndpointAddr,
+    hello: &JoinHello,
+    dial_timeout: Duration,
+) -> Result<JoinReply, JoinError> {
+    let (connection, mut reader) = tokio::time::timeout(dial_timeout, async {
+        let connection = endpoint
+            .connect(host, JOIN_ALPN)
+            .await
+            .map_err(connection_error)?;
+        let (mut writer, reader) = connection.open_bi().await.map_err(connection_error)?;
+        send(&mut writer, hello).await.map_err(connection_error)?;
+        Ok::<_, JoinError>((connection, reader))
+    })
+    .await
+    .map_err(|_| JoinError::Connection("timed out reaching the host".into()))??;
     let reply = receive(&mut reader, APPROVAL_TIMEOUT + STEP_TIMEOUT)
         .await
         .map_err(connection_error)?;
     connection.close(0u32.into(), b"answered");
     Ok(reply)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iroh::endpoint::presets;
+    use iroh::SecretKey;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    #[tokio::test]
+    async fn dialing_an_unreachable_host_times_out_within_dial_timeout() {
+        let endpoint = Endpoint::builder(presets::Minimal)
+            .clear_ip_transports()
+            .bind_addr("127.0.0.1:0")
+            .unwrap()
+            .bind()
+            .await
+            .unwrap();
+        let unreachable = EndpointAddr::new(SecretKey::generate().public())
+            .with_ip_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1));
+        let hello = JoinHello {
+            ticket: JoinTicket {
+                v: 1,
+                key_id: "test-1".into(),
+                account: "user_test".into(),
+                host: unreachable.id.to_string(),
+                phone: endpoint.id().to_string(),
+                issued_at: 1,
+                expires_at: 601,
+                via: None,
+                via_name: None,
+                hands_only: None,
+                look_only: None,
+                signature: String::new(),
+            },
+            name: "Pixel".into(),
+            platform: "android".into(),
+        };
+        let started = std::time::Instant::now();
+        let error = join_within(&endpoint, unreachable, &hello, Duration::from_millis(100))
+            .await
+            .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(matches!(error, JoinError::Connection(_)));
+        endpoint.close().await;
+    }
 }

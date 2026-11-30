@@ -119,7 +119,10 @@ const LIMITS = [
 ];
 
 /** How long the host waits on a client, in seconds, read from where the host waits. */
-const WAITS = [["crates/sikemux-client/src/join.rs", "APPROVAL_TIMEOUT"]];
+const WAITS = [
+  ["crates/sikemux-client/src/join.rs", "APPROVAL_TIMEOUT"],
+  ["crates/sikemux-client/src/join.rs", "STEP_TIMEOUT"],
+];
 
 /** Addresses clients write into what they send, read from the core's own. */
 const URIS = [

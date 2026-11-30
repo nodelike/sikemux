@@ -51,7 +51,7 @@ struct AccountHostCard: View {
                     .frame(width: 34, height: 34)
                     .overlay(alignment: .bottomTrailing) {
                         Circle()
-                            .fill(failure == nil ? palette.live : palette.ground)
+                            .fill(failure == nil ? palette.warn : palette.ground)
                             .overlay(
                                 Circle().strokeBorder(failure == nil ? palette.raised : palette.rest, lineWidth: 2.5)
                             )

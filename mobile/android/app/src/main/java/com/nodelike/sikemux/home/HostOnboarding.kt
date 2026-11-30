@@ -22,7 +22,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -71,17 +70,16 @@ fun AccountHostCard(
     val joinStates by (hostJoins?.states?.collectAsState() ?: remember { mutableStateOf(emptyMap()) })
     val join = joinStates[host.key]
     val failure = (join as? HostJoinState.Stopped)?.failure
-    val sinceMs = (join as? HostJoinState.Joining)?.sinceMs
-    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    val sinceMs = (join as? HostJoinState.Joining)?.dialingSinceMs
+    var asking by remember(sinceMs) { mutableStateOf(false) }
 
     LaunchedEffect(sinceMs) {
         if (sinceMs == null) return@LaunchedEffect
         val waitMs = (sinceMs + HostJoins.ASKING_AFTER_MS - System.currentTimeMillis()).coerceAtLeast(0L)
         if (waitMs > 0L) delay(waitMs)
-        nowMs = System.currentTimeMillis()
+        asking = true
     }
 
-    val asking = sinceMs != null && nowMs - sinceMs >= HostJoins.ASKING_AFTER_MS
     val channel = host.channel?.label()
     val statusLine =
         failure?.title ?: if (asking) "Waiting for ${host.name} to allow this phone" else "Connecting…"
@@ -121,7 +119,7 @@ fun AccountHostCard(
                             .align(Alignment.BottomEnd)
                             .size(10.dp)
                             .clip(CircleShape)
-                            .background(if (failure != null) palette.ground else palette.live)
+                            .background(if (failure != null) palette.ground else palette.warn)
                             .border(2.dp, if (failure != null) palette.rest else palette.raised, CircleShape),
                 )
             }

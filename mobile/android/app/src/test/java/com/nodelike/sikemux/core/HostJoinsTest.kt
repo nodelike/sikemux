@@ -63,4 +63,9 @@ class HostJoinsTest {
         val unknown = HostJoins.refusalFailure("Studio Mac", "rate_limited")
         assertTrue(unknown.detail.contains("rate_limited"))
     }
+
+    @Test
+    fun `approval copy waits past the client dial timeout`() {
+        assertTrue(HostJoins.ASKING_AFTER_MS > WAITS.STEP_TIMEOUT_SECONDS * 1_000L)
+    }
 }
