@@ -402,6 +402,7 @@ impl Workbench {
             .and_then(|moment| self.celebrated_in(moment));
         crate::ui::grain::celebrate(moment.as_ref(), in_pane.as_deref(), cx);
         self.keep_desk_mods(&place, cx);
+        self.fulfill_new_page(cx);
         self.keep_cards(cx);
         self.settle_closing();
         self.keep_terminals();

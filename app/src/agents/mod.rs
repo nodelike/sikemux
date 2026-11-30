@@ -525,9 +525,10 @@ fn agents_page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
                         actions::NewPage::ID,
                         cx,
                     )
-                    .on_click(|_, window, cx| {
-                        crate::keymap::dispatch(actions::NewPage::ID, window, cx)
-                    }),
+                    .on_click(cx.listener(|bench, _, _, cx| {
+                        crate::keymap::count(actions::NewPage::ID.name(), cx);
+                        bench.new_front_page(cx);
+                    })),
                 )
                 .child(div().mt(SPACE_2).child(scope_switch(bench, cx))),
         )

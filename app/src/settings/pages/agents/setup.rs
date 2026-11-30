@@ -118,7 +118,12 @@ impl Fields {
         let label = cx.new(|cx| InputState::new(window, cx).placeholder(t!("DimCode")));
         let id = cx.new(|cx| InputState::new(window, cx).placeholder(t!("From the name if empty")));
         let command = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(t!("dima or /Users/you/.local/bin/dima"))
+            let hint = if cfg!(windows) {
+                t!("dima or C:\\Users\\you\\.local\\bin\\dima.exe")
+            } else {
+                t!("dima or /Users/you/.local/bin/dima")
+            };
+            InputState::new(window, cx).placeholder(hint)
         });
         let args = cx.new(|cx| InputState::new(window, cx).placeholder(t!("acp")));
         let env = cx.new(|cx| {

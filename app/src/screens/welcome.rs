@@ -349,10 +349,17 @@ fn opening_is_up(bench: &Workbench) -> bool {
     welcome_in(bench).is_some_and(|welcome| matches!(welcome.beat, Beat::Resolving(_)))
 }
 
+/// Whether `text` looks like a filesystem path rather than a folder name filter.
+fn looks_like_path(text: &str) -> bool {
+    text.starts_with(['/', '\\', '~', '.'])
+        || Path::new(text).is_absolute()
+        || matches!(text.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic())
+}
+
 /// Which rows the field leaves showing. A path being typed narrows nothing.
 fn visible_rows(welcome: &Welcome) -> Vec<usize> {
     let filter = welcome.filter.trim().to_lowercase();
-    let is_path = filter.starts_with(['/', '~', '.']);
+    let is_path = looks_like_path(&filter);
     (welcome.rows.iter().enumerate())
         .filter(|(_, row)| {
             filter.is_empty()
@@ -815,7 +822,12 @@ fn leave(bench: &mut Workbench, cx: &mut Context<Workbench>) {
 
 fn path_problem(typed: &str, resolved: &Resolved) -> Option<String> {
     if !Path::new(&resolved.path).is_absolute() {
-        return Some(t!("Type the whole path, starting with / or ~").to_owned());
+        let hint = if cfg!(windows) {
+            t!("Type the whole path, e.g. C:\\Users\\me\\work")
+        } else {
+            t!("Type the whole path, starting with / or ~")
+        };
+        return Some(hint.to_owned());
     }
     match resolved.kind.as_deref() {
         Some("dir") => None,
@@ -837,7 +849,7 @@ fn add_typed(bench: &mut Workbench, window: &mut Window, cx: &mut Context<Workbe
     if typed.is_empty() {
         return primary(bench, window, cx);
     }
-    if !typed.starts_with(['/', '~', '.']) {
+    if !looks_like_path(&typed) {
         let first = welcome_in(bench).and_then(|welcome| visible_rows(welcome).first().copied());
         if let Some(at) = first {
             toggle(bench, at, cx);

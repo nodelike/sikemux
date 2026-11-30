@@ -47,7 +47,7 @@ fn main() {
         let behind = std::env::var_os(sikemux_process::vars::LAUNCH_BEHIND).is_some();
         #[cfg(feature = "drive")]
         let behind = behind || sikemux_gpui::drive::stays_behind();
-        let bounds = Bounds::centered(None, size(px(WINDOW_SIZE.0), px(WINDOW_SIZE.1)), cx);
+        let bounds = initial_window_bounds(cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(860.), px(540.))),
@@ -104,6 +104,23 @@ fn x11_session() -> gpui_kit::GraphicalEnvironment {
         session.wayland_display = None;
     }
     session
+}
+
+fn initial_window_bounds(cx: &gpui_kit::App) -> Bounds<gpui_kit::Pixels> {
+    let desired = size(px(WINDOW_SIZE.0), px(WINDOW_SIZE.1));
+    #[cfg(not(target_os = "macos"))]
+    let desired = cx.primary_display().map_or(desired, |display| {
+        // Reserve room for native server-side titlebar and borders so GPUI's client-to-window
+        // expansion does not push the titlebar above y = 0 on 1280x800 or 150% DPI displays.
+        let frame = size(px(24.), px(48.));
+        let visible = display.visible_bounds().size;
+        let max_client = size(
+            (visible.width - frame.width).max(px(1.)),
+            (visible.height - frame.height).max(px(1.)),
+        );
+        desired.min(&max_client)
+    });
+    Bounds::centered(None, desired, cx)
 }
 
 /// Windows' Run entry starts the app, not the core, so a console window does not open at

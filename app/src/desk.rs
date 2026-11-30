@@ -113,6 +113,8 @@ pub struct Desks {
     /// The agent whose page the person's Open asked to focus, and when, focused once its
     /// desk is in the tab in front.
     page_wanted: Option<(String, Instant)>,
+    /// The agent whose desk should open with a blank browser page once its tab appears.
+    new_page_wanted: Option<(String, Instant)>,
     pub(crate) floating: Option<address::Floating>,
     pub(crate) dialog_prompts: HashMap<String, dialog::PromptField>,
     pub(crate) dialog_auth: HashMap<String, dialog::AuthFields>,
@@ -515,6 +517,7 @@ impl Desks {
             restored: None,
             address_wanted: None,
             page_wanted: None,
+            new_page_wanted: None,
             floating: None,
             dialog_prompts: HashMap::new(),
             dialog_auth: HashMap::new(),
@@ -2435,24 +2438,79 @@ impl Workbench {
         self.show_tasks(&target, cx);
     }
 
-    /// A new page on the nearest agent's desk, which opens if it is closed.
+    /// A new page on the nearest agent's desk, opening `@Chief` first when the project has no open
+    /// agent tab yet.
     pub fn new_front_page(&mut self, cx: &mut Context<Self>) {
-        let Some((tab, view, agent)) = self.nearest_agent(cx) else {
+        if let Some((tab, view, agent)) = self.front_agent() {
+            return self.open_desk_page(&tab, &view, &agent, cx);
+        }
+        if let Some((agent, (strip, tab, view))) = self.latest_here() {
+            self.activate_tab(&strip, &tab);
+            return self.open_desk_page(&tab, &view, &agent, cx);
+        }
+        let Some(project) = self.project().map(|project| project.id.clone()) else {
+            let _ = self.bring_latest(None, cx);
             return;
         };
+        let target = self.target();
+        let opening =
+            target.request_typed::<call::OpenChief>(sikemux_calls::chief::OpenChiefParams {
+                project: project.clone(),
+            });
+        cx.spawn(async move |bench, cx| match opening.await {
+            Ok(opened) => {
+                target.call_typed::<call::OpenTab>(sikemux_view::layout::OpenTab::new(
+                    sikemux_view::layout::At::project(&project),
+                    PaneKind::Agent,
+                    opened.agent_id.clone(),
+                ));
+                let _ = bench.update(cx, |bench, cx| {
+                    bench.desks.update(cx, |desks, _| {
+                        desks.new_page_wanted = Some((opened.agent_id, Instant::now()));
+                    });
+                    bench.fulfill_new_page(cx);
+                });
+            }
+            Err(error) => {
+                let note = toast::error(t!("@Chief did not open: {error}", error = error));
+                let _ = bench.update(cx, |bench, cx| bench.notify(note, cx));
+            }
+        })
+        .detach();
+    }
+
+    fn open_desk_page(&mut self, tab: &str, view: &str, agent: &str, cx: &mut Context<Self>) {
         self.desks
-            .update(cx, |desks, cx| desks.turn_to_pages(&agent, cx));
-        match (self.desk_of(&tab, &agent), self.strip()) {
+            .update(cx, |desks, cx| desks.turn_to_pages(agent, cx));
+        match (self.desk_of(tab, agent), self.strip()) {
             (Some(desk), _) if self.panes.shutting(&desk) => {
                 self.panes.slide_view(&desk, true);
                 self.parts.redraw_stage(cx);
             }
             (None, Some(strip)) => {
-                self.split_desk(&self.target(), &strip, &tab, &view, &agent, false);
+                self.split_desk(&self.target(), &strip, tab, view, agent, false);
             }
             _ => {}
         }
-        self.new_page(&agent, cx);
+        self.new_page(agent, cx);
+    }
+
+    pub(crate) fn fulfill_new_page(&mut self, cx: &mut Context<Self>) {
+        let Some((agent, at)) = self.desks.read(cx).new_page_wanted.clone() else {
+            return;
+        };
+        if at.elapsed() > PAGE_WANTED_FOR {
+            self.desks
+                .update(cx, |desks, _| desks.new_page_wanted = None);
+            return;
+        }
+        let Some((strip, tab, view)) = self.agent_place(&agent) else {
+            return;
+        };
+        self.desks
+            .update(cx, |desks, _| desks.new_page_wanted = None);
+        self.activate_tab(&strip, &tab);
+        self.open_desk_page(&tab, &view, &agent, cx);
     }
 
     /// The front agent, while its desk is open on its pages.
