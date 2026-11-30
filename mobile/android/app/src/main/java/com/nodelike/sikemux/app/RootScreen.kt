@@ -2,6 +2,8 @@ package com.nodelike.sikemux.app
 
 import android.app.Activity
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -10,13 +12,14 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import com.nodelike.sikemux.artifacts.ArtifactHosts
 import com.nodelike.sikemux.artifacts.ArtifactItem
 import com.nodelike.sikemux.artifacts.ArtifactLife
-import com.nodelike.sikemux.artifacts.ArtifactScreen
 import com.nodelike.sikemux.artifacts.ArtifactsTab
-import com.nodelike.sikemux.asks.CallScreen
 import com.nodelike.sikemux.asks.CallsTab
 import com.nodelike.sikemux.auth.AccountProfile
 import com.nodelike.sikemux.auth.AccountState
@@ -24,18 +27,17 @@ import com.nodelike.sikemux.auth.Checking
 import com.nodelike.sikemux.auth.DeleteAccountScreen
 import com.nodelike.sikemux.auth.FarewellScreen
 import com.nodelike.sikemux.auth.FoldScreen
-import com.nodelike.sikemux.auth.HostSignInScreen
 import com.nodelike.sikemux.auth.Registration
 import com.nodelike.sikemux.auth.RestoreAccountScreen
 import com.nodelike.sikemux.auth.SignInScreen
 import com.nodelike.sikemux.auth.WelcomeScreen
 import com.nodelike.sikemux.auth.WireDevice
+import com.nodelike.sikemux.core.problemOf
 import com.nodelike.sikemux.home.AccountHostInfo
 import com.nodelike.sikemux.home.AccountHostsState
 import com.nodelike.sikemux.home.HomeCallbacks
 import com.nodelike.sikemux.home.HomeScreen
 import com.nodelike.sikemux.home.HomeTab
-import com.nodelike.sikemux.home.PairingScreen
 import com.nodelike.sikemux.lock.LockCover
 import com.nodelike.sikemux.notify.NotifySettingsSheet
 import com.nodelike.sikemux.settings.AccountSheet
@@ -121,7 +123,7 @@ private fun FoldingFlow(
 }
 
 @Composable
-private fun ShareChatRoute(
+internal fun ShareChatRoute(
     route: Route.ShareChat,
     container: AppContainer,
 ) {
@@ -191,47 +193,16 @@ private fun RouteContent(
     onCallSecure: (Boolean) -> Unit,
 ) {
     val goBack: () -> Unit = { container.router.pop() }
-    when (currentRoute) {
-        Route.Home, Route.SignIn -> HomeRoute(container, activity, signedIn, showcaseMode, activeTab, updateState)
-        is Route.Chat -> ChatHostScreen(currentRoute, container, goBack)
-        is Route.NewChat -> NewChatHostScreen(currentRoute, container, goBack)
-        is Route.Call ->
-            CallScreen(
-                store = container.callStore,
-                core = currentRoute.core,
-                callId = currentRoute.callId,
-                onBack = goBack,
-                onOpenCall = { core, id -> container.router.replaceTop(Route.Call(core, id)) },
-                onOpenChat = { core, agentId -> container.router.push(Route.Chat(core, agentId)) },
-                onSecure = onCallSecure,
-                hostFiles = container.hostFiles,
-            )
-        is Route.Artifact ->
-            ArtifactScreen(
-                store = container.artifactStore,
-                item = resolveArtifactItem(container, currentRoute),
-                onBack = goBack,
-            )
-        is Route.Pairing ->
-            PairingScreen(
-                core = currentRoute.core,
-                hub = container.hub,
-                identityStore = container.identityStore,
-                hostJoins = container.hostJoins,
-                onBack = goBack,
-                onHostSignInCode = { code -> container.router.push(Route.HostSignIn(code)) },
-            )
-        is Route.HostSignIn ->
-            HostSignInScreen(
-                store = container.accountStore,
-                onBack = goBack,
-                onDone = {
-                    container.accountStore.hosts.read()
-                    container.router.pop()
-                },
-            )
-        Route.DeleteAccount -> DeleteAccountScreen(container.accountStore, goBack)
-        is Route.ShareChat -> ShareChatRoute(currentRoute, container)
+    val overlay = currentRoute != Route.Home && currentRoute != Route.SignIn
+    Box(Modifier.fillMaxSize()) {
+        Box(if (overlay) Modifier.fillMaxSize().clearAndSetSemantics {} else Modifier.fillMaxSize()) {
+            HomeRoute(container, activity, signedIn, showcaseMode, activeTab, updateState)
+        }
+        if (overlay) {
+            Box(Modifier.fillMaxSize().pointerInput(Unit) {}) {
+                OverlayRoute(currentRoute, container, goBack, onCallSecure)
+            }
+        }
     }
 }
 
@@ -246,6 +217,7 @@ private fun AppOverlays(
 ) {
     val scope = rememberCoroutineScope()
     var pendingNewDevice by remember { mutableStateOf<WireDevice?>(null) }
+    var removeProblem by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(container.accountStore) {
         container.accountStore.newDevices.collect { pendingNewDevice = it }
     }
@@ -294,9 +266,15 @@ private fun AppOverlays(
             onKeep = { pendingNewDevice = null },
             onRemove = {
                 pendingNewDevice = null
-                scope.launch { runCatching { container.accountStore.api.removeDevice(device.key) } }
+                scope.launch {
+                    runCatching { container.accountStore.api.removeDevice(device.key) }
+                        .onFailure { removeProblem = problemOf(it) }
+                }
             },
         )
+    }
+    removeProblem?.let { problem ->
+        RemoveDeviceFailedDialog(problem = problem, onDismiss = { removeProblem = null })
     }
 }
 
@@ -343,10 +321,12 @@ private fun HomeRoute(
         hostJoins = if (showcaseMode) null else container.hostJoins,
         updateState = updateState,
         initialTab = activeTab,
-        asksTabContent = { _, _, _ ->
+        asksTabContent = { _, singleCore, project ->
             CallsTab(
                 store = container.callStore,
                 onOpen = { core, callId -> container.router.push(Route.Call(core, callId)) },
+                core = singleCore,
+                projectPath = project?.path,
             )
         },
         artifactsTabContent = { hosts, singleCore, project ->
@@ -366,7 +346,7 @@ private fun HomeRoute(
 }
 
 @Composable
-private fun resolveArtifactItem(
+internal fun resolveArtifactItem(
     container: AppContainer,
     route: Route.Artifact,
 ): ArtifactItem {

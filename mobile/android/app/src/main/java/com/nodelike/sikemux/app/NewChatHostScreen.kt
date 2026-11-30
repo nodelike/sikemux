@@ -87,6 +87,9 @@ internal fun NewChatHostScreen(
 
     val hostName = container.hub.device(core)?.displayName ?: "Host"
     val state = rememberNewChatState(live = live, drafts = container.draftStore, projectId = route.projectId)
+    LaunchedEffect(route.launcherId) {
+        route.launcherId?.takeIf { it.isNotBlank() }?.let { state.launcherId = it }
+    }
 
     var attachOpen by remember { mutableStateOf(false) }
     var stashOpen by remember { mutableStateOf(false) }

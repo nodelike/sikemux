@@ -40,14 +40,14 @@ float snoise(float2 v) {
     return 130.0 * dot(m, g);
 }
 
+float bayer2(float2 cell) {
+    float2 p = floor(fract(floor(cell) * 0.5) * 2.0);
+    return (abs(p.x - p.y) * 2.0 + p.y) * 0.25;
+}
+
 float bayer8(float2 cell) {
-    float2 wrapped = fract(cell / 8.0) * 8.0;
-    int x = int(clamp(wrapped.x, 0.0, 7.0));
-    int y = int(clamp(wrapped.y, 0.0, 7.0));
-    int a = x ^ y;
-    int b = y;
-    int v = (((a & 1) * 32) + ((b & 1) * 16) + ((a & 2) * 4) + ((b & 2) * 2) + ((a & 4) / 2) + ((b & 4) / 4));
-    return float(v) / 64.0;
+    float2 c = floor(cell);
+    return bayer2(c) + bayer2(floor(c * 0.5)) * 0.25 + bayer2(floor(c * 0.25)) * 0.0625;
 }
 
 half4 main(float2 fragCoord) {
@@ -83,32 +83,19 @@ uniform half4 uDark;
 uniform half4 uMiddle;
 uniform half4 uLight;
 
-float bayer8(float2 cell) {
-    float2 wrapped = fract(cell / 8.0) * 8.0;
-    int x = int(clamp(wrapped.x, 0.0, 7.0));
-    int y = int(clamp(wrapped.y, 0.0, 7.0));
-    int a = x ^ y;
-    int b = y;
-    int v = (((a & 1) * 32) + ((b & 1) * 16) + ((a & 2) * 4) + ((b & 2) * 2) + ((a & 4) / 2) + ((b & 4) / 4));
-    return float(v) / 64.0;
+float bayer2(float2 cell) {
+    float2 p = floor(fract(floor(cell) * 0.5) * 2.0);
+    return (abs(p.x - p.y) * 2.0 + p.y) * 0.25;
 }
 
 float bayer4(float2 cell) {
-    float2 wrapped = fract(cell / 4.0) * 4.0;
-    int x = int(clamp(wrapped.x, 0.0, 3.0));
-    int y = int(clamp(wrapped.y, 0.0, 3.0));
-    int a = x ^ y;
-    int b = y;
-    int v = (((a & 1) * 8) + ((b & 1) * 4) + (a & 2) + ((b & 2) / 2));
-    return float(v) / 16.0;
+    float2 c = floor(cell);
+    return bayer2(c) + bayer2(floor(c * 0.5)) * 0.25;
 }
 
-float bayer2(float2 cell) {
-    float2 wrapped = fract(cell / 2.0) * 2.0;
-    int x = int(clamp(wrapped.x, 0.0, 1.0));
-    int y = int(clamp(wrapped.y, 0.0, 1.0));
-    int v = (((x ^ y) * 2) + y);
-    return float(v) / 4.0;
+float bayer8(float2 cell) {
+    float2 c = floor(cell);
+    return bayer4(c) + bayer2(floor(c * 0.25)) * 0.0625;
 }
 
 float thresholdAt(float2 cell, float pattern) {

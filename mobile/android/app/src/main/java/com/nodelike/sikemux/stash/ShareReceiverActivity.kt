@@ -25,7 +25,6 @@ class ShareReceiverActivity : ComponentActivity() {
             finish()
             return
         }
-        Haptics.init(this)
         val shared = intent
         lifecycleScope.launch {
             val read = withContext(Dispatchers.IO) { StashIntake(applicationContext).read(shared) }

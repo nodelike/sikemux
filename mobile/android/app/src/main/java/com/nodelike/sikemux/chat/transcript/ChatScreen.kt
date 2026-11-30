@@ -73,6 +73,9 @@ fun ChatScreen(
     outbox: ChatOutboxOverlay = ChatOutboxOverlay(),
     permissionDockSlot: @Composable (ChatSessionState) -> Unit = {},
     composerSlot: @Composable (ChatSessionState, Boolean) -> Unit = { _, _ -> },
+    initialFindQuery: String? = null,
+    scrollToLatestTick: Int = 0,
+    openRecentTick: Int = 0,
     modifier: Modifier = Modifier,
 ) {
     val palette = SikemuxTheme.palette
@@ -92,6 +95,14 @@ fun ChatScreen(
 
     val findController = rememberChatFindController(session, scope) { revealRowId = it }
     val findState by findController.state.collectAsState()
+    LaunchedEffect(initialFindQuery, state.attached) {
+        val q = initialFindQuery?.takeIf { it.isNotBlank() } ?: return@LaunchedEffect
+        if (state.attached == ChatAttached.Live && !findOpen) {
+            findOpen = true
+            findController.setQuery(q)
+        }
+    }
+    LaunchedEffect(openRecentTick) { if (openRecentTick > 0) recentSheetOpen = true }
 
     ChatSessionEffects(hub, session, live, hostSnap.isOpen, info, state.rows.running)
 
@@ -141,6 +152,7 @@ fun ChatScreen(
                 session = session,
                 rowContext = rowContext,
                 rowCallbacks = rowCallbacks,
+                scrollToLatestTick = scrollToLatestTick,
             )
         }
 
@@ -249,32 +261,6 @@ private fun ChatSessionEffects(
         wasRunning = running
     }
 }
-
-@Composable
-private fun rememberChatFindController(
-    session: ChatSession,
-    scope: kotlinx.coroutines.CoroutineScope,
-    onRevealRow: (String) -> Unit,
-): ChatFindController =
-    remember(session) {
-        ChatFindController(
-            scope = scope,
-            searchRemote = session::find,
-            reachRow = session::reach,
-            onShowHit = { hit ->
-                val row = session.state.value.rows.messages.firstOrNull { it.id == hit.row }
-                row?.fold?.let { fold ->
-                    if (!session.state.value.isFoldOpen(FoldKeys.work(fold.id), false)) {
-                        val kept = fold.shown.map { it.toInt() }.toHashSet()
-                        val tucked = row.parts.withIndex().none { (idx, p) -> idx in kept && p.partId == hit.part }
-                        if (tucked) session.setFold(FoldKeys.work(fold.id), true)
-                    }
-                }
-                row?.team?.let { team -> session.setFold(FoldKeys.teamAll(team.id), true) }
-                onRevealRow(hit.row)
-            },
-        )
-    }
 
 private fun canEditMessages(
     state: ChatSessionState,

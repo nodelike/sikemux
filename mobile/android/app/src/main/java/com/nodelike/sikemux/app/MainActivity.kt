@@ -59,9 +59,9 @@ class MainActivity : FragmentActivity() {
         if (!container.showcaseMode.value) {
             container.lockStore.onAppForeground()
             container.accountStore.foreground()
+            container.updateController.onForegroundResume()
         }
         container.hub.onAppForeground()
-        container.updateController.onForegroundResume()
     }
 
     override fun onPause() {

@@ -105,19 +105,13 @@ private fun Docked(
     chat: ComposerChat,
     slots: ComposerSlots,
 ): Boolean {
-    val haptics = LocalHaptics.current
     val requests = session.permissions
     if (requests.isNotEmpty()) {
         PermissionDock(
             requests = requests,
             agentLabel = AgentLooks.label(chat.catalog, chat.provider),
             answering = session.answering,
-            onAnswer = { requestId, optionId ->
-                val request = requests.firstOrNull { it.requestId == requestId }
-                val option = request?.options?.firstOrNull { it.optionId == optionId }
-                if (option == null || option.kind.rejects) haptics.askDeny() else haptics.askApprove()
-                session.answer(requestId, optionId)
-            },
+            onAnswer = { requestId, optionId -> session.answer(requestId, optionId) },
             modifier = Modifier.padding(bottom = SikemuxSpace.s2),
         )
         return true

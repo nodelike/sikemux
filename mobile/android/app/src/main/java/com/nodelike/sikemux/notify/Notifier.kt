@@ -69,7 +69,7 @@ class Notifier(
             tag,
             base(NEEDS_YOU)
                 .setContentTitle("Sikemux")
-                .setContentText("An agent on your computer needs you")
+                .setContentText("An agent on your host needs you")
                 .setContentIntent(actions.open(tag, null)),
         )
 

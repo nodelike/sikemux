@@ -70,6 +70,7 @@ fun TranscriptList(
     callbacks: MessageRowCallbacks,
     footer: @Composable () -> Unit,
     modifier: Modifier = Modifier,
+    scrollToLatestTick: Int = 0,
     listState: LazyListState = rememberLazyListState(),
 ) {
     val scope = rememberCoroutineScope()
@@ -114,6 +115,13 @@ fun TranscriptList(
         if (autoFollow && entries.isNotEmpty() && !listState.isScrollInProgress) {
             val target = entries.size + 1
             listState.scrollToItem(target)
+        }
+    }
+
+    LaunchedEffect(scrollToLatestTick) {
+        if (scrollToLatestTick > 0 && entries.isNotEmpty()) {
+            autoFollow = true
+            listState.animateScrollToItem(entries.size + 1)
         }
     }
 

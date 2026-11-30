@@ -176,6 +176,10 @@ class ComposerSession(
         ask("Could not take it back") { it.call(PhoneCall.DropQueued, QueuedParams(agentId, listOf(id))) }
     }
 
+    fun syncRunning(running: Boolean) {
+        if (!running && stoppingTurn) stoppingTurn = false
+    }
+
     // Stops the running turn. Messages waiting behind it go back to the composer rather than out.
     fun cancel() {
         val queued = head?.queued.orEmpty()

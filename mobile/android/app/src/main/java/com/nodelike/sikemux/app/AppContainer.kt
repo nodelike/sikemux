@@ -327,9 +327,13 @@ internal class AppContainer(
 
     private suspend fun performSignedOutCleanup() {
         pushTokens.forget()
+        answerFailures.clearAll()
         stashStore.forget()
         limitsWidgetStore.forget()
         crashReports.account(null)
+        crashReports.forget()
+        lockStore.setEnabled(false)
+        lockStore.clearPasscode()
         hostJoins.followAccount(null)
         latestViews.clear()
         AppShortcuts.clear(context)

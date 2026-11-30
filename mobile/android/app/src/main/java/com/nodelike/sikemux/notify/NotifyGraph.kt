@@ -8,4 +8,5 @@ interface NotifyGraph {
     val hub: Hub
     val identityStore: DeviceIdentityStore
     val pushTokens: PushTokens
+    val answerFailures: AnswerFailures
 }

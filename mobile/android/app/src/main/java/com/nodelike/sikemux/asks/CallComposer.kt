@@ -73,7 +73,7 @@ fun CallComposer(
             Box(modifier = Modifier.weight(1f).heightIn(min = 32.dp), contentAlignment = Alignment.CenterStart) {
                 if (text.isEmpty()) Text(text = hint, style = SikemuxTheme.typography.body, color = palette.tertiary)
                 if (secret) {
-                    SecretField(text, onText, onSend, interaction)
+                    SecretField(text, canSend, onText, onSend, interaction)
                 } else {
                     BasicTextField(
                         value = text,
@@ -98,6 +98,7 @@ fun CallComposer(
 @Composable
 private fun SecretField(
     text: String,
+    canSend: Boolean,
     onText: (String) -> Unit,
     onSend: () -> Unit,
     interaction: MutableInteractionSource,
@@ -115,7 +116,7 @@ private fun SecretField(
                 keyboardType = KeyboardType.Password,
                 imeAction = ImeAction.Send,
             ),
-        keyboardActions = KeyboardActions(onSend = { onSend() }),
+        keyboardActions = KeyboardActions(onSend = { if (canSend) onSend() }),
         singleLine = true,
         interactionSource = interaction,
         modifier = Modifier.fillMaxWidth(),

@@ -83,7 +83,7 @@ class AnswerWorker(
         outcome: Outcome,
     ) {
         val notifier = Notifier(applicationContext)
-        val failures = AnswerFailures(applicationContext)
+        val failures = (applicationContext as? NotifyGraph)?.answerFailures ?: AnswerFailures(applicationContext)
         val call = answer.call
         when (outcome) {
             Outcome.Gone -> notifier.cancel(answer.tag)

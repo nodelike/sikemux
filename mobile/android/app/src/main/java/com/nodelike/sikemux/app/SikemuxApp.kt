@@ -4,6 +4,7 @@ import android.app.Application
 import com.nodelike.sikemux.core.DeviceIdentityStore
 import com.nodelike.sikemux.core.Hub
 import com.nodelike.sikemux.haptics.Haptics
+import com.nodelike.sikemux.notify.AnswerFailures
 import com.nodelike.sikemux.notify.NotifyGraph
 import com.nodelike.sikemux.notify.PushTokens
 import com.nodelike.sikemux.stash.StashApi
@@ -17,6 +18,7 @@ class SikemuxApp : Application(), NotifyGraph, StashGraph {
     override val hub: Hub get() = container.hub
     override val identityStore: DeviceIdentityStore get() = container.identityStore
     override val pushTokens: PushTokens get() = container.pushTokens
+    override val answerFailures: AnswerFailures get() = container.answerFailures
     override val stashApi: StashApi get() = container.stashApi
     override val stashStore: StashStore get() = container.stashStore
 

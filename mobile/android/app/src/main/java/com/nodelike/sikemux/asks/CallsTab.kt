@@ -37,8 +37,17 @@ fun CallsTab(
     store: CallStore,
     onOpen: (core: String, callId: String) -> Unit,
     modifier: Modifier = Modifier,
+    core: String? = null,
+    projectPath: String? = null,
 ) {
     val pending by store.asks.collectAsStateWithLifecycle()
+    val shownAsks =
+        remember(pending.asks, core, projectPath) {
+            pending.asks.filter { ask ->
+                (core == null || ask.core == core) &&
+                    (projectPath == null || ask.call.project == projectPath)
+            }
+        }
     DisposableEffect(store) {
         val watches = store.watchHosts()
         onDispose { watches.close() }
@@ -51,13 +60,13 @@ fun CallsTab(
         }
     }
     when {
-        pending.asks.isEmpty() && pending.loaded -> NothingWaits(modifier)
+        shownAsks.isEmpty() && pending.loaded -> NothingWaits(modifier)
         else ->
             LazyColumn(modifier = modifier.fillMaxSize()) {
-                if (pending.asks.isNotEmpty()) {
-                    item(key = "label") { SectionLabel(text = CallWords.TAB_TITLE, count = pending.asks.size) }
+                if (shownAsks.isNotEmpty()) {
+                    item(key = "label") { SectionLabel(text = CallWords.TAB_TITLE, count = shownAsks.size) }
                 }
-                items(pending.asks, key = { it.key }, contentType = { "ask" }) { ask ->
+                items(shownAsks, key = { it.key }, contentType = { "ask" }) { ask ->
                     AskRow(
                         ask = ask,
                         nowMs = nowMs,

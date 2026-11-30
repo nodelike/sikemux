@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.browser.customtabs.CustomTabsIntent
@@ -31,11 +32,13 @@ fun ArtifactWebView(
         update = { view ->
             if (view.tag != page.htmlKey) {
                 view.tag = page.htmlKey
-                view.loadDataWithBaseURL(null, page.html, "text/html", "utf-8", null)
+                view.loadDataWithBaseURL("about:blank", page.html, "text/html", "utf-8", null)
             }
         },
         onRelease = { view ->
             view.stopLoading()
+            view.webViewClient = WebViewClient()
+            view.loadUrl("about:blank")
             view.destroy()
         },
     )
@@ -50,9 +53,10 @@ private fun sandboxedWebView(
     WebView(context).apply {
         setBackgroundColor(background)
         settings.javaScriptEnabled = true
-        settings.domStorageEnabled = true
+        settings.domStorageEnabled = false
         settings.allowFileAccess = false
         settings.allowContentAccess = false
+        settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
         settings.javaScriptCanOpenWindowsAutomatically = false
         settings.setSupportMultipleWindows(false)
         webViewClient = ArtifactClient(onShown)

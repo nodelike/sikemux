@@ -57,6 +57,8 @@ internal fun ChatComposerArea(
     onClearStashed: () -> Unit,
     onOpenStashPicker: () -> Unit,
     onStashed: (String) -> Unit,
+    onSent: () -> Unit = {},
+    onRecent: (() -> Unit)? = null,
 ) {
     val scope = rememberCoroutineScope()
     val stashQuery = remember(draft.text) { activeStashQuery(draft.text) }
@@ -91,7 +93,7 @@ internal fun ChatComposerArea(
             mentions = mentions,
             chat = composerChat,
             focus = focus,
-            onSent = {},
+            onSent = onSent,
             hostFiles = container.hostFiles,
             slots =
                 ComposerSlots(
@@ -101,6 +103,7 @@ internal fun ChatComposerArea(
                         } else {
                             null
                         },
+                    onRecent = onRecent,
                     onPickFromStash = onOpenStashPicker,
                     onStashed = onStashed,
                 ),

@@ -39,6 +39,11 @@ class AnswerFailures(
         state.value = read()
     }
 
+    fun clearAll() {
+        prefs.edit { clear() }
+        state.value = emptyMap()
+    }
+
     private fun read(): Map<String, String> =
         prefs.all.mapNotNull { (name, value) -> (value as? String)?.let { name to it } }.toMap()
 

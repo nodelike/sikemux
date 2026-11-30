@@ -5,6 +5,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -28,6 +29,7 @@ import com.nodelike.sikemux.chat.transcript.ChatSession
 import com.nodelike.sikemux.chat.transcript.DiskKeptChat
 import com.nodelike.sikemux.chat.transcript.NoOpKeptChat
 import com.nodelike.sikemux.chat.transcript.UnsentStatus
+import com.nodelike.sikemux.chat.transcript.recentPrompts
 import com.nodelike.sikemux.core.CallState
 import com.nodelike.sikemux.core.DeviceAccess
 import com.nodelike.sikemux.core.HostLive
@@ -81,6 +83,8 @@ internal fun ChatHostScreen(
     var stashedPromptId by remember { mutableStateOf<String?>(null) }
     var awaySheetOpen by remember { mutableStateOf(false) }
     var wasRunning by remember { mutableStateOf(false) }
+    var scrollToLatestTick by remember { mutableIntStateOf(0) }
+    var openRecentTick by remember { mutableIntStateOf(0) }
     val awayToast = remember(scope) { AwayToastController(scope) }
 
     LaunchedEffect(core, agentId) { container.notifyHooks.dismissFor(core, agentId) }
@@ -99,6 +103,7 @@ internal fun ChatHostScreen(
     }
     LaunchedEffect(chatState.rows) {
         val running = chatState.rows.running
+        composerSession.syncRunning(running)
         outbox.settle(turnEnded = wasRunning && !running)
         wasRunning = running
         outbox.dropTaken()
@@ -150,13 +155,21 @@ internal fun ChatHostScreen(
             )
         }
 
+    val initialFindQuery =
+        remember(route.pendingFind) {
+            route.pendingFind?.runs?.filter { it.found == true }?.joinToString("") { it.text }?.ifBlank { null }
+        }
     ChatScreen(
         hub = container.hub,
         session = chatSession,
         fileCache = container.hostFiles,
         navigation = navigation,
         outbox = outboxOverlay,
+        initialFindQuery = initialFindQuery,
+        scrollToLatestTick = scrollToLatestTick,
+        openRecentTick = openRecentTick,
         composerSlot = { _, _ ->
+            val hasRecent = chatSession.recentPrompts().isNotEmpty()
             ChatComposerArea(
                 core = core,
                 container = container,
@@ -171,6 +184,8 @@ internal fun ChatHostScreen(
                 onClearStashed = { stashedPromptId = null },
                 onOpenStashPicker = { stashPickerOpen = true },
                 onStashed = { stashedPromptId = it },
+                onSent = { scrollToLatestTick += 1 },
+                onRecent = if (hasRecent) ({ openRecentTick += 1 }) else null,
             )
         },
     )

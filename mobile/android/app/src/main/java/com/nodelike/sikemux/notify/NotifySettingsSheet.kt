@@ -98,7 +98,7 @@ fun NotifySettingsSheet(
                     turnOn()
                 }
             },
-            detail = { Detail("Cards from your computers when an agent needs you or finishes.") },
+            detail = { Detail("Cards from your hosts when an agent needs you or finishes.") },
         )
         if (on && !allowed) Blocked { context.startActivity(systemSettings(context.packageName)) }
         if (!on || !allowed) return@SikemuxSheet

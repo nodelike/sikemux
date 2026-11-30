@@ -34,6 +34,7 @@ import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.design.SwitchListRow
 import com.nodelike.sikemux.haptics.LocalHaptics
+import com.nodelike.sikemux.lock.LockRow
 import com.nodelike.sikemux.lock.LockStore
 import com.nodelike.sikemux.updates.UpdateState
 import kotlinx.coroutines.flow.StateFlow
@@ -69,11 +70,9 @@ fun AccountSheet(
     val scope = rememberCoroutineScope()
     val phone by produceState<ThisPhone?>(null, actions) { value = actions.phone() }
     val staff by produceState(false, actions) { value = actions.staff() }
-    val locked by lock.state.collectAsState()
     val update by updates.collectAsState()
     val hapticsOn by haptics.on.collectAsState()
     val sharing by crashReports.shared.collectAsState()
-    var lockProblem by remember { mutableStateOf<String?>(null) }
     var leaving by remember { mutableStateOf<Leaving>(Leaving.Here) }
 
     fun signOut() {
@@ -86,13 +85,7 @@ fun AccountSheet(
         PhoneRow(phone, registration, actions::retryRegistration)
         Hairline()
         ListRow(title = "Notifications", onClick = onNotifications, mark = { BrandMark(PhoneIcons.Bell) })
-        SwitchListRow(
-            title = "App Lock",
-            checked = locked.on,
-            onCheckedChange = { next -> lockProblem = lock.setEnabled(next) },
-            icon = { BrandMark(PhoneIcons.Lock) },
-            detail = lockProblem?.let { problem -> { Meta(problem, danger = true) } },
-        )
+        LockRow(store = lock)
         SwitchListRow(
             title = "Haptics",
             checked = hapticsOn,

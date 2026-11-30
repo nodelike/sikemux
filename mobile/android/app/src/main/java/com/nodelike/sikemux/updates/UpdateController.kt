@@ -29,15 +29,15 @@ class UpdateController(
     private var activeJob: Job? = null
 
     fun onColdStart() {
-        checkIfDue(force = true)
+        checkIfDue(force = true, userInitiated = false)
     }
 
     fun onForegroundResume() {
-        checkIfDue(force = false)
+        checkIfDue(force = false, userInitiated = false)
     }
 
     fun checkNow() {
-        checkIfDue(force = true)
+        checkIfDue(force = true, userInitiated = true)
     }
 
     fun onPlayStateChanged(next: UpdateState) {
@@ -53,7 +53,7 @@ class UpdateController(
         when (val current = _state.value) {
             is UpdateState.Available -> handleAvailableAction(current, activity)
             is UpdateState.ReadyToInstall -> handleInstallAction(current, onNeedsPermission)
-            is UpdateState.Error -> checkIfDue(force = true)
+            is UpdateState.Error -> checkIfDue(force = true, userInitiated = true)
             else -> Unit
         }
     }
@@ -64,7 +64,10 @@ class UpdateController(
         playUpdater.close()
     }
 
-    private fun checkIfDue(force: Boolean) {
+    private fun checkIfDue(
+        force: Boolean,
+        userInitiated: Boolean = false,
+    ) {
         val current = _state.value
         if (current is UpdateState.Checking ||
             current is UpdateState.Downloading ||
@@ -84,7 +87,7 @@ class UpdateController(
                 if (playUpdater.isAvailable) {
                     checkPlay()
                 } else {
-                    checkNightly()
+                    checkNightly(userInitiated)
                 }
             }
     }
@@ -115,7 +118,7 @@ class UpdateController(
             }
     }
 
-    private suspend fun checkNightly() {
+    private suspend fun checkNightly(userInitiated: Boolean) {
         try {
             val forcedFloor = relayDirectory.updateRequired.value != null
             when (val decision = nightlyUpdater.check()) {
@@ -134,12 +137,14 @@ class UpdateController(
                 is CandidateDecision.DowngradeRejected,
                 -> _state.value = UpdateState.Idle
                 is CandidateDecision.InvalidMetadata ->
-                    _state.value = UpdateState.Error(decision.reason, retryable = true)
+                    _state.value =
+                        if (userInitiated) UpdateState.Error(decision.reason, retryable = true) else UpdateState.Idle
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Throwable) {
-            _state.value = UpdateState.Error(problemOf(error), retryable = true)
+            _state.value =
+                if (userInitiated) UpdateState.Error(problemOf(error), retryable = true) else UpdateState.Idle
         }
     }
 

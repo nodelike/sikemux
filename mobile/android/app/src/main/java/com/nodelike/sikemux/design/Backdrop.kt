@@ -194,7 +194,11 @@ private fun GrainShaderLayer(
     modifier: Modifier = Modifier,
 ) {
     val density = LocalDensity.current.density
-    val shader = remember { RuntimeShader(BACKDROP_GRAIN_AGSL) }
+    val shader = remember { runCatching { RuntimeShader(BACKDROP_GRAIN_AGSL) }.getOrNull() }
+    if (shader == null) {
+        StaticFallbackBackdrop(palette = palette, strength = 1f, modifier = modifier)
+        return
+    }
     val brush = remember(shader) { ShaderBrush(shader) }
     val lifecycleOwner = LocalLifecycleOwner.current
     var resumed by remember {
@@ -249,7 +253,11 @@ private fun PictureShaderLayer(
     modifier: Modifier = Modifier,
 ) {
     val density = LocalDensity.current.density
-    val shader = remember { RuntimeShader(BACKDROP_PICTURE_AGSL) }
+    val shader = remember { runCatching { RuntimeShader(BACKDROP_PICTURE_AGSL) }.getOrNull() }
+    if (shader == null) {
+        StaticFallbackBackdrop(palette = palette, strength = look.strength, modifier = modifier)
+        return
+    }
     val atlasShader =
         remember(picture.atlas) {
             BitmapShader(picture.atlas, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)

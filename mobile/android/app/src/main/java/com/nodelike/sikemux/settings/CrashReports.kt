@@ -75,7 +75,7 @@ class CrashReports(private val context: Context) {
     }
 
     /** Drops the reports Sentry keeps for when the phone is online again. */
-    private fun forget() {
+    fun forget() {
         File(context.cacheDir, "sentry").deleteRecursively()
     }
 

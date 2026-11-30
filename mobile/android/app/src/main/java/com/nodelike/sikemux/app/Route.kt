@@ -18,6 +18,7 @@ sealed interface Route {
     data class NewChat(
         val core: String? = null,
         val projectId: String? = null,
+        val launcherId: String? = null,
     ) : Route
 
     data class Call(
@@ -118,7 +119,12 @@ internal object DeepLinkParser {
                 "chat" -> targetId?.let { Route.Chat(core = core, agentId = it) } ?: Route.Home
                 "call", "ask" -> targetId?.let { Route.Call(core = core, callId = it) } ?: Route.Home
                 "page", "artifact" -> targetId?.let { Route.Artifact(core = core, pageId = it) } ?: Route.Home
-                "new-chat" -> Route.NewChat(core = core, projectId = uri.getQueryParameter("project"))
+                "new", "new-chat" ->
+                    Route.NewChat(
+                        core = core,
+                        projectId = uri.getQueryParameter("project"),
+                        launcherId = uri.getQueryParameter("launcher"),
+                    )
                 "pairing" -> Route.Pairing(core = core)
                 else -> Route.Home
             }
