@@ -588,7 +588,7 @@ impl AgentOps for Claude {
         false
     }
 
-    fn account_sign_in(&self, _config_path: Option<&str>) -> Option<Vec<String>> {
+    fn account_sign_in(&self, _config_path: Option<&str>, _remote: bool) -> Option<Vec<String>> {
         Some(["auth", "login", "--claudeai"].map(str::to_owned).to_vec())
     }
 

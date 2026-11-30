@@ -356,6 +356,10 @@ impl AgentOps for Opencode {
         Some(())
     }
 
+    fn account_sign_in(&self, _config_path: Option<&str>, _remote: bool) -> Option<Vec<String>> {
+        Some(["auth", "login"].map(str::to_owned).to_vec())
+    }
+
     fn rename_command(&self) -> Option<RenameCommand> {
         Some(|executable, _config_path, session_id, name| {
             Box::pin(rename_opencode_session(executable, session_id, name))

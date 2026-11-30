@@ -3527,6 +3527,7 @@ fn a_sign_in_card_stays_in_view_where_it_was_last_asked() {
                 name: "AWS".into(),
                 state: sikemux_view::chat::SignInState::Waiting,
             }],
+            harnesses: Vec::new(),
             skipped: false,
         })
     };

@@ -8,6 +8,7 @@ crate::calls! {
     "moveChatAfterSignIn" MoveChatAfterSignIn (crate::agent_sign_in::AfterSignIn) -> ();
     "signInLauncher" SignInLauncher (crate::agent_sign_in::LauncherParams) -> ();
     "updateAgents" UpdateAgents (crate::agent_updates::UpdateAgents) -> ();
+    "installAgent" InstallAgent (crate::agent_updates::InstallAgent) -> ();
     "chatFile" ChatFile (crate::attachments::ChatFileParams) -> crate::attachments::ChatFile;
     "goalReports" GoalReports (crate::board::GoalReportsParams) -> Vec<sikemux_view::slice::GoalReport>;
     "chatGoalUndo" ChatGoalUndo (crate::board::ChatGoalParams) -> ();
@@ -68,6 +69,7 @@ crate::calls! {
     "settleAgents" SettleAgents (crate::settling::SettleParams) -> ();
     "sendGuestMessage" SendGuestMessage (crate::share::GuestMessageParams) -> ();
     "dismissSignIn" DismissSignIn (crate::plugins::SignInCardParams) -> ();
+    "syncSignInHarness" SyncSignInHarness (crate::plugins::SyncSignInHarnessParams) -> ();
     "dismissGuestMessage" DismissGuestMessage (crate::share::GuestMessageParams) -> ();
     "stopShare" StopShare (crate::share::StopShareParams) -> ();
     "allowShip" AllowShip (crate::ship::HoldParams) -> ();
@@ -331,6 +333,7 @@ crate::calls! {
     "addProject" AddProject (crate::workspace::AddProjectParams) -> sikemux_view::workspace::ProjectInfo;
     "agentSignIn" AgentSignIn (crate::agent_sign_in::SigningIn) -> ();
     "agentSignInCode" AgentSignInCode (crate::agent_sign_in::Code) -> ();
+    "relaySignInCallback" RelaySignInCallback (crate::agent_sign_in::RelayCallback) -> crate::agent_sign_in::RelayedCallback;
     "cancelAgentSignIn" CancelAgentSignIn (crate::agent_sign_in::Account) -> ();
     "agentSignOut" AgentSignOut (crate::agent_sign_in::Account) -> ();
     "agentSetup" AgentSetup (crate::params::NoParams) -> Vec<crate::agent_accounts::Installed>;

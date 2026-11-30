@@ -324,7 +324,7 @@ pub trait AgentOps: Sync {
 
     /// The arguments its CLI signs the account in `config_path` in with, when Sikemux runs that
     /// sign-in itself; its own command in a terminal does otherwise.
-    fn account_sign_in(&self, _config_path: Option<&str>) -> Option<Vec<String>> {
+    fn account_sign_in(&self, _config_path: Option<&str>, _remote: bool) -> Option<Vec<String>> {
         None
     }
 

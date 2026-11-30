@@ -762,7 +762,7 @@ pub(super) const SPECS: &[(&str, Spec)] = &[
             verb: "sign in",
             kind: "think",
             icon: "user",
-            target: &["{connectors}"],
+            target: &["{connectors}", "{harnesses}"],
             detail: &[],
             plugin: None,
         },

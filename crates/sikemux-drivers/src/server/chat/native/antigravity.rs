@@ -669,12 +669,17 @@ pub(super) fn launch_args(mode: PermissionMode) -> Vec<String> {
 pub(super) fn launch_env(
     existing: &std::collections::BTreeMap<String, String>,
 ) -> Vec<(String, String)> {
+    let mut env = Vec::new();
     let (key, value) = crate::server::chat::cap::ANTIGRAVITY_COMPACT_ENV;
-    if existing.contains_key(key) {
-        Vec::new()
-    } else {
-        vec![(key.to_owned(), value.to_owned())]
+    if !existing.contains_key(key) {
+        env.push((key.to_owned(), value.to_owned()));
     }
+    if let Some((store_key, store_val)) = crate::agent_accounts::antigravity::file_store(None) {
+        if !existing.contains_key(store_key) {
+            env.push((store_key.to_owned(), store_val.to_owned()));
+        }
+    }
+    env
 }
 
 #[cfg(test)]

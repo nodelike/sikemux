@@ -235,6 +235,7 @@ calls! { core, client, method, params;
     },
     "sendGuestMessage" = SendGuestMessage: Full, counted => share::send_guest(&core, params).await?,
     "dismissSignIn" = DismissSignIn: Full => super::sign_in_asks::dismiss(&core, &params),
+    "syncSignInHarness" = SyncSignInHarness: Owner => super::sign_in_asks::sync_harness(&core, params).await?,
     "dismissGuestMessage" = DismissGuestMessage: Full => share::dismiss_guest(&core, params),
     "chatLeftOut" = ChatLeftOut: Watch, counted => {
         let reading = core.clone();
@@ -315,6 +316,7 @@ calls! { core, client, method, params;
     "moveChatAfterSignIn" = MoveChatAfterSignIn: Full => agent_sign_in::move_after_sign_in(&core, params)?,
     "signInLauncher" = SignInLauncher: Owner => agent_sign_in::sign_in_launcher(&core, params).await?,
     "agentSignInCode" = AgentSignInCode: Owner => agent_sign_in::sign_in_code(params).await?,
+    "relaySignInCallback" = RelaySignInCallback: Owner => agent_sign_in::relay_callback(params).await?,
     "cancelAgentSignIn" = CancelAgentSignIn: Owner => agent_sign_in::cancel(params),
     "agentSignOut" = AgentSignOut: Owner => agent_sign_in::sign_out(params).await?,
     "modelProviders" = ModelProviders: Full, any_program => model_providers::list(&core).await?,
@@ -336,6 +338,7 @@ calls! { core, client, method, params;
     "firstRunStep" = FirstRunStep: Full => super::usage::reach(&core, params),
     "agentSetup" = AgentSetup: Full, any_program => agent_accounts::setup(&core).await?,
     "updateAgents" = UpdateAgents: Full, any_program => super::agent_updates::update(&core, params).await?,
+    "installAgent" = InstallAgent: Owner, counted => super::agent_updates::install(&core, params).await?,
     "agentAvailability" = AgentAvailability: Full, any_program => {
         agent_accounts::availability(&core, params).await?
     },
@@ -391,15 +394,15 @@ calls! { core, client, method, params;
         agent_accounts::mark_signed_out(&core, parse(params)?);
         answer(())
     },
-    "saveAgentAccount" = SaveAgentAccount: NoDevice => agent_accounts::save(&core, params).await?,
-    "removeAgentAccount" = RemoveAgentAccount: NoDevice => agent_accounts::remove(&core, params).await?,
-    "selectAgentAccount" = SelectAgentAccount: NoDevice, counted => agent_accounts::select(&core, params).await?,
-    "pickAgentAccount" = PickAgentAccount: NoDevice, counted => agent_accounts::pick(&core, params).await?,
-    "undoAgentAccountPick" = UndoAgentAccountPick: NoDevice, counted => agent_accounts::unpick(&core, params).await?,
-    "setSmartAccounts" = SetSmartAccounts: NoDevice, counted => {
+    "saveAgentAccount" = SaveAgentAccount: Owner => agent_accounts::save(&core, params).await?,
+    "removeAgentAccount" = RemoveAgentAccount: Owner => agent_accounts::remove(&core, params).await?,
+    "selectAgentAccount" = SelectAgentAccount: Owner, counted => agent_accounts::select(&core, params).await?,
+    "pickAgentAccount" = PickAgentAccount: Owner, counted => agent_accounts::pick(&core, params).await?,
+    "undoAgentAccountPick" = UndoAgentAccountPick: Owner, counted => agent_accounts::unpick(&core, params).await?,
+    "setSmartAccounts" = SetSmartAccounts: Owner, counted => {
         agent_accounts::set_smart(&core, params).await?
     },
-    "setAccountInProject" = SetAccountInProject: NoDevice, counted => agent_accounts::set_in_project(&core, params).await?,
+    "setAccountInProject" = SetAccountInProject: Owner, counted => agent_accounts::set_in_project(&core, params).await?,
     "retryFailed" = RetryFailed: Full => agent_accounts::retry_failed(&core, params)?,
     "discardFailed" = DiscardFailed: Full => agent_accounts::discard_failed(&core, params)?,
     "chatAccounts" = ChatAccounts: Full => {
@@ -918,4 +921,67 @@ fn answer(result: impl Serialize) -> CoreResult<Value> {
 #[serde(rename_all = "camelCase")]
 struct ManifestFolder {
     manifest_dir: Option<std::path::PathBuf>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::access::{permit, Standing};
+
+    #[test]
+    fn remote_harness_install_and_sign_in_are_strictly_owner_only() {
+        let peer = Peer::Device {
+            id: "teammate-or-device".into(),
+        };
+        let non_owner_full = Some(Standing {
+            access: DeviceAccess::Full,
+            owners: false,
+            signs: true,
+        });
+        let owner_watch = Some(Standing {
+            access: DeviceAccess::Watch,
+            owners: true,
+            signs: true,
+        });
+        let owner_full = Some(Standing {
+            access: DeviceAccess::Full,
+            owners: true,
+            signs: true,
+        });
+        for method in [
+            "installAgent",
+            "agentSignIn",
+            "agentSignInCode",
+            "relaySignInCallback",
+            "cancelAgentSignIn",
+            "agentSignOut",
+            "addAgentAccount",
+            "saveAgentAccount",
+            "removeAgentAccount",
+            "selectAgentAccount",
+            "syncSignInHarness",
+        ] {
+            let needs = row(method).needs;
+            assert!(
+                matches!(needs, Needs::Owner),
+                "{method} must require Needs::Owner"
+            );
+            assert!(
+                permit(&peer, None, needs).is_err(),
+                "{method} must reject unpaired peers"
+            );
+            assert!(
+                permit(&peer, non_owner_full, needs).is_err(),
+                "{method} must reject non-owner / teammate peers"
+            );
+            assert!(
+                permit(&peer, owner_watch, needs).is_err(),
+                "{method} must reject watch-only devices"
+            );
+            assert!(
+                permit(&peer, owner_full, needs).is_ok(),
+                "{method} must permit owner full devices"
+            );
+        }
+    }
 }

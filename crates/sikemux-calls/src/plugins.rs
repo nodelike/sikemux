@@ -30,6 +30,19 @@ pub struct SignInCardParams {
     pub id: String,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncSignInHarnessParams {
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
+    #[serde(default)]
+    pub missing: bool,
+    pub signed_in: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed: Option<String>,
+}
+
 /// How a plugin call failed, as the window shows it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PluginFailure {

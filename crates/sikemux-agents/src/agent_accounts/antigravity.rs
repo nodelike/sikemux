@@ -179,11 +179,32 @@ pub fn withheld(provider: &str, env: &BTreeMap<String, String>) -> &'static [&'s
     }
 }
 
-/// Keeps agy on the file store, for any command run with an added account's environment.
+/// Whether this host is Linux without an X11 or Wayland display session.
+pub fn is_headless_linux() -> bool {
+    if !cfg!(target_os = "linux") {
+        return false;
+    }
+    let has_display = |name: &str| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+    !has_display("DISPLAY") && !has_display("WAYLAND_DISPLAY")
+}
+
+/// Keeps agy on the file store, for an added account or on headless Linux where no D-Bus keyring runs.
 pub fn file_store(config_path: Option<&str>) -> Option<(&'static str, &'static str)> {
-    config_path
-        .is_some_and(|path| !path.trim().is_empty())
+    (config_path.is_some_and(|path| !path.trim().is_empty()) || is_headless_linux())
         .then_some(FILE_STORE)
+}
+
+/// Restricts the default Antigravity OAuth token file to owner-only permissions when present.
+pub fn keep_default_private() {
+    let Some(home) = sikemux_process::paths::home() else {
+        return;
+    };
+    let dir = home.join(".gemini").join(DATA);
+    let token = dir.join(TOKEN);
+    if token.is_file() {
+        let _ = crate::os::make_private_folder(&dir);
+        let _ = crate::os::make_private_file(&token);
+    }
 }
 
 /// One agy question or sign-in on an added account.

@@ -1876,8 +1876,8 @@ pub struct AgentNotice {
     pub sign_in: Option<Box<SignInCard>>,
 }
 
-/// The connectors an agent asked the person to sign in to with `sign_in`, in its own chat and
-/// its lead's. Shown again by id, it takes its old row's place.
+/// The connectors and harnesses an agent asked the person to sign in to with `sign_in`, in its
+/// own chat and its lead's. Shown again by id, it takes its old row's place.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SignInCard {
@@ -1887,7 +1887,10 @@ pub struct SignInCard {
     pub name: String,
     /// What the agent needs them for, in its words.
     pub why: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub connectors: Vec<SignInConnector>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub harnesses: Vec<SignInHarness>,
     /// The person dismissed it, or wrote to the agent about something else instead.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub skipped: bool,
@@ -1895,7 +1898,7 @@ pub struct SignInCard {
 
 impl SignInCard {
     pub fn done(&self) -> bool {
-        self.left().next().is_none()
+        self.left().next().is_none() && self.left_harnesses().next().is_none()
     }
 
     /// Whether it still waits on the person.
@@ -1906,6 +1909,51 @@ impl SignInCard {
     /// The connectors not signed in to yet.
     pub fn left(&self) -> impl Iterator<Item = &SignInConnector> {
         (self.connectors.iter()).filter(|connector| connector.state != SignInState::SignedIn)
+    }
+
+    /// The harnesses not signed in to yet.
+    pub fn left_harnesses(&self) -> impl Iterator<Item = &SignInHarness> {
+        (self.harnesses.iter()).filter(|harness| harness.state != SignInState::SignedIn)
+    }
+
+    /// Readable labels for every item not signed in yet.
+    pub fn left_labels(&self) -> Vec<String> {
+        self.left()
+            .map(|connector| connector.name.clone())
+            .chain(self.left_harnesses().map(SignInHarness::label))
+            .collect()
+    }
+
+    /// Readable labels for every item on the card.
+    pub fn all_labels(&self) -> Vec<String> {
+        self.connectors
+            .iter()
+            .map(|connector| connector.name.clone())
+            .chain(self.harnesses.iter().map(SignInHarness::label))
+            .collect()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SignInHarness {
+    pub kind: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_name: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub missing: bool,
+    pub state: SignInState,
+}
+
+impl SignInHarness {
+    pub fn label(&self) -> String {
+        match &self.host_name {
+            Some(host) if !host.is_empty() => format!("{} on {host}", self.name),
+            _ => self.name.clone(),
+        }
     }
 }
 
