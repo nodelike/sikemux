@@ -38,6 +38,7 @@ const EMPTY_TREE_STEP: Duration = Duration::from_millis(150);
 const RUNTIME_RESTART_WAIT: Duration = Duration::from_secs(15);
 const RUNTIME_RESTART_STEP: Duration = Duration::from_millis(500);
 const RUNTIME_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+const HELPER_RECONNECT_RETRIES: usize = 3;
 const LOGCAT_READY_WAIT: Duration = Duration::from_millis(500);
 const LOW_DATA_MB: u64 = 500;
 const LOW_DATA_KB: u64 = LOW_DATA_MB * 1024;
@@ -52,7 +53,7 @@ const DISPLAY_PROBE_CMD: &str = "wm size; echo '---'; wm density";
 const ATTACH_PROBE_CMD: &str =
     "wm size; echo '---'; wm density; echo '---'; settings get system font_scale; echo '---'; getprop sys.boot_completed; echo '---'; pidof system_server";
 const RUNTIME_PROBE_CMD: &str =
-    "pidof system_server; echo '---'; service check window; echo '---'; service check activity; echo '---'; df -k /data";
+    "pidof system_server; echo '---'; service check window; echo '---'; service check activity; echo '---'; df -k /data; echo '---'; service check accessibility";
 const SWIPE_STEP: f64 = 1.0 / 60.0;
 
 /// Whether `udid` names an Android device rather than an iOS simulator.
@@ -514,9 +515,7 @@ impl Android {
         loop {
             let probe = self.probe_runtime(serial).await;
             let ready = probe.as_ref().is_some_and(|probe| {
-                !probe.window_missing
-                    && !probe.activity_missing
-                    && (!had_pid || probe.system_server_pid.is_some())
+                !probe.services_missing() && (!had_pid || probe.system_server_pid.is_some())
             });
             if let Some(probe) = &probe {
                 last = Some(probe.clone());
@@ -570,9 +569,7 @@ impl Android {
                 self.reset_session_caches(serial);
                 let previous_pid = self.system_server_pids.locked().get(serial).copied();
                 let probe = self.probe_runtime(serial).await;
-                let services_down = probe
-                    .as_ref()
-                    .is_some_and(|probe| probe.window_missing || probe.activity_missing);
+                let services_down = probe.as_ref().is_some_and(RuntimeProbe::services_missing);
                 let pid_changed = previous_pid.is_some()
                     && probe
                         .as_ref()
@@ -613,12 +610,24 @@ impl Android {
                 let mut retry = session
                     .call_within(program.clone(), fields.clone(), left)
                     .await;
-                if retry.is_err() && runtime_restarted {
-                    session.drain();
-                    if crate::pause(self.runtime_restart_step()).await.is_ok() {
-                        let left = limit.saturating_sub(started.elapsed());
-                        retry = session.call_within(program, fields, left).await;
+                let step = self.runtime_restart_step();
+                for attempt in 0..HELPER_RECONNECT_RETRIES {
+                    let retryable = retry.as_ref().is_err_and(|err| {
+                        is_dead_session_error(err) || is_runtime_restart_error(err)
+                    });
+                    if !retryable {
+                        break;
                     }
+                    session.drain();
+                    let backoff = step.saturating_mul(1u32 << attempt);
+                    let left = limit.saturating_sub(started.elapsed());
+                    if left <= backoff || crate::pause(backoff).await.is_err() {
+                        break;
+                    }
+                    let left = limit.saturating_sub(started.elapsed());
+                    retry = session
+                        .call_within(program.clone(), fields.clone(), left)
+                        .await;
                 }
                 match retry {
                     Ok(value) => {
@@ -632,9 +641,7 @@ impl Android {
                             || is_runtime_restart_error(&retry_err) =>
                     {
                         let after = self.probe_runtime(serial).await;
-                        let after_down = after
-                            .as_ref()
-                            .is_some_and(|probe| probe.window_missing || probe.activity_missing);
+                        let after_down = after.as_ref().is_some_and(RuntimeProbe::services_missing);
                         let after_changed = previous_pid.is_some()
                             && after
                                 .as_ref()
@@ -652,6 +659,11 @@ impl Android {
                                 after.as_ref().and_then(|probe| probe.system_server_pid),
                             );
                             Err(runtime_restarted_error(serial, kind, after_space))
+                        } else if after_space.is_some_and(|s| s.available_kb < LOW_DATA_KB) {
+                            Err(format!(
+                                "{retry_err}.{}",
+                                low_data_restart_hint(after_space)
+                            ))
                         } else {
                             Err(retry_err)
                         }
@@ -1836,7 +1848,14 @@ struct RuntimeProbe {
     system_server_pid: Option<i64>,
     window_missing: bool,
     activity_missing: bool,
+    accessibility_missing: bool,
     data_space: Option<DataSpace>,
+}
+
+impl RuntimeProbe {
+    fn services_missing(&self) -> bool {
+        self.window_missing || self.activity_missing || self.accessibility_missing
+    }
 }
 
 impl DisplayState {
@@ -2052,10 +2071,12 @@ fn parse_runtime_probe(output: &str) -> RuntimeProbe {
     let window_missing = sections.get(1).is_some_and(|text| service_missing(text));
     let activity_missing = sections.get(2).is_some_and(|text| service_missing(text));
     let data_space = sections.get(3).and_then(|text| parse_df_k(text));
+    let accessibility_missing = sections.get(4).is_some_and(|text| service_missing(text));
     RuntimeProbe {
         system_server_pid,
         window_missing,
         activity_missing,
+        accessibility_missing,
         data_space,
     }
 }
@@ -4108,6 +4129,79 @@ esac
                 && still_down.contains("window service unavailable"),
             "{still_down}"
         );
+        android.drain();
+    }
+
+    #[tokio::test]
+    async fn transparently_respawns_helper_after_post_launch_lmk_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let starts = dir.path().join("starts");
+        std::fs::write(&starts, "0").unwrap();
+        let script = format!(
+            r#"#!/bin/sh
+if [ "$1" = "-s" ]; then shift 2; fi
+case "$1" in
+  get-state) echo "device" ;;
+  exec-in) cat >/dev/null ;;
+  shell)
+    shift
+    case "$*" in
+      *"wm size"*"wm density"*)
+        echo "Physical size: 1080x2400"
+        echo "---"
+        echo "Physical density: 420"
+        ;;
+      *"service check window"*)
+        echo "1001"
+        echo "---"
+        echo "Service window: found"
+        echo "---"
+        echo "Service activity: found"
+        echo "---"
+        printf 'Filesystem      1K-blocks    Used Available Use%% Mounted on\n'
+        printf '/dev/block/dm-5   6082144 5829144    253000  96%% /data\n'
+        echo "---"
+        echo "Service accessibility: found"
+        ;;
+      *"resolve-activity"*"HOME"*) echo "com.google.android.apps.nexuslauncher/.NexusLauncherActivity" ;;
+      *"com.sikemux.device.Main"*)
+        c=$(cat '{starts}')
+        c=$((c + 1))
+        printf '%s' "$c" > '{starts}'
+        # Starts 1 & 2 simulate LMK killing the helper and UiAutomation still unregistering on the
+        # immediate retry; Start 3 (after short backoff) connects and answers cleanly.
+        if [ "$c" -le 2 ]; then
+          exit 1
+        fi
+        echo '{{"type":"ready"}}'
+        while IFS= read -r line; do
+          id=$(printf '%s' "$line" | sed -E 's/.*"id":([0-9]+).*/\1/')
+          case "$line" in
+            *'"type":"tree"'*)
+              echo "{{\"id\":$id,\"type\":\"result\",\"package\":\"com.swishx.academy\",\"bounds\":[0,0,1080,2400],\"nodes\":[{{\"class\":\"android.widget.Button\",\"text\":\"Continue\",\"enabled\":true,\"clickable\":true,\"editable\":false,\"password\":false,\"checkable\":false,\"checked\":false,\"selected\":false,\"focused\":false,\"scrollable\":false,\"bounds\":[60,240,600,360]}}],\"display\":{{\"width\":1080,\"height\":2400,\"density\":420,\"rotation\":0}}}}"
+              ;;
+            *) echo "{{\"id\":$id,\"type\":\"result\"}}" ;;
+          esac
+        done
+        ;;
+    esac
+    ;;
+esac
+"#,
+            starts = starts.display(),
+        );
+        let (_sdk, android) = fake_sdk(&script);
+
+        let tree = android
+            .request(
+                "tree",
+                fields(json!({ "udid": "adb:pixel" })),
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("tree should transparently respawn helper across LMK/UiAutomation contention");
+        assert_eq!(tree["elements"][0]["label"], json!("com.swishx.academy"));
+        assert_eq!(std::fs::read_to_string(&starts).unwrap(), "3");
         android.drain();
     }
 }
