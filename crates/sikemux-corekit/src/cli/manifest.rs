@@ -11,6 +11,15 @@ use sikemux_base::cli::protocol::{RESOURCES_OFFER, SETUP_OFFER};
 pub const TOOLS: &str = include_str!("../../../../tools/tools.json");
 pub const GUIDE: &str = include_str!("../../../../tools/SIKEMUX_GUIDE.md");
 pub const GATEWAY_CALL: &str = "call";
+/// Top hot tools whose compact parameter signatures are inlined in gateway instructions so
+/// models avoid extra `guide` round-trips and schema-mismatch retries.
+pub const HOT_GATEWAY_TOOLS: &[&str] = &[
+    "agent_spawn",
+    "agent_send",
+    "agent_list",
+    "git_commit",
+    "page_show",
+];
 
 static PARSED: LazyLock<Result<Value, String>> =
     LazyLock::new(|| serde_json::from_str(TOOLS).map_err(|error| error.to_string()));
@@ -59,7 +68,7 @@ pub fn gateway_instructions_with_list(guide: &str, simulator: bool, tool_list: &
     let mut text = instructions_for(guide, simulator);
     text.push_str(&format!(
         "\n\nSikemux exposes all tools below through two MCP tools: `{guide}` and `{GATEWAY_CALL}`.\n\
-         - Call `{GATEWAY_CALL}` with `name` (exact tool name below) and `arguments` (object). For a family tool with actions in parentheses, pass `action` inside `arguments`.\n\
+         - Call `{GATEWAY_CALL}` with `name` (exact tool name below) and `arguments` (object). For a family tool with actions in parentheses, pass `action` inside `arguments`. Inline `{{a*, b?}}` lists required (`*`) and optional (`?`) arguments.\n\
          - Call `{guide}` with `tool: \"<name>\"` to inspect any tool's exact parameters before calling it, or `topic: \"<topic>\"` for workflow guides."
     ));
     if !tool_list.is_empty() {
@@ -114,12 +123,60 @@ pub fn is_tool_offered(
     }
 }
 
+pub fn compact_tool_signature(
+    name: &str,
+    properties: &serde_json::Map<String, Value>,
+    required: &[&str],
+) -> Option<String> {
+    if !HOT_GATEWAY_TOOLS.contains(&name) || properties.is_empty() {
+        return None;
+    }
+    let format_param = |key: &str, schema: &Value, is_required: bool| -> String {
+        let mark = if is_required { "*" } else { "?" };
+        let choices: Vec<&str> = schema
+            .get("enum")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        if !choices.is_empty() && choices.len() <= 4 {
+            format!("{key}{mark}({})", choices.join("|"))
+        } else {
+            format!("{key}{mark}")
+        }
+    };
+    let mut params = Vec::with_capacity(properties.len());
+    for (key, schema) in properties {
+        if required.contains(&key.as_str()) {
+            params.push(format_param(key, schema, true));
+        }
+    }
+    for (key, schema) in properties {
+        if !required.contains(&key.as_str()) {
+            params.push(format_param(key, schema, false));
+        }
+    }
+    Some(format!("{{{}}}", params.join(", ")))
+}
+
 pub fn format_tool_line(name: &str, actions: &[&str], description: &str) -> String {
+    format_tool_line_with_signature(name, actions, None, description)
+}
+
+pub fn format_tool_line_with_signature(
+    name: &str,
+    actions: &[&str],
+    signature: Option<&str>,
+    description: &str,
+) -> String {
     let summary = first_line(description);
-    if actions.is_empty() {
-        format!("- {name}: {summary}")
-    } else {
+    if !actions.is_empty() {
         format!("- {name} ({}): {summary}", actions.join(", "))
+    } else if let Some(signature) = signature {
+        format!("- {name} {signature}: {summary}")
+    } else {
+        format!("- {name}: {summary}")
     }
 }
 
@@ -215,7 +272,23 @@ pub fn gateway_tool_list(
                 .flatten()
                 .filter_map(Value::as_str)
                 .collect();
-            lines.push(format_tool_line(name, &actions, description));
+            let required: Vec<&str> = tool
+                .get("required")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            let signature = tool
+                .get("properties")
+                .and_then(Value::as_object)
+                .and_then(|props| compact_tool_signature(name, props, &required));
+            lines.push(format_tool_line_with_signature(
+                name,
+                &actions,
+                signature.as_deref(),
+                description,
+            ));
         }
     }
     let offered_plugins: Vec<&Value> = plugins
@@ -275,7 +348,23 @@ pub fn gateway_tool_list(
                 .flatten()
                 .filter_map(Value::as_str)
                 .collect();
-            lines.push(format_tool_line(name, &actions, description));
+            let required: Vec<&str> = tool
+                .get("required")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            let signature = tool
+                .get("properties")
+                .and_then(Value::as_object)
+                .and_then(|props| compact_tool_signature(name, props, &required));
+            lines.push(format_tool_line_with_signature(
+                name,
+                &actions,
+                signature.as_deref(),
+                description,
+            ));
         }
     }
     lines.join("\n")

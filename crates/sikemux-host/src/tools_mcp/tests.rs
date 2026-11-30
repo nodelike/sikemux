@@ -1833,3 +1833,54 @@ fn format_tool_schema_prints_nested_keys_length_caps_variants_and_family_actions
         );
     }
 }
+
+#[test]
+fn gateway_instructions_inline_compact_signatures_for_top_5_hot_tools_within_budget() {
+    let manifest = Manifest::load().offering(false);
+    let gw = manifest.gateway_instructions(&[], false);
+    let corekit_gw = sikemux_core::cli::manifest::gateway_instructions(false, false, &[]);
+    assert_eq!(gw, corekit_gw);
+
+    for (name, required) in [
+        (
+            "agent_spawn",
+            &["title*", "prompt*", "checkout?(own|shared)"][..],
+        ),
+        ("agent_send", &["to*", "text*"][..]),
+        ("agent_list", &["allProjects?", "full?", "models?"][..]),
+        ("git_commit", &["message?", "land?", "push?"][..]),
+        ("page_show", &["path?", "title?", "id?", "keep?"][..]),
+    ] {
+        let line = gw
+            .lines()
+            .find(|line| line.starts_with(&format!("- {name} {{")))
+            .unwrap_or_else(|| panic!("missing inline signature for hot tool {name} in:\n{gw}"));
+        for token in required {
+            assert!(
+                line.contains(token),
+                "{name} inline signature missing {token}: {line}"
+            );
+        }
+    }
+
+    // Non-hot tools must stay compact without inline signatures.
+    let cold_line = gw
+        .lines()
+        .find(|line| line.starts_with("- browser_navigate:"))
+        .expect("non-hot tool line without inline signature");
+    assert!(!cold_line.contains('{'), "{cold_line}");
+
+    // Total signature bytes across the 5 hot tools stay compact (~300-400 bytes).
+    let sig_bytes: usize = gw
+        .lines()
+        .filter_map(|line| {
+            let (_, rest) = line.split_once(" {")?;
+            let (inside, _) = rest.split_once("}: ")?;
+            Some(inside.len() + 3)
+        })
+        .sum();
+    assert!(
+        sig_bytes <= 450,
+        "inline hot-tool signatures added {sig_bytes} bytes (budget <= 450)"
+    );
+}

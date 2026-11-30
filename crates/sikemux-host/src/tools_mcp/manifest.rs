@@ -7,7 +7,8 @@ use std::sync::OnceLock;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use sikemux_core::cli::manifest::{
-    format_tool_line, gateway_instructions_with_list, is_tool_offered, GATEWAY_CALL, GUIDE, TOOLS,
+    compact_tool_signature, format_tool_line_with_signature, gateway_instructions_with_list,
+    is_tool_offered, GATEWAY_CALL, GUIDE, TOOLS,
 };
 use sikemux_core::cli::protocol::RESOURCES_OFFER;
 
@@ -281,7 +282,27 @@ impl Manifest {
                     .flatten()
                     .filter_map(Value::as_str)
                     .collect();
-                Some(format_tool_line(name, &actions, description))
+                let required: Vec<&str> = decl
+                    .pointer("/inputSchema/required")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect();
+                let signature = actions
+                    .is_empty()
+                    .then(|| {
+                        decl.pointer("/inputSchema/properties")
+                            .and_then(Value::as_object)
+                            .and_then(|props| compact_tool_signature(name, props, &required))
+                    })
+                    .flatten();
+                Some(format_tool_line_with_signature(
+                    name,
+                    &actions,
+                    signature.as_deref(),
+                    description,
+                ))
             })
             .collect::<Vec<_>>()
             .join("\n")
