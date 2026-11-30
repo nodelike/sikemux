@@ -15,7 +15,7 @@ use windows::core::{Interface, HSTRING};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
 
 use super::{devtools, Page};
-use crate::BrowserShortcut;
+use crate::{BrowserShortcut, TabEvents};
 
 /// The world the agents' helpers run in: it shares the page's DOM but none of its
 /// JavaScript, so the page cannot tamper with what runs there.
@@ -41,8 +41,9 @@ pub(super) fn listen_for_shortcuts(
     page: &Page,
     agent_id: &str,
     tab_id: &str,
+    events: Arc<dyn TabEvents>,
 ) -> Result<(), String> {
-    let (agent_id, tab_id) = (agent_id.to_owned(), tab_id.to_owned());
+    let (owner_agent_id, tab_id) = (agent_id.to_owned(), tab_id.to_owned());
     let mut token = 0;
     // SAFETY: registers a handler on the live controller, on the window's thread.
     unsafe {
@@ -63,8 +64,11 @@ pub(super) fn listen_for_shortcuts(
                 };
                 if let Some(send) = SHORTCUT.get() {
                     args.SetHandled(true)?;
+                    let agent_id = events
+                        .display_desk()
+                        .unwrap_or_else(|| owner_agent_id.clone());
                     send(BrowserShortcut {
-                        agent_id: agent_id.clone(),
+                        agent_id,
                         tab_id: tab_id.clone(),
                         ..shortcut
                     });

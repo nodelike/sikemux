@@ -340,6 +340,7 @@ crate::calls! {
     "stash" Stash (Option<crate::stash::ListParams>) -> crate::stash::ShownStash;
     "answerQuestion" AnswerQuestion (crate::questions::AnswerParams) -> ();
     "answerQuestions" AnswerQuestions (crate::questions::AnswersParams) -> ();
+    "takeoverTabClosed" TakeoverTabClosed (crate::questions::TakeoverTabClosedParams) -> ();
     "setLandedMeans" SetLandedMeans (crate::landing::SetLandedMeansParams) -> sikemux_view::turn::LandedMeans;
     "changeOwners" ChangeOwners (sikemux_view::owners::CheckoutParams) -> sikemux_view::owners::Owners;
     "taskStart" TaskStart (crate::tasks::TaskStartParams) -> crate::tasks::TaskStarted;

@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use sikemux_process::sync::Locked;
@@ -31,8 +31,8 @@ use crate::tab_events::{OpenedBy, TabListener};
 use crate::windows::page;
 use crate::{
     address, burst, documents, downloads, favicon, history, local_files, viewport, BrowserBounds,
-    BrowserDownload, BrowserSnapshot, DownloadState, PageDialog, ProfileStore, Tab, TabProfile,
-    TabSpec, TabStall, BLANK_URL, PARKED_ORIGIN,
+    BrowserDownload, BrowserSnapshot, DownloadState, PageDialog, ProfileStore, ProjectedTab, Tab,
+    TabProfile, TabSpec, TabStall, BLANK_URL, PARKED_ORIGIN,
 };
 pub(crate) use page::introduce_as;
 
@@ -93,6 +93,8 @@ pub(crate) struct AgentBrowser {
     pub(crate) cleared: Option<(String, f64)>,
     /// Last scroll offset captured before an idle artifact view was unloaded.
     pub(crate) scroll_y: HashMap<String, f64>,
+    /// Projected tab from another agent currently shown in front on this desk.
+    pub(crate) active_projected: Option<String>,
 }
 
 pub struct ArtifactOpen<'a> {
@@ -120,7 +122,9 @@ impl AgentBrowser {
             .unloaded
             .iter()
             .filter(|id| {
-                (self.bounds.is_some() && self.strip.active.as_deref() == Some(id.as_str()))
+                (self.active_projected.is_none()
+                    && self.bounds.is_some()
+                    && self.strip.active.as_deref() == Some(id.as_str()))
                     || self.strip.acting.contains_key(id.as_str())
             })
             .cloned()
@@ -130,6 +134,9 @@ impl AgentBrowser {
     /// The tab shown, its page's address, and how much of the page's end the app draws over, in
     /// the page's own pixels.
     fn covered(&self) -> Option<(String, String, f64)> {
+        if self.active_projected.is_some() {
+            return None;
+        }
         let tab = self.strip.active.clone()?;
         let area = self.bounds.as_ref()?;
         let viewport::Layout::Shown { frame, page } = self.layout_of(&tab) else {
@@ -143,7 +150,8 @@ impl AgentBrowser {
     }
 
     pub(crate) fn layout_of(&self, tab_id: &str) -> viewport::Layout {
-        let shown = self.strip.active.as_deref() == Some(tab_id)
+        let shown = self.active_projected.is_none()
+            && self.strip.active.as_deref() == Some(tab_id)
             && !self.strip.revealing.contains_key(tab_id);
         viewport::layout(
             self.bounds.as_ref().filter(|_| shown),
@@ -172,6 +180,10 @@ pub(crate) struct TabFacts {
 
 pub struct BrowserManager {
     pub(crate) agents: Mutex<HashMap<String, AgentBrowser>>,
+    /// Maps a projected tab's id to the desk currently displaying it when that differs from its owner.
+    pub(crate) tab_display_desk: RwLock<HashMap<String, String>>,
+    /// Tabs pinned by an open human takeover ask; exempt from turn-end cleanup, eviction, and memory unloads.
+    pub(crate) takeover_pins: Mutex<HashSet<String>>,
     /// Rung, under `agents`, whenever an agent's download starts, finishes or fails.
     downloads_moved: Condvar,
     pub(crate) next_tab: AtomicU64,
@@ -209,6 +221,8 @@ impl BrowserManager {
     pub fn new(host: Arc<dyn Host>) -> Arc<Self> {
         let manager = Arc::new_cyclic(|me| BrowserManager {
             agents: Mutex::default(),
+            tab_display_desk: RwLock::default(),
+            takeover_pins: Mutex::default(),
             downloads_moved: Condvar::new(),
             next_tab: AtomicU64::default(),
             next_mark: AtomicU64::default(),
@@ -712,6 +726,236 @@ impl BrowserManager {
             .and_then(|agent| agent.strip.active.clone())
     }
 
+    fn display_desk_override(&self, tab_id: &str) -> Option<String> {
+        self.tab_display_desk
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(tab_id)
+            .cloned()
+    }
+
+    /// The owning agent that drives `tab_id`, if it exists.
+    pub fn owner_of(&self, tab_id: &str) -> Option<String> {
+        self.agents.locked().iter().find_map(|(agent_id, agent)| {
+            agent
+                .strip
+                .pages
+                .contains_key(tab_id)
+                .then(|| agent_id.clone())
+        })
+    }
+
+    /// The desk currently rendering `tab_id`: its projected target desk if projected, else its owner.
+    pub fn display_desk(&self, tab_id: &str) -> Option<String> {
+        self.display_desk_override(tab_id)
+            .or_else(|| self.owner_of(tab_id))
+    }
+
+    /// The target desk `tab_id` is currently projected onto, or `None` when on its owner's desk.
+    pub fn projected_to(&self, tab_id: &str) -> Option<String> {
+        self.display_desk_override(tab_id)
+    }
+
+    /// Tabs owned by other agents that are currently projected onto `desk_id`.
+    pub fn projected_tabs_for_desk(&self, desk_id: &str) -> Vec<ProjectedTab> {
+        let projected_ids: Vec<String> = self
+            .tab_display_desk
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .filter(|(_, target)| target.as_str() == desk_id)
+            .map(|(tab_id, _)| tab_id.clone())
+            .collect();
+        if projected_ids.is_empty() {
+            return Vec::new();
+        }
+        let agents = self.agents.locked();
+        let active_projected = agents
+            .get(desk_id)
+            .and_then(|desk| desk.active_projected.clone());
+        let tabs = self.tabs.locked();
+        let mut out = Vec::new();
+        for tab_id in projected_ids {
+            let Some((owner_agent_id, agent)) = agents
+                .iter()
+                .find(|(_, agent)| agent.strip.pages.contains_key(&tab_id))
+            else {
+                continue;
+            };
+            let Some(mut tab) = agent
+                .strip
+                .snapshot()
+                .tabs
+                .into_iter()
+                .find(|tab| tab.id == tab_id)
+            else {
+                continue;
+            };
+            tab.local_file = self.local_files.path_of(&tab.url);
+            tab.dialog = tabs.get(&tab.id).and_then(|facts| facts.dialog.clone());
+            let active_on_desk = active_projected.as_deref() == Some(tab_id.as_str());
+            tab.active = active_on_desk;
+            out.push(ProjectedTab {
+                owner_agent_id: owner_agent_id.clone(),
+                tab,
+                active_on_desk,
+            });
+        }
+        out.sort_by(|a, b| a.tab.id.cmp(&b.tab.id));
+        out
+    }
+
+    /// Projects live tab `tab_id` onto `target_desk` without reparenting or reloading its webview.
+    pub fn project_tab(&self, tab_id: &str, target_desk: &str) -> BrowserResult<()> {
+        validate_agent_id(target_desk)?;
+        let owner = self
+            .owner_of(tab_id)
+            .ok_or(Error::BadArg("unknown browser tab"))?;
+        if owner == target_desk {
+            self.unproject_tab(tab_id);
+            let _ = self.switch_tab(target_desk, tab_id);
+            return Ok(());
+        }
+        let unloaded = self
+            .agents
+            .locked()
+            .get(&owner)
+            .is_some_and(|agent| agent.strip.unloaded.contains(tab_id));
+        if unloaded {
+            let _ = self.restore(&owner, tab_id);
+        }
+        let previous_target = {
+            let mut map = self
+                .tab_display_desk
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            map.insert(tab_id.to_owned(), target_desk.to_owned())
+        };
+        {
+            let mut agents = self.agents.locked();
+            if let Some(prev) = previous_target
+                .as_deref()
+                .filter(|prev| *prev != target_desk)
+            {
+                if let Some(prev_desk) = agents.get_mut(prev) {
+                    if prev_desk.active_projected.as_deref() == Some(tab_id) {
+                        prev_desk.active_projected = None;
+                    }
+                }
+            }
+            let desk = agents.entry(target_desk.to_owned()).or_default();
+            desk.active_projected = Some(tab_id.to_owned());
+        }
+        if let Some(prev) = previous_target
+            .as_deref()
+            .filter(|prev| *prev != target_desk)
+        {
+            self.relayout(prev);
+        }
+        self.relayout(&owner);
+        self.relayout(target_desk);
+        self.announce();
+        Ok(())
+    }
+
+    /// Returns a projected tab back to its owning agent's desk without reloading.
+    pub fn unproject_tab(&self, tab_id: &str) -> bool {
+        let (target_desk, next_for_target) = {
+            let mut map = self
+                .tab_display_desk
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(target) = map.remove(tab_id) else {
+                return false;
+            };
+            let next = map
+                .iter()
+                .find_map(|(id, desk)| (desk == &target).then(|| id.clone()));
+            (target, next)
+        };
+        let owner = self.owner_of(tab_id);
+        {
+            let mut agents = self.agents.locked();
+            if let Some(desk) = agents.get_mut(&target_desk) {
+                if desk.active_projected.as_deref() == Some(tab_id) {
+                    desk.active_projected = next_for_target;
+                }
+                if desk.strip.order.is_empty()
+                    && desk.active_projected.is_none()
+                    && desk.bounds.is_none()
+                {
+                    agents.remove(&target_desk);
+                }
+            }
+        }
+        self.relayout(&target_desk);
+        if let Some(owner) = owner {
+            self.relayout(&owner);
+        }
+        self.announce();
+        true
+    }
+
+    pub fn pin_takeover(&self, tab_id: &str) {
+        self.takeover_pins.locked().insert(tab_id.to_owned());
+    }
+
+    pub fn unpin_takeover(&self, tab_id: &str) {
+        self.takeover_pins.locked().remove(tab_id);
+    }
+
+    pub fn is_takeover_pinned(&self, tab_id: &str) -> bool {
+        self.takeover_pins.locked().contains(tab_id)
+    }
+
+    /// Lifts the post-typing cooldown and person-owned strip mark for `tab_id` immediately.
+    pub fn release_person_lock(&self, tab_id: &str) {
+        crate::person::release_person_lock(tab_id);
+        let mut agents = self.agents.locked();
+        for agent in agents.values_mut() {
+            agent.strip.kept.remove(tab_id);
+        }
+    }
+
+    /// Completes a human takeover: unpins, unprojects back to the owner, clears person locks,
+    /// and returns the tab's current URL if it is still open.
+    pub fn release_takeover(&self, tab_id: &str) -> Option<String> {
+        self.unpin_takeover(tab_id);
+        self.unproject_tab(tab_id);
+        self.release_person_lock(tab_id);
+        let owner = self.owner_of(tab_id)?;
+        self.page_address(&owner, tab_id)
+    }
+
+    /// The `(owner_agent_id, tab_id)` currently displayed in front on `desk_id`.
+    pub fn displayed_tab_info(&self, desk_id: &str) -> Option<(String, String)> {
+        let agents = self.agents.locked();
+        let desk = agents.get(desk_id)?;
+        if let Some(projected_id) = desk.active_projected.as_deref() {
+            let owner = agents.iter().find_map(|(agent_id, agent)| {
+                agent
+                    .strip
+                    .pages
+                    .contains_key(projected_id)
+                    .then(|| agent_id.clone())
+            })?;
+            return Some((owner, projected_id.to_owned()));
+        }
+        let active = desk.strip.active.clone()?;
+        if self.projected_to(&active).is_some() {
+            return None;
+        }
+        Some((desk_id.to_owned(), active))
+    }
+
+    /// The view currently displayed in front on `desk_id` (projected tab if active, else own active).
+    pub fn displayed_view(&self, desk_id: &str) -> BrowserResult<(String, Tab)> {
+        if let Some((owner, tab_id)) = self.displayed_tab_info(desk_id) {
+            return self.tab_view(&owner, Some(&tab_id));
+        }
+        self.active_view(desk_id)
+    }
+
     pub(crate) fn nav_seq(&self, tab_id: &str) -> u64 {
         self.tabs
             .locked()
@@ -767,8 +1011,11 @@ impl BrowserManager {
         let bytes = (state == DownloadState::Finished)
             .then(|| std::fs::metadata(path).ok().map(|meta| meta.len()))
             .flatten();
+        let display_desk = self
+            .display_desk(tab_id)
+            .unwrap_or_else(|| agent_id.to_owned());
         let download = BrowserDownload {
-            agent_id: agent_id.to_owned(),
+            agent_id: display_desk,
             tab_id: tab_id.to_owned(),
             url: url.to_owned(),
             path: path.to_string_lossy().into_owned(),
@@ -955,10 +1202,13 @@ impl BrowserManager {
                 visited,
             );
         }
+        let layout_desk = self
+            .display_desk(tab_id)
+            .unwrap_or_else(|| agent_id.to_owned());
         match loading {
             Some(true) => {
                 self.load_changed.notify_waiters();
-                self.relayout(agent_id);
+                self.relayout(&layout_desk);
             }
             Some(false) => {
                 self.load_changed.notify_waiters();
@@ -977,7 +1227,10 @@ impl BrowserManager {
             }
             None => return,
         }
-        self.relayout(agent_id);
+        let layout_desk = self
+            .display_desk(tab_id)
+            .unwrap_or_else(|| agent_id.to_owned());
+        self.relayout(&layout_desk);
         let Some(manager) = self.me.upgrade() else {
             return;
         };
@@ -990,7 +1243,10 @@ impl BrowserManager {
                 .get_mut(&agent_id)
                 .is_some_and(|agent| agent.strip.release_settled(&tab_id, mark));
             if released {
-                manager.relayout(&agent_id);
+                let desk = manager
+                    .display_desk(&tab_id)
+                    .unwrap_or_else(|| agent_id.clone());
+                manager.relayout(&desk);
             }
         });
     }
@@ -1016,6 +1272,33 @@ impl BrowserManager {
         self.close_tab_because(agent_id, tab_id, "was closed")
     }
 
+    /// Closes a tab at the person's explicit action (from its owning desk or a desk it is
+    /// projected onto). If the tab carried a takeover pin, immediately notifies the host so
+    /// the core can resolve the open ask and wake the owning agent.
+    pub fn close_tab_by_person(&self, desk_or_owner_id: &str, tab_id: &str) -> BrowserResult<()> {
+        let owner = {
+            let owned_here = self
+                .agents
+                .locked()
+                .get(desk_or_owner_id)
+                .is_some_and(|agent| agent.strip.pages.contains_key(tab_id));
+            if owned_here {
+                desk_or_owner_id.to_owned()
+            } else if self.projected_to(tab_id).as_deref() == Some(desk_or_owner_id) {
+                self.owner_of(tab_id)
+                    .ok_or(Error::BadArg("unknown browser tab"))?
+            } else {
+                return Err(Error::BadArg("unknown browser tab"));
+            }
+        };
+        let was_pinned = self.is_takeover_pinned(tab_id);
+        self.close_tab_because(&owner, tab_id, "was closed by the person")?;
+        if was_pinned {
+            self.host().takeover_tab_closed(&owner, tab_id);
+        }
+        Ok(())
+    }
+
     fn close_tab_because(
         &self,
         agent_id: &str,
@@ -1023,6 +1306,19 @@ impl BrowserManager {
         why: &'static str,
     ) -> BrowserResult<()> {
         validate_agent_id(agent_id)?;
+        let (former_display_desk, next_for_display) = {
+            let mut map = self
+                .tab_display_desk
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let former = map.remove(tab_id);
+            let next = former.as_deref().and_then(|desk| {
+                map.iter()
+                    .find_map(|(id, target)| (target == desk).then(|| id.clone()))
+            });
+            (former, next)
+        };
+        self.takeover_pins.locked().remove(tab_id);
         let view = {
             let mut agents = self.agents.locked();
             let agent = agents
@@ -1032,7 +1328,7 @@ impl BrowserManager {
             if !agent.strip.remove(tab_id) {
                 return Err(Error::BadArg("unknown browser tab"));
             }
-            crate::person::untouched(tab_id);
+            crate::person::release_person_lock(tab_id);
             if let Some(url) = url.filter(|url| url != BLANK_URL) {
                 let mut closed = self.closed.locked();
                 let closed = closed.entry(agent_id.to_owned()).or_default();
@@ -1052,8 +1348,21 @@ impl BrowserManager {
             agent.all_widths.remove(tab_id);
             agent.scroll_y.remove(tab_id);
             self.tabs.locked().remove(tab_id);
-            if agent.strip.order.is_empty() {
+            if agent.strip.order.is_empty() && agent.active_projected.is_none() {
                 agents.remove(agent_id);
+            }
+            if let Some(display_desk) = former_display_desk.as_deref() {
+                if let Some(desk) = agents.get_mut(display_desk) {
+                    if desk.active_projected.as_deref() == Some(tab_id) {
+                        desk.active_projected = next_for_display;
+                    }
+                    if desk.strip.order.is_empty()
+                        && desk.active_projected.is_none()
+                        && desk.bounds.is_none()
+                    {
+                        agents.remove(display_desk);
+                    }
+                }
             }
             view
         };
@@ -1064,6 +1373,11 @@ impl BrowserManager {
         self.sync_activity_assertion();
         self.release_unused_files();
         self.relayout(agent_id);
+        if let Some(display_desk) = former_display_desk.as_deref() {
+            if display_desk != agent_id {
+                self.relayout(display_desk);
+            }
+        }
         self.announce();
         Ok(())
     }
@@ -1072,18 +1386,68 @@ impl BrowserManager {
         validate_agent_id(agent_id)?;
         self.recordings.locked().remove(agent_id);
         self.closed.locked().remove(agent_id);
-        let views = self
+        let projected_here: Vec<String> = self
+            .tab_display_desk
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .filter(|(_, target)| target.as_str() == agent_id)
+            .map(|(tab_id, _)| tab_id.clone())
+            .collect();
+        for tab_id in projected_here {
+            self.unproject_tab(&tab_id);
+        }
+        let (tab_ids, views) = self
             .agents
             .locked()
             .remove(agent_id)
-            .map(|agent| agent.views.into_iter().collect::<Vec<_>>())
+            .map(|agent| {
+                let ids: Vec<String> = agent.strip.pages.keys().cloned().collect();
+                let views: Vec<(String, Tab)> = agent.views.into_iter().collect();
+                (ids, views)
+            })
             .unwrap_or_default();
+        let mut affected_desks = HashSet::new();
+        {
+            let mut map = self
+                .tab_display_desk
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut pins = self.takeover_pins.locked();
+            for tab_id in &tab_ids {
+                pins.remove(tab_id);
+                if let Some(desk) = map.remove(tab_id) {
+                    affected_desks.insert(desk);
+                }
+                crate::person::release_person_lock(tab_id);
+            }
+        }
+        if !affected_desks.is_empty() {
+            let mut agents = self.agents.locked();
+            let map = self
+                .tab_display_desk
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for desk_id in &affected_desks {
+                if let Some(desk) = agents.get_mut(desk_id) {
+                    if desk
+                        .active_projected
+                        .as_deref()
+                        .is_some_and(|id| tab_ids.iter().any(|gone| gone == id))
+                    {
+                        desk.active_projected = map
+                            .iter()
+                            .find_map(|(id, target)| (target == desk_id).then(|| id.clone()));
+                    }
+                }
+            }
+        }
         let views: Vec<Tab> = {
             let mut tabs = self.tabs.locked();
             views
                 .into_iter()
                 .map(|(tab_id, view)| {
-                    crate::person::untouched(&tab_id);
+                    crate::person::release_person_lock(&tab_id);
                     tabs.remove(&tab_id);
                     view
                 })
@@ -1098,6 +1462,9 @@ impl BrowserManager {
         for view in views {
             view.close();
         }
+        for desk_id in affected_desks {
+            self.relayout(&desk_id);
+        }
         self.load_changed.notify_waiters();
         self.sync_activity_assertion();
         self.release_unused_files();
@@ -1106,13 +1473,15 @@ impl BrowserManager {
     }
 
     /// Tidies up after the agent's turn: its tabs other than the one in front close, except
-    /// pinned or kept tabs and addresses in `called`, which open asks send the person to.
+    /// pinned, kept, or takeover-pinned tabs and addresses in `called`, which open asks send the
+    /// person to.
     pub fn end_turn(&self, agent_id: &str, called: &[String]) {
         if let Some(agent) = self.agents.locked().get_mut(agent_id) {
             agent.strip.driven.clear();
         }
         self.steer_page_focus(agent_id);
         let spare: Vec<String> = {
+            let pinned = self.takeover_pins.locked();
             let agents = self.agents.locked();
             let Some(agent) = agents.get(agent_id) else {
                 return;
@@ -1121,7 +1490,7 @@ impl BrowserManager {
                 (agent.strip.pages.get(tab_id)).is_some_and(|page| called.contains(&page.url))
             };
             (agent.strip.agents_spare())
-                .filter(|tab_id| !called(tab_id))
+                .filter(|tab_id| !pinned.contains(*tab_id) && !called(tab_id))
                 .cloned()
                 .collect()
         };
@@ -1147,9 +1516,10 @@ impl BrowserManager {
     /// Makes room for the agent's next tab, and says which address it closed for it.
     pub fn make_room(&self, agent_id: &str) -> Option<String> {
         let (tab_id, url) = {
+            let pinned = self.takeover_pins.locked();
             let agents = self.agents.locked();
             let strip = &agents.get(agent_id)?.strip;
-            let tab_id = strip.over_limit()?;
+            let tab_id = strip.over_limit(&pinned)?;
             let url = strip.pages.get(&tab_id)?.url.clone();
             (tab_id, url)
         };
@@ -1690,11 +2060,24 @@ impl BrowserManager {
 
     pub fn switch_tab(&self, agent_id: &str, tab_id: &str) -> BrowserResult<()> {
         validate_agent_id(agent_id)?;
-        let switched = self
-            .agents
-            .locked()
-            .get_mut(agent_id)
-            .is_some_and(|agent| agent.strip.activate(tab_id));
+        if self.projected_to(tab_id).as_deref() == Some(agent_id) {
+            self.agents
+                .locked()
+                .entry(agent_id.to_owned())
+                .or_default()
+                .active_projected = Some(tab_id.to_owned());
+            self.relayout(agent_id);
+            self.announce();
+            return Ok(());
+        }
+        let switched = self.agents.locked().get_mut(agent_id).is_some_and(|agent| {
+            if agent.strip.activate(tab_id) {
+                agent.active_projected = None;
+                true
+            } else {
+                false
+            }
+        });
         if !switched {
             return Err(Error::BadArg("unknown browser tab"));
         }
@@ -1771,12 +2154,24 @@ impl BrowserManager {
 
     /// Whether the person can see this tab's page in its pane right now.
     pub fn shown(&self, agent_id: &str, tab_id: &str) -> bool {
+        let projected = self.projected_to(tab_id);
         self.agents.locked().get(agent_id).is_some_and(|agent| {
-            agent.strip.active.as_deref() == Some(tab_id)
-                && agent
-                    .bounds
-                    .as_ref()
-                    .is_some_and(|area| area.clip_left + area.clip_right < area.width)
+            let visible_bounds = agent
+                .bounds
+                .as_ref()
+                .is_some_and(|area| area.clip_left + area.clip_right < area.width);
+            if !visible_bounds {
+                return false;
+            }
+            match projected.as_deref() {
+                Some(target) => {
+                    target == agent_id && agent.active_projected.as_deref() == Some(tab_id)
+                }
+                None => {
+                    agent.active_projected.is_none()
+                        && agent.strip.active.as_deref() == Some(tab_id)
+                }
+            }
         })
     }
 
@@ -1872,7 +2267,10 @@ impl BrowserManager {
             .and_then(|fixed| fixed.user_agent())
             .unwrap_or_else(crate::user_agent);
         view.run(move |webview| page::introduce_as(webview, agent));
-        self.relayout(agent_id);
+        let layout_desk = self
+            .display_desk(tab_id)
+            .unwrap_or_else(|| agent_id.to_owned());
+        self.relayout(&layout_desk);
         Ok(())
     }
 
@@ -1885,7 +2283,10 @@ impl BrowserManager {
         fixed: viewport::Viewport,
     ) -> BrowserResult<()> {
         self.lay_out_at(agent_id, tab_id, Some(fixed))?;
-        self.relayout(agent_id);
+        let layout_desk = self
+            .display_desk(tab_id)
+            .unwrap_or_else(|| agent_id.to_owned());
+        self.relayout(&layout_desk);
         Ok(())
     }
 
@@ -1985,49 +2386,131 @@ impl BrowserManager {
     }
 
     pub(crate) fn relayout(&self, agent_id: &str) {
+        let (projected_here, projected_away): (Vec<String>, HashSet<String>) = {
+            let map = self
+                .tab_display_desk
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut here = Vec::new();
+            let mut away = HashSet::new();
+            for (tab_id, target) in map.iter() {
+                if target == agent_id {
+                    here.push(tab_id.clone());
+                } else {
+                    away.insert(tab_id.clone());
+                }
+            }
+            (here, away)
+        };
         let needed = self
             .agents
             .locked()
             .get(agent_id)
-            .map(AgentBrowser::needed_back)
+            .map(|agent| {
+                agent
+                    .needed_back()
+                    .into_iter()
+                    .filter(|id| !projected_away.contains(id))
+                    .collect::<Vec<_>>()
+            })
             .unwrap_or_default();
         for tab_id in needed {
             self.restore(agent_id, &tab_id);
         }
+        if !projected_here.is_empty() {
+            let restore_projected: Option<(String, String)> = {
+                let agents = self.agents.locked();
+                agents.get(agent_id).and_then(|desk| {
+                    let active = desk.active_projected.as_deref()?;
+                    desk.bounds.as_ref()?;
+                    agents.iter().find_map(|(owner, agent)| {
+                        agent
+                            .strip
+                            .unloaded
+                            .contains(active)
+                            .then(|| (owner.clone(), active.to_owned()))
+                    })
+                })
+            };
+            if let Some((owner, tab_id)) = restore_projected {
+                self.restore(&owner, &tab_id);
+            }
+        }
         let now = Instant::now();
         let plan: Vec<(Tab, viewport::Layout, bool)> = {
             let mut agents = self.agents.locked();
-            let Some(agent) = agents.get_mut(agent_id) else {
-                return;
+            let (desk_bounds, desk_seen, active_projected) = match agents.get(agent_id) {
+                Some(desk) => (
+                    desk.bounds.clone(),
+                    desk.seen.unwrap_or(PARKED_SIZE),
+                    desk.active_projected.clone(),
+                ),
+                None if projected_here.is_empty() => return,
+                None => (None, PARKED_SIZE, None),
             };
-            let wanted: Vec<(String, Tab, viewport::Layout, bool)> = agent
-                .views
-                .iter()
-                .map(|(id, view)| {
-                    let layout = agent.layout_of(id);
-                    (id.clone(), view.clone(), layout, agent.strip.awake(id))
-                })
-                .collect();
-            for (id, _, layout, awake) in &wanted {
-                if *awake || matches!(layout, viewport::Layout::Shown { .. }) {
-                    agent.strip.hidden_since.remove(id);
-                } else {
-                    agent.strip.hidden_since.entry(id.clone()).or_insert(now);
+            let mut plan = Vec::new();
+            if let Some(agent) = agents.get_mut(agent_id) {
+                let wanted: Vec<(String, Tab, viewport::Layout, bool)> = agent
+                    .views
+                    .iter()
+                    .filter(|(id, _)| !projected_away.contains(*id))
+                    .map(|(id, view)| {
+                        let layout = agent.layout_of(id);
+                        (id.clone(), view.clone(), layout, agent.strip.awake(id))
+                    })
+                    .collect();
+                for (id, _, layout, awake) in &wanted {
+                    if *awake || matches!(layout, viewport::Layout::Shown { .. }) {
+                        agent.strip.hidden_since.remove(id);
+                    } else {
+                        agent.strip.hidden_since.entry(id.clone()).or_insert(now);
+                    }
                 }
-            }
-            let views = &agent.views;
-            agent.applied.retain(|id, _| views.contains_key(id));
-            wanted
-                .into_iter()
-                .filter_map(|(id, view, layout, awake)| {
+                let views = &agent.views;
+                agent.applied.retain(|id, _| views.contains_key(id));
+                for (id, view, layout, awake) in wanted {
                     let next = (layout.clone(), awake);
                     if agent.applied.get(&id) == Some(&next) {
-                        return None;
+                        continue;
                     }
                     agent.applied.insert(id, next);
-                    Some((view, layout, awake))
-                })
-                .collect()
+                    plan.push((view, layout, awake));
+                }
+            }
+            for tab_id in &projected_here {
+                let Some(owner) = agents
+                    .values_mut()
+                    .find(|agent| agent.views.contains_key(tab_id))
+                else {
+                    continue;
+                };
+                let Some(view) = owner.views.get(tab_id).cloned() else {
+                    continue;
+                };
+                let shown = active_projected.as_deref() == Some(tab_id.as_str())
+                    && !owner.strip.revealing.contains_key(tab_id);
+                let layout = viewport::layout(
+                    desk_bounds.as_ref().filter(|_| shown),
+                    owner.viewports.get(tab_id).copied(),
+                    desk_seen,
+                );
+                let awake = owner.strip.awake(tab_id);
+                if awake || matches!(layout, viewport::Layout::Shown { .. }) {
+                    owner.strip.hidden_since.remove(tab_id);
+                } else {
+                    owner
+                        .strip
+                        .hidden_since
+                        .entry(tab_id.clone())
+                        .or_insert(now);
+                }
+                let next = (layout.clone(), awake);
+                if owner.applied.get(tab_id) != Some(&next) {
+                    owner.applied.insert(tab_id.clone(), next);
+                    plan.push((view, layout, awake));
+                }
+            }
+            plan
         };
         for (view, layout, awake) in plan {
             let shown = matches!(layout, viewport::Layout::Shown { .. });
@@ -2189,6 +2672,11 @@ impl BrowserManager {
     }
 
     pub fn drain(&self, why: &str) {
+        self.tab_display_desk
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        self.takeover_pins.locked().clear();
         let views: Vec<Tab> = self
             .agents
             .locked()
@@ -2614,5 +3102,91 @@ mod tests {
         assert!(manager.agents.locked().get(agent).unwrap().desk_coming);
         manager.set_bounds(agent, None).unwrap();
         assert!(!manager.agents.locked().get(agent).unwrap().desk_coming);
+    }
+
+    #[test]
+    fn takeover_pin_survives_end_turn_after_redirect_and_clears_leave_be_on_release() {
+        let closed_events: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+        struct RecordingHost(Arc<Mutex<Vec<(String, String)>>>);
+        impl Host for RecordingHost {
+            fn window(&self) -> Result<ParentView, String> {
+                Err("no window in test".into())
+            }
+            fn state_dir(&self) -> Option<PathBuf> {
+                None
+            }
+            fn cache_dir(&self) -> Option<PathBuf> {
+                None
+            }
+            fn videos_dir(&self) -> Option<PathBuf> {
+                None
+            }
+            fn tabs_changed(&self) {}
+            fn downloaded(&self, _: &BrowserDownload) {}
+            fn acting(&self, _: &str) {}
+            fn shortcut(&self, _: BrowserShortcut) {}
+            fn takeover_tab_closed(&self, owner: &str, tab: &str) {
+                self.0.locked().push((owner.to_owned(), tab.to_owned()));
+            }
+        }
+
+        let manager = BrowserManager::new(Arc::new(RecordingHost(Arc::clone(&closed_events))));
+        let worker = "agent-worker";
+        let chief = "agent-chief";
+        {
+            let mut agents = manager.agents.locked();
+            let agent = agents.entry(worker.to_owned()).or_default();
+            agent.strip.insert(
+                "tab-oauth".into(),
+                page("https://portal.test/login?state=redirected"),
+            );
+            agent
+                .strip
+                .insert("tab-other".into(), page("https://docs.test"));
+            agent.strip.kept.insert("tab-oauth".into());
+        }
+
+        // Pin by TabId and project onto @Chief's desk: survives end_turn even when non-front
+        // and redirected to a different URL than the original ask.
+        manager.pin_takeover("tab-oauth");
+        manager.project_tab("tab-oauth", chief).unwrap();
+        assert_eq!(manager.display_desk("tab-oauth").as_deref(), Some(chief));
+        assert_eq!(manager.projected_to("tab-oauth").as_deref(), Some(chief));
+        assert_eq!(manager.projected_tabs_for_desk(chief).len(), 1);
+
+        manager.end_turn(worker, &["https://portal.test/login".into()]);
+        assert!(manager.page(worker, "tab-oauth").is_some());
+
+        // Simulate person typing (60s leave_be wall) then explicit hand-back.
+        crate::person::note_typed_for_test("tab-oauth");
+        assert!(crate::person::leave_be("tab-oauth").is_err());
+        let url = manager.release_takeover("tab-oauth");
+        assert_eq!(
+            url.as_deref(),
+            Some("https://portal.test/login?state=redirected")
+        );
+        assert!(crate::person::leave_be("tab-oauth").is_ok());
+        assert_eq!(manager.display_desk("tab-oauth").as_deref(), Some(worker));
+        assert_eq!(manager.projected_to("tab-oauth"), None);
+        assert!(manager.projected_tabs_for_desk(chief).is_empty());
+        assert_eq!(
+            manager
+                .same_site_tab(worker, "https://portal.test/dashboard")
+                .as_deref(),
+            Some("tab-oauth")
+        );
+
+        // Once unpinned, non-front tab is tidied on end_turn.
+        manager.end_turn(worker, &[]);
+        assert!(manager.page(worker, "tab-oauth").is_none());
+
+        // Manually closing a pinned takeover tab from its projected desk emits takeover_tab_closed.
+        manager.pin_takeover("tab-other");
+        manager.project_tab("tab-other", chief).unwrap();
+        manager.close_tab_by_person(chief, "tab-other").unwrap();
+        assert_eq!(
+            *closed_events.locked(),
+            vec![(worker.to_owned(), "tab-other".to_owned())]
+        );
     }
 }

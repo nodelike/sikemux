@@ -24,6 +24,8 @@ pub trait Host: Send + Sync + 'static {
     fn acting(&self, agent_id: &str);
     /// An app chord was pressed while a page had the keyboard.
     fn shortcut(&self, shortcut: BrowserShortcut);
+    /// A pinned takeover tab was closed by the person while its ask was still open.
+    fn takeover_tab_closed(&self, _owner_agent_id: &str, _tab_id: &str) {}
 }
 
 /// Why a browser call failed, in the same kinds the app reports.

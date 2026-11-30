@@ -2163,20 +2163,21 @@
             "additionalProperties": false,
             "properties": {
               "label": {"type": "string", "minLength": 1, "maxLength": 200},
-              "picture": {"description": "For a choice of look: its screenshot or mockup", "type": "string", "minLength": 1, "maxLength": 4096}
+              "picture": {"description": "Choice screenshot or mockup", "type": "string", "minLength": 1, "maxLength": 4096}
             },
             "required": ["label"]
           }
         },
-        "blocked": {"description": "Default true: end your turn and wait", "type": "boolean"},
-        "secret": {"description": "The answer is a password or token", "type": "boolean"},
-        "kind": {"description": "Why it is the person's; do: a task for them; look: finished work to see (leads)", "type": "string", "enum": ["production", "money", "taste", "access", "do", "look"]},
+        "blocked": {"description": "Default true: wait for answer", "type": "boolean"},
+        "secret": {"description": "Password or token", "type": "boolean"},
+        "kind": {"description": "Why: do=task for person; look=work to see (leads)", "type": "string", "enum": ["production", "money", "taste", "access", "do", "look"]},
         "title": {"description": "2-4 words naming it", "type": "string", "minLength": 1, "maxLength": 30},
         "link": {"type": "object", "additionalProperties": false, "properties": {"label": {"type": "string", "maxLength": 80}, "url": {"type": "string", "minLength": 1, "maxLength": 2048}}, "required": ["url"]},
+        "tabId": {"description": "Browser tab to hand over (do)", "type": "string", "minLength": 1, "maxLength": 128},
         "pick": {"description": "The choice you recommend", "type": "string", "minLength": 1, "maxLength": 200},
         "about": {"description": "Agent whose work it is, when not yours", "type": "string", "minLength": 1, "maxLength": 200},
-        "page": {"description": "Id of a page you showed that pictures it", "type": "string", "minLength": 32, "maxLength": 32},
-        "pages": {"description": "Several such page ids, in order; on edit, the new list", "type": "array", "maxItems": 6, "items": {"type": "string", "minLength": 32, "maxLength": 32}},
+        "page": {"description": "Page id picturing it", "type": "string", "minLength": 32, "maxLength": 32},
+        "pages": {"description": "Page ids in order; on edit, replaces list", "type": "array", "maxItems": 6, "items": {"type": "string", "minLength": 32, "maxLength": 32}},
         "edit": {"description": "Open call's questionId to edit in place", "type": "string", "minLength": 1, "maxLength": 64},
         "withdraw": {"description": "With edit: take the call back", "type": "boolean"}
       },

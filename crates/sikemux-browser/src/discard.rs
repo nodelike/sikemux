@@ -152,13 +152,15 @@ impl BrowserManager {
             .collect()
     }
 
-    /// A page with a dialog open, files waiting for its chooser, or a download
-    /// under way would lose them along with the page.
+    /// A page with a dialog open, files waiting for its chooser, a download
+    /// under way, or an active takeover pin would lose state along with the page.
     fn held(&self, tab_id: &str) -> bool {
-        self.tabs
-            .locked()
-            .get(tab_id)
-            .is_some_and(|facts| facts.dialog.is_some() || facts.upload.is_some())
+        self.is_takeover_pinned(tab_id)
+            || self
+                .tabs
+                .locked()
+                .get(tab_id)
+                .is_some_and(|facts| facts.dialog.is_some() || facts.upload.is_some())
             || self.downloads.locked().keys().any(|(tab, _)| tab == tab_id)
     }
 
@@ -167,6 +169,9 @@ impl BrowserManager {
     }
 
     fn unload(&self, agent_id: &str, tab_id: &str, now: Instant, pressure: Pressure) {
+        if self.is_takeover_pinned(tab_id) {
+            return;
+        }
         let view = {
             let mut agents = self.agents.locked();
             let Some(agent) = agents.get_mut(agent_id) else {

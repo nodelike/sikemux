@@ -217,16 +217,18 @@ impl TabStrip {
             .cloned()
     }
 
-    /// The agent's tab that has gone unused longest, once it holds `AGENT_TAB_LIMIT`.
-    pub fn over_limit(&self) -> Option<String> {
+    /// The agent's tab that has gone unused longest, once it holds `AGENT_TAB_LIMIT`,
+    /// skipping any tab in `pinned`.
+    pub fn over_limit(&self, pinned: &HashSet<String>) -> Option<String> {
         if self.order.iter().filter(|id| !self.yours(id)).count() < AGENT_TAB_LIMIT {
             return None;
         }
-        self.agents_spare()
+        let spare = || self.agents_spare().filter(|id| !pinned.contains(*id));
+        spare()
             .filter_map(|id| Some((self.hidden_since.get(id)?, id)))
             .min()
             .map(|(_, id)| id)
-            .or_else(|| self.agents_spare().next())
+            .or_else(|| spare().next())
             .cloned()
     }
 

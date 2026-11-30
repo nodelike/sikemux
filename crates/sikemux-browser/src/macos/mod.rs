@@ -72,7 +72,8 @@ const TITLE_KEY_PATH: &str = "title";
 const RESPONSIVE_KEY_PATH: &str = "_webProcessIsResponsive";
 
 struct NativeTab {
-    agent_id: String,
+    owner_agent_id: String,
+    events: Arc<dyn TabEvents>,
     webview: Retained<WKWebView>,
     _delegate: Retained<TabUiDelegate>,
     _navigation: Retained<TabNavigationDelegate>,
@@ -320,7 +321,7 @@ pub fn open(
     let delegate = TabUiDelegate::new(mtm, tab_id.clone(), events.clone());
     let download = TabDownloadDelegate::new(mtm, events.clone());
     let navigation = TabNavigationDelegate::new(mtm, events.clone(), download);
-    let address_observer = AddressObserver::new(mtm, events);
+    let address_observer = AddressObserver::new(mtm, events.clone());
     let watches_responsiveness = webview.respondsToSelector(sel!(_webProcessIsResponsive));
     // SAFETY: main thread. WebKit holds delegates and observers weakly, so the tab keeps
     // them alive in TABS, and `Drop` removes the observers before letting go.
@@ -348,7 +349,8 @@ pub fn open(
         tabs.borrow_mut().insert(
             tab_id,
             NativeTab {
-                agent_id,
+                owner_agent_id: agent_id,
+                events,
                 webview: webview.clone(),
                 _delegate: delegate,
                 _navigation: navigation,

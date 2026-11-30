@@ -268,6 +268,13 @@ pub(crate) async fn answer_all(core: &Arc<Core>, mut params: AnswersParams) -> R
             .iter()
             .filter(|letter| letter.question.agent_id == asker)
             .collect();
+        let mut released_urls: HashMap<String, Option<String>> = HashMap::new();
+        for letter in &own {
+            if let Some(call_tab) = &letter.question.tab {
+                let current_url = release_takeover_tab(core, &call_tab.tab_id).await;
+                released_urls.insert(letter.question.id.clone(), current_url);
+            }
+        }
         let sent = own
             .iter()
             .map(|letter| {
@@ -278,13 +285,23 @@ pub(crate) async fn answer_all(core: &Arc<Core>, mut params: AnswersParams) -> R
                     paths,
                     private,
                 } = letter;
-                let note = done.clone().unwrap_or_else(|| match &question.about {
+                let mut note = done.clone().unwrap_or_else(|| match &question.about {
                     Some(about) if !question.holds.is_empty() => format!(
                         "The person answered the question you asked; @{} has the answer to its own question too. Go on with it.",
                         about.name
                     ),
                     _ => "The person answered the question you asked; go on with it.".to_owned(),
                 });
+                if let Some(call_tab) = &question.tab {
+                    let live_url = released_urls
+                        .get(&question.id)
+                        .and_then(|url| url.as_deref())
+                        .unwrap_or(&call_tab.url);
+                    note.push_str(&format!(
+                        " Your browser tab ({}) has been handed back at {live_url}; you can resume driving it immediately.",
+                        call_tab.tab_id
+                    ));
+                }
                 (
                     answered(question, &question.asked, *private),
                     text.clone(),

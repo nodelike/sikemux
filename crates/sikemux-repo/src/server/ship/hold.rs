@@ -322,6 +322,7 @@ fn held_call(core: &Core, hold: &Hold) -> PersonCall {
         more_pages: Vec::new(),
         shown_in: Vec::new(),
         link: None,
+        tab: None,
         question,
         headline: String::new(),
         context: hold.why.clone(),

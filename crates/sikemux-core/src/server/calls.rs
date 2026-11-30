@@ -574,6 +574,7 @@ calls! { core, client, method, params;
         person_calls::answer_questions(&core, &client.peer, questions::AnswersParams { answers: vec![params] }).await?
     },
     "answerQuestions" = AnswerQuestions: Full, counted => person_calls::answer_questions(&core, &client.peer, params).await?,
+    "takeoverTabClosed" = TakeoverTabClosed: Owner => questions::takeover_tab_closed(&core, params.agent_id, params.tab_id).await,
     "allowShip" = AllowShip: Full, counted => person_calls::answer_hold(&core, &client.peer, params, person_calls::HOLD_ALLOW).await?,
     "refuseShip" = RefuseShip: Full, counted => person_calls::answer_hold(&core, &client.peer, params, person_calls::HOLD_REFUSE).await?,
     "letShipGo" = LetShipGo: Full => Err("this action can't be always allowed; its place's level is set on the Playbook")?,

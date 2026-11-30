@@ -89,3 +89,22 @@ pub(crate) fn untouched(tab_id: &str) {
         tabs.remove(tab_id);
     }
 }
+
+/// Clears both the post-typing cooldown and touched state on explicit hand-back
+/// so the owning agent can resume driving the tab immediately.
+pub(crate) fn release_person_lock(tab_id: &str) {
+    TYPED.locked().retain(|(id, _)| id != tab_id);
+    untouched(tab_id);
+}
+
+#[cfg(test)]
+pub(crate) fn note_typed_for_test(tab_id: &str) {
+    TOUCHED
+        .locked()
+        .get_or_insert_with(HashSet::new)
+        .insert(tab_id.to_owned());
+    let now = Instant::now();
+    let mut typed = TYPED.locked();
+    typed.retain(|(id, _)| id != tab_id);
+    typed.push((tab_id.to_owned(), now));
+}

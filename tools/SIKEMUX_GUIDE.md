@@ -491,7 +491,12 @@ while that agent is in front.
 
 A tab the person typed in during the last minute, such as one they are paying
 or signing in on, is never moved: navigating or reloading it is refused, so
-open a new tab instead.
+open a new tab instead. When a page needs human input (CAPTCHA, OTP, sign-in,
+2FA or manual verification), do not pause in prose waiting for them to find
+your tab — raise `ask` with `kind: "do"`, a short `title`, and `tabId`
+(leaving `tabId` out auto-captures your active tab), then end your turn. That
+pins the live tab across turn end and memory pressure, routes it straight to
+the person, and hands it back with zero wait once they finish.
 
 Every browser tool takes an optional `tabId` so you can read and drive multiple
 tabs in parallel without switching the active tab. Keep to a few tabs and close
@@ -1075,6 +1080,11 @@ only in `ask`; do not write it out in your reply too.
   it from there, such as `"$(cat 'path')"` in a command, and never print it,
   echo it or write it anywhere. Codex's request_user_input questions marked
   secret go the same way.
+- `kind: "do"` with `tabId` (or omitted while you have a live web tab open)
+  pins that browser tab for human takeover and goes straight to the person
+  while copying your lead, for CAPTCHAs, OTPs, logins and manual web steps.
+  End your turn; once the person finishes, the tab returns to you ready to
+  resume immediately.
 
 A call stays open, in the rail, the notch and on the person's phone, until it
 is answered on the call itself. That answer reaches you as `<question-answer>`

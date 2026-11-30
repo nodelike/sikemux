@@ -195,6 +195,7 @@ impl Raise {
             more_pages: Vec::new(),
             shown_in: Vec::new(),
             link: None,
+            tab: None,
             question: self.question,
             headline: String::new(),
             context: self.context,

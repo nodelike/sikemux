@@ -131,6 +131,9 @@ fn read(
             continue;
         };
         if !at_rest(core, &agent, &turn, &waited) {
+            if let Some(until) = super::goals::live_page_grace_until(core, &agent.id) {
+                next = Some(next.map_or(until, |next| next.min(until)));
+            }
             continue;
         }
         let wrote = core.seen().person_at(&agent.id).unwrap_or_default();
@@ -171,6 +174,7 @@ fn at_rest(
         || waited.contains(&agent.id)
         || core.seen().viewed(&agent.id)
         || super::goals::has_live_page(core, &agent.id)
+        || core.harness().questions.has_open_tab_ask(&agent.id)
     {
         return false;
     }
@@ -393,6 +397,8 @@ mod tests {
         assert!(!at_rest(&core, &worker, &turn, &waited));
         use crate::server::part::Part;
         core.goals().client_gone(&core, client);
+        assert!(!at_rest(&core, &worker, &turn, &waited));
+        core.goals().expire_grace_for_test();
         assert!(at_rest(&core, &worker, &turn, &waited));
     }
 

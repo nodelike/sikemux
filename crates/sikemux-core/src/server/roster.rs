@@ -786,6 +786,16 @@ fn closable(
             super::names::at_name(waiter)
         ));
     }
+    if core.harness().questions.has_open_tab_ask(&target.agent_id) {
+        let name = target
+            .name
+            .as_deref()
+            .map(super::names::at_name)
+            .unwrap_or_else(|| target.agent_id.clone());
+        return Err(format!(
+            "{name} has an open browser takeover ask waiting on the person, so closing it now would destroy its live tab"
+        ));
+    }
     if started_by(core, &target.agent_id, caller) {
         return Ok(target);
     }

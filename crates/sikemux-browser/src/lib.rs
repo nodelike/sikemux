@@ -178,6 +178,15 @@ pub struct BrowserSnapshot {
     pub active_tab_id: Option<String>,
 }
 
+/// A tab owned by another agent that is currently projected onto a host desk.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectedTab {
+    pub owner_agent_id: String,
+    pub tab: BrowserTab,
+    pub active_on_desk: bool,
+}
+
 /// Where the page area sits, in the main window's CSS pixels. The clips are
 /// how much of either side lies outside the stage and must not be drawn. The
 /// holes are app elements, like toasts, that must show through the page. The
@@ -312,4 +321,8 @@ pub trait TabEvents: Send + Sync + 'static {
     fn upload(&self) -> Option<Vec<PathBuf>>;
     fn document(&self, event: DocumentEvent);
     fn health(&self, stall: Option<TabStall>);
+    /// The desk currently displaying this tab, when it may differ from its owning agent.
+    fn display_desk(&self) -> Option<String> {
+        None
+    }
 }

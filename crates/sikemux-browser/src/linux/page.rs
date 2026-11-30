@@ -109,7 +109,7 @@ pub(crate) fn attach(webview: &WebView, agent_id: &str, tab_id: &str, events: Ar
         abort_evals(view_key(view), "the tab went away");
     });
     crate::linux::dialogs::attach(webview, tab_id, events.clone());
-    let hung = events;
+    let hung = events.clone();
     webview.connect_is_web_process_responsive_notify(move |view| {
         hung.health((!view.is_web_process_responsive()).then_some(TabStall::Unresponsive));
     });
@@ -119,14 +119,17 @@ pub(crate) fn attach(webview: &WebView, agent_id: &str, tab_id: &str, events: Ar
         }
         glib::Propagation::Proceed
     });
-    let (agent_id, tab_id) = (agent_id.to_owned(), tab_id.to_owned());
+    let (owner_agent_id, tab_id) = (agent_id.to_owned(), tab_id.to_owned());
     webview.connect_key_press_event(move |_, event| {
         let Some(shortcut) = chord_of(event) else {
             return glib::Propagation::Proceed;
         };
         if let Some(send) = SHORTCUT.get() {
+            let agent_id = events
+                .display_desk()
+                .unwrap_or_else(|| owner_agent_id.clone());
             send(BrowserShortcut {
-                agent_id: agent_id.clone(),
+                agent_id,
                 tab_id: tab_id.clone(),
                 ..shortcut
             });

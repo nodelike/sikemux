@@ -92,8 +92,15 @@ fn waits_in_reply(core: &Arc<Core>, agent_id: &str) {
     state.unwoken.insert(agent_id.to_owned(), false);
     drop(state);
     let lead = (core.names().name(&to)).map_or("your lead".to_owned(), |name| format!("@{name}"));
+    let browser_nudge = super::super::goals::first_live_page(core, agent_id).map(|page| {
+        format!(
+            " You have a live browser tab open ({}, {}); if you are waiting on the person to sign in, solve a CAPTCHA/OTP, or act in that tab, call `ask` with `kind: \"do\"`, a short `title`, and `tabId: \"{}\"` (then end your turn) instead of pausing in chat — that pins your tab and lets them take it over directly.",
+            page.id, page.url, page.id
+        )
+    });
     let text = format!(
-        "Your turn ended saying you wait, but nothing is set to wake you, so you would sit until someone writes to you. If you wait on something, set trigger_add for it now: process, agent or ci when it is one, else every with a check that prints once it is ready, and a timeout. A repeating check that already fired is no wait unless the turn it prompted ended saying you still wait, so remove it and set it again. If it is not yours to wait on, say plainly what is left for {lead} and end your turn."
+        "Your turn ended saying you wait, but nothing is set to wake you, so you would sit until someone writes to you. If you wait on something, set trigger_add for it now: process, agent or ci when it is one, else every with a check that prints once it is ready, and a timeout. A repeating check that already fired is no wait unless the turn it prompted ended saying you still wait, so remove it and set it again. If it is not yours to wait on, say plainly what is left for {lead} and end your turn.{}",
+        browser_nudge.unwrap_or_default()
     );
     let (core, agent_id) = (core.clone(), agent_id.to_owned());
     tokio::spawn(async move {

@@ -450,6 +450,8 @@ impl Workbench {
             "page.show" => return self.show_page(request, answer, cx),
             "ui.open" => return self.ui_open(request, answer, cx),
             "theme.set" => return self.theme_set(request, answer, cx),
+            "browser.takeover.pin" => return self.takeover_pin(request, answer, cx),
+            "browser.takeover.release" => return self.takeover_release(request, answer, cx),
             _ => {}
         }
         let is_sim = is_sim_method(&request.method);
@@ -771,6 +773,71 @@ impl Workbench {
             };
             answer(shown.await);
         });
+    }
+
+    fn takeover_pin(
+        &self,
+        request: HarnessRequest,
+        answer: impl FnOnce(Result<Value, String>) + Send + 'static,
+        cx: &App,
+    ) {
+        let Some(agent_id) = request.agent_id else {
+            return answer(Ok(json!({ "tab": null })));
+        };
+        let Some(engine) = self.desks.read(cx).engine.clone() else {
+            return answer(Ok(json!({ "tab": null })));
+        };
+        let requested = request
+            .params
+            .get("tabId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        let resolved = match requested {
+            Some(tab_id) => match engine.page(&agent_id, tab_id) {
+                Some(page) => Some((tab_id.to_owned(), page)),
+                None => {
+                    return answer(Err(format!(
+                        "tab {tab_id} is not one of your open browser tabs"
+                    )));
+                }
+            },
+            None => engine.active_tab_id(&agent_id).and_then(|tab_id| {
+                let page = engine.page(&agent_id, &tab_id)?;
+                let valid = !page.url.is_empty()
+                    && page.url != sikemux_browser::BLANK_URL
+                    && !engine.shows_page(&page.url);
+                valid.then_some((tab_id, page))
+            }),
+        };
+        let tab = resolved.map(|(tab_id, page)| {
+            engine.pin_takeover(&tab_id);
+            sikemux_view::calls::CallTab {
+                agent_id,
+                tab_id,
+                profile_id: page.profile_id,
+                url: page.url,
+            }
+        });
+        answer(Ok(json!({ "tab": tab })));
+    }
+
+    fn takeover_release(
+        &self,
+        request: HarnessRequest,
+        answer: impl FnOnce(Result<Value, String>) + Send + 'static,
+        cx: &App,
+    ) {
+        let Some(tab_id) = request.params.get("tabId").and_then(Value::as_str) else {
+            return answer(Ok(json!({ "currentUrl": null })));
+        };
+        let current_url = self
+            .desks
+            .read(cx)
+            .engine
+            .as_ref()
+            .and_then(|engine| engine.release_takeover(tab_id));
+        answer(Ok(json!({ "currentUrl": current_url })));
     }
 }
 

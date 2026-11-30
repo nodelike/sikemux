@@ -52,6 +52,9 @@ pub(super) struct Question {
     /// Where a do call's task is done, or the change a look call shows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) link: Option<CallLink>,
+    /// Live browser tab attached to a do call for zero-reload human takeover.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) tab: Option<CallTab>,
     /// What the asker, or the agent it is about, opened for the person just before.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) opened: Vec<CallOpened>,
@@ -167,6 +170,7 @@ impl Question {
             more_pages: self.more_pages.clone(),
             shown_in: Vec::new(),
             link: self.link.clone(),
+            tab: self.tab.clone(),
             question: self.text.clone(),
             headline: String::new(),
             context: None,
@@ -353,6 +357,7 @@ pub(super) struct Asked {
     pub(super) about: Option<CallAsker>,
     pub(super) pages: Vec<CallPage>,
     pub(super) link: Option<CallLink>,
+    pub(super) tab: Option<CallTab>,
     pub(super) approval: Option<Approval>,
     pub(super) dialog: Option<String>,
 }
@@ -427,6 +432,14 @@ impl Questions {
             .open
             .iter()
             .any(|question| question.agent_id == agent_id)
+    }
+
+    pub(crate) fn has_open_tab_ask(&self, agent_id: &str) -> bool {
+        self.state
+            .locked()
+            .open
+            .iter()
+            .any(|question| question.agent_id == agent_id && question.tab.is_some())
     }
 
     /// The open questions changed: the window is told, and they are kept.

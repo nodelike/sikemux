@@ -128,7 +128,10 @@ impl TabEvents for TabListener {
                     agent.cleared.take_if(|(tab, _)| *tab == self.tab_id);
                     agent.scroll_y.remove(&self.tab_id)
                 });
-            manager.clear_foot(&self.agent_id);
+            let desk = manager
+                .display_desk(&self.tab_id)
+                .unwrap_or_else(|| self.agent_id.clone());
+            manager.clear_foot(&desk);
             if let Some((view, y)) = view.clone().zip(saved_scroll).filter(|(_, y)| *y > 0.0) {
                 let script = format!(
                     "window.scrollTo({{ top: {}, behavior: 'instant' }});",
@@ -174,9 +177,10 @@ impl TabEvents for TabListener {
             opener,
         };
         let manager = self.manager.upgrade()?;
+        let projected_to = manager.projected_to(&self.tab_id);
         let fixed = manager.viewport(&self.agent_id, &self.tab_id);
         let profile = manager.tab_profile(&self.agent_id, &self.tab_id);
-        let (_, tab) = manager
+        let (new_tab_id, tab) = manager
             .add_tab_in_profile(
                 &self.agent_id,
                 &url,
@@ -187,6 +191,9 @@ impl TabEvents for TabListener {
                 profile,
             )
             .ok()?;
+        if let Some(target_desk) = projected_to {
+            let _ = manager.project_tab(&new_tab_id, &target_desk);
+        }
         Some(tab)
     }
 
@@ -269,5 +276,14 @@ impl TabEvents for TabListener {
         if stall == Some(TabStall::Crashed) {
             self.note(|page| page.loading = false);
         }
+    }
+
+    fn display_desk(&self) -> Option<String> {
+        Some(
+            self.manager
+                .upgrade()
+                .and_then(|manager| manager.display_desk(&self.tab_id))
+                .unwrap_or_else(|| self.agent_id.clone()),
+        )
     }
 }

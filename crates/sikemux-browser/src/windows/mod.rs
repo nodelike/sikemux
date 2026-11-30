@@ -849,7 +849,7 @@ fn listen(
                 )
                 .map_err(|error| error.message())?;
         }
-        page::listen_for_shortcuts(page, agent_id, tab_id)?;
+        page::listen_for_shortcuts(page, agent_id, tab_id, events.clone())?;
         dialogs::listen(page, tab_id, events)?;
     }
     Ok(())

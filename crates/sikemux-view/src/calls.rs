@@ -98,6 +98,17 @@ pub struct CallLink {
     pub url: String,
 }
 
+/// A live browser tab attached to a do call so the person can take it over without reload.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CallTab {
+    pub agent_id: String,
+    pub tab_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
+    pub url: String,
+}
+
 /// A file or diff the asker opened for the person before asking, as it stood then.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "kind")]
@@ -284,6 +295,9 @@ pub struct PersonCall {
     /// Where a do call's task is done, or the change a look call shows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link: Option<CallLink>,
+    /// Live browser tab held for human takeover on a do call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab: Option<CallTab>,
     /// The decision, in one line; on a do call, what to do; on a look call, what to look at.
     pub question: String,
     /// The question where one line shows: its first words, without what marks them up.

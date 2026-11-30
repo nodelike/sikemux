@@ -399,6 +399,10 @@ pub(crate) enum Heard {
         title: String,
         group: Option<(String, String)>,
     },
+    TakeoverTabClosed {
+        owner_agent_id: String,
+        tab_id: String,
+    },
 }
 
 impl Desks {
@@ -980,6 +984,13 @@ impl Host for DeskHost {
     fn shortcut(&self, shortcut: BrowserShortcut) {
         let _ = self.heard.send(Heard::Shortcut(shortcut));
     }
+
+    fn takeover_tab_closed(&self, owner_agent_id: &str, tab_id: &str) {
+        let _ = self.heard.send(Heard::TakeoverTabClosed {
+            owner_agent_id: owner_agent_id.to_owned(),
+            tab_id: tab_id.to_owned(),
+        });
+    }
 }
 
 /// Where the pages agents show on their desks are kept, drawn in the window's theme.
@@ -1092,7 +1103,7 @@ impl Surface for DeskPage {
 
     #[cfg(target_os = "macos")]
     fn responder(&self) -> Option<gpui_native_view::Retained<gpui_native_view::NSView>> {
-        self.engine.active_view(&self.agent).ok()?.1.view_here()
+        self.engine.displayed_view(&self.agent).ok()?.1.view_here()
     }
 }
 
@@ -1267,6 +1278,23 @@ impl Workbench {
                     });
                 })
                 .detach();
+            }
+            Heard::TakeoverTabClosed {
+                owner_agent_id,
+                tab_id,
+            } => {
+                let told = crate::core::Target::here(&self.asks)
+                    .request_typed::<call::TakeoverTabClosed>(
+                        sikemux_calls::questions::TakeoverTabClosedParams {
+                            agent_id: owner_agent_id,
+                            tab_id,
+                        },
+                    );
+                cx.foreground_executor()
+                    .spawn(async move {
+                        let _ = told.await;
+                    })
+                    .detach();
             }
         }
     }
@@ -2297,7 +2325,7 @@ impl Workbench {
                     .and_then(|strip| strip.active_tab_id.clone());
                 match shown {
                     Some(page) => {
-                        self.with_engine(cx, |engine| engine.close_tab(&agent, &page));
+                        self.with_engine(cx, |engine| engine.close_tab_by_person(&agent, &page));
                         true
                     }
                     None => false,
@@ -3191,7 +3219,9 @@ fn head(
             pin_action,
             ui::spot(|| format!("desk-close-{agent}-{}", page.title)),
             cx.listener(move |bench, _, _, cx| {
-                bench.with_engine(cx, |engine| engine.close_tab(&close_agent, &close_tab))
+                bench.with_engine(cx, |engine| {
+                    engine.close_tab_by_person(&close_agent, &close_tab)
+                })
             }),
             cx,
         )
@@ -4393,9 +4423,8 @@ fn tab_menu(
                 .on_click(move |_, _, cx| {
                     let _ = bench.update(cx, |bench, cx| {
                         match &tab {
-                            Some(Err(page)) => {
-                                bench.with_engine(cx, |engine| engine.close_tab(&agent, page))
-                            }
+                            Some(Err(page)) => bench
+                                .with_engine(cx, |engine| engine.close_tab_by_person(&agent, page)),
                             Some(Ok(item)) => bench.close_desk_item(&agent, item.clone(), cx),
                             None => bench.close_simulator(&agent, cx),
                         }

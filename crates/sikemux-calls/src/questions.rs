@@ -30,3 +30,10 @@ pub struct AnswerParams {
 pub struct AnswersParams {
     pub answers: Vec<AnswerParams>,
 }
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TakeoverTabClosedParams {
+    pub agent_id: String,
+    pub tab_id: String,
+}

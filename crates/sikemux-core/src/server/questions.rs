@@ -30,8 +30,8 @@ use crate::cli::protocol::HarnessRequest;
 use crate::sessions::asked::may_hold_secret;
 use crate::text::{clipped, clipped_line};
 use sikemux_view::calls::{
-    CallAsker, CallKind, CallLink, CallOpened, CallOption, CallPage, CallState, PersonCall,
-    DO_DONE, DO_NOT_DOING, LOOK_SEEN,
+    CallAsker, CallKind, CallLink, CallOpened, CallOption, CallPage, CallState, CallTab,
+    PersonCall, DO_DONE, DO_NOT_DOING, LOOK_SEEN,
 };
 use sikemux_view::questions::{AgentQuestion, QuestionChoice, QuestionState};
 use sikemux_wire::protocol::WindowCall;
@@ -104,6 +104,7 @@ const MAX_ANSWERED: usize = 32;
 /// it counts as passing it over only once this long has gone by.
 const LEAD_GRACE_MS: u64 = 3_000;
 const WINDOW_ANSWER_WAIT: Duration = Duration::from_secs(10);
+const TAKEOVER_WINDOW_WAIT: Duration = Duration::from_secs(2);
 
 fn text_param(params: &Value, key: &str, max: usize) -> Result<Option<String>, String> {
     Ok(super::caller::text_param(params, key, max)?.map(|text| text.trim().to_owned()))
@@ -257,6 +258,7 @@ fn open(
                 || asked.approval.is_some()
                 || asked.dialog.is_some()
                 || asked.kind == Some(CallKind::Look)
+                || (asked.kind == Some(CallKind::Do) && asked.tab.is_some())
             {
                 Stage::Person { lead: None }
             } else {
@@ -276,6 +278,7 @@ fn open(
             page: asked.pages.first().cloned(),
             more_pages: asked.pages.iter().skip(1).cloned().collect(),
             link: asked.link,
+            tab: asked.tab,
             id: format!("question-{}", uuid::Uuid::new_v4().simple()),
             agent_id: agent_id.to_owned(),
             name: name.clone(),
@@ -423,6 +426,10 @@ pub(crate) async fn ask(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
     let look = kind == Some(CallKind::Look);
     let blocked = secret || (!look && flag("blocked")?.unwrap_or(true));
     let link = link_param(params.get("link"))?;
+    let tab_id_param = text_param(params, "tabId", 128)?;
+    if tab_id_param.is_some() && kind != Some(CallKind::Do) {
+        return Err("tabId is only supported on a do call (pass kind: \"do\")".into());
+    }
     let pages_wanted = pages_param(params)?;
     if let Some(form) = kind.and_then(form_choices) {
         formed(
@@ -437,6 +444,11 @@ pub(crate) async fn ask(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
         mark_pick(pick, &mut choices);
     }
     (core.harness().questions).keep_pictures(&request.project, &mut choices)?;
+    let tab = if kind == Some(CallKind::Do) {
+        resolve_and_pin_tab(core, &agent_id, tab_id_param.as_deref()).await?
+    } else {
+        None
+    };
     let about_wanted = text_param(params, "about", 200)?;
     let (about, held_question) = match &about_wanted {
         Some(wanted) => match handed_question(core, &agent_id, wanted) {
@@ -453,7 +465,7 @@ pub(crate) async fn ask(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
         pages.extend((about.as_ref()).and_then(|about| last_page_of(core, &about.agent_id)));
     }
     let unknown_pages: Vec<String> = unknown_pages.into_iter().filter_map(Result::err).collect();
-    let question = open(
+    let opened = open(
         core,
         &agent_id,
         &request.project,
@@ -467,14 +479,31 @@ pub(crate) async fn ask(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
             about,
             pages,
             link,
+            tab: tab.clone(),
             approval: None,
             dialog: None,
         }],
-    )?
-    .remove(0);
+    );
+    let question = match opened {
+        Ok(mut list) => list.remove(0),
+        Err(error) => {
+            if let Some(call_tab) = &tab {
+                release_takeover_tab(core, &call_tab.tab_id).await;
+            }
+            return Err(error);
+        }
+    };
     link_pages(core, &question).await;
     hold_for(core, &question, held_question.as_deref());
     hand_to_lead(core, &question).await;
+    if let (Some(call_tab), Some(lead_id)) = (&question.tab, reachable_lead(core, &agent_id)) {
+        let title = question.header.as_deref().unwrap_or(&question.text);
+        let notice = format!(
+            "@{} raised a live browser takeover ask straight to the person ({title}: {}; tab {}, ask {}).",
+            question.name, call_tab.url, call_tab.tab_id, question.id
+        );
+        let _ = messages::from_sikemux(core, lead_id, notice).await;
+    }
     let question = core
         .harness()
         .questions
@@ -485,14 +514,18 @@ pub(crate) async fn ask(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
         .find(|open| open.id == question.id)
         .cloned()
         .unwrap_or(question);
-    Ok(json!({
+    let mut answer = json!({
         "questionId": question.id,
         "askedOf": match &question.stage {
             Stage::Lead { lead_name, .. } => super::names::at_name(lead_name),
             Stage::Person { .. } => "the person".to_owned(),
         },
         "note": left_off(sent_note(&question), about_wanted.filter(|_| question.about.is_none()), &unknown_pages),
-    }))
+    });
+    if let (Some(call_tab), Some(object)) = (&question.tab, answer.as_object_mut()) {
+        object.insert("tabId".into(), json!(call_tab.tab_id));
+    }
+    Ok(answer)
 }
 
 /// Changes or withdraws the open question `id` that `agent_id` asked, as the edit of an ask says;
@@ -531,7 +564,7 @@ async fn edit(
     let pages = (pages_param(params)?.iter())
         .map(|id| page_of(core, id).ok_or(format!("no page {id} to show")))
         .collect::<Result<Vec<_>, _>>()?;
-    let question = {
+    let edited = {
         let questions = &core.harness().questions;
         let mut state = questions.state.locked();
         let at = own_call(&state.open, agent_id, id)?;
@@ -550,47 +583,61 @@ async fn edit(
                 });
             }
             questions.changed(&mut state);
-            drop(state);
+            Err((question, held_withdrawn))
+        } else {
+            let question = state.open.get_mut(at).ok_or("that call just closed")?;
+            if question.kind.and_then(form_choices).is_some()
+                && (choices.is_some() || pick.is_some())
+            {
+                return Err(
+                    "a do or look call's choices are fixed: edit its title, question, pages or link"
+                        .into(),
+                );
+            }
+            if let Some(text) = text {
+                question.asked = text.clone();
+                question.text = text;
+            }
+            if header.is_some() {
+                question.header = header;
+            }
+            if let Some(choices) = choices {
+                question.choices = choices;
+            }
+            if let Some(pick) = pick {
+                mark_pick(pick, &mut question.choices);
+            }
+            if !pages.is_empty() {
+                question.page = pages.first().cloned();
+                question.more_pages = pages.into_iter().skip(1).collect();
+            }
+            if link.is_some() {
+                question.link = link;
+            }
+            let question = question.clone();
+            questions.changed(&mut state);
+            Ok(question)
+        }
+    };
+    let question = match edited {
+        Ok(question) => question,
+        Err((question, held_withdrawn)) => {
             if let Some(lead) = question.lead_id() {
                 messages::withdraw(core, lead, &question.id);
+            }
+            if let Some(call_tab) = &question.tab {
+                release_takeover_tab(core, &call_tab.tab_id).await;
             }
             for held in &held_withdrawn {
                 if let Some(lead) = held.lead_id() {
                     messages::withdraw(core, lead, &held.id);
                 }
+                if let Some(call_tab) = &held.tab {
+                    release_takeover_tab(core, &call_tab.tab_id).await;
+                }
             }
             return Ok(json!({ "withdrawn": question.id }));
         }
-        let question = state.open.get_mut(at).ok_or("that call just closed")?;
-        if question.kind.and_then(form_choices).is_some() && (choices.is_some() || pick.is_some()) {
-            return Err(
-                "a do or look call's choices are fixed: edit its title, question, pages or link"
-                    .into(),
-            );
-        }
-        if let Some(text) = text {
-            question.asked = text.clone();
-            question.text = text;
-        }
-        if header.is_some() {
-            question.header = header;
-        }
-        if let Some(choices) = choices {
-            question.choices = choices;
-        }
-        if let Some(pick) = pick {
-            mark_pick(pick, &mut question.choices);
-        }
-        if !pages.is_empty() {
-            question.page = pages.first().cloned();
-            question.more_pages = pages.into_iter().skip(1).collect();
-        }
-        if link.is_some() {
-            question.link = link;
-        }
-        let question = question.clone();
-        questions.changed(&mut state);
-        question
     };
     link_pages(core, &question).await;
     Ok(json!({ "edited": question.id }))
@@ -841,6 +888,7 @@ pub(crate) fn put_to_person(
             about: None,
             pages: Vec::new(),
             link: None,
+            tab: None,
             approval: Some(approval),
             dialog: None,
         }],
@@ -876,6 +924,7 @@ pub(crate) fn ask_for_dialog(
             about: None,
             pages: Vec::new(),
             link: None,
+            tab: None,
             approval: None,
             dialog: Some(dialog),
         }],
@@ -939,6 +988,7 @@ pub(crate) fn ask_from_cli(core: &Arc<Core>, agent_id: &str, input: &Value) -> S
                 about: None,
                 pages: Vec::new(),
                 link: None,
+                tab: None,
                 approval: None,
                 dialog: None,
             })
@@ -971,4 +1021,146 @@ pub(crate) fn ask_from_cli(core: &Arc<Core>, agent_id: &str, input: &Value) -> S
     format!(
         "Sikemux put this question to {to} in place of this tool, so do not ask it again. Stop here and end your turn without guessing: the answer comes to you as your next message."
     )
+}
+
+/// Resolves and pins `requested_tab_id` (or the calling agent's active open browser tab when
+/// omitted) in the host window's `BrowserManager`.
+async fn resolve_and_pin_tab(
+    core: &Arc<Core>,
+    agent_id: &str,
+    requested_tab_id: Option<&str>,
+) -> Result<Option<CallTab>, String> {
+    if core.window().is_open() {
+        let request = json!({
+            "id": format!("takeover-pin-{}", uuid::Uuid::new_v4().simple()),
+            "project": "/",
+            "agentId": agent_id,
+            "method": "browser.takeover.pin",
+            "params": { "tabId": requested_tab_id },
+        });
+        if let Ok(call) = core.window().call(
+            WindowCall::Harness { request },
+            "pin browser tab for takeover",
+            false,
+            Some(agent_id),
+        ) {
+            let id = call.id;
+            match tokio::time::timeout(TAKEOVER_WINDOW_WAIT, call.answer).await {
+                Ok(Ok(Ok(value))) => {
+                    return match value.get("tab") {
+                        Some(Value::Null) | None => Ok(None),
+                        Some(tab) => serde_json::from_value::<CallTab>(tab.clone())
+                            .map(Some)
+                            .map_err(|error| format!("invalid browser tab info: {error}")),
+                    };
+                }
+                Ok(Ok(Err(error))) => return Err(error),
+                Ok(Err(_)) => {}
+                Err(_) => core.window().forget(id),
+            }
+        }
+    }
+    match super::goals::desk_page_of(core, agent_id, requested_tab_id) {
+        Some(page) if page.url != "about:blank" => Ok(Some(CallTab {
+            agent_id: agent_id.to_owned(),
+            tab_id: page.id,
+            profile_id: None,
+            url: page.url,
+        })),
+        _ if requested_tab_id.is_some() => {
+            Err("that tabId is not one of your open browser tabs".into())
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Releases the takeover pin, unprojects the tab back to its owner, and lifts person locks so
+/// the agent can resume driving the tab immediately. Returns the tab's latest URL if still open.
+pub(super) async fn release_takeover_tab(core: &Arc<Core>, tab_id: &str) -> Option<String> {
+    if !core.window().is_open() {
+        return None;
+    }
+    let request = json!({
+        "id": format!("takeover-release-{}", uuid::Uuid::new_v4().simple()),
+        "project": "/",
+        "agentId": null,
+        "method": "browser.takeover.release",
+        "params": { "tabId": tab_id },
+    });
+    let Ok(call) = core.window().call(
+        WindowCall::Harness { request },
+        "release browser takeover tab",
+        false,
+        None,
+    ) else {
+        return None;
+    };
+    let id = call.id;
+    match tokio::time::timeout(TAKEOVER_WINDOW_WAIT, call.answer).await {
+        Ok(Ok(Ok(value))) => value
+            .get("currentUrl")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        Ok(Ok(Err(_))) | Ok(Err(_)) => None,
+        Err(_) => {
+            core.window().forget(id);
+            None
+        }
+    }
+}
+
+/// The person manually closed a pinned takeover tab while its ask was still open: close the open
+/// ask(s) referencing it and immediately wake the owning agent with `tab_closed_by_person`.
+pub(crate) async fn takeover_tab_closed(core: &Arc<Core>, agent_id: String, tab_id: String) {
+    let closed: Vec<Question> = {
+        let questions = &core.harness().questions;
+        let mut state = questions.state.locked();
+        let mut removed = Vec::new();
+        let mut held_ids = HashSet::new();
+        state.open.retain(|question| {
+            let matches = question.tab.as_ref().is_some_and(|tab| {
+                tab.tab_id == tab_id
+                    && (agent_id.is_empty()
+                        || tab.agent_id == agent_id
+                        || question.agent_id == agent_id)
+            });
+            if matches {
+                held_ids.extend(question.holds.iter().cloned());
+                removed.push(question.clone());
+                false
+            } else {
+                true
+            }
+        });
+        if !held_ids.is_empty() {
+            state.open.retain(|question| {
+                if held_ids.contains(&question.id) {
+                    removed.push(question.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        if !removed.is_empty() {
+            questions.changed(&mut state);
+        }
+        removed
+    };
+    for question in closed {
+        if let Some(lead) = question.lead_id() {
+            messages::withdraw(core, lead, &question.id);
+        }
+        let title = question.header.as_deref().unwrap_or(&question.text);
+        let text = format!(
+            "tab_closed_by_person: The person closed browser tab {tab_id} tied to your open ask \"{title}\" before completing it. Do not wait on that tab; check whether to open a new tab, re-ask, or report back to your lead."
+        );
+        let _ = messages::work_from_sikemux(
+            core,
+            question.agent_id,
+            text,
+            "because the person closed your takeover browser tab",
+        )
+        .await;
+    }
 }
