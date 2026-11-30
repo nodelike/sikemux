@@ -115,6 +115,12 @@ pub struct PlaybookTab {
     opened: HashSet<String>,
     /// Sensitive rule/fact entry ids the person clicked to reveal in this tab.
     revealed: HashSet<u64>,
+    /// Whether the quiet dreaming strip at the top of Rules is expanded into the dream log.
+    dream_log_open: bool,
+    /// Dream change ids whose before/after diff is expanded in the dream log.
+    dream_changes_open: HashSet<String>,
+    /// Entry ids currently running an on-demand staleness check.
+    checking_stale: HashSet<u64>,
     new_trigger: Option<new_trigger::NewTrigger>,
     _typing: Vec<Subscription>,
 }
@@ -221,6 +227,67 @@ impl Workbench {
                 settings.revealed.insert(id);
             }
         }
+        self.parts.redraw_stage(cx);
+    }
+
+    pub(super) fn toggle_dream_log(&mut self, folder: &str, cx: &mut Context<Self>) {
+        if let Some(settings) = self.project_settings.get_mut(folder) {
+            settings.dream_log_open = !settings.dream_log_open;
+        }
+        self.parts.redraw_stage(cx);
+    }
+
+    pub(super) fn toggle_dream_change(
+        &mut self,
+        folder: &str,
+        change_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(settings) = self.project_settings.get_mut(folder) {
+            if !settings.dream_changes_open.remove(&change_id) {
+                settings.dream_changes_open.insert(change_id);
+            }
+        }
+        self.parts.redraw_stage(cx);
+    }
+
+    pub(super) fn set_checking_stale(
+        &mut self,
+        folder: &str,
+        id: u64,
+        checking: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(settings) = self.project_settings.get_mut(folder) {
+            if checking {
+                settings.checking_stale.insert(id);
+            } else {
+                settings.checking_stale.remove(&id);
+            }
+        }
+        self.parts.redraw_stage(cx);
+    }
+
+    pub(super) fn apply_dream_state(
+        &mut self,
+        folder: &str,
+        dreaming: sikemux_view::playbook::DreamState,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(Some(playbook)) = self.playbooks.get_mut(folder) {
+            playbook.dreaming = Some(dreaming);
+        }
+        self.reload_playbook(folder, cx);
+        self.parts.redraw_stage(cx);
+    }
+
+    pub(super) fn apply_playbook(
+        &mut self,
+        folder: &str,
+        playbook: Playbook,
+        cx: &mut Context<Self>,
+    ) {
+        self.playbooks.insert(folder.to_owned(), Some(playbook));
         self.parts.redraw_stage(cx);
     }
 
@@ -379,6 +446,9 @@ fn make(bench: &mut Workbench, folder: String, window: &mut Window, cx: &mut Con
             spaces,
             opened: HashSet::new(),
             revealed: HashSet::new(),
+            dream_log_open: false,
+            dream_changes_open: HashSet::new(),
+            checking_stale: HashSet::new(),
             new_trigger: None,
             _typing: vec![saving, filtering],
         },
@@ -667,7 +737,14 @@ pub fn pane(
             .on_click(move |_, _, cx| cx.reveal_path(&revealed)),
         );
     let body: Vec<AnyElement> = match settings.page {
-        Page::Rules => rules::page(playbook, folder, &settings.revealed, &this, cx),
+        Page::Rules => rules::page(
+            playbook,
+            folder,
+            &settings.revealed,
+            &settings.checking_stale,
+            &this,
+            cx,
+        ),
         Page::Places => places::page(settings, playbook, folder, &this, cx),
         Page::Landing => landing::page(playbook, folder, &this, cx),
         Page::Automation => automation::page(settings, playbook, folder, &this, cx),
@@ -677,27 +754,52 @@ pub fn pane(
         Page::Git => vec![git(bench, settings, folder, &this, cx)],
         Page::Config => vec![config(settings, folder, &this, cx)],
     };
+    let sheet = div()
+        .max_w(px(720.))
+        .flex()
+        .flex_col()
+        .gap(px(28.))
+        .px(px(28.))
+        .py(SPACE_6)
+        .children(body);
+    let content = if settings.page == Page::Rules {
+        let strip = rules::dream_strip(playbook, folder, settings.dream_log_open, &this, cx);
+        let log = settings
+            .dream_log_open
+            .then(|| rules::dream_log(playbook, folder, &settings.dream_changes_open, &this, cx));
+        div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .bg(rows::card_fill(cx))
+            .children(strip)
+            .child(
+                div()
+                    .id(SharedString::from(format!("project-settings-{folder}")))
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .children(log.flatten())
+                    .child(sheet),
+            )
+            .into_any_element()
+    } else {
+        div()
+            .id(SharedString::from(format!("project-settings-{folder}")))
+            .flex_1()
+            .min_w_0()
+            .overflow_y_scroll()
+            .bg(rows::card_fill(cx))
+            .child(sheet)
+            .into_any_element()
+    };
     ui::pane(cx)
         .flex()
         .child(side)
-        .child(
-            div()
-                .id(SharedString::from(format!("project-settings-{folder}")))
-                .flex_1()
-                .min_w_0()
-                .overflow_y_scroll()
-                .bg(rows::card_fill(cx))
-                .child(
-                    div()
-                        .max_w(px(720.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(28.))
-                        .px(px(28.))
-                        .py(SPACE_6)
-                        .children(body),
-                ),
-        )
+        .child(content)
         .into_any_element()
 }
 

@@ -41,6 +41,7 @@ use crate::text::to_keep;
 
 mod brief;
 mod check;
+mod dream;
 pub(crate) mod index;
 pub(crate) mod moving;
 mod now_check;
@@ -54,6 +55,7 @@ mod waiting;
 
 pub(crate) use brief::{after_compaction, brief, for_chat};
 pub(crate) use check::settle;
+pub(crate) use dream::{check_stale, dream_now, dream_state, dream_stop, dream_undo};
 pub(crate) use now_check::{set_aside, why as set_aside_why, SetAside};
 pub(crate) use personal_sync::{sync_personal, COLLECTION as PERSONAL_SYNC_COLLECTION};
 pub(crate) use promote::{promote, promote_all};
@@ -160,6 +162,9 @@ struct Held {
     /// Retired personal entries kept as tombstones for cross-host sync (`sync_id -> retired_at`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     tombstones: BTreeMap<String, u64>,
+    /// Reversible log of background memory consolidation ("Dreaming") runs.
+    #[serde(default, skip_serializing_if = "dream::DreamLog::is_empty")]
+    dream_log: dream::DreamLog,
 }
 
 impl Held {
@@ -188,6 +193,7 @@ impl Held {
             was: BTreeSet::new(),
             renumbered: BTreeMap::new(),
             tombstones: BTreeMap::new(),
+            dream_log: dream::DreamLog::default(),
         }
     }
 
@@ -232,6 +238,7 @@ impl Held {
                 .and_modify(|prev| *prev = (*prev).max(at))
                 .or_insert(at);
         }
+        self.dream_log.take_in(from.dream_log);
     }
 }
 
@@ -380,6 +387,8 @@ pub(crate) struct Memory {
     changes: Mutex<VecDeque<MemoryChange>>,
     /// In-memory SQLite FTS5/BM25 index over Rules, Knowledge, and Standing Decisions.
     index: index::MemoryIndex,
+    /// In-flight dreaming consolidation runs keyed by project store key.
+    dreaming: Mutex<HashMap<String, dream::RunningDream>>,
 }
 
 impl Memory {
@@ -412,6 +421,7 @@ impl Memory {
             rev: AtomicU64::new(1),
             changes: Mutex::default(),
             index: index::MemoryIndex::default(),
+            dreaming: Mutex::default(),
         }
     }
 
@@ -582,6 +592,7 @@ impl crate::server::part::Part for Memory {
         vec![
             crate::server::part::on_wake(core, |core| &core.memory().wake, woke),
             tokio::spawn(org::serve(core.clone())),
+            tokio::spawn(dream::serve(core.clone())),
         ]
     }
 
@@ -693,7 +704,9 @@ fn collect_index_docs(core: &Core, project: &str) -> Vec<index::IndexedDoc> {
         let state = core.memory().state.locked();
         for held in state.applying(project) {
             for rule in &held.rules {
-                if rule.superseded_by.is_some() {
+                if rule.superseded_by.is_some()
+                    || (rule.learned.agent.is_some() && rule.stale.is_some())
+                {
                     continue;
                 }
                 docs.push(index::IndexedDoc {
@@ -898,6 +911,7 @@ fn add(core: &Core, project: &str, new: NewMemory, learned: Learned) -> Result<u
         .ok_or("the store went while it was being written to")?;
     let sync_id = (store == Store::Personal).then(|| uuid::Uuid::new_v4().to_string());
     let updated_at = (store == Store::Personal).then_some(learned.at);
+    let is_agent = learned.agent.is_some();
     let (delta_kind, delta_text, delta_pin) = match new {
         NewMemory::Rule {
             sensitive,
@@ -907,6 +921,11 @@ fn add(core: &Core, project: &str, new: NewMemory, learned: Learned) -> Result<u
         } => {
             let sensitive = sensitive || crate::sessions::asked::may_hold_pii(&text);
             let line_text = crate::text::one_line(&text);
+            let (anchored_paths, anchored_sha) = if is_agent && store == Store::Project {
+                dream::anchor_for(project, &text, &[])
+            } else {
+                (Vec::new(), None)
+            };
             held.rules.push(MemoryRule {
                 id,
                 text,
@@ -919,6 +938,9 @@ fn add(core: &Core, project: &str, new: NewMemory, learned: Learned) -> Result<u
                 superseded_by: None,
                 sync_id,
                 updated_at,
+                anchored_paths,
+                anchored_sha,
+                stale: None,
             });
             ("Rule", line_text, pinned)
         }
@@ -932,10 +954,16 @@ fn add(core: &Core, project: &str, new: NewMemory, learned: Learned) -> Result<u
         } => {
             let sensitive = sensitive || crate::sessions::asked::may_hold_pii(&text);
             let line_text = crate::text::one_line(&text);
+            let about = abouts(about)?;
+            let (anchored_paths, anchored_sha) = if is_agent && store == Store::Project {
+                dream::anchor_for(project, &text, &about)
+            } else {
+                (Vec::new(), None)
+            };
             held.knowledge.push(Knowledge {
                 id,
                 text,
-                about: abouts(about)?,
+                about,
                 sensitive,
                 check: check.map(checked_check).transpose()?,
                 learned,
@@ -948,6 +976,8 @@ fn add(core: &Core, project: &str, new: NewMemory, learned: Learned) -> Result<u
                 superseded_by: None,
                 sync_id,
                 updated_at,
+                anchored_paths,
+                anchored_sha,
             });
             ("Knowledge", line_text, pinned)
         }
@@ -1210,6 +1240,12 @@ fn change(
                     let kept_id = note_id.unwrap_or(id);
                     delta_line = Some(format!("Rule #{kept_id}: {}", crate::text::one_line(&text)));
                     let sensitive = crate::sessions::asked::may_hold_pii(&text);
+                    let (anchored_paths, anchored_sha) =
+                        if by.agent.is_some() && store == Store::Project {
+                            dream::anchor_for(project, &text, &[])
+                        } else {
+                            (Vec::new(), None)
+                        };
                     held.rules.push(MemoryRule {
                         id: kept_id,
                         text,
@@ -1223,6 +1259,9 @@ fn change(
                         sync_id: (store == Store::Personal)
                             .then(|| uuid::Uuid::new_v4().to_string()),
                         updated_at: (store == Store::Personal).then_some(now),
+                        anchored_paths,
+                        anchored_sha,
+                        stale: None,
                     });
                 }
                 (Some(text), None) => {
@@ -1298,6 +1337,7 @@ fn change(
             );
         }
         let was_stale = known.stale.is_some();
+        let mut reanchor = false;
         if let Some(text) = text {
             if crate::sessions::asked::may_hold_pii(&text) {
                 known.sensitive = true;
@@ -1306,6 +1346,7 @@ fn change(
             known.learned = moving::reworded(&known.learned, by.clone());
             known.stale = None;
             known.checked = None;
+            reanchor = true;
         }
         if let Some(why) = wrong {
             known.stale = Some(Stale::Disputed {
@@ -1315,6 +1356,15 @@ fn change(
         }
         if let Some(about) = about {
             known.about = about;
+            reanchor = true;
+        }
+        if reanchor && known.learned.agent.is_some() && store == Store::Project {
+            let (paths, sha) = dream::anchor_for(project, &known.text, &known.about);
+            known.anchored_paths = paths;
+            known.anchored_sha = sha;
+            if matches!(known.stale, Some(Stale::CodeChanged { .. })) {
+                known.stale = None;
+            }
         }
         if let Some(pin) = update.pinned {
             known.pinned = pin;
@@ -1532,7 +1582,14 @@ pub(crate) fn for_playbook(core: &Core, project: &str, peer: &Peer) -> (Vec<Entr
                 text: rule.text.clone(),
                 learned: rule.learned.clone(),
                 knowledge: false,
-                stale: false,
+                stale: rule.learned.agent.is_some() && rule.stale.is_some(),
+                stale_reason: rule
+                    .stale
+                    .as_ref()
+                    .filter(|_| rule.learned.agent.is_some())
+                    .map(dream::stale_reason),
+                pinned: rule.pinned,
+                anchored_paths: rule.anchored_paths.clone(),
                 sensitive: rule.sensitive,
                 store: held.store,
                 moved: undoable(rule.id, &rule.moved),
@@ -1563,6 +1620,9 @@ pub(crate) fn for_playbook(core: &Core, project: &str, peer: &Peer) -> (Vec<Entr
                 learned: known.learned.clone(),
                 knowledge: true,
                 stale: known.stale.is_some(),
+                stale_reason: known.stale.as_ref().map(dream::stale_reason),
+                pinned: known.pinned,
+                anchored_paths: known.anchored_paths.clone(),
                 sensitive: known.sensitive,
                 store: held.store,
                 moved: undoable(known.id, &known.moved),
@@ -1623,6 +1683,9 @@ pub(crate) fn stale(core: &Core) -> Vec<StaleKnowledge> {
                 None => continue,
                 Some(Stale::Failed { since, why }) => (why.clone(), *since, None),
                 Some(Stale::Disputed { why, by }) => (why.clone(), by.at, by.agent.clone()),
+                Some(stale @ Stale::CodeChanged { since, .. }) => {
+                    (dream::stale_reason(stale), *since, None)
+                }
             };
             let project = match held.store {
                 Store::Project | Store::Org => match state.folder_of_store(held) {
@@ -2391,6 +2454,7 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
                     let stale = known.stale.as_ref().map(|stale| match stale {
                         Stale::Failed { why, .. } => why.clone(),
                         Stale::Disputed { why, by } => format!("{} said: {why}", said_by(by)),
+                        Stale::CodeChanged { .. } => dream::stale_reason(stale),
                     });
                     let mut entry = serde_json::Map::new();
                     entry.insert("id".into(), json!(known.id));

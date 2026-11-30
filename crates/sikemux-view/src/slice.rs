@@ -432,6 +432,15 @@ pub struct Decision {
     /// Newer decision id that replaced this decision; superseded decisions stay out of active briefs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub superseded_by: Option<u64>,
+    /// Repository-relative paths anchored to this decision.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub anchored_paths: Vec<String>,
+    /// Git HEAD SHA when `anchored_paths` were last verified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchored_sha: Option<String>,
+    /// Why this decision may be stale against the repository.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale: Option<crate::memory::Stale>,
 }
 
 impl Decision {

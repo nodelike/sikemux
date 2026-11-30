@@ -136,7 +136,10 @@ pub(super) fn as_shared(known: &Knowledge) -> Knowledge {
         moved.by.person = None;
     }
     known.checked = None;
-    if matches!(known.stale, Some(Stale::Failed { .. })) {
+    if matches!(
+        known.stale,
+        Some(Stale::Failed { .. } | Stale::CodeChanged { .. })
+    ) {
         known.stale = None;
     }
     known.sync_id = None;
@@ -154,8 +157,9 @@ fn with_local_checks(knowledge: Vec<Knowledge>, had: &[Knowledge]) -> Vec<Knowle
             if let Some(tested) = tested {
                 known.checked = tested.checked.clone();
                 if known.stale.is_none() {
-                    known.stale = (tested.stale.clone())
-                        .filter(|stale| matches!(stale, Stale::Failed { .. }));
+                    known.stale = (tested.stale.clone()).filter(|stale| {
+                        matches!(stale, Stale::Failed { .. } | Stale::CodeChanged { .. })
+                    });
                 }
             }
             known

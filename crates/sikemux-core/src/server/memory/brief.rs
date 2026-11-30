@@ -399,7 +399,10 @@ fn body(core: &Core, reader: Reader) -> Option<String> {
         let included_personal_knowledge = personal.included_knowledge;
         for held in state.applying(&project) {
             for rule in &held.rules {
-                if held.store == Store::Personal || rule.superseded_by.is_some() {
+                if held.store == Store::Personal
+                    || rule.superseded_by.is_some()
+                    || (rule.learned.agent.is_some() && rule.stale.is_some())
+                {
                     continue;
                 }
                 if rule.learned.agent.is_some() {
@@ -650,6 +653,9 @@ mod tests {
                 superseded_by: None,
                 sync_id: None,
                 updated_at: None,
+                anchored_paths: Vec::new(),
+                anchored_sha: None,
+                stale: None,
             });
         }
         personal.rules.push(MemoryRule {
@@ -664,6 +670,9 @@ mod tests {
             superseded_by: None,
             sync_id: None,
             updated_at: None,
+            anchored_paths: Vec::new(),
+            anchored_sha: None,
+            stale: None,
         });
         for i in 1..=12u64 {
             personal.knowledge.push(Knowledge {
@@ -682,6 +691,8 @@ mod tests {
                 superseded_by: None,
                 sync_id: None,
                 updated_at: None,
+                anchored_paths: Vec::new(),
+                anchored_sha: None,
             });
         }
         state.held.insert(PERSONAL.to_owned(), personal);
@@ -722,6 +733,9 @@ mod tests {
             pinned: true,
             supersedes: None,
             superseded_by: None,
+            anchored_paths: Vec::new(),
+            anchored_sha: None,
+            stale: None,
         };
         let line = format_decision(&decision, None);
         assert!(line.starts_with("- #388 [pinned] "), "{line}");

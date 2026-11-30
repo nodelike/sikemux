@@ -68,12 +68,18 @@ fn normalize_rule(rule: &MemoryRule, sync_id: &str, updated_at: u64) -> MemoryRu
         superseded_by: rule.superseded_by.map(|_| 0),
         sync_id: Some(sync_id.to_owned()),
         updated_at: Some(updated_at),
+        anchored_paths: rule.anchored_paths.clone(),
+        anchored_sha: rule.anchored_sha.clone(),
+        stale: match &rule.stale {
+            Some(Stale::Failed { .. } | Stale::CodeChanged { .. }) => None,
+            other => other.clone(),
+        },
     }
 }
 
 fn normalize_knowledge(known: &Knowledge, sync_id: &str, updated_at: u64) -> Knowledge {
     let stale = match &known.stale {
-        Some(Stale::Failed { .. }) => None,
+        Some(Stale::Failed { .. } | Stale::CodeChanged { .. }) => None,
         other => other.clone(),
     };
     Knowledge {
@@ -92,6 +98,8 @@ fn normalize_knowledge(known: &Knowledge, sync_id: &str, updated_at: u64) -> Kno
         superseded_by: known.superseded_by.map(|_| 0),
         sync_id: Some(sync_id.to_owned()),
         updated_at: Some(updated_at),
+        anchored_paths: known.anchored_paths.clone(),
+        anchored_sha: known.anchored_sha.clone(),
     }
 }
 
@@ -708,6 +716,9 @@ mod tests {
             superseded_by: None,
             sync_id: Some(sync_id.to_owned()),
             updated_at: Some(at),
+            anchored_paths: Vec::new(),
+            anchored_sha: None,
+            stale: None,
         }
     }
 
@@ -728,6 +739,8 @@ mod tests {
             superseded_by: None,
             sync_id: Some(sync_id.to_owned()),
             updated_at: Some(at),
+            anchored_paths: Vec::new(),
+            anchored_sha: None,
         }
     }
 

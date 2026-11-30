@@ -65,6 +65,15 @@ pub struct MemoryRule {
     /// Last modification timestamp in Unix milliseconds for cross-host sync.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<u64>,
+    /// Repository-relative paths anchored to this entry (agent notes only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub anchored_paths: Vec<String>,
+    /// Git HEAD SHA when `anchored_paths` were last verified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchored_sha: Option<String>,
+    /// Why an agent-noted rule is no longer known to hold; user rules are never marked stale by dreaming.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale: Option<Stale>,
 }
 
 /// The person moved an entry between their own store and a project's.
@@ -116,6 +125,12 @@ pub struct Knowledge {
     /// Last modification timestamp in Unix milliseconds for cross-host sync.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<u64>,
+    /// Repository-relative paths anchored to this entry (agent notes only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub anchored_paths: Vec<String>,
+    /// Git HEAD SHA when `anchored_paths` were last verified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchored_sha: Option<String>,
 }
 
 /// What the core can test about knowledge by itself.
@@ -169,6 +184,12 @@ pub enum Stale {
     /// Someone said it no longer holds without knowing what does. It holds
     /// again only once corrected.
     Disputed { why: String, by: Learned },
+    /// One or more code-anchored paths changed in git since `anchored_sha`.
+    CodeChanged {
+        since: u64,
+        paths: Vec<String>,
+        sha: String,
+    },
 }
 
 /// A rule as the memory view lists it, with whether it can move into the

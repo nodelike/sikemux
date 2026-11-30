@@ -36,6 +36,10 @@ crate::calls! {
     "promoteRules" PromoteRules (crate::memory::MemoryParams) -> sikemux_view::memory::MemoryView;
     "keepSeededRules" KeepSeededRules (crate::memory::KeepSeededParams) -> sikemux_view::memory::MemoryView;
     "seedRules" SeedRules (crate::memory::MemoryParams) -> sikemux_view::memory::MemoryView;
+    "dreamNow" DreamNow (crate::memory::DreamNowParams) -> sikemux_view::playbook::DreamState;
+    "dreamStop" DreamStop (crate::memory::MemoryParams) -> sikemux_view::playbook::DreamState;
+    "dreamUndo" DreamUndo (crate::memory::DreamChangeParams) -> sikemux_view::playbook::DreamState;
+    "memoryCheckStale" MemoryCheckStale (crate::memory::MemoryCheckStaleParams) -> sikemux_view::playbook::Playbook;
     "moveAgentToProject" MoveAgentToProject (crate::move_agent::MoveParams) -> sikemux_view::workspace::WorkspaceAgent;
     "moveAgentToFolder" MoveAgentToFolder (crate::move_agent::MoveToFolder) -> sikemux_view::workspace::WorkspaceAgent;
     "newProject" NewProject (crate::new_project::NewProjectParams) -> sikemux_view::workspace::ProjectInfo;

@@ -246,6 +246,134 @@ pub fn standing(core: &Core, project: &str) -> Vec<Decision> {
         .unwrap_or_default()
 }
 
+/// A code-anchored staleness update for a single standing decision.
+pub type DecisionAnchorUpdate = (
+    u64,
+    Vec<String>,
+    Option<String>,
+    Option<sikemux_view::memory::Stale>,
+);
+
+/// Applies code-anchored staleness updates to agent-authored standing decisions.
+pub fn update_decision_staleness(core: &Core, project: &str, updates: &[DecisionAnchorUpdate]) {
+    if updates.is_empty() {
+        return;
+    }
+    let mut state = core.boards().state.locked();
+    let Some(board) = state.of_mut(project) else {
+        return;
+    };
+    let mut changed = false;
+    for (id, paths, sha, stale) in updates {
+        if let Some(decision) = board
+            .decided
+            .decisions
+            .iter_mut()
+            .find(|d| d.id == *id && d.learned.agent.is_some())
+        {
+            if decision.anchored_paths != *paths
+                || decision.anchored_sha != *sha
+                || decision.stale != *stale
+            {
+                decision.anchored_paths = paths.clone();
+                decision.anchored_sha = sha.clone();
+                decision.stale = stale.clone();
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        core.boards().save(&mut state, project);
+    }
+}
+
+fn anchor_decision(project: &str, text: &str, why: Option<&str>) -> (Vec<String>, Option<String>) {
+    let dir = std::path::Path::new(project);
+    if !dir.is_dir() {
+        return (Vec::new(), None);
+    }
+    let mut paths = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let combined = match why {
+        Some(why) => format!("{text} {why}"),
+        None => text.to_owned(),
+    };
+    for token in combined.split_whitespace() {
+        let clean = token
+            .trim_matches(|c: char| {
+                matches!(
+                    c,
+                    '`' | '\'' | '"' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | ':'
+                )
+            })
+            .trim_end_matches('.')
+            .trim_start_matches("./");
+        if clean.is_empty()
+            || clean.len() > 240
+            || clean.contains("://")
+            || clean.starts_with('/')
+            || clean.starts_with('~')
+            || !clean.contains('/')
+            || clean.contains("..")
+        {
+            continue;
+        }
+        if dir.join(clean).exists() && seen.insert(clean.to_owned()) {
+            paths.push(clean.to_owned());
+            if paths.len() >= 12 {
+                break;
+            }
+        }
+    }
+    if paths.is_empty() {
+        return (paths, None);
+    }
+    let sha = decision_head_sha(dir);
+    (paths, sha)
+}
+
+fn decision_head_sha(project: &std::path::Path) -> Option<String> {
+    let mut cur = project.to_path_buf();
+    let git_dir = loop {
+        let dot_git = cur.join(".git");
+        if dot_git.is_dir() {
+            break Some(dot_git);
+        }
+        if dot_git.is_file() {
+            let content = std::fs::read_to_string(&dot_git).ok()?;
+            let raw = content.trim().strip_prefix("gitdir:")?.trim();
+            let p = std::path::Path::new(raw);
+            break Some(if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                cur.join(p)
+            });
+        }
+        if !cur.pop() {
+            break None;
+        }
+    }?;
+    let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let head = head.trim();
+    if head.len() >= 40 && head.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Some(head.to_owned());
+    }
+    let ref_name = head.strip_prefix("ref:")?.trim();
+    let common_dir = std::fs::read_to_string(git_dir.join("commondir"))
+        .ok()
+        .map(|rel| git_dir.join(rel.trim()))
+        .unwrap_or_else(|| git_dir.clone());
+    for base in [&git_dir, &common_dir] {
+        if let Ok(val) = std::fs::read_to_string(base.join(ref_name)) {
+            let val = val.trim();
+            if val.len() >= 40 && val.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Some(val.to_owned());
+            }
+        }
+    }
+    None
+}
+
 /// The rules goal `goal` keeps that still stand, oldest first.
 pub fn rules(core: &Core, goal: &GoalRef) -> Vec<GoalRule> {
     let state = core.boards().state.locked();
@@ -495,6 +623,11 @@ pub fn change(
                             ));
                         }
                     }
+                    let (anchored_paths, anchored_sha) = if by.agent.is_some() {
+                        anchor_decision(project, &text, why.as_deref())
+                    } else {
+                        (Vec::new(), None)
+                    };
                     let (decision, dropped) = board.decided.add(Decision {
                         id: 0,
                         goal,
@@ -509,6 +642,9 @@ pub fn change(
                         pinned,
                         supersedes,
                         superseded_by: None,
+                        anchored_paths,
+                        anchored_sha,
+                        stale: None,
                     });
                     let id = decision.id;
                     if let Some(old_id) = supersedes.filter(|old| *old != id) {
@@ -561,6 +697,13 @@ pub fn change(
                     }
                     if text.is_some() || why.is_some() {
                         decision.correct(text, why, by);
+                        if decision.learned.agent.is_some() {
+                            let (paths, sha) =
+                                anchor_decision(project, &decision.text, decision.why.as_deref());
+                            decision.anchored_paths = paths;
+                            decision.anchored_sha = sha;
+                            decision.stale = None;
+                        }
                     }
                     if let Some(pin) = pinned {
                         decision.pinned = pin;
@@ -802,6 +945,8 @@ pub fn keep_settled(core: &Core, settled: Settled) -> Option<(Option<u64>, u64)>
     let mut state = core.boards().state.locked();
     let board = state.made(&project);
     let goal = goal.and_then(|goal| board.goal_log(goal.card).map(|card| card.id));
+    let (anchored_paths, anchored_sha) =
+        anchor_decision(&project, &settled.text, settled.why.as_deref());
     let (decision, _) = board.decided.add(Decision {
         id: 0,
         goal,
@@ -816,6 +961,9 @@ pub fn keep_settled(core: &Core, settled: Settled) -> Option<(Option<u64>, u64)>
         pinned: false,
         supersedes: None,
         superseded_by: None,
+        anchored_paths,
+        anchored_sha,
+        stale: None,
     });
     core.boards().save(&mut state, &project);
     drop(state);
