@@ -276,6 +276,7 @@ crate::calls! {
     "callSeen" CallSeen (sikemux_view::calls::CallParams) -> ();
     "callNotMine" CallNotMine (sikemux_view::calls::CallParams) -> ();
     "placePin" PlacePin (sikemux_view::pins::PlacePinParams) -> sikemux_view::pins::PlacedPin;
+    "placePins" PlacePins (sikemux_view::pins::PlacePinsParams) -> sikemux_view::pins::PlacedPins;
     "notePin" NotePin (sikemux_view::pins::PinNoteParams) -> ();
     "pinLooksRight" PinLooksRight (sikemux_view::pins::PinParams) -> ();
     "pinAfter" PinAfter (sikemux_view::pins::PinAfterParams) -> ();

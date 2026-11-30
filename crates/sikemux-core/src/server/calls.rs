@@ -589,6 +589,7 @@ calls! { core, client, method, params;
     "addPlace" = AddPlace: Full, counted => super::places::add(&core, &client.peer, params).await?,
     "countAsProduction" = CountAsProduction: Full, counted => super::places::count_as_production(&core, &client.peer, params).await?,
     "placePin" = PlacePin: Full, counted => super::pins::place(&core, params).await?,
+    "placePins" = PlacePins: Full, counted => super::pins::place_batch(&core, params).await?,
     "notePin" = NotePin: Full, counted => super::pins::note(&core, params).await?,
     "pinLooksRight" = PinLooksRight: Full, counted => super::pins::looks_right(&core, params).await?,
     "pinAfter" = PinAfter: Full => super::pins::after(&core, params).await?,

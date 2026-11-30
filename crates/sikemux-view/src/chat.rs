@@ -937,6 +937,8 @@ pub const EARLIER_URI: &str = "sikemux://earlier/";
 pub const WOKEN_URI: &str = "sikemux://woken/";
 /// An artifact the person wrote under, by its id.
 pub const ARTIFACT_URI: &str = "sikemux://artifact/";
+/// A DOM element picked from an artifact or page and attached to a message.
+pub const ELEMENT_URI: &str = "sikemux://element/";
 /// An open call the person wrote about without answering, by its id.
 pub const CALL_URI: &str = "sikemux://call/";
 /// Something from the person's stash, by its id.
