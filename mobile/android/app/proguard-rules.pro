@@ -1,24 +1,8 @@
 # rustls-platform-verifier JNI callbacks from Rust (iroh TLS)
 -keep,includedescriptorclasses class org.rustls.platformverifier.** { *; }
 
-# JNA core runtime and native proxy/struct/callback reflection contract
--keep class com.sun.jna.Native { *; }
--keep class com.sun.jna.NativeLibrary { *; }
--keep class com.sun.jna.Pointer { *; }
--keep class com.sun.jna.Memory { *; }
--keep class com.sun.jna.Structure { *; }
--keep class com.sun.jna.Callback { *; }
--keep class com.sun.jna.CallbackProxy { *; }
--keep class com.sun.jna.CallbackReference { *; }
--keep class com.sun.jna.Function { *; }
--keep class com.sun.jna.Library { *; }
--keep class com.sun.jna.IntegerType { *; }
--keep class com.sun.jna.NativeMapped { *; }
--keep class com.sun.jna.Platform { *; }
--keep class com.sun.jna.FromNativeContext { *; }
--keep class com.sun.jna.ToNativeContext { *; }
--keep class com.sun.jna.FunctionMapper { *; }
--keep class com.sun.jna.TypeMapper { *; }
+# JNA's native code looks up its own classes, nested ones included, by name
+-keep class com.sun.jna.** { *; }
 -keep class * implements com.sun.jna.Library { *; }
 -keep class * implements com.sun.jna.Callback { *; }
 -keep class * extends com.sun.jna.Structure { *; }
