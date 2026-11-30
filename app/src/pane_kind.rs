@@ -48,7 +48,6 @@ pub fn of(kind: PaneKind) -> Kind {
         PaneKind::Terminal => kind_of(Icon::Terminal, t!("Terminal"), Always, true),
         PaneKind::Files => kind_of(Icon::File, t!("Files"), WhenSaved, false),
         PaneKind::Git => kind_of(Icon::Git, "Git", Always, true),
-        PaneKind::Search => kind_of(Icon::Search, t!("Search"), Always, true),
         PaneKind::Desk => kind_of(Icon::PanelRight, t!("Desk"), Never, false),
         PaneKind::ProjectSettings => kind_of(Icon::Book, t!("Playbook"), Never, true),
         PaneKind::InstallSikemux => kind_of(Icon::Server, "Sikemux", Never, true),
@@ -65,7 +64,7 @@ pub struct Surface {
     pub command: CommandId,
 }
 
-pub const SURFACES: [Surface; 5] = [
+pub const SURFACES: [Surface; 4] = [
     Surface {
         kind: PaneKind::Files,
         label: n!("Files"),
@@ -139,7 +138,6 @@ pub fn make(
 ) {
     match kind {
         PaneKind::Git => bench.git_pane(window, cx),
-        PaneKind::Search => bench.search_pane(cx),
         PaneKind::Agent
         | PaneKind::Terminal
         | PaneKind::Files
@@ -176,10 +174,6 @@ pub fn draw(
             .child(crate::editor::pane(bench, &cx.entity(), target, window, cx))
             .into_any_element(),
         PaneKind::Git => crate::git::pane(bench, window, cx),
-        PaneKind::Search => match &bench.search {
-            Some(pane) => ui::pane(cx).child(pane.clone()).into_any_element(),
-            None => ui::pane(cx).into_any_element(),
-        },
         PaneKind::Agent => crate::home::agent_view(bench, tab, id, target, cx),
         PaneKind::Desk => crate::desk::pane(bench, target, window, cx),
         PaneKind::ProjectSettings => crate::playbook::pane(bench, target, window, cx),
@@ -226,7 +220,6 @@ pub fn focus(kind: PaneKind, bench: &Workbench, target: &str, window: &mut Windo
         },
         PaneKind::Files
         | PaneKind::Git
-        | PaneKind::Search
         | PaneKind::ProjectSettings
         | PaneKind::InstallSikemux
         | PaneKind::Stash

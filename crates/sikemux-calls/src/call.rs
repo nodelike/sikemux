@@ -62,8 +62,6 @@ crate::calls! {
     "remoteImage" RemoteImage (crate::remote_image::ImageParams) -> crate::remote_image::PictureData;
     "renameRecent" RenameRecent (crate::saved_sessions::RecentRenamed) -> ();
     "deleteRecent" DeleteRecent (crate::saved_sessions::RecentChat) -> ();
-    "searchReplace" SearchReplace (crate::search::ReplaceParams) -> crate::search::ReplaceResults;
-    "fileWindow" FileWindow (crate::search::WindowParams) -> crate::search::FileWindow;
     "onScreen" OnScreen (crate::seen::OnScreenParams) -> ();
     "reconnectSsh" ReconnectSsh (crate::session::SessionParams) -> serde_json::Value;
     "snoozeAgents" SnoozeAgents (crate::settling::SnoozeParams) -> ();
@@ -213,7 +211,6 @@ crate::calls! {
     "shares" Shares (crate::params::NoParams) -> Vec<crate::share::ShareView>;
     "projectFiles" ProjectFiles (crate::project_files::ProjectFilesParams) -> crate::project_files::ProjectFiles;
     "projectEntries" ProjectEntries (crate::project_files::ProjectEntriesParams) -> Vec<sikemux_corekit::fuzzy::ProjectEntry>;
-    "searchStream" SearchStream (crate::streams::SearchStreamParams) -> serde_json::Value;
     "foundProjects" FoundProjects (crate::params::NoParams) -> sikemux_agents::sessions::found_projects::FoundProjects;
     "sshConfigFile" SshConfigFile (crate::params::NoParams) -> String;
     "preferences" Preferences (crate::params::NoParams) -> sikemux_view::prefs::Preferences;

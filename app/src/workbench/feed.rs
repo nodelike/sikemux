@@ -513,7 +513,7 @@ impl Workbench {
         }
     }
 
-    /// Reads the file tree, the finder's list and search again when `topic` moved on
+    /// Reads the file tree and the finder's list again when `topic` moved on
     /// `place`, while the project in front is on that host.
     pub(crate) fn project_changed(
         &mut self,
@@ -563,11 +563,6 @@ impl Workbench {
                 if self.overlays.finder.is_some() {
                     self.project_files.read(root.as_deref(), &self.target());
                 }
-            }
-        }
-        if topic == Topic::Files {
-            if let Some(search) = &self.search {
-                search.update(cx, |search, cx| search.changed(cx));
             }
         }
     }

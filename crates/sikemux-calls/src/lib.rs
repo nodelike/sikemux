@@ -75,7 +75,6 @@ pub mod remote;
 pub mod remote_image;
 pub mod saved;
 pub mod saved_sessions;
-pub mod search;
 pub mod seen;
 pub mod session;
 pub mod settling;

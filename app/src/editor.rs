@@ -99,12 +99,6 @@ pub fn install(cx: &mut App) {
         KeyBinding::new(keys("cmd-[", "ctrl-["), NavigateBack, text),
         KeyBinding::new(keys("cmd-]", "ctrl-]"), NavigateForward, text),
         KeyBinding::new(keys("cmd-d", "ctrl-d"), AddNextMatch, text),
-        // ⇧⌘F searches the project from the editor too, rather than Kit's replace.
-        KeyBinding::new(
-            keys("cmd-shift-f", "ctrl-shift-f"),
-            crate::workbench::actions::FocusSearch,
-            text,
-        ),
     ]);
 }
 

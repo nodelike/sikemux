@@ -21,7 +21,6 @@ const WRITE_EVERY: Duration = Duration::from_secs(10 * 60);
 const COMMANDS: &[&str] = &[
     "palette.commands",
     "palette.files",
-    "search.global",
     "settings.toggle",
     "view.focusMode",
     "desk.toggle",
@@ -33,7 +32,6 @@ const COMMANDS: &[&str] = &[
     "window.terminal",
     "window.git",
     "window.agents",
-    "window.search",
     "window.goals",
     "window.hosts",
     "window.playbook",

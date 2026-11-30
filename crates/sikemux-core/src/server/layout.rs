@@ -275,7 +275,6 @@ fn fitted(mut layout: Layout, workspace: &Workspace, sessions: &[SessionInfo]) -
         PaneKind::Unknown => false,
         PaneKind::Files
         | PaneKind::Git
-        | PaneKind::Search
         | PaneKind::ProjectSettings
         | PaneKind::InstallSikemux
         | PaneKind::Stash
@@ -1081,7 +1080,6 @@ pub(crate) async fn lay_out_carried(
         PaneKind::Terminal
         | PaneKind::Files
         | PaneKind::Git
-        | PaneKind::Search
         | PaneKind::ProjectSettings
         | PaneKind::Stash
         | PaneKind::Hosts => true,

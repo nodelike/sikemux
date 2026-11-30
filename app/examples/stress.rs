@@ -11,7 +11,7 @@
 //! Scenarios: `agents` (ten chats streaming, one in front, then the front one
 //! changing), `long` (a chat of thousands of rows scrolled, searched and streamed
 //! into), `flood` (a terminal flooding beside a streaming chat), `repo <folder>` (a
-//! large repository's Git tab, files, search and finder), `resize` (the window resized and the side
+//! large repository's Git tab, files and finder), `resize` (the window resized and the side
 //! rail dragged every frame while twenty chats stream), `newchat` (⌘N beside three
 //! open chats), `soak` (`agents` for `minutes`, ten by default, watching memory), and
 //! `windowed` (a chat filled to `STRESS_WINDOWED_ROWS` rows, its memory once settled, its
@@ -1444,17 +1444,6 @@ fn repo(run: &mut Run, driver: &Arc<Driver>) {
     });
     println!("{}", files.line("the Files rail on the large repository"));
     run.shot("repo-files");
-    run.act(actions::FocusSearchWindow::ID);
-    run.frames(20);
-    for key in ["n", "e", "e", "d", "l", "e"] {
-        run.key(key);
-    }
-    let searched = run.measure(15., |_, _| {});
-    println!(
-        "{}",
-        searched.line("searching the large repository for \"needle\"")
-    );
-    run.shot("repo-search");
     run.act(actions::OpenFile::ID);
     run.frames(20);
     let finder = run.measure(10., |run, index| {

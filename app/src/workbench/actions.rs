@@ -160,9 +160,6 @@ commands! {
         bench.resize_front_text(None)
     };
     FocusGit = "window.git" opens |bench, _, cx| bench.open_git(cx);
-    /// Searches the project, with the text selected where the keyboard is.
-    FocusSearch = "search.global" (OverModals) opens Workbench::open_search;
-    FocusSearchWindow = "window.search" opens Workbench::open_search;
     ToggleSettings = "settings.toggle" (OverModals) acts |bench, window, cx| {
         crate::settings::toggle(bench, window, cx)
     };
@@ -281,7 +278,6 @@ pub(super) fn install(asks: mpsc::UnboundedSender<Ask>, cx: &mut App) {
     crate::command_popup::install(cx);
     crate::pairing::install(cx);
     crate::editor::install(cx);
-    crate::search::install(cx);
     crate::settings::install(cx);
     crate::pickers::project_switcher::install(cx);
     crate::pickers::host_picker::install(cx);

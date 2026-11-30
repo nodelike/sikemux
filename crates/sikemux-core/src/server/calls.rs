@@ -438,13 +438,6 @@ calls! { core, client, method, params;
     "projectEntries" = ProjectEntries: Full => {
         blocking(move || super::project_files::entries(params).map_err(CoreError::from)).await?
     },
-    "searchStream" = SearchStream: Full, counted => super::streams::search_stream(&core, client, params)?,
-    "searchReplace" = SearchReplace: Full, counted => {
-        blocking(move || super::search::replace(params).map_err(CoreError::from)).await?
-    },
-    "fileWindow" = FileWindow: Full => {
-        blocking(move || super::search::window(params).map_err(CoreError::from)).await?
-    },
     "streamCancel" = StreamCancel: Watch => core.streams().cancel(client.id, params.stream),
     "projectRoots" = ProjectRoots: Full => {
         blocking(move || super::project_roots::scan(params).map_err(CoreError::from)).await?

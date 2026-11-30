@@ -67,7 +67,6 @@ mod reading;
 mod reads;
 mod retry;
 mod screens;
-mod search;
 #[cfg(target_os = "linux")]
 pub mod second_start;
 mod see_through;

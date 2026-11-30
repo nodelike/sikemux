@@ -15,7 +15,6 @@ pub mod preferences;
 pub mod project_files;
 pub mod project_roots;
 pub mod saved_sessions;
-pub mod search;
 pub mod seen;
 pub mod workspace;
 pub mod workspace_above;

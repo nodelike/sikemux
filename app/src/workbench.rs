@@ -35,7 +35,6 @@ use crate::motion;
 use crate::overlays::{Layer, Overlays};
 use crate::pickers::finder::ProjectFiles;
 use crate::reads::{Read, Reads};
-use crate::search::SearchPane;
 use crate::theme::{self, Tokens, TEXT_SM};
 use crate::toast;
 use crate::{agents, home, rail, tabs, terminal};
@@ -162,8 +161,6 @@ pub struct Workbench {
     pub asks: mpsc::UnboundedSender<Ask>,
     pub terminals: terminal::Terminals,
     pub editors: Entity<crate::editor::Editors>,
-    /// The Search pane of the project whose Search tab was last in front.
-    pub search: Option<Entity<SearchPane>>,
     /// The pages of the mods on the desks of the host in front, by mod.
     pub mod_panes: HashMap<String, Entity<crate::mod_pane::ModPane>>,
     /// Settings, while they take the stage's place.
@@ -439,7 +436,6 @@ impl Workbench {
             asks,
             terminals: terminal::Terminals::default(),
             editors: cx.new(|_| crate::editor::Editors::default()),
-            search: None,
             mod_panes: HashMap::new(),
             settings: cx.new(|_| crate::settings::Settings::default()),
             window: window.window_handle(),

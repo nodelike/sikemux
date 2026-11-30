@@ -36,7 +36,7 @@ impl Choice {
     }
 }
 
-fn choices() -> [Choice; 9] {
+fn choices() -> [Choice; 8] {
     [
         Choice::of(
             PaneKind::Terminal,

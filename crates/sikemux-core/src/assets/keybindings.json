@@ -69,7 +69,7 @@
     {
         "id": "palette.newTab",
         "label": "New…",
-        "detail": "Choose what to open: terminal, agent, browser, editor, Git or search",
+        "detail": "Choose what to open: terminal, agent, browser, editor or Git",
         "category": "Workspace",
         "mac": null,
         "other": null

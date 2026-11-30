@@ -1,4 +1,3 @@
-use crate::search::SearchParams;
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize)]

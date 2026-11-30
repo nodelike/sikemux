@@ -246,12 +246,6 @@ opt-level = 3
 opt-level = 3
 [profile.release.package.aho-corasick]
 opt-level = 3
-[profile.release.package.grep-searcher]
-opt-level = 3
-[profile.release.package.grep-regex]
-opt-level = 3
-[profile.release.package.grep-matcher]
-opt-level = 3
 [profile.release.package.ignore]
 opt-level = 3
 [profile.release.package.globset]
