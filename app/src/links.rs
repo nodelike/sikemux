@@ -8,6 +8,7 @@
 //! `?ask=<ask>` the one that ask links, as its card does.
 //! `sikemux://ask/<number>` opens one of the person's asks, as its card on the board does.
 //! `sikemux://install-mod?repo=<owner>/<name>` asks the person to install a mod from GitHub.
+//! `sikemux://theme?data=<base64url>` asks the person to save and wear a theme from the web editor.
 
 use std::path::PathBuf;
 
@@ -141,6 +142,18 @@ pub fn follow(bench: &mut Workbench, link: &str, cx: &mut Context<Workbench>) {
     }
     if let Some(repo) = crate::mod_install::link(link) {
         return bench.offer_repo_mod(repo, cx);
+    }
+    if let Some(theme) = crate::theme_install::link(link) {
+        return match theme {
+            Ok(theme) => bench.offer_theme(theme, cx),
+            Err(error) => bench.notify(
+                toast::error(t!(
+                    "This theme link couldn't be opened: {error}",
+                    error = error
+                )),
+                cx,
+            ),
+        };
     }
     let resume = parse(link).filter(|resume| {
         bench

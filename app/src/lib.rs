@@ -90,6 +90,7 @@ mod tasks;
 pub mod terminal;
 mod text_size;
 pub mod theme;
+mod theme_install;
 mod theme_palette;
 mod thread_priority;
 pub mod toast;

@@ -1065,6 +1065,13 @@ pub fn render(
                 })
                 .into_any_element(),
             ),
+            Some(
+                act("theme-editor", t!("Theme Editor"), this, |bench, _, cx| {
+                    theme_file::open_editor(bench, cx)
+                })
+                .trail(ui::icon(Icon::ExternalLink, 11.))
+                .into_any_element(),
+            ),
         ]
         .into_iter()
         .flatten(),
@@ -1074,8 +1081,8 @@ pub fn render(
         .child(rows::row(
             t!("Theme file"),
             Some(t!(
-                "Import a Sikemux or Ghostty theme, or export this one to edit."
-            )),
+            "Import a Sikemux or Ghostty theme, export this one, or edit it in the Theme Editor."
+        )),
             theme_file,
             cx,
         ));

@@ -7,15 +7,11 @@ use gpui_kit::{Context, PathPromptOptions, Window};
 use sikemux_calls::call;
 use sikemux_calls::themes::{ThemeIdParams, ThemePaletteParams, ThemeParams};
 use sikemux_calls::wallpaper::PixelsParams;
-use sikemux_view::theme::Theme;
+use sikemux_view::theme::{Theme, ThemeSource};
 
 use crate::core::Target;
+use crate::theme_install;
 use crate::workbench::Workbench;
-
-fn new_id() -> String {
-    let now = chrono::Utc::now().timestamp_millis();
-    format!("custom-{now:x}")
-}
 
 /// `#rrggbb` for a colour the picker chose.
 pub(super) fn hex(color: gpui_kit::Hsla) -> String {
@@ -65,7 +61,7 @@ const PICTURES: [&str; 9] = [
 
 /// Keeps `theme` among the person's themes under a new id and wears it, saying so.
 fn keep(bench: &Workbench, mut theme: Theme, cx: &mut Context<Workbench>) {
-    theme.id = new_id();
+    theme.id = theme_install::new_id();
     let name = theme.name.clone();
     let asked =
         Target::here(&bench.asks).request_typed::<call::SaveTheme>(ThemePaletteParams { theme });
@@ -145,6 +141,30 @@ pub fn export(bench: &Workbench, cx: &mut Context<Workbench>) {
             }
         };
         let _ = bench.update(cx, |bench, cx| bench.notify(note, cx));
+    })
+    .detach();
+}
+
+/// Opens the web Theme Editor preloaded with the theme currently worn.
+pub fn open_editor(bench: &Workbench, cx: &mut Context<Workbench>) {
+    let id = bench.preferences().theme_id.clone();
+    let is_builtin = bench
+        .reads
+        .themes
+        .iter()
+        .any(|summary| summary.id == id && summary.source == ThemeSource::Sikemux);
+    if is_builtin {
+        cx.open_url(&theme_install::editor_preset_url(&id));
+        return;
+    }
+    let asked =
+        Target::here(&bench.asks).request_typed::<call::Theme>(Some(ThemeParams { id: Some(id) }));
+    cx.spawn(async move |_, cx| {
+        let url = match asked.await {
+            Ok(palette) => theme_install::editor_theme_url(&palette.theme),
+            Err(_) => theme_install::EDITOR_URL.to_owned(),
+        };
+        cx.update(|cx| cx.open_url(&url));
     })
     .detach();
 }
