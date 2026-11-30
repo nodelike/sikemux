@@ -168,6 +168,7 @@ pub struct StateRequest {
     #[serde(default)]
     pub pid: Option<u32>,
     #[serde(default)]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub include_menus: bool,
     #[serde(default)]
     pub max_nodes: Option<usize>,
@@ -175,6 +176,13 @@ pub struct StateRequest {
     pub max_depth: Option<usize>,
     #[serde(default)]
     pub deadline_ms: Option<u64>,
+    #[serde(default)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default)]
+    pub escape_gen: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -194,6 +202,13 @@ pub struct ScreenshotRequest {
     pub som: bool,
     #[serde(default)]
     pub som_nodes: Vec<AxNode>,
+    #[serde(default)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default)]
+    pub escape_gen: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -211,46 +226,76 @@ pub struct ActRequest {
     #[serde(default)]
     pub node_bounds: Option<Rect>,
     #[serde(default)]
+    pub expected_role: Option<String>,
+    #[serde(default)]
+    pub expected_name: Option<String>,
+    #[serde(default)]
     pub x: Option<f64>,
     #[serde(default)]
     pub y: Option<f64>,
     #[serde(default)]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub to_x: Option<f64>,
     #[serde(default)]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub to_y: Option<f64>,
     #[serde(default)]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub delta_x: Option<f64>,
     #[serde(default)]
     pub delta_y: Option<f64>,
     #[serde(default)]
     pub text: Option<String>,
     #[serde(default)]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub replace: bool,
     #[serde(default)]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub vault_fill: bool,
+    #[serde(default)]
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     pub key: Option<String>,
     #[serde(default)]
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     pub modifiers: Vec<String>,
     #[serde(default)]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub menu_path: Vec<String>,
     #[serde(default)]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub selection_start: Option<usize>,
     #[serde(default)]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub selection_length: Option<usize>,
     #[serde(default)]
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     pub frame: Option<Rect>,
+    #[serde(default)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default)]
+    pub escape_gen: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WaitRequest {
     #[serde(default)]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub window_id: Option<u64>,
     #[serde(default)]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub pid: Option<u32>,
     #[serde(default)]
     pub quiet_ms: Option<u64>,
     #[serde(default)]
     pub timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default)]
+    pub escape_gen: Option<u64>,
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -266,8 +311,6 @@ pub struct IsolatedRequest {
     pub width: Option<u32>,
     #[serde(default)]
     pub height: Option<u32>,
-    #[serde(default)]
-    pub command: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -284,6 +327,7 @@ impl HelperError {
         }
     }
 
+    #[cfg_attr(windows, allow(dead_code))]
     pub fn permission(message: impl Into<String>) -> Self {
         Self::new("permission_denied", message)
     }
@@ -299,6 +343,7 @@ impl HelperError {
         )
     }
 
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn secure_input() -> Self {
         Self::new(
             "secure_input",
@@ -311,6 +356,10 @@ impl HelperError {
             "human_takeover",
             "Aborted immediately by physical Escape kill-switch or cancellation; all held inputs were released.",
         )
+    }
+
+    pub fn stale_element(message: impl Into<String>) -> Self {
+        Self::new("stale_element", message)
     }
 
     pub fn not_found(message: impl Into<String>) -> Self {

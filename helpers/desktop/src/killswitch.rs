@@ -3,14 +3,16 @@ use std::sync::Arc;
 
 use crate::state::AbortSignal;
 
-/// RAII lease that arms the OS physical Escape kill-switch ONLY while a mutation
-/// action is executing, keeping idle overhead at zero.
+/// RAII lease that arms the OS physical Escape kill-switch while a drive session
+/// or action is executing, keeping idle overhead at zero.
 pub struct KillSwitchGuard {
     stop: Arc<AtomicBool>,
     #[cfg(target_os = "macos")]
     run_loop: Option<usize>,
     #[cfg(windows)]
-    thread_id: u32,
+    wake_event: usize,
+    #[cfg(windows)]
+    reg_id: u64,
     join: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -41,15 +43,29 @@ impl Drop for KillSwitchGuard {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         #[cfg(target_os = "macos")]
-        if let Some(rl) = self.run_loop.take() {
+        let retained_rl = self.run_loop.take();
+        #[cfg(target_os = "macos")]
+        if let Some(rl) = retained_rl {
             macos::stop_run_loop(rl);
         }
         #[cfg(windows)]
-        if self.thread_id != 0 {
-            windows_hook::post_quit(self.thread_id);
+        if self.wake_event != 0 {
+            windows_hook::signal_event(self.wake_event);
         }
         if let Some(handle) = self.join.take() {
             let _ = handle.join();
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(rl) = retained_rl {
+            macos::release_run_loop(rl);
+        }
+        #[cfg(windows)]
+        {
+            windows_hook::unregister(self.reg_id);
+            if self.wake_event != 0 {
+                windows_hook::close_event(self.wake_event);
+                self.wake_event = 0;
+            }
         }
     }
 }
@@ -102,12 +118,20 @@ mod macos {
             port: *mut c_void,
             order: isize,
         ) -> *mut c_void;
+        fn CFMachPortInvalidate(port: *mut c_void);
         fn CFRunLoopGetCurrent() -> *mut c_void;
         fn CFRunLoopAddSource(rl: *mut c_void, source: *mut c_void, mode: *const c_void);
-        fn CFRunLoopRun();
+        fn CFRunLoopRemoveSource(rl: *mut c_void, source: *mut c_void, mode: *const c_void);
+        fn CFRunLoopRunInMode(
+            mode: *const c_void,
+            seconds: f64,
+            return_after_source_handled: u8,
+        ) -> i32;
         fn CFRunLoopStop(rl: *mut c_void);
+        fn CFRetain(cf: *const c_void) -> *const c_void;
         fn CFRelease(cf: *const c_void);
         static kCFRunLoopCommonModes: *const c_void;
+        static kCFRunLoopDefaultMode: *const c_void;
     }
 
     struct TapContext {
@@ -122,7 +146,7 @@ mod macos {
         user_info: *mut c_void,
     ) -> *mut c_void {
         if event_type == K_CG_EVENT_KEY_DOWN && !event.is_null() && !user_info.is_null() {
-            // SAFETY: user_info points to a Box<TapContext> kept alive for the run loop lifetime.
+            // SAFETY: user_info points to a Box<TapContext> kept alive until tap is invalidated.
             let ctx = unsafe { &*(user_info as *const TapContext) };
             // SAFETY: event is a valid CGEventRef passed by CoreGraphics.
             let keycode =
@@ -136,7 +160,7 @@ mod macos {
                 let user_data =
                     unsafe { CGEventGetIntegerValueField(event, K_CG_EVENT_SOURCE_USER_DATA) };
                 if src_pid != ctx.own_pid && user_data != SYNTHETIC_TAG {
-                    ctx.abort.trigger();
+                    ctx.abort.trigger_escape();
                 }
             }
         }
@@ -161,7 +185,7 @@ mod macos {
             });
             let ctx_ptr = Box::into_raw(ctx);
             let mask = 1u64 << K_CG_EVENT_KEY_DOWN;
-            // SAFETY: valid CGEventTapCreate parameters; callback only reads ctx_ptr while run loop lives.
+            // SAFETY: valid CGEventTapCreate parameters; callback only reads ctx_ptr while tap is valid.
             let tap = unsafe {
                 CGEventTapCreate(
                     K_CG_SESSION_EVENT_TAP,
@@ -182,28 +206,35 @@ mod macos {
             let source = unsafe { CFMachPortCreateRunLoopSource(std::ptr::null(), tap, 0) };
             if source.is_null() {
                 let _ = tx.send(None);
-                // SAFETY: releasing tap and reclaiming Box before returning.
+                // SAFETY: invalidating and releasing tap before reclaiming Box.
                 unsafe {
+                    CFMachPortInvalidate(tap);
                     CFRelease(tap);
                     let _ = Box::from_raw(ctx_ptr);
                 }
                 return;
             }
-            // SAFETY: attaching tap source to current thread's CFRunLoop.
+            // SAFETY: attaching tap source to current thread's CFRunLoop and retaining rl for parent.
             let rl = unsafe {
                 let rl = CFRunLoopGetCurrent();
                 CFRunLoopAddSource(rl, source, kCFRunLoopCommonModes);
                 CGEventTapEnable(tap, true);
+                CFRetain(rl);
                 rl
             };
-            let _ = tx.send(Some(rl as usize));
-            if !stop_thread.load(Ordering::SeqCst) {
-                // SAFETY: runs current thread's run loop until CFRunLoopStop is called on Drop.
-                unsafe { CFRunLoopRun() };
+            if tx.send(Some(rl as usize)).is_err() {
+                // SAFETY: parent dropped before receiving rl; balance CFRetain here.
+                unsafe { CFRelease(rl) };
             }
-            // SAFETY: run loop has stopped; disable and release resources before freeing TapContext.
+            while !stop_thread.load(Ordering::SeqCst) {
+                // SAFETY: kCFRunLoopDefaultMode runs all common-mode sources with a 50ms timeout.
+                unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, 0) };
+            }
+            // SAFETY: disable, detach, and invalidate tap before freeing TapContext.
             unsafe {
                 CGEventTapEnable(tap, false);
+                CFRunLoopRemoveSource(rl, source, kCFRunLoopCommonModes);
+                CFMachPortInvalidate(tap);
                 CFRelease(source);
                 CFRelease(tap);
                 let _ = Box::from_raw(ctx_ptr);
@@ -219,29 +250,38 @@ mod macos {
 
     pub fn stop_run_loop(rl: usize) {
         if rl != 0 {
-            // SAFETY: CFRunLoopStop is thread-safe and `rl` stays valid until the thread joins.
+            // SAFETY: `rl` was retained before being sent to parent and is released after join.
             unsafe { CFRunLoopStop(rl as *mut c_void) };
+        }
+    }
+
+    pub fn release_run_loop(rl: usize) {
+        if rl != 0 {
+            // SAFETY: balances CFRetain performed in the worker thread before tx.send.
+            unsafe { CFRelease(rl as *const c_void) };
         }
     }
 }
 
 #[cfg(windows)]
 mod windows_hook {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{mpsc, Arc, OnceLock};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{mpsc, Arc, Mutex, OnceLock};
 
-    use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
-    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, LPARAM, LRESULT, WAIT_OBJECT_0, WPARAM};
+    use windows::Win32::System::Threading::{CreateEventW, SetEvent};
     use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, GetMessageW, PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx,
-        KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG, WH_KEYBOARD_LL, WM_KEYDOWN, WM_QUIT,
+        CallNextHookEx, DispatchMessageW, MsgWaitForMultipleObjects, PeekMessageW,
+        SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, KBDLLHOOKSTRUCT, LLKHF_INJECTED,
+        MSG, PM_NOREMOVE, PM_REMOVE, QS_ALLINPUT, WH_KEYBOARD_LL, WM_KEYDOWN, WM_USER,
     };
 
     use super::KillSwitchGuard;
     use crate::state::AbortSignal;
 
-    static ACTIVE_ABORT: OnceLock<std::sync::Mutex<Option<AbortSignal>>> = OnceLock::new();
+    static NEXT_REG_ID: AtomicU64 = AtomicU64::new(1);
+    static ACTIVE_ABORTS: OnceLock<Mutex<Vec<(u64, AbortSignal)>>> = OnceLock::new();
 
     unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         if code >= 0 && wparam.0 as u32 == WM_KEYDOWN && lparam.0 != 0 {
@@ -249,10 +289,10 @@ mod windows_hook {
             let info = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
             let injected = (info.flags.0 & LLKHF_INJECTED.0) != 0;
             if !injected && info.vkCode == u32::from(VK_ESCAPE.0) {
-                if let Some(slot) = ACTIVE_ABORT.get() {
-                    if let Ok(guard) = slot.lock() {
-                        if let Some(signal) = guard.as_ref() {
-                            signal.trigger();
+                if let Some(list) = ACTIVE_ABORTS.get() {
+                    if let Ok(guard) = list.lock() {
+                        for (_, signal) in guard.iter() {
+                            signal.trigger_escape();
                         }
                     }
                 }
@@ -263,44 +303,100 @@ mod windows_hook {
     }
 
     pub fn arm(abort: AbortSignal, stop: Arc<AtomicBool>) -> KillSwitchGuard {
-        let slot = ACTIVE_ABORT.get_or_init(|| std::sync::Mutex::new(None));
-        if let Ok(mut guard) = slot.lock() {
-            *guard = Some(abort);
+        let reg_id = NEXT_REG_ID.fetch_add(1, Ordering::SeqCst);
+        let list = ACTIVE_ABORTS.get_or_init(|| Mutex::new(Vec::new()));
+        if let Ok(mut guard) = list.lock() {
+            guard.push((reg_id, abort));
         }
-        let (tx, rx) = mpsc::channel::<u32>();
+
+        // SAFETY: creating an unnamed manual-reset Win32 Event to wake MsgWaitForMultipleObjects.
+        let Ok(event) = (unsafe { CreateEventW(None, true, false, None) }) else {
+            unregister(reg_id);
+            return KillSwitchGuard {
+                stop,
+                wake_event: 0,
+                reg_id: 0,
+                join: None,
+            };
+        };
+        let event_raw = event.0 as usize;
+
+        let (tx, rx) = mpsc::channel::<bool>();
         let stop_thread = Arc::clone(&stop);
         let join = std::thread::spawn(move || {
-            // SAFETY: Win32 GetCurrentThreadId has no safety preconditions.
-            let tid = unsafe { GetCurrentThreadId() };
-            // SAFETY: installing a thread-local low-level keyboard hook.
+            let mut msg = MSG::default();
+            // SAFETY: PeekMessageW creates the thread's message queue before installing the hook.
+            let _ = unsafe { PeekMessageW(&mut msg, None, WM_USER, WM_USER, PM_NOREMOVE) };
+            // SAFETY: installing a low-level keyboard hook pumped by this thread.
             let hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), None, 0) };
             let Ok(hook) = hook else {
-                let _ = tx.send(0);
+                let _ = tx.send(false);
                 return;
             };
-            let _ = tx.send(tid);
-            let mut msg = MSG::default();
+            let _ = tx.send(true);
+            let handles = [HANDLE(event_raw as *mut std::ffi::c_void)];
             while !stop_thread.load(Ordering::SeqCst) {
-                // SAFETY: pumping messages for the low-level keyboard hook until WM_QUIT.
-                let status = unsafe { GetMessageW(&mut msg, None, 0, 0) };
-                if status.0 <= 0 {
+                // SAFETY: waiting on owned wake event or any queued Win32 hook messages.
+                let wait =
+                    unsafe { MsgWaitForMultipleObjects(Some(&handles), false, 50, QS_ALLINPUT) };
+                if wait == WAIT_OBJECT_0 {
                     break;
+                }
+                // SAFETY: draining pending messages for the low-level keyboard hook.
+                while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() } {
+                    // SAFETY: translating a valid MSG retrieved by PeekMessageW.
+                    let _ = unsafe { TranslateMessage(&msg) };
+                    // SAFETY: dispatching a valid MSG retrieved by PeekMessageW.
+                    let _ = unsafe { DispatchMessageW(&msg) };
                 }
             }
             // SAFETY: unhooking our installed low-level keyboard hook before thread exit.
             let _ = unsafe { UnhookWindowsHookEx(hook) };
         });
-        let thread_id = rx.recv().unwrap_or(0);
+
+        let ok = rx.recv().unwrap_or(false);
+        if !ok {
+            let _ = join.join();
+            unregister(reg_id);
+            close_event(event_raw);
+            return KillSwitchGuard {
+                stop,
+                wake_event: 0,
+                reg_id: 0,
+                join: None,
+            };
+        }
         KillSwitchGuard {
             stop,
-            thread_id,
+            wake_event: event_raw,
+            reg_id,
             join: Some(join),
         }
     }
 
-    pub fn post_quit(thread_id: u32) {
-        // SAFETY: PostThreadMessageW safely wakes GetMessageW with WM_QUIT.
-        let _ = unsafe { PostThreadMessageW(thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) };
+    pub fn signal_event(event_raw: usize) {
+        if event_raw != 0 {
+            // SAFETY: event_raw is an owned Win32 Event handle valid until close_event after join.
+            let _ = unsafe { SetEvent(HANDLE(event_raw as *mut std::ffi::c_void)) };
+        }
+    }
+
+    pub fn close_event(event_raw: usize) {
+        if event_raw != 0 {
+            // SAFETY: closing owned Win32 Event handle after worker thread has exited.
+            let _ = unsafe { CloseHandle(HANDLE(event_raw as *mut std::ffi::c_void)) };
+        }
+    }
+
+    pub fn unregister(reg_id: u64) {
+        if reg_id == 0 {
+            return;
+        }
+        if let Some(list) = ACTIVE_ABORTS.get() {
+            if let Ok(mut guard) = list.lock() {
+                guard.retain(|(id, _)| *id != reg_id);
+            }
+        }
     }
 }
 
@@ -314,13 +410,11 @@ mod linux_hook {
     use crate::state::AbortSignal;
 
     pub fn arm(abort: AbortSignal, stop: Arc<AtomicBool>) -> KillSwitchGuard {
-        // Only arm an X11 polling listener when DISPLAY is set and we are not on pure Wayland.
         if std::env::var_os("DISPLAY").is_none() {
             return KillSwitchGuard { stop, join: None };
         }
         let stop_thread = Arc::clone(&stop);
         let join = std::thread::spawn(move || {
-            use x11rb::connection::Connection;
             use x11rb::protocol::xproto::ConnectionExt;
             let Ok((conn, _)) = x11rb::connect(None) else {
                 return;
@@ -330,7 +424,7 @@ mod linux_hook {
                 if let Ok(cookie) = conn.query_keymap() {
                     if let Ok(reply) = cookie.reply() {
                         if reply.keys.get(1).is_some_and(|byte| (byte & (1 << 1)) != 0) {
-                            abort.trigger();
+                            abort.trigger_escape();
                             break;
                         }
                     }

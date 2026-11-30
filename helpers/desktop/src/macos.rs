@@ -11,23 +11,21 @@ use core_foundation::boolean::CFBoolean;
 use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
 use core_foundation::number::CFNumber;
 use core_foundation::string::{CFString, CFStringRef};
-use image::DynamicImage;
+use image::{DynamicImage, RgbaImage};
+use objc2::msg_send;
 use objc2::rc::{autoreleasepool, Allocated, Retained};
 use objc2::runtime::{AnyClass, AnyObject};
-use objc2::{msg_send, AnyThread};
-use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep, NSImageCompressionFactor};
 use objc2_core_graphics::CGImage;
-use objc2_foundation::{NSDictionary, NSNumber, NSRect, NSString};
+use objc2_foundation::{NSRect, NSString};
 use serde_json::{json, Value};
 
-use crate::killswitch::KillSwitchGuard;
 use crate::protocol::{
     truncate_text, ActRequest, AppInfo, AxNode, Capabilities, Delivery, HelperError, HelperResult,
     IsolatedRequest, Permissions, Rect, ScreenshotOutput, ScreenshotRequest, StateRequest,
     TreeSnapshot, WaitRequest, WindowInfo, DEFAULT_DEADLINE_MS, DEFAULT_MAX_DEPTH,
     DEFAULT_MAX_NODES, MAX_LABEL_CHARS, MAX_TEXT_BYTES,
 };
-use crate::state::{process_screenshot, AbortSignal, HeldInput, HeldInputs};
+use crate::state::{process_screenshot, AbortSignal, AbortToken, HeldInput, HeldInputs};
 
 const ON_SCREEN_ONLY: u32 = 1 << 0;
 const EXCLUDE_DESKTOP: u32 = 1 << 4;
@@ -110,12 +108,13 @@ extern "C" {
         virtual_key: u16,
         key_down: bool,
     ) -> *mut c_void;
-    fn CGEventCreateScrollWheelEvent(
+    fn CGEventCreateScrollWheelEvent2(
         source: *mut c_void,
         units: u32,
         wheel_count: u32,
         wheel1: i32,
         wheel2: i32,
+        wheel3: i32,
     ) -> *mut c_void;
     fn CGEventKeyboardSetUnicodeString(
         event: *mut c_void,
@@ -126,11 +125,27 @@ extern "C" {
     fn CGEventSetIntegerValueField(event: *mut c_void, field: u32, value: i64);
     fn CGEventPost(tap: u32, event: *mut c_void);
     fn CGEventPostToPid(pid: i32, event: *mut c_void);
+    fn CGImageGetWidth(image: *const CGImage) -> usize;
+    fn CGImageGetHeight(image: *const CGImage) -> usize;
+    fn CGColorSpaceCreateDeviceRGB() -> *mut c_void;
+    fn CGColorSpaceRelease(space: *mut c_void);
+    fn CGBitmapContextCreate(
+        data: *mut c_void,
+        width: usize,
+        height: usize,
+        bits_per_component: usize,
+        bytes_per_row: usize,
+        space: *mut c_void,
+        bitmap_info: u32,
+    ) -> *mut c_void;
+    fn CGContextDrawImage(ctx: *mut c_void, rect: CGRect, image: *const CGImage);
+    fn CGContextRelease(ctx: *mut c_void);
 }
 
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
     fn AXIsProcessTrusted() -> bool;
+    fn AXUIElementCreateSystemWide() -> CFTypeRef;
     fn AXUIElementCreateApplication(pid: i32) -> CFTypeRef;
     fn AXUIElementCopyAttributeValue(
         element: CFTypeRef,
@@ -151,6 +166,7 @@ extern "C" {
     ) -> i32;
     fn AXUIElementPerformAction(element: CFTypeRef, action: CFStringRef) -> i32;
     fn AXUIElementSetMessagingTimeout(element: CFTypeRef, seconds: f32) -> i32;
+    fn AXValueGetTypeID() -> usize;
     fn AXValueGetValue(value: CFTypeRef, kind: u32, out: *mut c_void) -> bool;
     fn AXValueCreate(kind: u32, value_ptr: *const c_void) -> CFTypeRef;
     fn AXObserverCreate(
@@ -172,8 +188,14 @@ extern "C" {
     fn IsSecureEventInputEnabled() -> u8;
 }
 
+#[link(name = "AppKit", kind = "framework")]
+extern "C" {
+    fn NSApplicationLoad() -> bool;
+}
+
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
+    fn CFGetTypeID(cf: CFTypeRef) -> usize;
     fn CFRelease(cf: *const c_void);
     fn CFRunLoopGetCurrent() -> *mut c_void;
     fn CFRunLoopAddSource(rl: *mut c_void, source: *mut c_void, mode: *const c_void);
@@ -243,11 +265,21 @@ pub struct Backend {
 
 impl Backend {
     pub fn new(abort: AbortSignal) -> Self {
+        // SAFETY: ensures AppKit is linked and initialized for NSWorkspace/NSScreen/NSRunningApplication.
+        let _ = unsafe { NSApplicationLoad() };
+        // SAFETY: sets global default AX messaging timeout so hung child elements cannot stall 6s.
+        unsafe {
+            let sys = AXUIElementCreateSystemWide();
+            if !sys.is_null() {
+                AXUIElementSetMessagingTimeout(sys, AX_MESSAGING_TIMEOUT_SECS);
+                CFRelease(sys);
+            }
+        }
         Self { abort }
     }
 
     pub fn shutdown(&self) {
-        self.abort.trigger();
+        self.abort.trigger_escape();
     }
 
     pub fn capabilities(&self) -> HelperResult<Capabilities> {
@@ -558,7 +590,7 @@ impl Backend {
             window_id: window.window_id,
             width: encoded.width,
             height: encoded.height,
-            scale,
+            scale: encoded.effective_scale,
             bounds: window.bounds,
             mime_type: encoded.mime_type,
             sha256: encoded.sha256,
@@ -580,17 +612,18 @@ impl Backend {
         }
 
         let window = self.resolve_window(req.window_id, req.pid)?;
-        let started_gen = self.abort.snapshot();
-        let _kill = KillSwitchGuard::arm(self.abort.clone());
+        let agent_id = req.agent_id.as_deref();
+        let started_tok = self.abort.snapshot(agent_id, req.escape_gen);
 
         let delivery = req.delivery;
         let target_pid = window.pid as i32;
         let target_wid = window.window_id;
+        let target_bounds = window.bounds;
         let held = HeldInputs::new(move |input| {
-            release_held_input(input, delivery, target_pid, target_wid);
+            release_held_input(input, delivery, target_pid, target_wid, target_bounds);
         });
 
-        self.abort.check(started_gen)?;
+        self.abort.check(agent_id, started_tok)?;
 
         match req.kind.as_str() {
             "activate" => {
@@ -608,6 +641,7 @@ impl Backend {
                     .as_deref()
                     .ok_or_else(|| HelperError::invalid("invoke requires a resolved element"))?;
                 let el = resolve_element_by_path(&window, path)?;
+                verify_element_identity(&el, req)?;
                 if perform_ax_action(&el, "AXPress")
                     || perform_ax_action(&el, "AXConfirm")
                     || perform_ax_action(&el, "AXOpen")
@@ -621,6 +655,10 @@ impl Backend {
                 ))
             }
             "set_value" => {
+                // SAFETY: IsSecureEventInputEnabled takes no arguments.
+                if !req.vault_fill && unsafe { IsSecureEventInputEnabled() != 0 } {
+                    return Err(HelperError::secure_input());
+                }
                 let path = req
                     .node_path
                     .as_deref()
@@ -630,6 +668,10 @@ impl Backend {
                     .as_deref()
                     .ok_or_else(|| HelperError::invalid("set_value requires text"))?;
                 let el = resolve_element_by_path(&window, path)?;
+                verify_element_identity(&el, req)?;
+                if !req.vault_fill && is_ax_secure_field(&el) {
+                    return Err(HelperError::secure_input());
+                }
                 let cf_val = CFString::new(val);
                 // SAFETY: setting AXValue string on a valid retained AXUIElementRef.
                 let err = unsafe {
@@ -652,6 +694,7 @@ impl Backend {
                     HelperError::invalid("select_text requires a resolved element")
                 })?;
                 let el = resolve_element_by_path(&window, path)?;
+                verify_element_identity(&el, req)?;
                 let range = CFRange {
                     location: req.selection_start.unwrap_or(0) as isize,
                     length: req.selection_length.unwrap_or(0) as isize,
@@ -703,14 +746,14 @@ impl Backend {
                 // Tier 1: semantic AXPress for left single click on a resolved element in background
                 if req.kind == "click" && delivery == Delivery::Background {
                     if let Some(path) = req.node_path.as_deref() {
-                        if let Ok(el) = resolve_element_by_path(&window, path) {
-                            if perform_ax_action(&el, "AXPress") {
-                                return Ok(json!({
-                                    "ok": true,
-                                    "delivery": "background",
-                                    "route": "ax_press"
-                                }));
-                            }
+                        let el = resolve_element_by_path(&window, path)?;
+                        verify_element_identity(&el, req)?;
+                        if perform_ax_action(&el, "AXPress") {
+                            return Ok(json!({
+                                "ok": true,
+                                "delivery": "background",
+                                "route": "ax_press"
+                            }));
                         }
                     }
                 }
@@ -721,8 +764,9 @@ impl Backend {
                 if delivery == Delivery::Foreground {
                     activate_pid(window.pid)?;
                     std::thread::sleep(Duration::from_millis(40));
+                    verify_foreground_point(&window, cx, cy)?;
                 }
-                self.abort.check(started_gen)?;
+                self.abort.check(agent_id, started_tok)?;
                 send_mouse_click(
                     &window,
                     delivery,
@@ -732,7 +776,8 @@ impl Backend {
                     clicks,
                     &held,
                     &self.abort,
-                    started_gen,
+                    agent_id,
+                    started_tok,
                 )?;
                 Ok(json!({
                     "ok": true,
@@ -748,8 +793,10 @@ impl Backend {
                 let dy = req.delta_y.unwrap_or(-240.0).round() as i32;
                 if delivery == Delivery::Foreground {
                     activate_pid(window.pid)?;
+                    std::thread::sleep(Duration::from_millis(30));
+                    verify_foreground_point(&window, x, y)?;
                 }
-                self.abort.check(started_gen)?;
+                self.abort.check(agent_id, started_tok)?;
                 send_scroll(&window, delivery, x, y, dx, dy)?;
                 Ok(json!({ "ok": true, "delivery": delivery, "deltaX": dx, "deltaY": dy }))
             }
@@ -768,6 +815,8 @@ impl Backend {
                 if delivery == Delivery::Foreground {
                     activate_pid(window.pid)?;
                     std::thread::sleep(Duration::from_millis(40));
+                    verify_foreground_point(&window, sx, sy)?;
+                    verify_foreground_point(&window, ex, ey)?;
                 }
                 send_drag(
                     &window,
@@ -778,13 +827,14 @@ impl Backend {
                     ey,
                     &held,
                     &self.abort,
-                    started_gen,
+                    agent_id,
+                    started_tok,
                 )?;
                 Ok(json!({ "ok": true, "delivery": delivery }))
             }
             "type" | "fill" => {
                 // SAFETY: IsSecureEventInputEnabled takes no arguments.
-                if unsafe { IsSecureEventInputEnabled() != 0 } {
+                if !req.vault_fill && unsafe { IsSecureEventInputEnabled() != 0 } {
                     return Err(HelperError::secure_input());
                 }
                 let text = req
@@ -793,27 +843,30 @@ impl Backend {
                     .ok_or_else(|| HelperError::invalid("type/fill requires text"))?;
 
                 if let Some(path) = req.node_path.as_deref() {
-                    if let Ok(el) = resolve_element_by_path(&window, path) {
-                        if req.kind == "fill" || req.replace {
-                            let cf_val = CFString::new(text);
-                            // SAFETY: attempting direct AXValue write before synthetic typing.
-                            let err = unsafe {
-                                AXUIElementSetAttributeValue(
-                                    el.as_CFTypeRef(),
-                                    CFString::from_static_string("AXValue").as_concrete_TypeRef(),
-                                    cf_val.as_CFTypeRef(),
-                                )
-                            };
-                            if err == 0 {
-                                return Ok(json!({
-                                    "ok": true,
-                                    "delivery": "background",
-                                    "route": "ax_value"
-                                }));
-                            }
-                        }
-                        let _ = set_ax_focused(&el);
+                    let el = resolve_element_by_path(&window, path)?;
+                    verify_element_identity(&el, req)?;
+                    if !req.vault_fill && is_ax_secure_field(&el) {
+                        return Err(HelperError::secure_input());
                     }
+                    if req.kind == "fill" || req.replace {
+                        let cf_val = CFString::new(text);
+                        // SAFETY: attempting direct AXValue write before synthetic typing.
+                        let err = unsafe {
+                            AXUIElementSetAttributeValue(
+                                el.as_CFTypeRef(),
+                                CFString::from_static_string("AXValue").as_concrete_TypeRef(),
+                                cf_val.as_CFTypeRef(),
+                            )
+                        };
+                        if err == 0 {
+                            return Ok(json!({
+                                "ok": true,
+                                "delivery": "background",
+                                "route": "ax_value"
+                            }));
+                        }
+                    }
+                    let _ = set_ax_focused(&el);
                 }
 
                 if delivery == Delivery::Foreground {
@@ -830,7 +883,15 @@ impl Backend {
                     std::thread::sleep(Duration::from_millis(15));
                 }
 
-                send_unicode_text(&window, delivery, text, &self.abort, started_gen)?;
+                send_unicode_text(
+                    &window,
+                    delivery,
+                    text,
+                    req.vault_fill,
+                    &self.abort,
+                    agent_id,
+                    started_tok,
+                )?;
                 Ok(json!({
                     "ok": true,
                     "delivery": delivery,
@@ -852,7 +913,7 @@ impl Backend {
                 } else {
                     post_slps_focus_without_raise(window.pid as i32, window.window_id);
                 }
-                self.abort.check(started_gen)?;
+                self.abort.check(agent_id, started_tok)?;
                 send_key_combo(&window, delivery, key, &req.modifiers, &held)?;
                 Ok(json!({ "ok": true, "delivery": delivery, "key": key }))
             }
@@ -869,6 +930,10 @@ impl Backend {
                 "Accessibility permission is not granted.",
             ));
         }
+        let agent_id = req.agent_id.as_deref();
+        let started_tok = self.abort.snapshot(agent_id, req.escape_gen);
+        self.abort.check(agent_id, started_tok)?;
+
         let window = self.resolve_window(req.window_id, req.pid)?;
         let quiet = Duration::from_millis(req.quiet_ms.unwrap_or(350).clamp(50, 5000));
         let timeout = Duration::from_millis(req.timeout_ms.unwrap_or(5000).clamp(100, 30_000));
@@ -896,7 +961,13 @@ impl Backend {
         if status != 0 || observer.is_null() {
             // SAFETY: reclaim Arc on early return.
             let _ = unsafe { Arc::from_raw(last_ptr as *const AtomicU64) };
-            std::thread::sleep(quiet.min(timeout));
+            let target = quiet.min(timeout);
+            while started.elapsed() < target {
+                self.abort.check(agent_id, started_tok)?;
+                std::thread::sleep(
+                    Duration::from_millis(25).min(target.saturating_sub(started.elapsed())),
+                );
+            }
             return Ok(json!({
                 "settled": true,
                 "waitedMs": started.elapsed().as_millis() as u64,
@@ -941,8 +1012,13 @@ impl Backend {
         let mut last_change = Instant::now();
         let mut seen = last_event.load(Ordering::SeqCst);
         let mut settled = false;
+        let mut aborted: Option<HelperError> = None;
 
         while started.elapsed() < timeout {
+            if let Err(err) = self.abort.check(agent_id, started_tok) {
+                aborted = Some(err);
+                break;
+            }
             // SAFETY: pumping current thread's CFRunLoop for 40ms increments.
             unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.04, 1) };
             let now_count = last_event.load(Ordering::SeqCst);
@@ -963,6 +1039,10 @@ impl Backend {
         unsafe {
             CFRelease(observer);
             let _ = Arc::from_raw(last_ptr as *const AtomicU64);
+        }
+
+        if let Some(err) = aborted {
+            return Err(err);
         }
 
         Ok(json!({
@@ -1002,14 +1082,106 @@ fn is_session_locked() -> bool {
     // SAFETY: CGSessionCopyCurrentDictionary returns a retained CFDictionary or null.
     let dict = unsafe { CGSessionCopyCurrentDictionary() };
     if dict.is_null() {
-        return false;
+        return true;
     }
     // SAFETY: wrapping retained dictionary from CGSessionCopyCurrentDictionary.
     let dict: CFDictionary<CFString, CFType> =
         unsafe { CFDictionary::wrap_under_create_rule(dict) };
-    dict.find(CFString::from_static_string("CGSSessionScreenIsLocked"))
+    let locked = dict
+        .find(CFString::from_static_string("CGSSessionScreenIsLocked"))
         .and_then(|v| v.downcast::<CFBoolean>())
-        .is_some_and(bool::from)
+        .is_some_and(bool::from);
+    if locked {
+        return true;
+    }
+    let on_console = dict
+        .find(CFString::from_static_string("kCGSessionOnConsoleKey"))
+        .and_then(|v| v.downcast::<CFBoolean>())
+        .map(bool::from);
+    on_console == Some(false)
+}
+
+fn verify_foreground_point(window: &WindowInfo, x: f64, y: f64) -> HelperResult<()> {
+    let b = window.bounds;
+    if x < b.x || x > b.x + b.w || y < b.y || y > b.y + b.h {
+        return Err(HelperError::invalid(format!(
+            "foreground point ({x:.0},{y:.0}) lies outside target window bounds ({:.0},{:.0},{:.0}x{:.0})",
+            b.x, b.y, b.w, b.h
+        )));
+    }
+    // SAFETY: CGWindowListCopyWindowInfo returns windows in front-to-back z-order.
+    let list = unsafe { CGWindowListCopyWindowInfo(ON_SCREEN_ONLY | EXCLUDE_DESKTOP, 0) };
+    if list.is_null() {
+        return Err(HelperError::new(
+            "target_occluded",
+            "could not verify topmost window at foreground coordinate",
+        ));
+    }
+    // SAFETY: list is a retained CFArray returned by CGWindowListCopyWindowInfo.
+    let list: CFArray<CFType> = unsafe { CFArray::wrap_under_create_rule(list) };
+    for item in list.iter() {
+        let raw = item.as_CFTypeRef();
+        if raw.is_null() {
+            continue;
+        }
+        // SAFETY: each entry in CGWindowListCopyWindowInfo is a CFDictionary.
+        let info: CFDictionary<CFString, CFType> =
+            unsafe { CFDictionary::wrap_under_get_rule(raw as CFDictionaryRef) };
+        let number = |key: &'static str| {
+            info.find(CFString::from_static_string(key))
+                .and_then(|v| v.downcast::<CFNumber>())
+                .and_then(|n| n.to_f64())
+        };
+        if number("kCGWindowLayer").unwrap_or(1.0) != 0.0
+            || number("kCGWindowAlpha").unwrap_or(0.0) <= 0.0
+        {
+            continue;
+        }
+        let Some(bounds_dict) = info
+            .find(CFString::from_static_string("kCGWindowBounds"))
+            .and_then(|v| v.downcast::<CFDictionary>())
+        else {
+            continue;
+        };
+        // SAFETY: kCGWindowBounds is a CFDictionary of CFString -> CFNumber.
+        let bounds_dict: CFDictionary<CFString, CFType> =
+            unsafe { CFDictionary::wrap_under_get_rule(bounds_dict.as_concrete_TypeRef()) };
+        let side = |key: &'static str| {
+            bounds_dict
+                .find(CFString::from_static_string(key))
+                .and_then(|v| v.downcast::<CFNumber>())
+                .and_then(|n| n.to_f64())
+        };
+        let (Some(wx), Some(wy), Some(ww), Some(wh)) =
+            (side("X"), side("Y"), side("Width"), side("Height"))
+        else {
+            continue;
+        };
+        if x >= wx && x <= wx + ww && y >= wy && y <= wy + wh {
+            let top_wid = number("kCGWindowNumber").map(|v| v as u64).unwrap_or(0);
+            if top_wid == window.window_id {
+                return Ok(());
+            }
+            let owner = info
+                .find(CFString::from_static_string("kCGWindowOwnerName"))
+                .and_then(|v| v.downcast::<CFString>())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| "another app".into());
+            return Err(HelperError::new(
+                "target_occluded",
+                format!(
+                    "point ({x:.0},{y:.0}) is occluded by '{owner}' (window {top_wid}); refusing global HID input"
+                ),
+            ));
+        }
+    }
+    Err(HelperError::new(
+        "target_occluded",
+        format!(
+            "target window {} was not found at ({x:.0},{y:.0})",
+            window.window_id
+        ),
+    ))
 }
 
 fn is_electron_like(window: &WindowInfo) -> bool {
@@ -1030,6 +1202,7 @@ fn is_electron_like(window: &WindowInfo) -> bool {
 }
 
 fn backing_scale_for_rect(rect: Rect) -> f64 {
+    let (cx, cy) = rect.center();
     let mut scale = 2.0;
     autoreleasepool(|_| {
         if let Some(screen_cls) = AnyClass::get(c"NSScreen") {
@@ -1037,17 +1210,37 @@ fn backing_scale_for_rect(rect: Rect) -> f64 {
             unsafe {
                 let screens: Retained<AnyObject> = msg_send![screen_cls, screens];
                 let count: usize = msg_send![&*screens, count];
-                if count > 0 {
-                    let first: Retained<AnyObject> = msg_send![&*screens, objectAtIndex: 0usize];
-                    let factor: f64 = msg_send![&*first, backingScaleFactor];
-                    if factor.is_finite() && factor > 0.0 {
-                        scale = factor;
+                if count == 0 {
+                    return;
+                }
+                let primary: Retained<AnyObject> = msg_send![&*screens, objectAtIndex: 0usize];
+                let primary_frame: NSRect = msg_send![&*primary, frame];
+                let primary_h = primary_frame.size.height;
+                let primary_factor: f64 = msg_send![&*primary, backingScaleFactor];
+                if primary_factor.is_finite() && primary_factor > 0.0 {
+                    scale = primary_factor;
+                }
+                for i in 0..count {
+                    let screen: Retained<AnyObject> = msg_send![&*screens, objectAtIndex: i];
+                    let frame: NSRect = msg_send![&*screen, frame];
+                    // Convert AppKit bottom-left origin to Quartz top-left origin.
+                    let qx = frame.origin.x;
+                    let qy = primary_h - (frame.origin.y + frame.size.height);
+                    if cx >= qx
+                        && cx <= qx + frame.size.width
+                        && cy >= qy
+                        && cy <= qy + frame.size.height
+                    {
+                        let factor: f64 = msg_send![&*screen, backingScaleFactor];
+                        if factor.is_finite() && factor > 0.0 {
+                            scale = factor;
+                        }
+                        break;
                     }
                 }
             }
         }
     });
-    let _ = rect;
     scale
 }
 
@@ -1059,8 +1252,10 @@ fn clamp_to_displays(x: f64, y: f64) -> (f64, f64) {
     let n = if err == 0 && count > 0 {
         (count as usize).min(16)
     } else {
-        // SAFETY: CGMainDisplayID has no preconditions.
-        ids[0] = unsafe { CGMainDisplayID() };
+        if let Some(first) = ids.first_mut() {
+            // SAFETY: CGMainDisplayID has no preconditions.
+            *first = unsafe { CGMainDisplayID() };
+        }
         1
     };
 
@@ -1093,7 +1288,7 @@ fn sck_loaded() -> bool {
 }
 
 fn capture_window_sck(window: &WindowInfo) -> HelperResult<(DynamicImage, f64)> {
-    let (tx, rx) = mpsc::channel::<Result<(Vec<u8>, f64), String>>();
+    let (tx, rx) = mpsc::channel::<Result<(DynamicImage, f64), String>>();
     let target_wid = window.window_id as u32;
 
     let handler = RcBlock::new(move |content: *mut AnyObject, error: *mut AnyObject| {
@@ -1120,14 +1315,9 @@ fn capture_window_sck(window: &WindowInfo) -> HelperResult<(DynamicImage, f64)> 
         ]
     };
 
-    let (png_bytes, scale) = rx
-        .recv_timeout(CAPTURE_WAIT)
+    rx.recv_timeout(CAPTURE_WAIT)
         .map_err(|_| HelperError::new("capture_timeout", "ScreenCaptureKit capture timed out"))?
-        .map_err(|msg| HelperError::new("capture_failed", msg))?;
-
-    let img = image::load_from_memory(&png_bytes)
-        .map_err(|e| HelperError::new("decode_failed", format!("could not decode capture: {e}")))?;
-    Ok((img, scale))
+        .map_err(|msg| HelperError::new("capture_failed", msg))
 }
 
 /// # Safety
@@ -1136,7 +1326,7 @@ unsafe fn capture_sck_window(
     content: *mut AnyObject,
     error: *mut AnyObject,
     target_wid: u32,
-    tx: mpsc::Sender<Result<(Vec<u8>, f64), String>>,
+    tx: mpsc::Sender<Result<(DynamicImage, f64), String>>,
 ) -> Result<(), String> {
     // SAFETY: caller ensures content is SCShareableContent* or null.
     let Some(content) = (unsafe { content.as_ref() }) else {
@@ -1167,11 +1357,16 @@ unsafe fn capture_sck_window(
         return Err("ScreenCaptureKit classes missing".into());
     };
 
-    // SAFETY: allocating and initializing SCContentFilter with a valid SCWindow.
+    // SAFETY: allocating and initializing SCContentFilter with a live SCWindow (nullable init).
     let filter: Allocated<AnyObject> = unsafe { msg_send![filter_cls, alloc] };
-    // SAFETY: initWithDesktopIndependentWindow takes a live SCWindow.
-    let filter: Retained<AnyObject> =
-        unsafe { msg_send![filter, initWithDesktopIndependentWindow: &*sc_window] };
+    // SAFETY: initWithDesktopIndependentWindow may return nil if the window just closed.
+    let Some(filter): Option<Retained<AnyObject>> =
+        (unsafe { msg_send![filter, initWithDesktopIndependentWindow: &*sc_window] })
+    else {
+        return Err(format!(
+            "SCContentFilter rejected window {target_wid} (may have closed or moved)"
+        ));
+    };
     // SAFETY: SCWindow.frame returns NSRect.
     let frame: NSRect = unsafe { msg_send![&*sc_window, frame] };
     // SAFETY: SCContentFilter.pointPixelScale returns f32.
@@ -1192,12 +1387,12 @@ unsafe fn capture_sck_window(
     let taken = RcBlock::new(move |image: *mut CGImage, err: *mut AnyObject| {
         autoreleasepool(|_| {
             // SAFETY: image is a CGImage* or null from SCScreenshotManager.
-            let encoded = match unsafe { image.as_ref() } {
-                Some(cg) => cgimage_to_png(cg),
+            let decoded = match unsafe { image.as_ref() } {
+                Some(cg) => cgimage_to_rgba(cg),
                 // SAFETY: err is an NSError* or null when image is null.
                 None => Err(unsafe { describe_nserror(err) }),
             };
-            let _ = tx.send(encoded.map(|bytes| (bytes, scale)));
+            let _ = tx.send(decoded.map(|img| (img, scale)));
         });
     });
 
@@ -1227,18 +1422,58 @@ unsafe fn describe_nserror(error: *mut AnyObject) -> String {
     }
 }
 
-fn cgimage_to_png(image: &CGImage) -> Result<Vec<u8>, String> {
-    let rep = NSBitmapImageRep::initWithCGImage(NSBitmapImageRep::alloc(), image);
-    let quality = NSNumber::new_f64(1.0);
-    // SAFETY: NSImageCompressionFactor is a static AppKit dictionary key.
-    let props = NSDictionary::<NSString, AnyObject>::from_slices(
-        &[unsafe { NSImageCompressionFactor }],
-        &[&*quality],
-    );
-    // SAFETY: encoding CGImage bitmap representation as PNG bytes.
-    unsafe { rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &props) }
-        .map(|data| data.to_vec())
-        .ok_or_else(|| "could not encode CGImage to PNG".into())
+fn cgimage_to_rgba(image: &CGImage) -> Result<DynamicImage, String> {
+    const K_CG_IMAGE_ALPHA_NONE_SKIP_LAST: u32 = 6;
+    let ptr: *const CGImage = image;
+    // SAFETY: reading width/height from a valid CGImage reference.
+    let width = unsafe { CGImageGetWidth(ptr) };
+    // SAFETY: reading height from a valid CGImage reference.
+    let height = unsafe { CGImageGetHeight(ptr) };
+    if width == 0 || height == 0 {
+        return Err("captured CGImage has zero dimensions".into());
+    }
+    let bytes_per_row = width
+        .checked_mul(4)
+        .ok_or_else(|| "CGImage row stride overflow".to_owned())?;
+    let total = bytes_per_row
+        .checked_mul(height)
+        .ok_or_else(|| "CGImage buffer size overflow".to_owned())?;
+    let mut rgba = vec![0u8; total];
+    // SAFETY: creating device RGB color space and bitmap context backed by `rgba`.
+    unsafe {
+        let space = CGColorSpaceCreateDeviceRGB();
+        if space.is_null() {
+            return Err("CGColorSpaceCreateDeviceRGB failed".into());
+        }
+        let ctx = CGBitmapContextCreate(
+            rgba.as_mut_ptr().cast(),
+            width,
+            height,
+            8,
+            bytes_per_row,
+            space,
+            K_CG_IMAGE_ALPHA_NONE_SKIP_LAST,
+        );
+        CGColorSpaceRelease(space);
+        if ctx.is_null() {
+            return Err("CGBitmapContextCreate failed".into());
+        }
+        let rect = CGRect {
+            origin: CGPoint { x: 0.0, y: 0.0 },
+            size: CGSize {
+                width: width as f64,
+                height: height as f64,
+            },
+        };
+        CGContextDrawImage(ctx, rect, ptr);
+        CGContextRelease(ctx);
+    }
+    for px in rgba.as_chunks_mut::<4>().0 {
+        px[3] = 255;
+    }
+    let buf = RgbaImage::from_raw(width as u32, height as u32, rgba)
+        .ok_or_else(|| "CGImage RGBA buffer size mismatch".to_owned())?;
+    Ok(DynamicImage::ImageRgba8(buf))
 }
 
 const BATCH_ATTR_NAMES: &[&str] = &[
@@ -1354,15 +1589,21 @@ impl AxWalker {
         let raw_role = attr_str(0).unwrap_or_else(|| "AXUnknown".into());
         let role = normalize_macos_role(&raw_role);
         let subrole = attr_str(1);
+        let is_secure =
+            raw_role == "AXSecureTextField" || subrole.as_deref() == Some("AXSecureTextField");
         let title = attr_str(2);
         let desc = attr_str(3);
-        let raw_val = attr_str(4).or_else(|| {
-            values
-                .get(4)
-                .and_then(|v| v.downcast::<CFNumber>())
-                .and_then(|n| n.to_f64())
-                .map(|n| n.to_string())
-        });
+        let raw_val = if is_secure {
+            None
+        } else {
+            attr_str(4).or_else(|| {
+                values
+                    .get(4)
+                    .and_then(|v| v.downcast::<CFNumber>())
+                    .and_then(|n| n.to_f64())
+                    .map(|n| n.to_string())
+            })
+        };
         let help = attr_str(5);
         let enabled = attr_bool(6, true);
         let focused = attr_bool(7, false);
@@ -1423,7 +1664,10 @@ impl AxWalker {
                     if self.truncated {
                         break;
                     }
-                    // SAFETY: child_ref is a non-owned CFTypeRef inside the CFArray.
+                    if (*child_ref).is_null() {
+                        continue;
+                    }
+                    // SAFETY: child_ref is a non-null non-owned CFTypeRef inside the CFArray.
                     let child = unsafe { CFType::wrap_under_get_rule(*child_ref) };
                     let mut child_path = path.clone();
                     child_path.push(child_idx);
@@ -1514,20 +1758,84 @@ fn ax_action_names(element: &CFType) -> Vec<String> {
 }
 
 fn read_ax_point(val: CFTypeRef) -> Option<CGPoint> {
+    if val.is_null() {
+        return None;
+    }
+    // SAFETY: verifying CFTypeID matches AXValueGetTypeID before calling AXValueGetValue.
+    if unsafe { CFGetTypeID(val) != AXValueGetTypeID() } {
+        return None;
+    }
     let mut pt = CGPoint { x: 0.0, y: 0.0 };
-    // SAFETY: AXValueGetValue checks the AXValue type before writing into pt.
+    // SAFETY: val is verified to be an AXValueRef; AXValueGetValue checks AX_POINT before writing.
     let ok = unsafe { AXValueGetValue(val, AX_POINT, (&mut pt as *mut CGPoint).cast()) };
     ok.then_some(pt)
 }
 
 fn read_ax_size(val: CFTypeRef) -> Option<CGSize> {
+    if val.is_null() {
+        return None;
+    }
+    // SAFETY: verifying CFTypeID matches AXValueGetTypeID before calling AXValueGetValue.
+    if unsafe { CFGetTypeID(val) != AXValueGetTypeID() } {
+        return None;
+    }
     let mut sz = CGSize {
         width: 0.0,
         height: 0.0,
     };
-    // SAFETY: AXValueGetValue checks the AXValue type before writing into sz.
+    // SAFETY: val is verified to be an AXValueRef; AXValueGetValue checks AX_SIZE before writing.
     let ok = unsafe { AXValueGetValue(val, AX_SIZE, (&mut sz as *mut CGSize).cast()) };
     ok.then_some(sz)
+}
+
+fn is_ax_secure_field(el: &CFType) -> bool {
+    let role = ax_copy_attr(el, "AXRole")
+        .and_then(|v| v.downcast::<CFString>())
+        .map(|s| s.to_string());
+    let subrole = ax_copy_attr(el, "AXSubrole")
+        .and_then(|v| v.downcast::<CFString>())
+        .map(|s| s.to_string());
+    role.as_deref() == Some("AXSecureTextField") || subrole.as_deref() == Some("AXSecureTextField")
+}
+
+fn verify_element_identity(el: &CFType, req: &ActRequest) -> HelperResult<()> {
+    if let Some(expected_role) = req.expected_role.as_deref() {
+        let live_raw = ax_copy_attr(el, "AXRole")
+            .and_then(|v| v.downcast::<CFString>())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| "AXUnknown".into());
+        let live_role = normalize_macos_role(&live_raw);
+        if !live_role.eq_ignore_ascii_case(expected_role) {
+            return Err(HelperError::stale_element(format!(
+                "element changed role from '{expected_role}' to '{live_role}'; re-read desktop state"
+            )));
+        }
+    }
+    if let Some(expected_name) = req.expected_name.as_deref().filter(|s| !s.is_empty()) {
+        let title = ax_copy_attr(el, "AXTitle")
+            .and_then(|v| v.downcast::<CFString>())
+            .map(|s| s.to_string())
+            .filter(|s| !s.trim().is_empty());
+        let desc = ax_copy_attr(el, "AXDescription")
+            .and_then(|v| v.downcast::<CFString>())
+            .map(|s| s.to_string())
+            .filter(|s| !s.trim().is_empty());
+        let help = ax_copy_attr(el, "AXHelp")
+            .and_then(|v| v.downcast::<CFString>())
+            .map(|s| s.to_string())
+            .filter(|s| !s.trim().is_empty());
+        let live_name = title
+            .or(desc)
+            .or(help)
+            .map(|s| truncate_text(s.trim(), MAX_LABEL_CHARS))
+            .unwrap_or_default();
+        if live_name != expected_name {
+            return Err(HelperError::stale_element(format!(
+                "element changed name from '{expected_name}' to '{live_name}'; re-read desktop state"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn find_ax_window(app_el: &CFType, target: &WindowInfo) -> Option<CFType> {
@@ -1535,7 +1843,10 @@ fn find_ax_window(app_el: &CFType, target: &WindowInfo) -> Option<CFType> {
     let windows = windows_cf.downcast::<CFArray>()?;
     let mut best: Option<CFType> = None;
     for raw in windows.iter() {
-        // SAFETY: raw is a non-owned CFTypeRef inside AXWindows array.
+        if (*raw).is_null() {
+            continue;
+        }
+        // SAFETY: raw is a non-null non-owned CFTypeRef inside AXWindows array.
         let win = unsafe { CFType::wrap_under_get_rule(*raw) };
         let title = ax_copy_attr(&win, "AXTitle")
             .and_then(|v| v.downcast::<CFString>())
@@ -1591,11 +1902,16 @@ fn resolve_element_by_path(window: &WindowInfo, path: &[usize]) -> HelperResult<
             .downcast::<CFArray>()
             .ok_or_else(|| HelperError::not_found("element path is stale (invalid children)"))?;
         let Some(child_ref) = children.get(idx as isize) else {
-            return Err(HelperError::not_found(
+            return Err(HelperError::stale_element(
                 "element token is stale; re-read desktop state",
             ));
         };
-        // SAFETY: child_ref is a non-owned CFTypeRef inside the array.
+        if (*child_ref).is_null() {
+            return Err(HelperError::stale_element(
+                "element token resolved to a null AX node; re-read desktop state",
+            ));
+        }
+        // SAFETY: child_ref is a non-null non-owned CFTypeRef inside the array.
         current = unsafe { CFType::wrap_under_get_rule(*child_ref) };
     }
     Ok(current)
@@ -1699,7 +2015,10 @@ fn invoke_menu_path(pid: u32, path: &[String]) -> HelperResult<()> {
 
         let mut matched: Option<CFType> = None;
         for raw in children.iter() {
-            // SAFETY: non-owned CFTypeRef inside AXChildren.
+            if (*raw).is_null() {
+                continue;
+            }
+            // SAFETY: non-null non-owned CFTypeRef inside AXChildren.
             let child = unsafe { CFType::wrap_under_get_rule(*raw) };
             let title = ax_copy_attr(&child, "AXTitle")
                 .and_then(|v| v.downcast::<CFString>())
@@ -1725,9 +2044,13 @@ fn invoke_menu_path(pid: u32, path: &[String]) -> HelperResult<()> {
         let sub_children = ax_copy_attr(&item, "AXChildren")
             .and_then(|v| v.downcast::<CFArray>())
             .and_then(|arr| {
-                arr.get(0).map(|r| {
-                    // SAFETY: r is a non-owned CFTypeRef inside AXChildren.
-                    unsafe { CFType::wrap_under_get_rule(*r) }
+                arr.get(0).and_then(|r| {
+                    if (*r).is_null() {
+                        None
+                    } else {
+                        // SAFETY: r is a non-null non-owned CFTypeRef inside AXChildren.
+                        Some(unsafe { CFType::wrap_under_get_rule(*r) })
+                    }
                 })
             });
         current = sub_children.unwrap_or(item);
@@ -1796,9 +2119,15 @@ fn post_slps_focus_without_raise(pid: i32, window_id: u64) {
         return;
     }
     let mut record = [0u8; 0xF8];
-    record[0x04] = 0xF8;
-    record[0x08] = 0x01; // keyFocusRecord
-    record[0x3A] = 0x10;
+    if let Some(b) = record.get_mut(0x04) {
+        *b = 0xF8;
+    }
+    if let Some(b) = record.get_mut(0x08) {
+        *b = 0x01; // keyFocusRecord
+    }
+    if let Some(b) = record.get_mut(0x3A) {
+        *b = 0x10;
+    }
     let wid_bytes = (window_id as u32).to_le_bytes();
     if let Some(dst) = record.get_mut(0x3C..0x40) {
         dst.copy_from_slice(&wid_bytes);
@@ -1855,7 +2184,8 @@ fn send_mouse_click(
     clicks: i64,
     held: &HeldInputs,
     abort: &AbortSignal,
-    started_gen: u64,
+    agent_id: Option<&str>,
+    started_tok: AbortToken,
 ) -> HelperResult<()> {
     let pt = CGPoint { x, y };
     let (down_ty, up_ty, button) = if right {
@@ -1870,7 +2200,7 @@ fn send_mouse_click(
     };
 
     for click_idx in 1..=clicks {
-        abort.check(started_gen)?;
+        abort.check(agent_id, started_tok)?;
         // SAFETY: creating standard CGEvent mouse down.
         let down = unsafe { CGEventCreateMouseEvent(std::ptr::null_mut(), down_ty, pt, button) };
         if !down.is_null() {
@@ -1906,7 +2236,8 @@ fn send_drag(
     ey: f64,
     held: &HeldInputs,
     abort: &AbortSignal,
-    started_gen: u64,
+    agent_id: Option<&str>,
+    started_tok: AbortToken,
 ) -> HelperResult<()> {
     let start_pt = CGPoint { x: sx, y: sy };
     let end_pt = CGPoint { x: ex, y: ey };
@@ -1930,7 +2261,7 @@ fn send_drag(
 
     let steps = 12usize;
     for step in 1..=steps {
-        abort.check(started_gen)?;
+        abort.check(agent_id, started_tok)?;
         let t = step as f64 / steps as f64;
         let pt = CGPoint {
             x: sx + (ex - sx) * t,
@@ -1968,9 +2299,9 @@ fn send_scroll(
             unsafe { CGEventCreateMouseEvent(std::ptr::null_mut(), K_CG_EVENT_MOUSE_MOVED, pt, 0) };
         stamp_and_post(mv, window, delivery, Some(pt));
     }
-    // SAFETY: creating standard CGEvent pixel scroll wheel event.
+    // SAFETY: non-variadic CGEventCreateScrollWheelEvent2 (macOS 10.13+) is ARM64 ABI safe.
     let scroll = unsafe {
-        CGEventCreateScrollWheelEvent(std::ptr::null_mut(), K_CG_SCROLL_UNIT_PIXEL, 2, dy, dx)
+        CGEventCreateScrollWheelEvent2(std::ptr::null_mut(), K_CG_SCROLL_UNIT_PIXEL, 2, dy, dx, 0)
     };
     stamp_and_post(scroll, window, delivery, Some(pt));
     Ok(())
@@ -1980,11 +2311,17 @@ fn send_unicode_text(
     window: &WindowInfo,
     delivery: Delivery,
     text: &str,
+    vault_fill: bool,
     abort: &AbortSignal,
-    started_gen: u64,
+    agent_id: Option<&str>,
+    started_tok: AbortToken,
 ) -> HelperResult<()> {
     for ch in text.chars() {
-        abort.check(started_gen)?;
+        abort.check(agent_id, started_tok)?;
+        // SAFETY: re-checking Secure Input mid-stream in case focus entered a password prompt.
+        if !vault_fill && unsafe { IsSecureEventInputEnabled() != 0 } {
+            return Err(HelperError::secure_input());
+        }
         if ch == '\n' || ch == '\r' {
             // SAFETY: creating synthetic Return key down event.
             let down = unsafe { CGEventCreateKeyboardEvent(std::ptr::null_mut(), 36, true) };
@@ -2059,14 +2396,20 @@ fn send_key_combo(
     Ok(())
 }
 
-fn release_held_input(input: HeldInput, delivery: Delivery, pid: i32, window_id: u64) {
+fn release_held_input(
+    input: HeldInput,
+    delivery: Delivery,
+    pid: i32,
+    window_id: u64,
+    bounds: Rect,
+) {
     let dummy_window = WindowInfo {
         window_id,
         pid: pid.max(0) as u32,
         app: String::new(),
         bundle_id: None,
         title: String::new(),
-        bounds: Rect::default(),
+        bounds,
         scale: 1.0,
         frontmost: false,
         on_current_space: true,

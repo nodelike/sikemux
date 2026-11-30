@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -9,25 +10,61 @@ use sha2::{Digest, Sha256};
 
 use crate::protocol::{AxNode, HelperError, HelperResult, Rect, SomMark};
 
-/// Monotonic abort counter. Any physical Escape press or cancel RPC bumps it;
-/// in-flight input checks its captured generation before every event.
+#[derive(Clone, Copy, Debug)]
+pub struct AbortToken {
+    pub escape_gen: u64,
+    pub agent_gen: u64,
+}
+
+/// Monotonic abort counters. Physical Escape bumps `escape_gen` globally; per-agent
+/// `cancel` RPC bumps only that agent's counter so concurrent agents never cancel each other.
 #[derive(Clone, Default)]
 pub struct AbortSignal {
-    generation: Arc<AtomicU64>,
+    escape_gen: Arc<AtomicU64>,
+    by_agent: Arc<Mutex<HashMap<String, u64>>>,
 }
 
 impl AbortSignal {
-    pub fn snapshot(&self) -> u64 {
-        self.generation.load(Ordering::SeqCst)
+    pub fn escape_gen(&self) -> u64 {
+        self.escape_gen.load(Ordering::SeqCst)
     }
 
-    pub fn trigger(&self) {
-        self.generation.fetch_add(1, Ordering::SeqCst);
+    pub fn snapshot(&self, agent_id: Option<&str>, lease_escape_gen: Option<u64>) -> AbortToken {
+        let escape_gen = lease_escape_gen.unwrap_or_else(|| self.escape_gen());
+        let agent_gen = agent_id
+            .and_then(|id| self.by_agent.lock().ok().and_then(|m| m.get(id).copied()))
+            .unwrap_or(0);
+        AbortToken {
+            escape_gen,
+            agent_gen,
+        }
     }
 
-    pub fn check(&self, started_gen: u64) -> HelperResult<()> {
-        if self.generation.load(Ordering::SeqCst) != started_gen {
+    pub fn trigger_escape(&self) {
+        self.escape_gen.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub fn trigger_agent(&self, agent_id: &str) {
+        if let Ok(mut map) = self.by_agent.lock() {
+            let entry = map.entry(agent_id.to_owned()).or_insert(0);
+            *entry = entry.saturating_add(1);
+        }
+    }
+
+    pub fn check(&self, agent_id: Option<&str>, token: AbortToken) -> HelperResult<()> {
+        if self.escape_gen.load(Ordering::SeqCst) != token.escape_gen {
             return Err(HelperError::human_takeover());
+        }
+        if let Some(id) = agent_id {
+            let cur = self
+                .by_agent
+                .lock()
+                .ok()
+                .and_then(|m| m.get(id).copied())
+                .unwrap_or(0);
+            if cur != token.agent_gen {
+                return Err(HelperError::human_takeover());
+            }
         }
         Ok(())
     }
@@ -35,7 +72,14 @@ impl AbortSignal {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HeldInput {
-    MouseButton { button: u8, x: i32, y: i32 },
+    MouseButton {
+        button: u8,
+        #[cfg_attr(target_os = "linux", allow(dead_code))]
+        x: i32,
+        #[cfg_attr(target_os = "linux", allow(dead_code))]
+        y: i32,
+    },
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     Key { code: u32 },
 }
 
@@ -90,6 +134,7 @@ impl Drop for HeldInputs {
 pub struct EncodedImage {
     pub width: u32,
     pub height: u32,
+    pub effective_scale: f64,
     pub mime_type: String,
     pub sha256: String,
     pub data_b64: String,
@@ -181,6 +226,7 @@ pub fn process_screenshot(
     Ok(EncodedImage {
         width: final_w,
         height: final_h,
+        effective_scale,
         mime_type,
         sha256,
         data_b64,

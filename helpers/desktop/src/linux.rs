@@ -1,5 +1,8 @@
 use std::collections::HashMap;
+use std::os::unix::process::CommandExt;
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -12,14 +15,13 @@ use x11rb::rust_connection::RustConnection;
 use zbus::blocking::Connection as DbusConnection;
 use zbus::zvariant::OwnedObjectPath;
 
-use crate::killswitch::KillSwitchGuard;
 use crate::protocol::{
     truncate_text, ActRequest, AppInfo, AxNode, Capabilities, Delivery, HelperError, HelperResult,
     IsolatedRequest, Permissions, Rect, ScreenshotOutput, ScreenshotRequest, StateRequest,
     TreeSnapshot, WaitRequest, WindowInfo, DEFAULT_DEADLINE_MS, DEFAULT_MAX_DEPTH,
     DEFAULT_MAX_NODES, MAX_LABEL_CHARS, MAX_TEXT_BYTES,
 };
-use crate::state::{process_screenshot, AbortSignal, HeldInput, HeldInputs};
+use crate::state::{process_screenshot, AbortSignal, AbortToken, HeldInput, HeldInputs};
 
 struct IsolatedSession {
     id: String,
@@ -33,6 +35,7 @@ struct IsolatedSession {
 pub struct Backend {
     abort: AbortSignal,
     isolated: Mutex<HashMap<String, IsolatedSession>>,
+    next_isolated_id: AtomicU64,
 }
 
 impl Backend {
@@ -40,16 +43,35 @@ impl Backend {
         Self {
             abort,
             isolated: Mutex::new(HashMap::new()),
+            next_isolated_id: AtomicU64::new(1),
         }
     }
 
     pub fn shutdown(&self) {
-        self.abort.trigger();
+        self.abort.trigger_escape();
         if let Ok(mut map) = self.isolated.lock() {
             for (_, mut sess) in map.drain() {
                 let _ = sess.child.kill();
                 let _ = sess.child.wait();
             }
+        }
+    }
+
+    fn resolve_x11_display(&self, session_id: Option<&str>) -> HelperResult<Option<String>> {
+        let Some(id) = session_id else {
+            return Ok(None);
+        };
+        let guard = self
+            .isolated
+            .lock()
+            .map_err(|_| HelperError::new("lock_failed", "isolated state lock poisoned"))?;
+        let sess = guard
+            .get(id)
+            .ok_or_else(|| HelperError::not_found(format!("isolated session '{id}' not found")))?;
+        if sess.backend.eq_ignore_ascii_case("xvfb") {
+            Ok(Some(sess.display.clone()))
+        } else {
+            Ok(None)
         }
     }
 
@@ -113,8 +135,8 @@ impl Backend {
         })
     }
 
-    pub fn list_apps(&self) -> HelperResult<Vec<AppInfo>> {
-        let windows = self.list_windows(None, None)?;
+    pub fn list_apps_in(&self, session_id: Option<&str>) -> HelperResult<Vec<AppInfo>> {
+        let windows = self.list_windows_in(None, None, session_id)?;
         let mut by_pid: HashMap<u32, AppInfo> = HashMap::new();
         for w in windows {
             by_pid
@@ -136,14 +158,18 @@ impl Backend {
         Ok(apps)
     }
 
-    pub fn list_windows(
+    pub fn list_windows_in(
         &self,
         filter_pid: Option<u32>,
         filter_app: Option<&str>,
+        session_id: Option<&str>,
     ) -> HelperResult<Vec<WindowInfo>> {
-        if std::env::var_os("DISPLAY").is_some() {
-            if let Ok(windows) = x11_list_windows(filter_pid, filter_app) {
-                if !windows.is_empty() {
+        let display_override = self.resolve_x11_display(session_id)?;
+        if display_override.is_some() || std::env::var_os("DISPLAY").is_some() {
+            if let Ok(windows) =
+                x11_list_windows(filter_pid, filter_app, display_override.as_deref())
+            {
+                if !windows.is_empty() || display_override.is_some() {
                     return Ok(windows);
                 }
             }
@@ -152,10 +178,10 @@ impl Backend {
     }
 
     pub fn read_state(&self, req: &StateRequest) -> HelperResult<TreeSnapshot> {
-        if is_session_locked() {
+        if req.session_id.is_none() && is_session_locked() {
             return Err(HelperError::session_locked());
         }
-        let window = self.resolve_window(req.window_id, req.pid)?;
+        let window = self.resolve_window(req.window_id, req.pid, req.session_id.as_deref())?;
         let started = Instant::now();
         let max_nodes = req.max_nodes.unwrap_or(DEFAULT_MAX_NODES).clamp(16, 4000);
         let max_depth = req.max_depth.unwrap_or(DEFAULT_MAX_DEPTH).clamp(2, 64);
@@ -167,7 +193,7 @@ impl Backend {
             );
 
         let conn = atspi_connection()?;
-        let (app_bus, app_path) = find_atspi_app(&conn, window.pid, &window.app)?;
+        let (root_bus, root_path) = find_atspi_window_root(&conn, &window)?;
         let mut walker = AtspiWalker {
             conn: &conn,
             window_origin: (window.bounds.x, window.bounds.y),
@@ -180,7 +206,7 @@ impl Backend {
             truncated: false,
             truncation_reason: None,
         };
-        walker.walk(&app_bus, &app_path, None, 0, Vec::new());
+        walker.walk(&root_bus, &root_path, None, 0, Vec::new());
 
         Ok(TreeSnapshot {
             window,
@@ -192,12 +218,15 @@ impl Backend {
     }
 
     pub fn screenshot(&self, req: &ScreenshotRequest) -> HelperResult<ScreenshotOutput> {
-        if is_session_locked() {
+        if req.session_id.is_none() && is_session_locked() {
             return Err(HelperError::session_locked());
         }
-        let window = self.resolve_window(req.window_id, req.pid)?;
-        if std::env::var_os("DISPLAY").is_some() && window.window_id != 0 {
-            let img = x11_capture_window(window.window_id as u32)?;
+        let display_override = self.resolve_x11_display(req.session_id.as_deref())?;
+        let window = self.resolve_window(req.window_id, req.pid, req.session_id.as_deref())?;
+        if (display_override.is_some() || std::env::var_os("DISPLAY").is_some())
+            && window.window_id != 0
+        {
+            let img = x11_capture_window(window.window_id as u32, display_override.as_deref())?;
             let encoded = process_screenshot(
                 img,
                 window.bounds,
@@ -212,7 +241,7 @@ impl Backend {
                 window_id: window.window_id,
                 width: encoded.width,
                 height: encoded.height,
-                scale: window.scale,
+                scale: encoded.effective_scale,
                 bounds: window.bounds,
                 mime_type: encoded.mime_type,
                 sha256: encoded.sha256,
@@ -234,21 +263,28 @@ impl Backend {
     }
 
     pub fn act(&self, req: &ActRequest) -> HelperResult<Value> {
-        if is_session_locked() {
+        if req.session_id.is_none() && is_session_locked() {
             return Err(HelperError::session_locked());
         }
-        let window = self.resolve_window(req.window_id, req.pid)?;
-        let started_gen = self.abort.snapshot();
-        let _kill = KillSwitchGuard::arm(self.abort.clone());
+        let display_override = self.resolve_x11_display(req.session_id.as_deref())?;
+        let window = self.resolve_window(req.window_id, req.pid, req.session_id.as_deref())?;
+        let agent_id = req.agent_id.as_deref();
+        let started_tok = self.abort.snapshot(agent_id, req.escape_gen);
+        self.abort.check(agent_id, started_tok)?;
 
         // Tier 1: Background-safe AT-SPI2 semantic actions (work on both X11 and Wayland).
         match req.kind.as_str() {
+            "activate" if req.delivery != Delivery::Foreground => {
+                return Err(HelperError::background_unavailable(
+                    "activate raises the window to the foreground; pass delivery: \"foreground\" explicitly.",
+                ));
+            }
             "invoke" => {
                 let path = req
                     .node_path
                     .as_deref()
                     .ok_or_else(|| HelperError::invalid("invoke requires a resolved element"))?;
-                atspi_do_action(&window, path)?;
+                atspi_do_action(&window, path, req)?;
                 return Ok(
                     json!({ "ok": true, "delivery": "background", "route": "atspi2_action" }),
                 );
@@ -259,42 +295,44 @@ impl Backend {
                     .text
                     .as_deref()
                     .ok_or_else(|| HelperError::invalid("set_value/fill requires text"))?;
-                if atspi_set_text(&window, path, text).is_ok() {
-                    return Ok(
-                        json!({ "ok": true, "delivery": "background", "route": "atspi2_editable_text" }),
-                    );
-                }
-                if req.kind == "set_value" {
-                    return Err(HelperError::background_unavailable(
-                        "Element does not expose AT-SPI2 EditableText; retry with foreground typing.",
-                    ));
+                match atspi_set_text(&window, path, text, req) {
+                    Ok(()) => {
+                        return Ok(
+                            json!({ "ok": true, "delivery": "background", "route": "atspi2_editable_text" }),
+                        );
+                    }
+                    Err(err) if err.code == "stale_element" => return Err(err),
+                    Err(_) if req.kind == "set_value" => {
+                        return Err(HelperError::background_unavailable(
+                            "Element does not expose AT-SPI2 EditableText; retry with foreground typing.",
+                        ));
+                    }
+                    Err(_) => {}
                 }
             }
             "click" if req.delivery == Delivery::Background && req.node_path.is_some() => {
                 let path = req.node_path.as_deref().unwrap_or(&[]);
-                if atspi_do_action(&window, path).is_ok() {
-                    return Ok(
-                        json!({ "ok": true, "delivery": "background", "route": "atspi2_action" }),
-                    );
+                match atspi_do_action(&window, path, req) {
+                    Ok(()) => {
+                        return Ok(
+                            json!({ "ok": true, "delivery": "background", "route": "atspi2_action" }),
+                        );
+                    }
+                    Err(err) if err.code == "stale_element" => return Err(err),
+                    Err(_) => {}
                 }
             }
             _ => {}
         }
 
-        let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
-        let has_x11 = std::env::var_os("DISPLAY").is_some();
+        let has_x11 = display_override.is_some() || std::env::var_os("DISPLAY").is_some();
 
-        if req.delivery == Delivery::Background {
-            if is_wayland && !has_x11 {
-                return Err(HelperError::background_unavailable(
-                    "Wayland forbids background coordinate/key injection into unfocused apps; use AT-SPI2 semantic invoke/set_value, desktop.isolated, or pass delivery: \"foreground\" explicitly.",
-                ));
-            }
-            if !window.frontmost {
-                return Err(HelperError::background_unavailable(
-                    "XTest coordinate/key input moves the seat pointer and targets the active window; refusing to steal focus in background mode. Use AT-SPI2 invoke/set_value, desktop.isolated, or pass delivery: \"foreground\" explicitly.",
-                ));
-            }
+        // XTest warps the global seat pointer even on the frontmost window; refuse all XTest
+        // input in background mode on the host display (isolated displays own their own seat).
+        if req.delivery == Delivery::Background && display_override.is_none() {
+            return Err(HelperError::background_unavailable(
+                "Linux XTest/Wayland coordinate and key input moves the shared seat cursor/focus; use AT-SPI2 invoke/set_value, desktop.isolated, or pass delivery: \"foreground\" explicitly.",
+            ));
         }
 
         if !has_x11 {
@@ -303,15 +341,34 @@ impl Backend {
             ));
         }
 
-        x11_dispatch_input(&window, req, &self.abort, started_gen)
+        x11_dispatch_input(
+            &window,
+            req,
+            display_override.as_deref(),
+            &self.abort,
+            agent_id,
+            started_tok,
+        )
     }
 
     pub fn wait_for_settle(&self, req: &WaitRequest) -> HelperResult<Value> {
+        let agent_id = req.agent_id.as_deref();
+        let started_tok = self.abort.snapshot(agent_id, req.escape_gen);
         let quiet = Duration::from_millis(req.quiet_ms.unwrap_or(300).clamp(50, 5000));
         let timeout = Duration::from_millis(req.timeout_ms.unwrap_or(5000).clamp(100, 30_000));
-        let wait = quiet.min(timeout);
-        std::thread::sleep(wait);
-        Ok(json!({ "settled": true, "waitedMs": wait.as_millis() as u64, "route": "linux_settle" }))
+        let target = quiet.min(timeout);
+        let started = Instant::now();
+        while started.elapsed() < target {
+            self.abort.check(agent_id, started_tok)?;
+            std::thread::sleep(
+                Duration::from_millis(25).min(target.saturating_sub(started.elapsed())),
+            );
+        }
+        Ok(json!({
+            "settled": true,
+            "waitedMs": started.elapsed().as_millis() as u64,
+            "route": "linux_settle"
+        }))
     }
 
     pub fn isolated(&self, req: &IsolatedRequest) -> HelperResult<Value> {
@@ -348,43 +405,34 @@ impl Backend {
                         )
                     })?;
 
-                let session_id = format!(
-                    "iso-{}-{}",
-                    std::process::id(),
-                    Instant::now().elapsed().as_nanos()
-                );
+                let seq = self.next_isolated_id.fetch_add(1, Ordering::SeqCst);
+                let session_id = format!("iso-{}-{seq}", std::process::id());
 
                 let (display, child) = match chosen.as_str() {
                     "weston" => {
                         let socket = format!("sikemux-{session_id}");
-                        let child = Command::new("weston")
-                            .args([
+                        let child = spawn_nested_compositor(
+                            "weston",
+                            &[
                                 "--backend=headless",
                                 &format!("--width={width}"),
                                 &format!("--height={height}"),
                                 &format!("--socket={socket}"),
-                            ])
-                            .stdin(Stdio::null())
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::null())
-                            .spawn()
-                            .map_err(|e| {
-                                HelperError::new("isolated_failed", format!("weston failed: {e}"))
-                            })?;
+                            ],
+                        )?;
                         (socket, child)
                     }
                     "Xvfb" | "xvfb" => {
-                        let num = 90 + (std::process::id() % 90);
-                        let disp = format!(":{num}");
-                        let child = Command::new("Xvfb")
-                            .args([&disp, "-screen", "0", &format!("{width}x{height}x24")])
-                            .stdin(Stdio::null())
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::null())
-                            .spawn()
-                            .map_err(|e| {
-                                HelperError::new("isolated_failed", format!("Xvfb failed: {e}"))
-                            })?;
+                        let disp = find_free_x11_display().ok_or_else(|| {
+                            HelperError::new(
+                                "isolated_failed",
+                                "could not find a free X11 display number for Xvfb",
+                            )
+                        })?;
+                        let child = spawn_nested_compositor(
+                            "Xvfb",
+                            &[&disp, "-screen", "0", &format!("{width}x{height}x24")],
+                        )?;
                         (disp, child)
                     }
                     other => {
@@ -393,20 +441,6 @@ impl Backend {
                         )));
                     }
                 };
-
-                if let Some((prog, args)) = req.command.split_first() {
-                    let mut cmd = Command::new(prog);
-                    cmd.args(args)
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null());
-                    if chosen == "weston" {
-                        cmd.env("WAYLAND_DISPLAY", &display);
-                    } else {
-                        cmd.env("DISPLAY", &display);
-                    }
-                    let _ = cmd.spawn();
-                }
 
                 let sess = IsolatedSession {
                     id: session_id.clone(),
@@ -452,8 +486,13 @@ impl Backend {
         }
     }
 
-    fn resolve_window(&self, window_id: Option<u64>, pid: Option<u32>) -> HelperResult<WindowInfo> {
-        let windows = self.list_windows(pid, None)?;
+    fn resolve_window(
+        &self,
+        window_id: Option<u64>,
+        pid: Option<u32>,
+        session_id: Option<&str>,
+    ) -> HelperResult<WindowInfo> {
+        let windows = self.list_windows_in(pid, None, session_id)?;
         if let Some(wid) = window_id {
             return windows
                 .into_iter()
@@ -467,36 +506,102 @@ impl Backend {
     }
 }
 
-fn available_isolated_backends() -> Vec<String> {
-    let mut out = Vec::new();
-    for bin in ["weston", "Xvfb"] {
-        if Command::new("which")
-            .arg(bin)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
-        {
-            out.push(bin.to_owned());
+/// Spawns a hardcoded nested headless compositor (`weston` or `Xvfb`) with `PR_SET_PDEATHSIG`
+/// so the kernel reaps it automatically if the helper process exits unexpectedly.
+#[allow(clippy::disallowed_methods)]
+fn spawn_nested_compositor(program: &str, args: &[&str]) -> HelperResult<Child> {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // SAFETY: pre_exec runs only async-signal-safe libc::prctl(PR_SET_PDEATHSIG, SIGTERM).
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+            Ok(())
+        });
+    }
+    cmd.spawn()
+        .map_err(|e| HelperError::new("isolated_failed", format!("{program} failed: {e}")))
+}
+
+fn find_free_x11_display() -> Option<String> {
+    for num in 90u32..250u32 {
+        let lock = format!("/tmp/.X{num}-lock");
+        let sock = format!("/tmp/.X11-unix/X{num}");
+        if !Path::new(&lock).exists() && !Path::new(&sock).exists() {
+            return Some(format!(":{num}"));
         }
     }
-    out
+    None
+}
+
+fn binary_in_path(name: &str) -> bool {
+    let Some(paths) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&paths).any(|dir| dir.join(name).is_file())
+}
+
+fn available_isolated_backends() -> Vec<String> {
+    ["weston", "Xvfb"]
+        .into_iter()
+        .filter(|bin| binary_in_path(bin))
+        .map(str::to_owned)
+        .collect()
 }
 
 fn is_session_locked() -> bool {
-    let Ok(conn) = DbusConnection::session() else {
-        return false;
-    };
-    conn.call_method(
-        Some("org.freedesktop.ScreenSaver"),
-        "/org/freedesktop/ScreenSaver",
-        Some("org.freedesktop.ScreenSaver"),
-        "GetActive",
-        &(),
-    )
-    .ok()
-    .and_then(|msg| msg.body().deserialize::<bool>().ok())
-    .unwrap_or(false)
+    let has_live_desktop =
+        std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some();
+    let mut queried_any = false;
+
+    if let Ok(sys) = DbusConnection::system() {
+        if let Ok(reply) = sys.call_method(
+            Some("org.freedesktop.login1"),
+            "/org/freedesktop/login1/session/auto",
+            Some("org.freedesktop.DBus.Properties"),
+            "Get",
+            &("org.freedesktop.login1.Session", "LockedHint"),
+        ) {
+            if let Ok(val) = reply.body().deserialize::<zbus::zvariant::OwnedValue>() {
+                if let Ok(locked) = bool::try_from(val) {
+                    queried_any = true;
+                    if locked {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    if let Ok(conn) = DbusConnection::session() {
+        for (dest, path, iface) in [
+            (
+                "org.gnome.ScreenSaver",
+                "/org/gnome/ScreenSaver",
+                "org.gnome.ScreenSaver",
+            ),
+            (
+                "org.freedesktop.ScreenSaver",
+                "/org/freedesktop/ScreenSaver",
+                "org.freedesktop.ScreenSaver",
+            ),
+        ] {
+            if let Ok(msg) = conn.call_method(Some(dest), path, Some(iface), "GetActive", &()) {
+                if let Ok(active) = msg.body().deserialize::<bool>() {
+                    queried_any = true;
+                    if active {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    // Fail closed when on a live desktop session and no lock service answered.
+    has_live_desktop && !queried_any
 }
 
 fn portal_available() -> bool {
@@ -635,6 +740,37 @@ fn find_atspi_app(
     )))
 }
 
+fn find_atspi_window_root(
+    conn: &DbusConnection,
+    window: &WindowInfo,
+) -> HelperResult<(String, String)> {
+    let (app_bus, app_path) = find_atspi_app(conn, window.pid, &window.app)?;
+    let frames = atspi_children(conn, &app_bus, &app_path);
+    if frames.is_empty() {
+        return Ok((app_bus, app_path));
+    }
+    let mut fallback: Option<(String, String)> = None;
+    for (fbus, fpath) in frames {
+        let title = atspi_get_string_prop(conn, &fbus, &fpath, "Name").unwrap_or_default();
+        if !window.title.is_empty() && title == window.title {
+            return Ok((fbus, fpath));
+        }
+        if let Some(ext) = atspi_extents(conn, &fbus, &fpath, 0) {
+            if (ext.x - window.bounds.x).abs() <= 8.0
+                && (ext.y - window.bounds.y).abs() <= 8.0
+                && (ext.w - window.bounds.w).abs() <= 16.0
+                && (ext.h - window.bounds.h).abs() <= 48.0
+            {
+                return Ok((fbus, fpath));
+            }
+        }
+        if fallback.is_none() {
+            fallback = Some((fbus, fpath));
+        }
+    }
+    Ok(fallback.unwrap_or((app_bus, app_path)))
+}
+
 struct AtspiWalker<'a> {
     conn: &'a DbusConnection,
     window_origin: (f64, f64),
@@ -741,11 +877,11 @@ fn resolve_atspi_path(
     window: &WindowInfo,
     path: &[usize],
 ) -> HelperResult<(String, String)> {
-    let (mut bus, mut obj) = find_atspi_app(conn, window.pid, &window.app)?;
+    let (mut bus, mut obj) = find_atspi_window_root(conn, window)?;
     for &idx in path {
         let children = atspi_children(conn, &bus, &obj);
         let Some((nb, np)) = children.into_iter().nth(idx) else {
-            return Err(HelperError::not_found(
+            return Err(HelperError::stale_element(
                 "element token is stale; re-read desktop state",
             ));
         };
@@ -755,9 +891,37 @@ fn resolve_atspi_path(
     Ok((bus, obj))
 }
 
-fn atspi_do_action(window: &WindowInfo, path: &[usize]) -> HelperResult<()> {
+fn verify_atspi_identity(
+    conn: &DbusConnection,
+    bus: &str,
+    obj: &str,
+    req: &ActRequest,
+) -> HelperResult<()> {
+    if let Some(expected_role) = req.expected_role.as_deref() {
+        let live_role = atspi_role(conn, bus, obj).unwrap_or_else(|| "unknown".into());
+        if !live_role.eq_ignore_ascii_case(expected_role) {
+            return Err(HelperError::stale_element(format!(
+                "element changed role from '{expected_role}' to '{live_role}'; re-read desktop state"
+            )));
+        }
+    }
+    if let Some(expected_name) = req.expected_name.as_deref().filter(|s| !s.is_empty()) {
+        let live_name = atspi_get_string_prop(conn, bus, obj, "Name")
+            .map(|s| truncate_text(s.trim(), MAX_LABEL_CHARS))
+            .unwrap_or_default();
+        if live_name != expected_name {
+            return Err(HelperError::stale_element(format!(
+                "element changed name from '{expected_name}' to '{live_name}'; re-read desktop state"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn atspi_do_action(window: &WindowInfo, path: &[usize], req: &ActRequest) -> HelperResult<()> {
     let conn = atspi_connection()?;
     let (bus, obj) = resolve_atspi_path(&conn, window, path)?;
+    verify_atspi_identity(&conn, &bus, &obj, req)?;
     let reply = conn
         .call_method(
             Some(bus.as_str()),
@@ -779,9 +943,15 @@ fn atspi_do_action(window: &WindowInfo, path: &[usize]) -> HelperResult<()> {
     }
 }
 
-fn atspi_set_text(window: &WindowInfo, path: &[usize], text: &str) -> HelperResult<()> {
+fn atspi_set_text(
+    window: &WindowInfo,
+    path: &[usize],
+    text: &str,
+    req: &ActRequest,
+) -> HelperResult<()> {
     let conn = atspi_connection()?;
     let (bus, obj) = resolve_atspi_path(&conn, window, path)?;
+    verify_atspi_identity(&conn, &bus, &obj, req)?;
     let reply = conn
         .call_method(
             Some(bus.as_str()),
@@ -935,8 +1105,9 @@ fn x11_atom(conn: &RustConnection, name: &[u8]) -> Option<u32> {
 fn x11_list_windows(
     filter_pid: Option<u32>,
     filter_app: Option<&str>,
+    display: Option<&str>,
 ) -> HelperResult<Vec<WindowInfo>> {
-    let (conn, screen_num) = x11rb::connect(None)
+    let (conn, screen_num) = x11rb::connect(display)
         .map_err(|e| HelperError::new("x11_error", format!("X11 connect failed: {e}")))?;
     let Some(screen) = conn.setup().roots.get(screen_num) else {
         return Ok(Vec::new());
@@ -996,8 +1167,7 @@ fn x11_list_windows(
                 .map(|r| {
                     r.value
                         .split(|&b| b == 0)
-                        .filter(|s| !s.is_empty())
-                        .last()
+                        .rfind(|s| !s.is_empty())
                         .map(|s| String::from_utf8_lossy(s).into_owned())
                         .unwrap_or_default()
                 })
@@ -1007,10 +1177,9 @@ fn x11_list_windows(
                     continue;
                 }
             }
-            let Ok(geom) = conn.get_geometry(wid).and_then(|c| Ok(c.reply())) else {
+            let Some(geom) = conn.get_geometry(wid).ok().and_then(|c| c.reply().ok()) else {
                 continue;
             };
-            let Ok(geom) = geom else { continue };
             let (abs_x, abs_y) = conn
                 .translate_coordinates(wid, root, 0, 0)
                 .ok()
@@ -1041,8 +1210,61 @@ fn x11_list_windows(
     Ok(windows)
 }
 
-fn x11_capture_window(wid: u32) -> HelperResult<DynamicImage> {
-    let (conn, _) = x11rb::connect(None)
+fn x11_verify_foreground_point(
+    conn: &RustConnection,
+    root: u32,
+    window: &WindowInfo,
+    x: f64,
+    y: f64,
+) -> HelperResult<()> {
+    let b = window.bounds;
+    if x < b.x || x > b.x + b.w || y < b.y || y > b.y + b.h {
+        return Err(HelperError::invalid(format!(
+            "foreground point ({x:.0},{y:.0}) lies outside target window bounds ({:.0},{:.0},{:.0}x{:.0})",
+            b.x, b.y, b.w, b.h
+        )));
+    }
+    let stacking_atom = x11_atom(conn, b"_NET_CLIENT_LIST_STACKING").unwrap_or(0);
+    if stacking_atom == 0 {
+        return Ok(());
+    }
+    let Some(reply) = conn
+        .get_property(false, root, stacking_atom, AtomEnum::WINDOW, 0, 1024)
+        .ok()
+        .and_then(|c| c.reply().ok())
+    else {
+        return Ok(());
+    };
+    let ids: Vec<u32> = reply.value32().map(Iterator::collect).unwrap_or_default();
+    for wid in ids.into_iter().rev() {
+        let Some(geom) = conn.get_geometry(wid).ok().and_then(|c| c.reply().ok()) else {
+            continue;
+        };
+        let (wx, wy) = conn
+            .translate_coordinates(wid, root, 0, 0)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|t| (f64::from(t.dst_x), f64::from(t.dst_y)))
+            .unwrap_or((f64::from(geom.x), f64::from(geom.y)));
+        let ww = f64::from(geom.width);
+        let wh = f64::from(geom.height);
+        if x >= wx && x <= wx + ww && y >= wy && y <= wy + wh {
+            if u64::from(wid) == window.window_id {
+                return Ok(());
+            }
+            return Err(HelperError::new(
+                "target_occluded",
+                format!(
+                    "point ({x:.0},{y:.0}) is occluded by X11 window {wid}; refusing global XTest input"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn x11_capture_window(wid: u32, display: Option<&str>) -> HelperResult<DynamicImage> {
+    let (conn, _) = x11rb::connect(display)
         .map_err(|e| HelperError::new("x11_error", format!("X11 connect failed: {e}")))?;
     let geom = conn
         .get_geometry(wid)
@@ -1068,10 +1290,7 @@ fn x11_capture_window(wid: u32) -> HelperResult<DynamicImage> {
     let w = u32::from(geom.width);
     let h = u32::from(geom.height);
     let mut rgba = Vec::with_capacity((w as usize) * (h as usize) * 4);
-    for px in img_reply.data.chunks_exact(4) {
-        let b = px.first().copied().unwrap_or(0);
-        let g = px.get(1).copied().unwrap_or(0);
-        let r = px.get(2).copied().unwrap_or(0);
+    for &[b, g, r, _] in img_reply.data.as_chunks::<4>().0 {
         rgba.extend_from_slice(&[r, g, b, 255]);
     }
     let buf = RgbaImage::from_raw(w, h, rgba)
@@ -1082,10 +1301,12 @@ fn x11_capture_window(wid: u32) -> HelperResult<DynamicImage> {
 fn x11_dispatch_input(
     window: &WindowInfo,
     req: &ActRequest,
+    display: Option<&str>,
     abort: &AbortSignal,
-    started_gen: u64,
+    agent_id: Option<&str>,
+    started_tok: AbortToken,
 ) -> HelperResult<Value> {
-    let (conn, screen_num) = x11rb::connect(None)
+    let (conn, screen_num) = x11rb::connect(display)
         .map_err(|e| HelperError::new("x11_error", format!("X11 connect failed: {e}")))?;
     let root = conn
         .setup()
@@ -1094,8 +1315,9 @@ fn x11_dispatch_input(
         .map(|s| s.root)
         .ok_or_else(|| HelperError::new("x11_error", "missing X11 root window"))?;
 
-    let held = HeldInputs::new(|input| {
-        if let Ok((c, _)) = x11rb::connect(None) {
+    let cleanup_display = display.map(str::to_owned);
+    let held = HeldInputs::new(move |input| {
+        if let Ok((c, _)) = x11rb::connect(cleanup_display.as_deref()) {
             match input {
                 HeldInput::MouseButton { button, .. } => {
                     let _ = c.xtest_fake_input(5, button, 0, 0, 0, 0, 0);
@@ -1117,7 +1339,7 @@ fn x11_dispatch_input(
         let _ = conn.flush();
     }
 
-    abort.check(started_gen)?;
+    abort.check(agent_id, started_tok)?;
 
     match req.kind.as_str() {
         "activate" => Ok(json!({ "ok": true, "delivery": "foreground", "route": "x11_focus" })),
@@ -1129,6 +1351,7 @@ fn x11_dispatch_input(
                 .ok_or_else(|| {
                     HelperError::invalid("click requires coordinates or element bounds")
                 })?;
+            x11_verify_foreground_point(&conn, root, window, x, y)?;
             let button = if req.kind == "right_click" { 3u8 } else { 1u8 };
             let clicks = if req.kind == "double_click" { 2 } else { 1 };
             let ix = x.round() as i16;
@@ -1141,7 +1364,7 @@ fn x11_dispatch_input(
                 y: i32::from(iy),
             };
             for _ in 0..clicks {
-                abort.check(started_gen)?;
+                abort.check(agent_id, started_tok)?;
                 held.push(item);
                 let _ = conn.xtest_fake_input(4, button, 0, root, ix, iy, 0);
                 let _ = conn.flush();
@@ -1157,7 +1380,7 @@ fn x11_dispatch_input(
             let button = if dy > 0.0 { 4u8 } else { 5u8 };
             let steps = ((dy.abs() / 40.0).round() as usize).clamp(1, 20);
             for _ in 0..steps {
-                abort.check(started_gen)?;
+                abort.check(agent_id, started_tok)?;
                 let _ = conn.xtest_fake_input(4, button, 0, root, 0, 0, 0);
                 let _ = conn.xtest_fake_input(5, button, 0, root, 0, 0, 0);
                 let _ = conn.flush();

@@ -3,18 +3,22 @@ use std::time::{Duration, Instant};
 
 use image::{DynamicImage, RgbaImage};
 use serde_json::{json, Value};
-use windows::core::{Interface, BSTR};
-use windows::Win32::Foundation::{CloseHandle, BOOL, HANDLE, HWND, LPARAM, RECT, WPARAM};
+use windows::core::{Interface, BOOL, BSTR};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
-    ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, SRCCOPY,
+    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits,
+    GetWindowDC, ReleaseDC, ScreenToClient, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, SRCCOPY,
 };
 use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
+use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
     COINIT_APARTMENTTHREADED,
 };
-use windows::Win32::System::StationsAndDesktops::{CloseDesktop, OpenInputDesktop};
+use windows::Win32::System::StationsAndDesktops::{
+    CloseDesktop, OpenInputDesktop, DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS,
+};
 use windows::Win32::System::Threading::{
     OpenProcess, OpenProcessToken, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION,
@@ -27,30 +31,33 @@ use windows::Win32::UI::Accessibility::{
     UIA_RadioButtonControlTypeId, UIA_SliderControlTypeId, UIA_TabItemControlTypeId,
     UIA_TextControlTypeId, UIA_TogglePatternId, UIA_ValuePatternId, UIA_WindowControlTypeId,
 };
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::HiDpi::{
+    GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
     KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT,
-    VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT,
-    VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
+    MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END,
+    VK_ESCAPE, VK_HOME, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT,
+    VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetForegroundWindow, GetSystemMetrics, GetWindowRect, GetWindowTextLengthW,
-    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostMessageW, PrintWindow,
-    SetForegroundWindow, SetWindowPos, DESKTOP_ACCESS_FLAGS, PW_RENDERFULLCONTENT, SM_CXSCREEN,
-    SM_CYSCREEN, SWP_NOZORDER, WM_CHAR, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEWHEEL,
+    EnumWindows, GetAncestor, GetForegroundWindow, GetSystemMetrics, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    PostMessageW, SetForegroundWindow, SetWindowPos, WindowFromPoint, GA_ROOT,
+    PW_RENDERFULLCONTENT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SWP_NOZORDER, WM_CHAR, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEWHEEL,
     WM_RBUTTONDOWN, WM_RBUTTONUP,
 };
 
-use crate::killswitch::KillSwitchGuard;
 use crate::protocol::{
     truncate_text, ActRequest, AppInfo, AxNode, Capabilities, Delivery, HelperError, HelperResult,
     IsolatedRequest, Permissions, Rect, ScreenshotOutput, ScreenshotRequest, StateRequest,
     TreeSnapshot, WaitRequest, WindowInfo, DEFAULT_DEADLINE_MS, DEFAULT_MAX_DEPTH,
     DEFAULT_MAX_NODES, MAX_LABEL_CHARS, MAX_TEXT_BYTES,
 };
-use crate::state::{process_screenshot, AbortSignal, HeldInput, HeldInputs};
+use crate::state::{process_screenshot, AbortSignal, AbortToken, HeldInput, HeldInputs};
 
 pub struct Backend {
     abort: AbortSignal,
@@ -58,11 +65,14 @@ pub struct Backend {
 
 impl Backend {
     pub fn new(abort: AbortSignal) -> Self {
+        // SAFETY: enables Per-Monitor V2 DPI awareness so GetWindowRect/UIA/PrintWindow share physical pixels.
+        let _ =
+            unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
         Self { abort }
     }
 
     pub fn shutdown(&self) {
-        self.abort.trigger();
+        self.abort.trigger_escape();
     }
 
     pub fn capabilities(&self) -> HelperResult<Capabilities> {
@@ -266,10 +276,12 @@ impl Backend {
         let window = self.resolve_window(req.window_id, req.pid)?;
         let hwnd = HWND(window.window_id as usize as *mut std::ffi::c_void);
         let img = capture_hwnd(hwnd, window.bounds)?;
+        // Under Per-Monitor V2 DPI awareness, GetWindowRect, UIA bounds, and PrintWindow pixels
+        // are all in the same physical pixel coordinate space (1.0 pixel per coordinate unit).
         let encoded = process_screenshot(
             img,
             window.bounds,
-            window.scale,
+            1.0,
             req.crop,
             req.max_dimension,
             req.format.as_deref(),
@@ -280,7 +292,7 @@ impl Backend {
             window_id: window.window_id,
             width: encoded.width,
             height: encoded.height,
-            scale: window.scale,
+            scale: encoded.effective_scale,
             bounds: window.bounds,
             mime_type: encoded.mime_type,
             sha256: encoded.sha256,
@@ -305,12 +317,12 @@ impl Backend {
             ));
         }
 
-        let started_gen = self.abort.snapshot();
-        let _kill = KillSwitchGuard::arm(self.abort.clone());
+        let agent_id = req.agent_id.as_deref();
+        let started_tok = self.abort.snapshot(agent_id, req.escape_gen);
         let held = HeldInputs::new(release_held_input);
         let hwnd = HWND(window.window_id as usize as *mut std::ffi::c_void);
 
-        self.abort.check(started_gen)?;
+        self.abort.check(agent_id, started_tok)?;
 
         // Tier 1: Background-safe UIA pattern execution.
         match req.kind.as_str() {
@@ -319,7 +331,7 @@ impl Backend {
                     .node_path
                     .as_deref()
                     .ok_or_else(|| HelperError::invalid("invoke requires a resolved element"))?;
-                uia_invoke(hwnd, path)?;
+                uia_invoke(hwnd, path, req)?;
                 return Ok(json!({ "ok": true, "delivery": "background", "route": "uia_pattern" }));
             }
             "set_value" => {
@@ -331,24 +343,32 @@ impl Backend {
                     .text
                     .as_deref()
                     .ok_or_else(|| HelperError::invalid("set_value requires text"))?;
-                uia_set_value(hwnd, path, text)?;
+                uia_set_value(hwnd, path, text, req)?;
                 return Ok(json!({ "ok": true, "delivery": "background", "route": "uia_value" }));
             }
             "click" if req.delivery == Delivery::Background && req.node_path.is_some() => {
                 let path = req.node_path.as_deref().unwrap_or(&[]);
-                if uia_invoke(hwnd, path).is_ok() {
-                    return Ok(
-                        json!({ "ok": true, "delivery": "background", "route": "uia_pattern" }),
-                    );
+                match uia_invoke(hwnd, path, req) {
+                    Ok(()) => {
+                        return Ok(
+                            json!({ "ok": true, "delivery": "background", "route": "uia_pattern" }),
+                        );
+                    }
+                    Err(err) if err.code == "stale_element" => return Err(err),
+                    Err(_) => {}
                 }
             }
             "fill" if req.node_path.is_some() => {
                 let path = req.node_path.as_deref().unwrap_or(&[]);
                 if let Some(text) = req.text.as_deref() {
-                    if uia_set_value(hwnd, path, text).is_ok() {
-                        return Ok(
-                            json!({ "ok": true, "delivery": "background", "route": "uia_value" }),
-                        );
+                    match uia_set_value(hwnd, path, text, req) {
+                        Ok(()) => {
+                            return Ok(
+                                json!({ "ok": true, "delivery": "background", "route": "uia_value" }),
+                            );
+                        }
+                        Err(err) if err.code == "stale_element" => return Err(err),
+                        Err(_) => {}
                     }
                 }
             }
@@ -392,10 +412,22 @@ impl Backend {
         if req.delivery == Delivery::Background {
             match req.kind.as_str() {
                 "click" | "right_click" => {
-                    let (x, y) = resolve_point(&window, req)?;
-                    let lx = ((x - window.bounds.x).round() as i32).max(0) as u32;
-                    let ly = ((y - window.bounds.y).round() as i32).max(0) as u32;
-                    let lparam = LPARAM(((ly << 16) | (lx & 0xFFFF)) as isize);
+                    let (x, y) = resolve_point(req)?;
+                    let mut pt = POINT {
+                        x: x.round() as i32,
+                        y: y.round() as i32,
+                    };
+                    // SAFETY: converting screen coordinates to client coordinates for PostMessageW.
+                    let converted = unsafe { ScreenToClient(hwnd, &mut pt).as_bool() };
+                    let (cx, cy) = if converted {
+                        (pt.x.max(0) as u32, pt.y.max(0) as u32)
+                    } else {
+                        (
+                            ((x - window.bounds.x).round() as i32).max(0) as u32,
+                            ((y - window.bounds.y).round() as i32).max(0) as u32,
+                        )
+                    };
+                    let lparam = LPARAM(((cy << 16) | (cx & 0xFFFF)) as isize);
                     let (down, up) = if req.kind == "right_click" {
                         (WM_RBUTTONDOWN, WM_RBUTTONUP)
                     } else {
@@ -416,7 +448,7 @@ impl Backend {
                         .as_deref()
                         .ok_or_else(|| HelperError::invalid("type/fill requires text"))?;
                     for unit in text.encode_utf16() {
-                        self.abort.check(started_gen)?;
+                        self.abort.check(agent_id, started_tok)?;
                         // SAFETY: posting WM_CHAR UTF-16 code unit to valid non-elevated HWND.
                         let _ = unsafe {
                             PostMessageW(Some(hwnd), WM_CHAR, WPARAM(usize::from(unit)), LPARAM(0))
@@ -428,9 +460,14 @@ impl Backend {
                 }
                 "scroll" => {
                     let dy = req.delta_y.unwrap_or(-120.0).round() as i16;
-                    let wparam = WPARAM(((dy as u16 as usize) << 16));
-                    // SAFETY: posting WM_MOUSEWHEEL to valid non-elevated HWND.
-                    let _ = unsafe { PostMessageW(Some(hwnd), WM_MOUSEWHEEL, wparam, LPARAM(0)) };
+                    let wparam = WPARAM((dy as u16 as usize) << 16);
+                    let (sx, sy) = resolve_point(req).unwrap_or_else(|_| window.bounds.center());
+                    let packed = (((sy.round() as i16 as u16 as u32) << 16)
+                        | (sx.round() as i16 as u16 as u32))
+                        as isize;
+                    // SAFETY: posting WM_MOUSEWHEEL with target screen coordinates in lparam.
+                    let _ =
+                        unsafe { PostMessageW(Some(hwnd), WM_MOUSEWHEEL, wparam, LPARAM(packed)) };
                     return Ok(
                         json!({ "ok": true, "delivery": "background", "route": "post_message_wheel" }),
                     );
@@ -447,13 +484,24 @@ impl Backend {
         // SAFETY: explicitly requested foreground activation.
         let _ = unsafe { SetForegroundWindow(hwnd) };
         std::thread::sleep(Duration::from_millis(40));
+        self.abort.check(agent_id, started_tok)?;
 
         match req.kind.as_str() {
             "click" | "double_click" | "right_click" => {
-                let (x, y) = resolve_point(&window, req)?;
+                let (x, y) = resolve_point(req)?;
+                verify_foreground_point(&window, hwnd, x, y)?;
                 let clicks = if req.kind == "double_click" { 2 } else { 1 };
                 let right = req.kind == "right_click";
-                send_input_click(x, y, right, clicks, &held, &self.abort, started_gen)?;
+                send_input_click(
+                    x,
+                    y,
+                    right,
+                    clicks,
+                    &held,
+                    &self.abort,
+                    agent_id,
+                    started_tok,
+                )?;
                 Ok(json!({ "ok": true, "delivery": "foreground", "route": "send_input" }))
             }
             "type" | "fill" => {
@@ -462,7 +510,7 @@ impl Backend {
                     .as_deref()
                     .ok_or_else(|| HelperError::invalid("type/fill requires text"))?;
                 for unit in text.encode_utf16() {
-                    self.abort.check(started_gen)?;
+                    self.abort.check(agent_id, started_tok)?;
                     send_unicode_unit(unit);
                 }
                 Ok(json!({ "ok": true, "delivery": "foreground", "route": "send_input_unicode" }))
@@ -476,6 +524,9 @@ impl Backend {
                 Ok(json!({ "ok": true, "delivery": "foreground", "route": "send_input_key" }))
             }
             "scroll" => {
+                if let Ok((x, y)) = resolve_point(req) {
+                    verify_foreground_point(&window, hwnd, x, y)?;
+                }
                 let dy = req.delta_y.unwrap_or(-120.0).round() as i32;
                 let input = INPUT {
                     r#type: INPUT_MOUSE,
@@ -498,13 +549,23 @@ impl Backend {
     }
 
     pub fn wait_for_settle(&self, req: &WaitRequest) -> HelperResult<Value> {
+        let agent_id = req.agent_id.as_deref();
+        let started_tok = self.abort.snapshot(agent_id, req.escape_gen);
         let quiet = Duration::from_millis(req.quiet_ms.unwrap_or(300).clamp(50, 5000));
         let timeout = Duration::from_millis(req.timeout_ms.unwrap_or(5000).clamp(100, 30_000));
-        let wait = quiet.min(timeout);
-        std::thread::sleep(wait);
-        Ok(
-            json!({ "settled": true, "waitedMs": wait.as_millis() as u64, "route": "windows_settle" }),
-        )
+        let target = quiet.min(timeout);
+        let started = Instant::now();
+        while started.elapsed() < target {
+            self.abort.check(agent_id, started_tok)?;
+            std::thread::sleep(
+                Duration::from_millis(25).min(target.saturating_sub(started.elapsed())),
+            );
+        }
+        Ok(json!({
+            "settled": true,
+            "waitedMs": started.elapsed().as_millis() as u64,
+            "route": "windows_settle"
+        }))
     }
 
     pub fn isolated(&self, _req: &IsolatedRequest) -> HelperResult<Value> {
@@ -553,7 +614,13 @@ impl Drop for ComGuard {
 
 fn is_session_locked() -> bool {
     // SAFETY: probing input desktop accessibility; fails when workstation is locked or on UAC desktop.
-    let desktop = unsafe { OpenInputDesktop(DESKTOP_ACCESS_FLAGS(0), false, 0x0100) };
+    let desktop = unsafe {
+        OpenInputDesktop(
+            DESKTOP_CONTROL_FLAGS(0),
+            false,
+            DESKTOP_ACCESS_FLAGS(0x0100),
+        )
+    };
     match desktop {
         Ok(handle) => {
             // SAFETY: closing opened desktop handle.
@@ -568,13 +635,13 @@ fn is_process_elevated(pid: u32) -> bool {
     // SAFETY: opening process with limited query rights to inspect elevation token.
     let Ok(proc_handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
     else {
-        // If even limited query is denied by OS (e.g. PPL/Admin), fail closed as elevated.
         return true;
     };
     let mut token = HANDLE::default();
     // SAFETY: querying process token with TOKEN_QUERY.
     let opened = unsafe { OpenProcessToken(proc_handle, TOKEN_QUERY, &mut token) }.is_ok();
-    let mut elevated = false;
+    // Fail closed: treat as elevated unless TokenElevation explicitly reports 0.
+    let mut elevated = true;
     if opened {
         let mut info = TOKEN_ELEVATION::default();
         let mut out_len = 0u32;
@@ -598,6 +665,40 @@ fn is_process_elevated(pid: u32) -> bool {
     // SAFETY: closing opened process handle.
     let _ = unsafe { CloseHandle(proc_handle) };
     elevated
+}
+
+fn verify_foreground_point(window: &WindowInfo, hwnd: HWND, x: f64, y: f64) -> HelperResult<()> {
+    let b = window.bounds;
+    if x < b.x || x > b.x + b.w || y < b.y || y > b.y + b.h {
+        return Err(HelperError::invalid(format!(
+            "foreground point ({x:.0},{y:.0}) lies outside target window bounds ({:.0},{:.0},{:.0}x{:.0})",
+            b.x, b.y, b.w, b.h
+        )));
+    }
+    let pt = POINT {
+        x: x.round() as i32,
+        y: y.round() as i32,
+    };
+    // SAFETY: hit-testing topmost window at screen point before posting global SendInput.
+    let hit = unsafe { WindowFromPoint(pt) };
+    if hit.is_invalid() {
+        return Err(HelperError::new(
+            "target_occluded",
+            format!("no window found at ({x:.0},{y:.0})"),
+        ));
+    }
+    // SAFETY: resolving top-level ancestor HWND of hit window.
+    let root = unsafe { GetAncestor(hit, GA_ROOT) };
+    let top = if root.is_invalid() { hit } else { root };
+    if top != hwnd {
+        return Err(HelperError::new(
+            "target_occluded",
+            format!(
+                "point ({x:.0},{y:.0}) is occluded by another window; refusing global SendInput"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn read_window_title(hwnd: HWND) -> String {
@@ -705,7 +806,10 @@ impl UiaCollector {
         let value = unsafe { el.GetCurrentPattern(UIA_ValuePatternId) }
             .ok()
             .and_then(|p| p.cast::<IUIAutomationValuePattern>().ok())
-            .and_then(|vp| unsafe { vp.CurrentValue() }.ok())
+            .and_then(|vp| {
+                // SAFETY: reading CurrentValue from a valid IUIAutomationValuePattern.
+                unsafe { vp.CurrentValue() }.ok()
+            })
             .map(|s| truncate_text(s.to_string().trim(), MAX_LABEL_CHARS))
             .filter(|s| !s.is_empty());
 
@@ -760,6 +864,7 @@ impl UiaCollector {
     }
 }
 
+#[allow(non_upper_case_globals)]
 fn normalize_uia_role(id: windows::Win32::UI::Accessibility::UIA_CONTROLTYPE_ID) -> String {
     match id {
         UIA_ButtonControlTypeId => "button",
@@ -778,9 +883,12 @@ fn normalize_uia_role(id: windows::Win32::UI::Accessibility::UIA_CONTROLTYPE_ID)
     .into()
 }
 
-fn resolve_uia_element(hwnd: HWND, path: &[usize]) -> HelperResult<IUIAutomationElement> {
-    let _com = ComGuard::init()?;
-    // SAFETY: creating CUIAutomation COM instance.
+fn resolve_uia_element(
+    hwnd: HWND,
+    path: &[usize],
+    _com: &ComGuard,
+) -> HelperResult<IUIAutomationElement> {
+    // SAFETY: creating CUIAutomation COM instance while caller holds ComGuard.
     let automation: IUIAutomation =
         unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }
             .map_err(|e| HelperError::new("uia_error", format!("CUIAutomation failed: {e}")))?;
@@ -804,14 +912,43 @@ fn resolve_uia_element(hwnd: HWND, path: &[usize]) -> HelperResult<IUIAutomation
             child = unsafe { walker.GetNextSiblingElement(&c) }.ok();
         }
         cur = found.ok_or_else(|| {
-            HelperError::not_found("element token is stale; re-read desktop state")
+            HelperError::stale_element("element token is stale; re-read desktop state")
         })?;
     }
     Ok(cur)
 }
 
-fn uia_invoke(hwnd: HWND, path: &[usize]) -> HelperResult<()> {
-    let el = resolve_uia_element(hwnd, path)?;
+fn verify_uia_identity(el: &IUIAutomationElement, req: &ActRequest) -> HelperResult<()> {
+    if let Some(expected_role) = req.expected_role.as_deref() {
+        // SAFETY: reading live CurrentControlType while COM apartment is active.
+        let control_type = unsafe { el.CurrentControlType() }.unwrap_or(UIA_WindowControlTypeId);
+        let live_role = normalize_uia_role(control_type);
+        if !live_role.eq_ignore_ascii_case(expected_role) {
+            return Err(HelperError::stale_element(format!(
+                "element changed role from '{expected_role}' to '{live_role}'; re-read desktop state"
+            )));
+        }
+    }
+    if let Some(expected_name) = req.expected_name.as_deref().filter(|s| !s.is_empty()) {
+        // SAFETY: reading live CurrentName while COM apartment is active.
+        let live_name = unsafe { el.CurrentName() }
+            .ok()
+            .map(|s| truncate_text(s.to_string().trim(), MAX_LABEL_CHARS))
+            .unwrap_or_default();
+        if live_name != expected_name {
+            return Err(HelperError::stale_element(format!(
+                "element changed name from '{expected_name}' to '{live_name}'; re-read desktop state"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn uia_invoke(hwnd: HWND, path: &[usize], req: &ActRequest) -> HelperResult<()> {
+    // Declared before COM interfaces so COM objects drop before CoUninitialize.
+    let com = ComGuard::init()?;
+    let el = resolve_uia_element(hwnd, path, &com)?;
+    verify_uia_identity(&el, req)?;
     // SAFETY: invoking InvokePattern if present.
     if let Ok(pat) = unsafe { el.GetCurrentPattern(UIA_InvokePatternId) } {
         if let Ok(invoke) = pat.cast::<IUIAutomationInvokePattern>() {
@@ -835,8 +972,11 @@ fn uia_invoke(hwnd: HWND, path: &[usize]) -> HelperResult<()> {
     ))
 }
 
-fn uia_set_value(hwnd: HWND, path: &[usize], text: &str) -> HelperResult<()> {
-    let el = resolve_uia_element(hwnd, path)?;
+fn uia_set_value(hwnd: HWND, path: &[usize], text: &str, req: &ActRequest) -> HelperResult<()> {
+    // Declared before COM interfaces so COM objects drop before CoUninitialize.
+    let com = ComGuard::init()?;
+    let el = resolve_uia_element(hwnd, path, &com)?;
+    verify_uia_identity(&el, req)?;
     // SAFETY: querying ValuePattern.
     let pat = unsafe { el.GetCurrentPattern(UIA_ValuePatternId) }.map_err(|_| {
         HelperError::background_unavailable("Element does not support UIA ValuePattern.")
@@ -850,20 +990,70 @@ fn uia_set_value(hwnd: HWND, path: &[usize], text: &str) -> HelperResult<()> {
     })
 }
 
+struct GdiCapture {
+    hwnd: HWND,
+    hdc_window: HDC,
+    hdc_mem: HDC,
+    hbm: HBITMAP,
+    old: HGDIOBJ,
+}
+
+impl Drop for GdiCapture {
+    fn drop(&mut self) {
+        // SAFETY: releasing only valid GDI objects in reverse creation order.
+        unsafe {
+            if !self.hdc_mem.is_invalid() && !self.old.is_invalid() {
+                let _ = SelectObject(self.hdc_mem, self.old);
+            }
+            if !self.hbm.is_invalid() {
+                let _ = DeleteObject(self.hbm.into());
+            }
+            if !self.hdc_mem.is_invalid() {
+                let _ = DeleteDC(self.hdc_mem);
+            }
+            if !self.hdc_window.is_invalid() {
+                ReleaseDC(Some(self.hwnd), self.hdc_window);
+            }
+        }
+    }
+}
+
 fn capture_hwnd(hwnd: HWND, bounds: Rect) -> HelperResult<DynamicImage> {
     let width = bounds.w.round().max(1.0) as i32;
     let height = bounds.h.round().max(1.0) as i32;
-    // SAFETY: GDI DC and compatible bitmap creation for capturing HWND.
+    // SAFETY: GDI DC and compatible bitmap creation guarded by RAII GdiCapture.
     unsafe {
-        let hdc_window = GetDC(Some(hwnd));
+        let hdc_window = GetWindowDC(Some(hwnd));
         if hdc_window.is_invalid() {
-            return Err(HelperError::new("capture_failed", "GetDC failed"));
+            return Err(HelperError::new("capture_failed", "GetWindowDC failed"));
         }
+        let mut gdi = GdiCapture {
+            hwnd,
+            hdc_window,
+            hdc_mem: HDC::default(),
+            hbm: HBITMAP::default(),
+            old: HGDIOBJ::default(),
+        };
         let hdc_mem = CreateCompatibleDC(Some(hdc_window));
-        let hbm = CreateCompatibleBitmap(hdc_window, width, height);
-        let old = SelectObject(hdc_mem, hbm.into());
+        if hdc_mem.is_invalid() {
+            return Err(HelperError::new(
+                "capture_failed",
+                "CreateCompatibleDC failed",
+            ));
+        }
+        gdi.hdc_mem = hdc_mem;
 
-        let ok = PrintWindow(hwnd, hdc_mem, PW_RENDERFULLCONTENT).as_bool()
+        let hbm = CreateCompatibleBitmap(hdc_window, width, height);
+        if hbm.is_invalid() {
+            return Err(HelperError::new(
+                "capture_failed",
+                "CreateCompatibleBitmap failed",
+            ));
+        }
+        gdi.hbm = hbm;
+        gdi.old = SelectObject(hdc_mem, hbm.into());
+
+        let ok = PrintWindow(hwnd, hdc_mem, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool()
             || BitBlt(
                 hdc_mem,
                 0,
@@ -903,11 +1093,7 @@ fn capture_hwnd(hwnd: HWND, bounds: Rect) -> HelperResult<DynamicImage> {
         } else {
             0
         };
-
-        SelectObject(hdc_mem, old);
-        let _ = DeleteObject(hbm.into());
-        let _ = DeleteDC(hdc_mem);
-        ReleaseDC(Some(hwnd), hdc_window);
+        drop(gdi);
 
         if lines == 0 {
             return Err(HelperError::new(
@@ -917,10 +1103,7 @@ fn capture_hwnd(hwnd: HWND, bounds: Rect) -> HelperResult<DynamicImage> {
         }
 
         let mut rgba = Vec::with_capacity(bgra.len());
-        for px in bgra.chunks_exact(4) {
-            let b = px.first().copied().unwrap_or(0);
-            let g = px.get(1).copied().unwrap_or(0);
-            let r = px.get(2).copied().unwrap_or(0);
+        for &[b, g, r, _] in bgra.as_chunks::<4>().0 {
             rgba.extend_from_slice(&[r, g, b, 255]);
         }
         let buf = RgbaImage::from_raw(width as u32, height as u32, rgba)
@@ -929,7 +1112,7 @@ fn capture_hwnd(hwnd: HWND, bounds: Rect) -> HelperResult<DynamicImage> {
     }
 }
 
-fn resolve_point(window: &WindowInfo, req: &ActRequest) -> HelperResult<(f64, f64)> {
+fn resolve_point(req: &ActRequest) -> HelperResult<(f64, f64)> {
     if let (Some(x), Some(y)) = (req.x, req.y) {
         return Ok((x, y));
     }
@@ -944,17 +1127,22 @@ fn resolve_point(window: &WindowInfo, req: &ActRequest) -> HelperResult<(f64, f6
 }
 
 fn abs_mouse_coords(x: f64, y: f64) -> (i32, i32) {
+    // SAFETY: GetSystemMetrics over the full virtual desktop has no preconditions.
+    let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
     // SAFETY: GetSystemMetrics has no preconditions.
-    let sw = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(1);
+    let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
     // SAFETY: GetSystemMetrics has no preconditions.
-    let sh = unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(1);
-    let ax =
-        ((x.clamp(0.0, f64::from(sw - 1)) * 65535.0) / f64::from(sw - 1).max(1.0)).round() as i32;
-    let ay =
-        ((y.clamp(0.0, f64::from(sh - 1)) * 65535.0) / f64::from(sh - 1).max(1.0)).round() as i32;
+    let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }.max(1);
+    // SAFETY: GetSystemMetrics has no preconditions.
+    let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) }.max(1);
+    let nx = (x - f64::from(vx)).clamp(0.0, f64::from(vw - 1));
+    let ny = (y - f64::from(vy)).clamp(0.0, f64::from(vh - 1));
+    let ax = ((nx * 65535.0) / f64::from(vw - 1).max(1.0)).round() as i32;
+    let ay = ((ny * 65535.0) / f64::from(vh - 1).max(1.0)).round() as i32;
     (ax, ay)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn send_input_click(
     x: f64,
     y: f64,
@@ -962,7 +1150,8 @@ fn send_input_click(
     clicks: usize,
     held: &HeldInputs,
     abort: &AbortSignal,
-    started_gen: u64,
+    agent_id: Option<&str>,
+    started_tok: AbortToken,
 ) -> HelperResult<()> {
     let (ax, ay) = abs_mouse_coords(x, y);
     let (down_flag, up_flag, button) = if right {
@@ -970,20 +1159,21 @@ fn send_input_click(
     } else {
         (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 0u8)
     };
+    let abs = MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
     let item = HeldInput::MouseButton {
         button,
         x: ax,
         y: ay,
     };
     for _ in 0..clicks {
-        abort.check(started_gen)?;
+        abort.check(agent_id, started_tok)?;
         let mv = INPUT {
             r#type: INPUT_MOUSE,
             Anonymous: INPUT_0 {
                 mi: MOUSEINPUT {
                     dx: ax,
                     dy: ay,
-                    dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
+                    dwFlags: MOUSEEVENTF_MOVE | abs,
                     ..Default::default()
                 },
             },
@@ -994,7 +1184,7 @@ fn send_input_click(
                 mi: MOUSEINPUT {
                     dx: ax,
                     dy: ay,
-                    dwFlags: down_flag | MOUSEEVENTF_ABSOLUTE,
+                    dwFlags: down_flag | abs,
                     ..Default::default()
                 },
             },
@@ -1005,7 +1195,7 @@ fn send_input_click(
                 mi: MOUSEINPUT {
                     dx: ax,
                     dy: ay,
-                    dwFlags: up_flag | MOUSEEVENTF_ABSOLUTE,
+                    dwFlags: up_flag | abs,
                     ..Default::default()
                 },
             },
@@ -1116,7 +1306,7 @@ fn release_held_input(input: HeldInput) {
                     mi: MOUSEINPUT {
                         dx: x,
                         dy: y,
-                        dwFlags: up_flag | MOUSEEVENTF_ABSOLUTE,
+                        dwFlags: up_flag | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
                         ..Default::default()
                     },
                 },
