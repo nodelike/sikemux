@@ -74,6 +74,7 @@ class ClerkClient(
                 .Builder()
                 .url(url)
                 .method(method, body)
+                .header("x-mobile", "1")
                 .apply { secrets.read(CLIENT_TOKEN)?.let { header("Authorization", it) } }
                 .build()
         val (status, text) =
