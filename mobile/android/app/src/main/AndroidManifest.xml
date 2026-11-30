@@ -20,6 +20,8 @@
         android:supportsRtl="false"
         android:theme="@style/Theme.Sikemux.Splash">
 
+        <meta-data android:name="io.sentry.auto-init" android:value="false" />
+
         <activity
             android:name=".app.MainActivity"
             android:exported="true"
@@ -39,6 +41,18 @@
                 <data android:scheme="${appScheme}" />
             </intent-filter>
 
+            <meta-data
+                android:name="android.app.shortcuts"
+                android:resource="@xml/shortcuts" />
+        </activity>
+
+        <activity
+            android:name=".stash.ShareReceiverActivity"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:taskAffinity=""
+            android:theme="@style/Theme.Sikemux.Share">
+
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -56,10 +70,6 @@
                 <data android:mimeType="video/*" />
                 <data android:mimeType="*/*" />
             </intent-filter>
-
-            <meta-data
-                android:name="android.app.shortcuts"
-                android:resource="@xml/shortcuts" />
         </activity>
 
         <provider
@@ -75,5 +85,32 @@
         <receiver
             android:name=".updates.ApkInstallReceiver"
             android:exported="false" />
+
+        <service
+            android:name=".notify.MessagingService"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.google.firebase.MESSAGING_EVENT" />
+            </intent-filter>
+        </service>
+
+        <receiver
+            android:name=".notify.AnswerReceiver"
+            android:exported="false" />
+
+        <receiver
+            android:name=".widgets.LimitsWidget"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/sikemux_limits_widget" />
+        </receiver>
+
+        <meta-data
+            android:name="com.google.firebase.messaging.default_notification_channel_id"
+            android:value="needs-you" />
     </application>
 </manifest>

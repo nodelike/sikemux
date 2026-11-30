@@ -196,6 +196,26 @@ android {
         versionName = appVersionName
         buildConfigField("int", "RESTORABLE_DAYS", restorableDays.toString())
         buildConfigField("int", "BACKUP_DAYS", backupDays.toString())
+        buildConfigField(
+            "String",
+            "COMMIT",
+            "\"${providers.environmentVariable("EXPO_PUBLIC_COMMIT").orElse("").get()}\"",
+        )
+        buildConfigField(
+            "String",
+            "CHANNEL",
+            "\"${providers.environmentVariable("SIKEMUX_MOBILE_CHANNEL").orElse("").get()}\"",
+        )
+        buildConfigField(
+            "boolean",
+            "CRASH_REPORTS",
+            (providers.environmentVariable("EXPO_PUBLIC_SENTRY").orNull == "1").toString(),
+        )
+        buildConfigField(
+            "String",
+            "SENTRY_RELEASE",
+            "\"${providers.environmentVariable("SENTRY_RELEASE").orElse("").get()}\"",
+        )
     }
 
     androidResources {
@@ -385,6 +405,9 @@ dependencies {
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.okhttp)
     implementation(libs.play.app.update.ktx)
+    implementation(libs.firebase.messaging)
+    implementation(libs.androidx.work.runtime.ktx)
+    implementation(libs.sentry.android.core)
 
     implementation(libs.jna) {
         artifact {
