@@ -5,8 +5,8 @@
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, AnyElement, App, AppContext, ClipboardItem, Context, Entity, IntoElement,
-    ParentElement, SharedString, Styled, Subscription, Window,
+    div, px, Anchor, AnyElement, App, AppContext, ClipboardItem, Context, Entity, FontWeight,
+    InteractiveElement, IntoElement, ParentElement, SharedString, Styled, Subscription, Window,
 };
 
 use serde::de::DeserializeOwned;
@@ -29,14 +29,15 @@ use sikemux_calls::Call;
 
 use crate::core;
 use crate::core::Target;
+use crate::icons::Icon;
 use crate::settings::rows::{self, Choice};
 use crate::settings::Settings;
 use crate::theme::{
-    Tokens, SPACE_0, SPACE_1, SPACE_2, SPACE_2H, SPACE_3, SPACE_4, TEXT_2XS_H, TEXT_SM,
+    Tokens, SPACE_0, SPACE_1, SPACE_2, SPACE_2H, SPACE_4, TEXT_2XS, TEXT_2XS_H, TEXT_XS,
 };
 use crate::ui::numbers::compact;
 use crate::ui::time::{ago, now_ms};
-use crate::ui::{self, sign_in, Clicks};
+use crate::ui::{self, sign_in, Clicks, MenuRow};
 use crate::workbench::Workbench;
 
 /// What a search finds on this page.
@@ -68,12 +69,12 @@ pub(in crate::settings) const HELPERS: &[crate::settings::index::Entry] = &[
 
 /// What a search finds on this page.
 pub(in crate::settings) const MODELS: &[crate::settings::index::Entry] = &[
-    crate::settings::index::section(crate::settings::index::Page::Models, "Connected", "connected providers key replace disconnect remove starts on context price models"),
+    crate::settings::index::section(crate::settings::index::Page::Models, "Connected", "connected providers key replace key disconnect remove starts on context price models address download with agents"),
     crate::settings::index::row(crate::settings::index::Page::Models, "Connected", "Check again", "check tool calls works with agents failed"),
-    crate::settings::index::section(crate::settings::index::Page::Models, "Org keys", "the org's keys org vault admin shared key"),
+    crate::settings::index::section(crate::settings::index::Page::Models, "Org keys", "the org's keys org vault admin shared key add key"),
     crate::settings::index::row(crate::settings::index::Page::Models, "Org keys", "Add a host", "let a host in code vault"),
     crate::settings::index::row(crate::settings::index::Page::Models, "Org keys", "Reset org vault", "make the vault again reset vault recovery"),
-    crate::settings::index::within(crate::settings::Sub::AddModels, crate::settings::index::section(crate::settings::index::Page::Models, "Coding plans", "add models zai glm zhipu minimax kimi code alibaba qwen volcengine ark xiaomi mimo stepfun tencent china opencode go synthetic ollama subscription plan key claude codex")),
+    crate::settings::index::within(crate::settings::Sub::AddModels, crate::settings::index::section(crate::settings::index::Page::Models, "Coding plans", "add models all filter coding plans api keys on this host zai glm zhipu minimax kimi code alibaba qwen volcengine ark xiaomi mimo stepfun tencent china opencode go synthetic ollama subscription plan key claude codex")),
     crate::settings::index::within(crate::settings::Sub::AddModels, crate::settings::index::row(crate::settings::index::Page::Models, "Coding plans", "Custom provider", "add provider custom openai anthropic compatible address")),
     crate::settings::index::within(crate::settings::Sub::AddModels, crate::settings::index::section(crate::settings::index::Page::Models, "API keys", "api providers openrouter baseten together fireworks groq cerebras deepseek moonshot kimi alibaba qwen dashscope volcengine ark doubao xiaomi mimo stepfun tencent hunyuan china mistral vercel api key hosted open models opencode pi omp claude codex")),
     crate::settings::index::within(crate::settings::Sub::AddModels, crate::settings::index::section(crate::settings::index::Page::Models, "On this host", "local models ollama lm studio lmstudio local offline runner download claude codex")),
@@ -90,6 +91,10 @@ pub struct Fields {
     helper: Option<Helper>,
     /// The provider whose key is being typed into `key`.
     editing: Option<String>,
+    /// The connected provider whose details show under its row.
+    open: Option<String>,
+    /// The kind of provider the add models view shows, or every kind.
+    narrowed: Option<Kind>,
     key: Entity<InputState>,
     busy: Option<String>,
     failure: Option<(String, String)>,
@@ -153,6 +158,8 @@ impl Fields {
             code,
             helper: None,
             editing: None,
+            open: None,
+            narrowed: None,
             key,
             busy: None,
             failure: None,
@@ -351,6 +358,13 @@ fn model_lines(provider: &ModelProvider) -> Vec<String> {
         let words = [vec![model.to_owned()], model_words(provider, model)].concat();
         lines.push(t!("Starts on {model}", model = words.join(" · ")));
     }
+    lines.extend(check_lines(provider));
+    lines
+}
+
+/// Each model checked so far, whether it works with agents, and when it was checked.
+fn check_lines(provider: &ModelProvider) -> Vec<String> {
+    let mut lines = Vec::new();
     for (model, check) in &provider.checks {
         let day = chrono::DateTime::from_timestamp_millis(check.at as i64)
             .map(|at| {
@@ -438,7 +452,6 @@ fn keyed_row(
     this: &Entity<Workbench>,
     cx: &App,
 ) -> AnyElement {
-    let t = Tokens::get(cx).clone();
     let id = provider.id.clone();
     let label = provider.label.clone();
     let connected = provider.connected;
@@ -564,53 +577,365 @@ fn keyed_row(
                     move |bench, window, cx| edit(bench, Some(open.clone()), window, cx),
                 ))
         });
-    row(label, about, controls, &t)
+    let mark = provider_mark(&id, connected.then_some(ui::Tone::Ok), cx);
+    row(Some(mark), label, about, controls, cx)
 }
 
-/// A provider's row: its name, the lines under it, and its buttons.
+/// A provider's row: its mark, its name, the lines under it, and its buttons.
 fn row(
-    label: String,
-    about: Option<AnyElement>,
-    controls: impl IntoElement,
-    t: &Tokens,
-) -> AnyElement {
-    marked_row(None, label, about, controls, t)
-}
-
-/// A [`row`] with `mark` before its name.
-fn marked_row(
     mark: Option<AnyElement>,
     label: String,
     about: Option<AnyElement>,
     controls: impl IntoElement,
-    t: &Tokens,
+    cx: &App,
 ) -> AnyElement {
-    div()
+    let name = div().font_weight(FontWeight::MEDIUM).child(label);
+    rows::row_parts(mark, name, about, controls, cx).into_any_element()
+}
+
+/// The brand picture of a provider, by its id or the family its id starts with.
+fn provider_icon(id: &str) -> Icon {
+    let family = match id.split('-').next().unwrap_or(id) {
+        "zai" => "zhipu",
+        "alibaba" => "bailian",
+        "xiaomi" => "xiaomimimo",
+        "tencent" => "hunyuan",
+        family => family,
+    };
+    Icon::named(id)
+        .or_else(|| Icon::named(family))
+        .unwrap_or(Icon::Cube)
+}
+
+/// A provider's mark: a dot while it is connected, then its brand on a tile.
+fn provider_mark(id: &str, tone: Option<ui::Tone>, cx: &App) -> AnyElement {
+    super::lead(tone, super::tile(provider_icon(id), false, cx), cx)
+}
+
+/// Checks the provider's model with agents, or looks again for a local runner without one.
+fn check_again(
+    bench: &mut Workbench,
+    id: String,
+    model: Option<String>,
+    cx: &mut Context<Workbench>,
+) {
+    match model {
+        Some(model) => {
+            change::<call::ModelProviderCheck>(bench, id.clone(), CheckParams { id, model }, cx)
+        }
+        None => {
+            change_fields(bench, cx, |fields, _| fields.checking = true);
+            read(bench, cx);
+        }
+    }
+}
+
+/// Opens or closes the details under a connected provider's row.
+fn toggle_open(bench: &mut Workbench, id: &str, cx: &mut Context<Workbench>) {
+    change_fields(bench, cx, |fields, _| {
+        let open = fields.open.as_deref() == Some(id);
+        fields.open = (!open).then(|| id.to_owned());
+        if fields.editing.as_deref() == Some(id) {
+            fields.editing = None;
+        }
+    });
+}
+
+fn disconnect(bench: &mut Workbench, id: String, custom: bool, cx: &mut Context<Workbench>) {
+    let params = ProviderParams { id: id.clone() };
+    match custom {
+        true => change::<call::ModelProviderRemove>(bench, id, params, cx),
+        false => change::<call::ModelProviderDisconnect>(bench, id, params, cx),
+    }
+}
+
+/// Opens the provider's details with its key field, to save a new key over the old one.
+fn replace_key(bench: &mut Workbench, id: &str, window: &mut Window, cx: &mut Context<Workbench>) {
+    change_fields(bench, cx, |fields, _| fields.open = Some(id.to_owned()));
+    edit(bench, Some(id.to_owned()), window, cx);
+}
+
+/// A provider the person connected: its brand, what kind it is, and a ⋯ menu. It opens to the
+/// model it starts on, its key or address, and how it does with agents.
+fn connected_row(
+    bench: &Workbench,
+    fields: &Fields,
+    provider: &ModelProvider,
+    this: &Entity<Workbench>,
+    cx: &App,
+) -> AnyElement {
+    let t = Tokens::get(cx).clone();
+    let id = provider.id.clone();
+    let local = provider.kind == Kind::Local;
+    let open = fields.open.as_deref() == Some(id.as_str());
+    let busy = fields.busy.as_deref() == Some(id.as_str()) || (local && fields.checking);
+    let failed = (fields.failure.as_ref())
+        .filter(|(at, _)| *at == id)
+        .map(|(_, message)| message.clone());
+    let bad = provider.checks.values().any(|check| !check.works);
+    let tone = match (&failed, bad) {
+        (Some(_), _) => ui::Tone::Failed,
+        (None, true) => ui::Tone::Pending,
+        (None, false) => ui::Tone::Ok,
+    };
+    let kind = match (bad, provider.kind) {
+        (true, _) => t!("Tool calls failed"),
+        (false, Kind::Plan) => t!("Plan"),
+        (false, Kind::Api) => t!("API key"),
+        (false, Kind::Local) => t!("On this host"),
+    };
+    let menu = {
+        let this = this.clone();
+        let (id, model, local, custom) =
+            (id.clone(), checked_model(provider), local, provider.custom);
+        let trigger = ui::IconButton::new(
+            SharedString::from(format!("provider-more-{id}")),
+            Icon::More,
+            t!("More"),
+        );
+        ui::menu_button(
+            SharedString::from(format!("provider-menu-{id}")),
+            Anchor::BottomRight,
+            trigger,
+            move |mut popup, _, cx| {
+                let (checking, checked, model) = (this.clone(), id.clone(), model.clone());
+                popup = popup.item(
+                    MenuRow::new(t!("Check again"))
+                        .icon(Icon::Refresh)
+                        .item(cx)
+                        .disabled(busy)
+                        .on_click(move |_, _, cx| {
+                            let (id, model) = (checked.clone(), model.clone());
+                            checking.update(cx, |bench, cx| check_again(bench, id, model, cx))
+                        }),
+                );
+                if !local {
+                    let (replacing, id) = (this.clone(), id.clone());
+                    popup = popup.item(
+                        MenuRow::new(t!("Replace key…"))
+                            .icon(Icon::Key)
+                            .item(cx)
+                            .on_click(move |_, window, cx| {
+                                replacing
+                                    .update(cx, |bench, cx| replace_key(bench, &id, window, cx))
+                            }),
+                    );
+                }
+                let (removing, removed) = (this.clone(), id.clone());
+                popup.separator().item(
+                    MenuRow::new(if custom {
+                        t!("Remove")
+                    } else {
+                        t!("Disconnect")
+                    })
+                    .icon(if custom { Icon::Trash } else { Icon::Unlink })
+                    .danger(true)
+                    .item(cx)
+                    .disabled(busy)
+                    .on_click(move |_, _, cx| {
+                        let id = removed.clone();
+                        removing.update(cx, |bench, cx| disconnect(bench, id, custom, cx))
+                    }),
+                )
+            },
+        )
+    };
+    let controls = div()
         .flex()
         .items_center()
-        .gap(SPACE_3)
-        .px(SPACE_4)
-        .py(SPACE_2H)
-        .border_b(crate::theme::border())
-        .border_color(t.line_soft)
-        .children(mark)
+        .gap(SPACE_2)
         .child(
             div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(SPACE_0)
-                .child(
-                    div()
-                        .text_size(crate::theme::ui_text(TEXT_SM))
-                        .text_color(t.text_primary)
-                        .child(label),
-                )
-                .children(about),
+                .text_size(crate::theme::ui_text(TEXT_2XS_H))
+                .text_color(if bad { t.warn } else { t.text_tertiary })
+                .child(kind),
         )
-        .child(controls)
+        .child(rows::chevron(format!("provider-chevron-{id}"), open, cx))
+        .child(super::kept_menu(format!("provider-menu-holder-{id}"), menu));
+    let about = failed.map(|message| rows::about_line(message.into(), t.danger));
+    let toggle = this.clone();
+    let toggled = id.clone();
+    div()
+        .child(
+            div()
+                .id(SharedString::from(format!("provider-row-{id}")))
+                .hover(|row| row.bg(t.surface_hover))
+                .clicks(move |_, _, cx| {
+                    toggle.update(cx, |bench, cx| toggle_open(bench, &toggled, cx))
+                })
+                .child(row(
+                    Some(provider_mark(&id, Some(tone), cx)),
+                    provider.label.clone(),
+                    about,
+                    controls,
+                    cx,
+                )),
+        )
+        .when(open, |shown| {
+            shown.child(details(bench, fields, provider, busy, this, cx))
+        })
         .into_any_element()
+}
+
+/// What an opened provider row shows: the model it starts on, its key or address and models,
+/// and whether its models work with agents.
+fn details(
+    bench: &Workbench,
+    fields: &Fields,
+    provider: &ModelProvider,
+    busy: bool,
+    this: &Entity<Workbench>,
+    cx: &App,
+) -> AnyElement {
+    let t = Tokens::get(cx).clone();
+    let id = provider.id.clone();
+    let quiet = |text: String| {
+        div()
+            .text_size(crate::theme::ui_text(TEXT_2XS_H))
+            .text_color(t.text_tertiary)
+            .child(text)
+            .into_any_element()
+    };
+    let mono = |text: String| {
+        div()
+            .truncate()
+            .font_family(crate::theme::mono_font())
+            .child(text)
+            .into_any_element()
+    };
+    let gap = || div().flex_1().into_any_element();
+    let address = (provider.openai.split_once("://"))
+        .map_or(provider.openai.as_str(), |(_, rest)| rest)
+        .trim_end_matches('/')
+        .to_owned();
+    let mut parts: Vec<(SharedString, AnyElement)> = Vec::new();
+    if let Some(model) = provider.choices.model.as_deref() {
+        parts.push((
+            t!("Starts on").into(),
+            div()
+                .flex()
+                .items_center()
+                .gap(SPACE_2)
+                .child(mono(model.to_owned()))
+                .child(quiet(model_words(provider, model).join(" · ")))
+                .into_any_element(),
+        ));
+    }
+    match provider.kind {
+        Kind::Local => {
+            parts.push((t!("Address").into(), mono(address)));
+            let models: Vec<&str> = (provider.models.iter().flatten())
+                .map(String::as_str)
+                .collect();
+            let listed = match models.is_empty() {
+                true => quiet(t!("None downloaded yet").into()),
+                false => div().child(models.join(", ")).into_any_element(),
+            };
+            let sign_up = provider.sign_up_url.clone();
+            parts.push((
+                t!("Models").into(),
+                div()
+                    .flex()
+                    .flex_1()
+                    .items_center()
+                    .gap(SPACE_2)
+                    .child(listed)
+                    .child(gap())
+                    .when(!provider.custom, |models| {
+                        models.child(button(
+                            format!("runner-download-{id}"),
+                            t!("Download…"),
+                            ui::Variant::Ghost,
+                            false,
+                            this,
+                            move |_, _, cx| cx.open_url(&sign_up),
+                        ))
+                    })
+                    .into_any_element(),
+            ));
+        }
+        _ => {
+            if provider.custom {
+                parts.push((t!("Address").into(), mono(address)));
+            }
+            let editing = fields.editing.as_deref() == Some(id.as_str());
+            let key = match editing {
+                true => {
+                    let empty = fields.key.read(cx).value().trim().is_empty();
+                    div()
+                        .flex()
+                        .flex_1()
+                        .items_center()
+                        .gap(SPACE_2)
+                        .child(div().flex_1().min_w_0().child(ui::Field::new(&fields.key)))
+                        .child(button(
+                            format!("provider-cancel-{id}"),
+                            t!("Cancel"),
+                            ui::Variant::Ghost,
+                            busy,
+                            this,
+                            |bench, window, cx| edit(bench, None, window, cx),
+                        ))
+                        .child(button(
+                            format!("provider-connect-{id}"),
+                            if busy { t!("Checking…") } else { t!("Save") },
+                            ui::Variant::Primary,
+                            busy || empty,
+                            this,
+                            |bench, _, cx| connect(bench, cx),
+                        ))
+                }
+                false => {
+                    let replacing = id.clone();
+                    div()
+                        .flex()
+                        .flex_1()
+                        .items_center()
+                        .gap(SPACE_2)
+                        .child(quiet(t!("Saved on this host").into()))
+                        .child(gap())
+                        .child(button(
+                            format!("provider-replace-{id}"),
+                            t!("Replace…"),
+                            ui::Variant::Ghost,
+                            busy,
+                            this,
+                            move |bench, window, cx| replace_key(bench, &replacing, window, cx),
+                        ))
+                }
+            };
+            parts.push((t!("Key").into(), key.into_any_element()));
+        }
+    }
+    let said: Vec<String> = [chats_on(bench, provider)]
+        .into_iter()
+        .filter(|line| !line.is_empty())
+        .chain(check_lines(provider))
+        .collect();
+    let model = checked_model(provider);
+    parts.push((
+        t!("With agents").into(),
+        div()
+            .flex()
+            .flex_1()
+            .items_center()
+            .gap(SPACE_2)
+            .child(div().flex_1().min_w_0().child(lines(said, false, cx)))
+            .child(button(
+                format!("provider-check-{id}"),
+                if busy {
+                    t!("Checking…")
+                } else {
+                    t!("Check again")
+                },
+                ui::Variant::Ghost,
+                busy,
+                this,
+                move |bench, _, cx| check_again(bench, id.clone(), model.clone(), cx),
+            ))
+            .into_any_element(),
+    ));
+    super::inset(parts, cx)
 }
 
 fn local_row(
@@ -620,7 +945,6 @@ fn local_row(
     this: &Entity<Workbench>,
     cx: &App,
 ) -> AnyElement {
-    let t = Tokens::get(cx).clone();
     let id = provider.id.clone();
     let label = provider.label.clone();
     let connected = provider.connected;
@@ -714,7 +1038,8 @@ fn local_row(
                 },
             ))
         });
-    row(label, Some(about), controls, &t)
+    let mark = provider_mark(&id, connected.then_some(ui::Tone::Ok), cx);
+    row(Some(mark), label, Some(about), controls, cx)
 }
 
 fn start_org_add(
@@ -840,29 +1165,16 @@ fn org_key_row(
         .when(vault.active && !vault.writes, |controls| {
             controls.child(ui::icon(crate::icons::Icon::Lock, 14.).text_color(t.text_tertiary))
         });
-    row(label, Some(about), controls, &t)
-}
-
-fn org_add_row(vault: &ShownOrgVault, this: &Entity<Workbench>) -> AnyElement {
-    let this = this.clone();
-    let org = vault.org.clone();
-    div()
-        .flex()
-        .px(SPACE_4)
-        .py(SPACE_2H)
-        .child(
-            ui::Button::new(
-                SharedString::from(format!("org-key-add-{org}")),
-                t!("Add key"),
-                ui::Variant::Outline,
-            )
-            .icon(crate::icons::Icon::Plus)
-            .on_click(move |_, window, cx| {
-                let org = org.clone();
-                this.update(cx, |bench, cx| start_org_add(bench, org, window, cx))
-            }),
-        )
-        .into_any_element()
+    let tone = match vault.active {
+        true => ui::Tone::Ok,
+        false => ui::Tone::Idle,
+    };
+    let mark = super::lead(
+        Some(tone),
+        super::tile(provider_icon(&key.provider), !vault.active, cx),
+        cx,
+    );
+    row(Some(mark), label, Some(about), controls, cx)
 }
 
 fn start_let_in(
@@ -922,35 +1234,6 @@ fn let_in_id(org: &str) -> String {
     format!("org-let-in-{org}")
 }
 
-/// Lets another host in to an org's vault from this one, which holds it.
-fn let_in_row(vault: &ShownOrgVault, this: &Entity<Workbench>, cx: &App) -> AnyElement {
-    let about = match vault.writes {
-        true => t!(
-            "Paste the code that a host waiting for {org}'s vault shows.",
-            org = vault.name
-        ),
-        false => t!(
-            "Paste the code that another of your hosts shows while it waits for {org}'s vault.",
-            org = vault.name
-        ),
-    };
-    let org = vault.org.clone();
-    let controls = button(
-        let_in_id(&vault.org),
-        t!("Let in…"),
-        ui::Variant::Outline,
-        false,
-        this,
-        move |bench, window, cx| start_let_in(bench, org.clone(), window, cx),
-    );
-    row(
-        t!("Add a host").to_owned(),
-        Some(lines(vec![about], false, cx)),
-        controls,
-        Tokens::get(cx),
-    )
-}
-
 /// An entry that does not open here, which an owner or admin may remove.
 fn unreadable_row(
     fields: &Fields,
@@ -987,10 +1270,11 @@ fn unreadable_row(
         },
     );
     row(
+        None,
         t!("A key that doesn't open here").to_owned(),
         Some(about),
         controls,
-        Tokens::get(cx),
+        cx,
     )
 }
 
@@ -1181,32 +1465,6 @@ fn key_add_screen(
     Some(screen)
 }
 
-/// A group's name in spaced capitals over its card, after the org's mark when it is an org's.
-fn grouped(
-    mark: Option<AnyElement>,
-    name: &str,
-    after: Option<AnyElement>,
-    card: AnyElement,
-    cx: &App,
-) -> AnyElement {
-    div()
-        .flex()
-        .flex_col()
-        .gap(SPACE_2)
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(SPACE_2)
-                .px(SPACE_4)
-                .children(mark)
-                .child(ui::caps(name, cx))
-                .children(after),
-        )
-        .child(card)
-        .into_any_element()
-}
-
 /// An org's keys, while there are any to show or its admin may add one. It also says when the
 /// vault is shut here or was just made again, and lets another host in.
 fn org_group(
@@ -1281,29 +1539,111 @@ fn org_group(
         .children(failed.map(|failed| note(vec![failed], true)))
         .when(remaking, |body| {
             body.children(vault.openers.iter().map(|opener| opener_row(opener, cx)))
-                .child(remake_row(fields, vault, this, cx))
+                .child(remake_note(fields, vault, cx))
         })
         .children(
             keys.iter()
                 .map(|key| org_key_row(bench, fields, vault, key, this, cx)),
         )
-        .children(unreadable.map(|id| unreadable_row(fields, vault, id, this, cx)))
-        .when(lets_in, |body| body.child(let_in_row(vault, this, cx)))
-        .when(adds, |body| body.child(org_add_row(vault, this)));
-    let card = rows::section("", None, Some(sub.into()), flash, body, cx);
-    let mark = ui::org_mark(&vault.name, &vault.org, 14.).into_any_element();
-    let lapsed = (!vault.active).then(|| {
-        div()
-            .flex()
-            .items_center()
-            .gap(SPACE_1)
-            .text_size(crate::theme::ui_text(TEXT_2XS_H))
-            .text_color(Tokens::get(cx).warn)
-            .child(ui::plan_lapsed_mark(10., cx))
-            .child(t!("Plan lapsed"))
-            .into_any_element()
-    });
-    Some(grouped(Some(mark), &vault.name, lapsed, card, cx))
+        .children(unreadable.map(|id| unreadable_row(fields, vault, id, this, cx)));
+    let lapsed = (!vault.active).then(|| t!("Plan lapsed").to_owned());
+    let meta = [
+        Some(vault.name.clone()),
+        lapsed,
+        (!keys.is_empty()).then(|| keys.len().to_string()),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" · ");
+    let action = div()
+        .flex()
+        .items_center()
+        .gap(SPACE_1)
+        .when(adds, |action| action.child(org_add_button(vault, this)))
+        .when(lets_in || remaking, |action| {
+            action.child(org_menu(fields, vault, lets_in, remaking, this))
+        });
+    Some(rows::section_with(
+        n!("Org keys"),
+        Some(meta.into()),
+        Some(action.into_any_element()),
+        Some(sub.into()),
+        flash,
+        body,
+        cx,
+    ))
+}
+
+fn org_add_button(vault: &ShownOrgVault, this: &Entity<Workbench>) -> AnyElement {
+    let org = vault.org.clone();
+    button(
+        format!("org-key-add-{org}"),
+        t!("Add key"),
+        ui::Variant::Outline,
+        false,
+        this,
+        move |bench, window, cx| start_org_add(bench, org.clone(), window, cx),
+    )
+    .icon(crate::icons::Icon::Plus)
+    .into_any_element()
+}
+
+/// The org's ⋯ menu: let another host in to its vault, and make the vault again while it waits.
+fn org_menu(
+    fields: &Fields,
+    vault: &ShownOrgVault,
+    lets_in: bool,
+    remaking: bool,
+    this: &Entity<Workbench>,
+) -> AnyElement {
+    let org = vault.org.clone();
+    let remake_id = format!("org-remake-{org}");
+    let resets = vault.remakes && fields.busy.as_deref() != Some(remake_id.as_str());
+    let this = this.clone();
+    let vault = vault.clone();
+    let trigger = ui::IconButton::new(
+        SharedString::from(format!("org-more-{org}")),
+        crate::icons::Icon::More,
+        t!("More"),
+    );
+    ui::menu_button(
+        SharedString::from(format!("org-menu-{org}")),
+        Anchor::BottomRight,
+        trigger,
+        move |mut popup, _, cx| {
+            if lets_in {
+                let (this, org) = (this.clone(), vault.org.clone());
+                popup = popup.item(
+                    MenuRow::new(t!("Add a host…"))
+                        .icon(crate::icons::Icon::Laptop)
+                        .item(cx)
+                        .on_click(move |_, window, cx| {
+                            let org = org.clone();
+                            this.update(cx, |bench, cx| start_let_in(bench, org, window, cx))
+                        }),
+                );
+            }
+            if remaking {
+                let (this, vault) = (this.clone(), vault.clone());
+                if lets_in {
+                    popup = popup.separator();
+                }
+                popup = popup.item(
+                    MenuRow::new(t!("Reset org vault…"))
+                        .icon(crate::icons::Icon::Rotate)
+                        .danger(true)
+                        .item(cx)
+                        .disabled(!resets)
+                        .on_click(move |_, _, cx| {
+                            this.update(cx, |bench, cx| remake(bench, &vault, cx))
+                        }),
+                );
+            }
+            popup
+        },
+    )
+    .into_any_element()
 }
 
 /// How long the notes about a vault made again stay up.
@@ -1345,81 +1685,72 @@ fn opener_row(opener: &ShownOrgOpener, cx: &App) -> AnyElement {
             t.text_tertiary
         })
         .into_any_element();
-    marked_row(
+    row(
         Some(mark),
         opener.host.clone(),
         Some(lines(vec![about], false, cx)),
         div(),
-        &t,
+        cx,
     )
 }
 
-/// Makes the org's vault again, off while a host that could open it is online.
-fn remake_row(
-    fields: &Fields,
-    vault: &ShownOrgVault,
-    this: &Entity<Workbench>,
-    cx: &App,
-) -> AnyElement {
-    let t = Tokens::get(cx).clone();
+/// When making the org's vault again costs nothing, and why it failed if it did.
+fn remake_note(fields: &Fields, vault: &ShownOrgVault, cx: &App) -> AnyElement {
     let id = format!("org-remake-{}", vault.org);
-    let busy = fields.busy.as_deref() == Some(id.as_str());
     let online = vault.openers.iter().find(|opener| opener.online);
     let about = vec![match (online, vault.openers.is_empty()) {
         (Some(opener), _) => t!(
             "{host} is online. Paste this host's code there and nothing is lost.",
             host = opener.host
         ),
-        (None, false) => t!("Only if none of these hosts is coming back.").to_owned(),
-        (None, true) => t!("Only if no host that has it is coming back.").to_owned(),
+        (None, false) => {
+            t!("Only reset the org vault if none of these hosts is coming back.").to_owned()
+        }
+        (None, true) => {
+            t!("Only reset the org vault if no host that has it is coming back.").to_owned()
+        }
     }];
     let failed = (fields.failure.as_ref())
         .filter(|(at, _)| *at == id)
         .map(|(_, message)| lines(vec![message.clone()], true, cx));
-    let (org, name) = (vault.org.clone(), vault.name.clone());
-    let wake = (vault.openers.iter())
-        .max_by_key(|opener| opener.last_online)
-        .map(|opener| (opener.host.clone(), opener.last_online));
-    let lost: Vec<String> = vault
-        .openers
-        .iter()
-        .map(|opener| opener.host.clone())
-        .collect();
-    let controls = button(
-        id.clone(),
-        t!("Reset…"),
-        ui::Variant::Outline,
-        busy || !vault.remakes,
-        this,
-        move |bench, _, cx| {
-            let (org, id) = (org.clone(), id.clone());
-            bench.confirm(
-                t!("Reset {org}'s vault?", org = name),
-                remake_said(wake.as_ref(), &lost),
-                t!("Reset"),
-                true,
-                move |bench, yes, _, cx| {
-                    if yes {
-                        change::<call::OrgVaultRemake>(
-                            bench,
-                            id.clone(),
-                            OrgParams { org: org.clone() },
-                            cx,
-                        );
-                    }
-                },
-                cx,
-            );
-        },
-    );
-    let about = div()
+    div()
+        .px(SPACE_4)
+        .py(SPACE_2H)
         .flex()
         .flex_col()
         .gap(SPACE_0)
         .child(lines(about, false, cx))
         .children(failed)
-        .into_any_element();
-    row(t!("Reset org vault").to_owned(), Some(about), controls, &t)
+        .into_any_element()
+}
+
+/// Asks, then makes the org's vault again.
+fn remake(bench: &mut Workbench, vault: &ShownOrgVault, cx: &mut Context<Workbench>) {
+    let id = format!("org-remake-{}", vault.org);
+    let org = vault.org.clone();
+    let wake = (vault.openers.iter())
+        .max_by_key(|opener| opener.last_online)
+        .map(|opener| (opener.host.clone(), opener.last_online));
+    let lost: Vec<String> = (vault.openers.iter())
+        .map(|opener| opener.host.clone())
+        .collect();
+    bench.confirm(
+        t!("Reset {org}'s vault?", org = vault.name),
+        remake_said(wake.as_ref(), &lost),
+        t!("Reset"),
+        true,
+        move |bench, yes, _, cx| {
+            if yes {
+                change::<call::OrgVaultRemake>(
+                    bench,
+                    id.clone(),
+                    OrgParams { org: org.clone() },
+                    cx,
+                );
+            }
+        },
+        cx,
+    );
 }
 
 /// What making the vault again costs, naming the host that could spare it.
@@ -1646,10 +1977,9 @@ pub fn render(
             cx,
         ),
         false => div()
-            .children(connected.iter().map(|provider| match provider.kind {
-                Kind::Local => local_row(bench, fields, provider, this, cx),
-                _ => keyed_row(bench, fields, provider, this, cx),
-            }))
+            .children(
+                (connected.iter()).map(|provider| connected_row(bench, fields, provider, this, cx)),
+            )
             .into_any_element(),
     };
     let title = match orgs.is_empty() {
@@ -1687,6 +2017,53 @@ pub(in crate::settings::pages) fn add_models_action(this: &Entity<Workbench>) ->
     .into_any_element()
 }
 
+/// A filter over the add models view: every provider, or one kind, with how many it holds.
+fn narrow_chip(
+    kind: Option<Kind>,
+    label: SharedString,
+    count: usize,
+    fields: &Fields,
+    this: &Entity<Workbench>,
+    cx: &App,
+) -> AnyElement {
+    let t = Tokens::get(cx);
+    let active = fields.narrowed == kind;
+    let picking = this.clone();
+    div()
+        .id(SharedString::from(format!("add-models-kind-{label}")))
+        .flex()
+        .items_center()
+        .gap(SPACE_1)
+        .h(px(26.))
+        .px(SPACE_2H)
+        .rounded(crate::theme::radius_2())
+        .text_size(crate::theme::ui_text(TEXT_XS))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(if active {
+            t.text_primary
+        } else {
+            t.text_secondary
+        })
+        .when(active, |pill| pill.bg(t.surface_chosen))
+        .when(!active, |pill| {
+            pill.hover(|style| style.bg(t.surface_hover).text_color(t.text_primary))
+        })
+        .clicks(move |_, _, cx| {
+            picking.update(cx, |bench, cx| {
+                change_fields(bench, cx, |fields, _| fields.narrowed = kind);
+            })
+        })
+        .child(label)
+        .child(
+            div()
+                .text_size(crate::theme::ui_text(TEXT_2XS))
+                .font_weight(FontWeight::NORMAL)
+                .text_color(t.text_tertiary)
+                .child(count.to_string()),
+        )
+        .into_any_element()
+}
+
 /// Every plan, keyed provider and local runner, to connect one.
 pub fn add_models(
     bench: &Workbench,
@@ -1707,27 +2084,43 @@ pub fn add_models(
     };
     let quiet = |provider: &ModelProvider| {
         row(
+            Some(provider_mark(&provider.id, Some(ui::Tone::Ok), cx)),
             provider.label.clone(),
             None,
             div()
                 .text_size(crate::theme::ui_text(TEXT_2XS_H))
                 .text_color(t.text_tertiary)
                 .child(t!("Connected")),
-            &t,
+            cx,
         )
     };
-    let field = div()
-        .px(SPACE_4)
-        .pb(SPACE_2)
-        .child(ui::Field::new(&fields.finding).icon(crate::icons::Icon::Search));
-    let mut sections = vec![field.into_any_element()];
-    for (kind, title) in [
+    const KINDS: [(Kind, &str); 3] = [
         (Kind::Plan, n!("Coding plans")),
         (Kind::Api, n!("API keys")),
         (Kind::Local, n!("On this host")),
-    ] {
+    ];
+    let count = |kind: Option<Kind>| {
+        (KINDS.iter())
+            .filter(|(each, _)| kind.is_none_or(|kind| kind == *each))
+            .map(|(each, _)| of_kind(*each).len())
+            .sum::<usize>()
+    };
+    let chips = [(None, t!("All"))]
+        .into_iter()
+        .chain(KINDS.map(|(kind, title)| (Some(kind), crate::i18n::tr(title))))
+        .map(|(kind, label)| narrow_chip(kind, label.into(), count(kind), fields, this, cx));
+    let field = div()
+        .px(SPACE_4)
+        .pb(SPACE_2)
+        .flex()
+        .flex_col()
+        .gap(SPACE_2H)
+        .child(ui::Field::new(&fields.finding).icon(crate::icons::Icon::Search))
+        .child(div().flex().flex_wrap().gap(SPACE_1).children(chips));
+    let mut sections = vec![field.into_any_element()];
+    for (kind, title) in KINDS {
         let providers = of_kind(kind);
-        if providers.is_empty() {
+        if providers.is_empty() || fields.narrowed.is_some_and(|narrowed| narrowed != kind) {
             continue;
         }
         let body =

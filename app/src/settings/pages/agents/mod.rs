@@ -4,9 +4,13 @@
 use crate::ui::Clicks;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, AnyElement, App, Context, Entity, InteractiveElement, IntoElement, ParentElement,
+    div, px, AnyElement, App, Context, Entity, InteractiveElement, IntoElement, ParentElement,
     SharedString, Styled, Window,
 };
+
+use crate::icons::Icon;
+use crate::theme::{self, Tokens, SPACE_1, SPACE_2, SPACE_2H, SPACE_3, SPACE_4, TEXT_XS};
+use crate::ui;
 
 use crate::settings::{Page, Settings, Sub};
 use crate::workbench::Workbench;
@@ -25,7 +29,7 @@ pub struct Fields {
     setup: setup::Fields,
     providers: providers::Fields,
     skills: skills::Fields,
-    /// The folded sections that are open, by name.
+    /// The folded sections that are open, by the key each fold is drawn with.
     unfolded: Vec<&'static str>,
 }
 
@@ -69,9 +73,16 @@ fn fields<'a>(bench: &Workbench, cx: &'a App) -> Option<&'a Fields> {
     super::state(bench, cx)?.agents.as_ref()
 }
 
+/// A folded section: the key that keeps it open, apart from a fold of the same name on
+/// another page, and its name.
+struct Fold {
+    key: &'static str,
+    title: &'static str,
+}
+
 /// A section that shows only its name and `hint` until opened. One a search led to opens.
 fn fold(
-    title: &'static str,
+    Fold { key, title }: Fold,
     hint: SharedString,
     open: bool,
     body: impl IntoElement,
@@ -83,22 +94,22 @@ fn fold(
     let open = open || flash;
     let this = this.clone();
     let toggle = div()
-        .id(SharedString::from(format!("fold-{title}")))
+        .id(SharedString::from(format!("fold-{key}")))
         .cursor_pointer()
         .p(crate::theme::SPACE_1)
         .child(crate::settings::rows::chevron(
-            format!("fold-chevron-{title}"),
+            format!("fold-chevron-{key}"),
             open,
             cx,
         ))
         .clicks(move |_, _, cx| {
             this.update(cx, |bench, cx| {
                 change_fields(bench, cx, |fields, _| {
-                    match fields.unfolded.iter().position(|name| *name == title) {
+                    match fields.unfolded.iter().position(|open| *open == key) {
                         Some(at) => {
                             fields.unfolded.remove(at);
                         }
-                        None => fields.unfolded.push(title),
+                        None => fields.unfolded.push(key),
                     }
                 });
             })
@@ -115,6 +126,98 @@ fn fold(
     )
 }
 
+/// A brand's picture on a small raised square, as a row's mark.
+fn tile(icon: Icon, dim: bool, cx: &App) -> AnyElement {
+    tile_of(
+        ui::picture(icon, 16., Tokens::get(cx).text_primary),
+        dim,
+        cx,
+    )
+}
+
+/// A picture already drawn, such as an agent's mark in its colour, on a row's square.
+fn tile_of(picture: AnyElement, dim: bool, cx: &App) -> AnyElement {
+    let t = Tokens::get(cx);
+    div()
+        .flex_none()
+        .size(px(28.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(theme::radius_2())
+        .bg(t.surface_raised)
+        .border(theme::border())
+        .border_color(t.border)
+        .when(dim, |tile| tile.opacity(0.55))
+        .child(picture)
+        .into_any_element()
+}
+
+/// A row's mark: how it is doing as a dot, then its tile.
+fn lead(tone: Option<ui::Tone>, tile: AnyElement, cx: &App) -> AnyElement {
+    div()
+        .flex()
+        .items_center()
+        .gap(SPACE_2H)
+        .children(tone.map(|tone| ui::dot(tone, cx)))
+        .child(tile)
+        .into_any_element()
+}
+
+/// A ⋯ menu inside a row that opens when clicked, which keeps its clicks from the row.
+fn kept_menu(id: impl Into<SharedString>, menu: impl IntoElement) -> AnyElement {
+    div()
+        .id(id.into())
+        .clicks(|_, _, cx| cx.stop_propagation())
+        .child(menu)
+        .into_any_element()
+}
+
+/// The facts an opened row shows under it, one name and value a line.
+fn inset(parts: Vec<(SharedString, AnyElement)>, cx: &App) -> AnyElement {
+    let t = Tokens::get(cx);
+    div()
+        .pl(px(56.))
+        .pr(SPACE_4)
+        .py(SPACE_1)
+        .bg(t.surface_hover.opacity(0.35))
+        .border_b(theme::border())
+        .border_color(t.line_soft)
+        .children(parts.into_iter().map(|(name, value)| fact(name, value, cx)))
+        .into_any_element()
+}
+
+/// One name and its value, as an opened row and a skill's details show them.
+fn fact(name: SharedString, value: AnyElement, cx: &App) -> AnyElement {
+    let t = Tokens::get(cx);
+    div()
+        .flex()
+        .items_center()
+        .gap(SPACE_3)
+        .min_h(px(30.))
+        .py(SPACE_1)
+        .child(
+            div()
+                .w(px(96.))
+                .flex_none()
+                .text_size(theme::ui_text(TEXT_XS))
+                .text_color(t.text_tertiary)
+                .child(name),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(SPACE_2)
+                .text_size(theme::ui_text(TEXT_XS))
+                .text_color(t.text_primary)
+                .child(value),
+        )
+        .into_any_element()
+}
+
 pub fn render(
     bench: &Workbench,
     pages: &super::State,
@@ -127,7 +230,7 @@ pub fn render(
     let Some(fields) = &pages.agents else {
         return Vec::new();
     };
-    let unfolded = |title: &str| fields.unfolded.contains(&title);
+    let unfolded = |key: &str| fields.unfolded.contains(&key);
     match (page, sub) {
         (_, Some(Sub::Notch)) => device::notch(bench, &fields.device, lit, this, cx),
         (_, Some(Sub::AddModels)) => providers::add_models(bench, &fields.providers, lit, this, cx),
@@ -136,7 +239,7 @@ pub fn render(
             sections.extend(setup::render(
                 bench,
                 &fields.setup,
-                unfolded(setup::MORE),
+                unfolded(setup::MORE.key),
                 lit,
                 this,
                 cx,
@@ -144,14 +247,14 @@ pub fn render(
             sections.push(sessions::render(bench, &fields.sessions, lit, this, cx));
             sections.push(sessions::advanced(
                 &fields.sessions,
-                unfolded("Advanced"),
+                unfolded(sessions::ADVANCED.key),
                 lit,
                 this,
                 cx,
             ));
             sections
         }
-        (Page::Skills, _) => vec![skills::render(&fields.skills, lit, this, cx)],
+        (Page::Skills, _) => vec![skills::render(bench, &fields.skills, lit, this, cx)],
         (Page::Models, _) => {
             let mut sections = providers::render(bench, &fields.providers, lit, this, cx);
             sections.push(providers::helpers_section(&fields.providers, lit, cx));

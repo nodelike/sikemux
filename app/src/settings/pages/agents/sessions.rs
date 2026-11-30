@@ -68,7 +68,6 @@ pub(in crate::settings) const ENTRIES: &[crate::settings::index::Entry] = &[
 ];
 
 pub struct Fields {
-    mid_turn: Choice,
     builds: Choice,
     /// What new agents are called, once the core has said.
     names: Option<Choice>,
@@ -122,20 +121,6 @@ pub fn read_names(bench: &Workbench, window: &mut Window, cx: &mut Context<Workb
 impl Fields {
     pub fn new(bench: &Workbench, window: &mut Window, cx: &mut Context<Workbench>) -> Self {
         let preferences = bench.preferences();
-        let mid_turn = Choice::new(
-            vec![t!("Sends now"), t!("Waits for the turn")],
-            match preferences.mid_turn_send {
-                MidTurnSend::Steer => 0,
-                MidTurnSend::Queue => 1,
-            },
-            |bench, at, _| {
-                if let Some(&send) = [MidTurnSend::Steer, MidTurnSend::Queue].get(at) {
-                    crate::settings::set(bench, PreferenceChange::MidTurnSend(send))
-                }
-            },
-            window,
-            cx,
-        );
         let builds = Choice::new(
             BUILD_RUNS
                 .iter()
@@ -157,7 +142,6 @@ impl Fields {
             cx,
         );
         Self {
-            mid_turn,
             builds,
             names: None,
         }
@@ -264,12 +248,31 @@ pub fn render(
         "Ctrl+↵"
     };
     let archived = crate::settings::pages::settled::count(bench);
+    const SENDS: [MidTurnSend; 2] = [MidTurnSend::Steer, MidTurnSend::Queue];
+    let mid_turn = {
+        let this = this.clone();
+        ui::Segmented::words(
+            "mid-turn-send",
+            vec![
+                (SharedString::from(t!("Sends now")), None),
+                (SharedString::from(t!("Waits for the turn")), None),
+            ],
+            usize::from(bench.preferences().mid_turn_send == MidTurnSend::Queue),
+        )
+        .on_select(move |at, _, cx| {
+            if let Some(&send) = SENDS.get(*at) {
+                this.update(cx, |bench, _| {
+                    crate::settings::set(bench, PreferenceChange::MidTurnSend(send))
+                })
+            }
+        })
+    };
     let body = div()
         .child(rows::row_with(
             None,
             t!("Pressing ↵ while an agent works"),
             Some(t!("{keys} does the other.", keys = keys).into()),
-            fields.mid_turn.view(),
+            mid_turn,
             cx,
         ))
         .children(fields.names.as_ref().map(|names| {
@@ -305,6 +308,11 @@ pub fn render(
     rows::section(n!("Chats"), None, None, lit("Chats"), body, cx)
 }
 
+pub(super) const ADVANCED: super::Fold = super::Fold {
+    key: "agents-advanced",
+    title: n!("Advanced"),
+};
+
 /// The rows few people change, folded away under their names.
 pub fn advanced(
     fields: &Fields,
@@ -339,7 +347,7 @@ pub fn advanced(
             cx,
         ));
     super::fold(
-        n!("Advanced"),
+        ADVANCED,
         t!("Heavy commands, idle chats").into(),
         open,
         body,

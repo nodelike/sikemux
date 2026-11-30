@@ -7,8 +7,8 @@ use gpui_kit::component::input::{InputState, Textarea, TextareaState};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
-    div, px, AnyElement, App, AppContext, Context, Entity, Hsla, InteractiveElement, IntoElement,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
+    div, px, Anchor, AnyElement, App, AppContext, Context, Entity, Hsla, InteractiveElement,
+    IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
 };
 use sikemux_agents::agent_accounts::status::AgentStatus;
 use sikemux_agents::custom_agents::CustomAgentConfig;
@@ -18,13 +18,16 @@ use sikemux_calls::custom_agents::RemoveParams;
 use sikemux_view::catalog::CatalogAgent;
 use std::collections::BTreeMap;
 
-use crate::agents::setup::{installing, run, signing_in, update_everywhere, Found, Sheet};
+use crate::agents::setup::{installing, run, signing_in, update, update_everywhere, Found, Sheet};
 use crate::core::Target;
+use crate::hosts::Place;
+use crate::icons::Icon;
 use crate::settings::rows;
 use crate::theme::{
     self, Tokens, SPACE_1, SPACE_1H, SPACE_2, SPACE_3, SPACE_4, TEXT_2XS, TEXT_2XS_H, TEXT_XS,
 };
 use crate::ui;
+use crate::ui::MenuRow;
 use crate::workbench::Workbench;
 
 /// What a search finds on this page.
@@ -54,6 +57,11 @@ pub(in crate::settings) const ENTRIES: &[crate::settings::index::Entry] = &[
     ),
     crate::settings::index::section(
         crate::settings::index::Page::Agents,
+        "Start with",
+        "first run get started install claude code codex antigravity",
+    ),
+    crate::settings::index::section(
+        crate::settings::index::Page::Agents,
         "Needs you",
         "sign in reinstall broken missing doesn't start failed update",
     ),
@@ -65,13 +73,19 @@ pub(in crate::settings) const ENTRIES: &[crate::settings::index::Entry] = &[
     ),
     crate::settings::index::section(
         crate::settings::index::Page::Agents,
-        MORE,
+        MORE.title,
         "install not installed missing new agent",
     ),
 ];
 
 /// The section that folds away the agents no host has.
-pub(super) const MORE: &str = n!("More agents");
+pub(super) const MORE: super::Fold = super::Fold {
+    key: "agents-more",
+    title: n!("More agents"),
+};
+
+/// The agents a first run offers before the rest, while no host has any agent.
+const STARTERS: [&str; 3] = ["claude", "codex", "antigravity"];
 
 /// The row that is open, the program being written for the account it runs on, and the form
 /// that adds an agent of the person's own.
@@ -131,14 +145,15 @@ struct Agent<'a> {
     kind: &'a str,
     label: &'a str,
     here: Option<&'a Found>,
-    hosts: Vec<(String, &'a Found)>,
+    /// Each other host that has it: its id, its name, and what it found.
+    hosts: Vec<(&'a str, String, &'a Found)>,
 }
 
 impl Agent<'_> {
     /// Every host where it is installed, this one first, with what each found.
     fn installed(&self) -> impl Iterator<Item = &Found> {
         (self.here.into_iter())
-            .chain(self.hosts.iter().map(|(_, found)| *found))
+            .chain(self.hosts.iter().map(|(_, _, found)| *found))
             .filter(|found| !matches!(found.status, AgentStatus::Missing))
     }
 }
@@ -157,12 +172,12 @@ fn agents(bench: &Workbench) -> Vec<Agent<'_>> {
         for found in &host.found {
             let name = bench.host_name(&host.host).to_string();
             match agents.iter_mut().find(|agent| agent.kind == found.kind) {
-                Some(agent) => agent.hosts.push((name, found)),
+                Some(agent) => agent.hosts.push((&host.host, name, found)),
                 None => agents.push(Agent {
                     kind: &found.kind,
                     label: &found.label,
                     here: None,
-                    hosts: vec![(name, found)],
+                    hosts: vec![(&host.host, name, found)],
                 }),
             }
         }
@@ -182,7 +197,7 @@ fn group_of(bench: &Workbench, agent: &Agent) -> Group {
     let custom = (bench.reads.catalog.kind(agent.kind)).is_some_and(|entry| entry.custom);
     let installed = agent.installed().next().is_some();
     let troubled = (agent.here.into_iter())
-        .chain(agent.hosts.iter().map(|(_, found)| *found))
+        .chain(agent.hosts.iter().map(|(_, _, found)| *found))
         .any(|found| {
             matches!(found.updating, Some(Updating::Failed { .. }))
                 || matches!(found.status, AgentStatus::Broken { .. })
@@ -229,18 +244,23 @@ pub fn render(
             cx,
         )];
     }
+    let first_run = !all
+        .iter()
+        .any(|agent| matches!(group_of(bench, agent), Group::Ready | Group::NeedsYou));
+    let starter = |agent: &Agent| first_run && STARTERS.contains(&agent.kind);
+    let draw = |agent: &Agent| {
+        let open = fields.open.as_deref() == Some(agent.kind);
+        div()
+            .child(row(bench, agent, open, this, cx))
+            .when(open, |shown| {
+                shown.child(detail(bench, agent, fields, this, cx))
+            })
+            .into_any_element()
+    };
     let listed = |group: Group| {
         all.iter()
-            .filter(|agent| group_of(bench, agent) == group)
-            .map(|agent| {
-                let open = fields.open.as_deref() == Some(agent.kind);
-                div()
-                    .child(row(bench, agent, open, this, cx))
-                    .when(open, |shown| {
-                        shown.child(detail(bench, agent, fields, this, cx))
-                    })
-                    .into_any_element()
-            })
+            .filter(|agent| group_of(bench, agent) == group && !starter(agent))
+            .map(&draw)
             .collect::<Vec<_>>()
     };
     let ready = listed(Group::Ready);
@@ -262,15 +282,28 @@ pub fn render(
             cx,
         )
     });
+    let starters: Vec<AnyElement> = STARTERS
+        .iter()
+        .filter_map(|kind| {
+            all.iter()
+                .find(|agent| agent.kind == *kind && starter(agent))
+        })
+        .map(&draw)
+        .collect();
+    let (title, meta) = match first_run {
+        true => (n!("Start with"), None),
+        false => (n!("Ready"), Some(ready.len().to_string().into())),
+    };
     let mut sections = vec![rows::section_with(
-        n!("Ready"),
-        Some(ready.len().to_string().into()),
+        title,
+        meta,
         Some(add_custom),
         None,
-        lit("Ready"),
+        lit(title) || (first_run && lit("Ready")),
         div()
             .children(fields.adding.then(|| form(fields, this, cx)))
             .children(updates)
+            .children(starters)
             .children(ready),
         cx,
     )];
@@ -286,7 +319,7 @@ pub fn render(
     }
     if !more.is_empty() {
         let names: Vec<&str> = (all.iter())
-            .filter(|agent| group_of(bench, agent) == Group::More)
+            .filter(|agent| group_of(bench, agent) == Group::More && !starter(agent))
             .map(|agent| agent.label)
             .collect();
         sections.push(super::fold(
@@ -307,7 +340,7 @@ fn trouble(agent: &Agent) -> Option<(SharedString, bool)> {
     for found in agent
         .here
         .into_iter()
-        .chain(agent.hosts.iter().map(|(_, found)| *found))
+        .chain(agent.hosts.iter().map(|(_, _, found)| *found))
     {
         match &found.updating {
             Some(Updating::Queued) => {
@@ -347,8 +380,8 @@ fn row(
         .map(|_| SharedString::from(t!("This host")))
         .chain(
             (agent.hosts.iter())
-                .filter(|(_, found)| !matches!(found.status, AgentStatus::Missing))
-                .map(|(host, _)| SharedString::from(host.clone())),
+                .filter(|(_, _, found)| !matches!(found.status, AgentStatus::Missing))
+                .map(|(_, host, _)| SharedString::from(host.clone())),
         )
         .collect();
     let where_: Option<SharedString> = match places.len() {
@@ -434,7 +467,8 @@ fn row(
             format!("agent-chevron-{}", agent.kind),
             open,
             cx,
-        ));
+        ))
+        .children(menu(agent, this));
     let kind = agent.kind.to_owned();
     let toggle = this.clone();
     let missing = agent.installed().next().is_none();
@@ -463,6 +497,79 @@ fn row(
             })
         })
         .into_any_element()
+}
+
+/// The ⋯ menu of an agent: update it wherever a newer release is out, or install it again here.
+fn menu(agent: &Agent, this: &Entity<Workbench>) -> Option<AnyElement> {
+    let kind = agent.kind.to_owned();
+    let behind: Vec<Place> = (agent.here.iter())
+        .filter(|found| found.update_to().is_some())
+        .map(|_| Place::This)
+        .chain(
+            (agent.hosts.iter())
+                .filter(|(_, _, found)| found.update_to().is_some())
+                .map(|(host, _, _)| Place::Account((*host).to_owned())),
+        )
+        .collect();
+    let newest = agent
+        .installed()
+        .find_map(Found::update_to)
+        .map(str::to_owned);
+    let reinstall = (agent.here)
+        .filter(|found| !matches!(found.status, AgentStatus::Missing))
+        .and_then(installing);
+    if newest.is_none() && reinstall.is_none() {
+        return None;
+    }
+    let busy = agent.installed().any(Found::updating_now);
+    let this = this.clone();
+    let trigger = ui::IconButton::new(
+        SharedString::from(format!("agent-more-{kind}")),
+        Icon::More,
+        t!("More"),
+    );
+    let menu = ui::menu_button(
+        SharedString::from(format!("agent-menu-{kind}")),
+        Anchor::BottomRight,
+        trigger,
+        move |mut popup, _, cx| {
+            if let Some(newest) = &newest {
+                let (updating, kind, behind) = (this.clone(), kind.clone(), behind.clone());
+                popup = popup.item(
+                    MenuRow::new(t!("Update to {version}", version = newest))
+                        .icon(Icon::Download)
+                        .item(cx)
+                        .disabled(busy)
+                        .on_click(move |_, _, cx| {
+                            let (kind, behind) = (kind.clone(), behind.clone());
+                            updating.update(cx, |bench, cx| {
+                                for place in behind {
+                                    update(bench, place, vec![kind.clone()], cx);
+                                }
+                            })
+                        }),
+                );
+            }
+            if let Some(sheet) = &reinstall {
+                let (installing, sheet) = (this.clone(), sheet.clone());
+                popup = popup.item(
+                    MenuRow::new(t!("Reinstall"))
+                        .icon(Icon::Refresh)
+                        .item(cx)
+                        .disabled(busy)
+                        .on_click(move |_, _, cx| {
+                            let sheet = sheet.clone();
+                            installing.update(cx, |bench, cx| run(bench, sheet, cx))
+                        }),
+                );
+            }
+            popup
+        },
+    );
+    Some(super::kept_menu(
+        format!("agent-menu-holder-{}", agent.kind),
+        menu,
+    ))
 }
 
 /// The one word or button that says what the agent needs: nothing, a sign-in, an install, or a
@@ -595,7 +702,7 @@ fn detail(
         .gap_x(SPACE_4)
         .gap_y(SPACE_1)
         .children(agent.here.map(|found| place(t!("This host").into(), found)))
-        .children((agent.hosts.iter()).map(|(host, found)| place(host.clone().into(), found)));
+        .children((agent.hosts.iter()).map(|(_, host, found)| place(host.clone().into(), found)));
     let reasons: Vec<String> = (agent.installed())
         .filter_map(|found| match (&found.status, &found.updating) {
             (AgentStatus::Broken { reason }, _) => Some(reason.clone()),
