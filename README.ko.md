@@ -9,7 +9,7 @@
 
 **Electron 없음. 내 구독 그대로. MacBook 노치 아일랜드와 네이티브 모바일 앱.**
 
-*나만의 소프트웨어 팩토리를 소유하세요.*
+_나만의 소프트웨어 팩토리를 소유하세요._
 
 [![Latest release](https://img.shields.io/github/v/release/nodelike/sikemux?display_name=tag&color=a277ff)](https://github.com/nodelike/sikemux/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-a277ff)](LICENSE)
@@ -45,20 +45,29 @@
 
 ## 실제로 보기
 
-<table>
-<tr>
-<td width="50%" valign="top"><b>채팅을 다른 에이전트에게 넘기세요.</b> Claude 한도가 끝났나요? 같은 채팅이 맥락을 유지한 채 Gemini, Codex 등 다른 에이전트에서 이어집니다.<br><br><img src="docs/assets/readme/handoff.webp" alt="Gemini 4 Neon에게 넘겨져 수정을 이어 가는 Claude 채팅" width="100%"></td>
-<td width="50%" valign="top"><b>모든 하네스, 모든 계정.</b> 채팅마다 에이전트, 모델, 추론 강도를 고르고, 여유가 있는 계정에서 실행하세요.<br><br><img src="docs/assets/readme/models.webp" alt="Claude에서 Antigravity의 Gemini 모델로 전환하는 모델 메뉴" width="100%"></td>
-</tr>
-<tr>
-<td width="50%" valign="top"><b>치프가 이끄는 팀.</b> @Chief가 각자의 worktree에서 일할 워커를 배치하고, 그 트리를 레일에 보여 줍니다.<br><br><p align="center"><img src="docs/assets/readme/fleet.webp" alt="@Chief와 그 아래의 워커들, 작업 중인 에이전트가 보이는 레일" width="62%"></p></td>
-<td width="50%" valign="top"><b>계정 전체의 한도.</b> 추가한 모든 요금제의 세션 및 주간 사용량을 보여 주므로, 한도에 막히기 전에 작업을 옮길 수 있습니다.<br><br><p align="center"><img src="docs/assets/readme/limits.webp" alt="세 계정에 걸친 Claude, Codex, Antigravity 한도" width="62%"></p></td>
-</tr>
-<tr>
-<td width="50%" valign="top"><b>MacBook 노치 위에서.</b> 작업 중인 에이전트, 질문, 권한 요청이 아일랜드에서 기다리고, 클릭 한 번이면 답할 수 있습니다.<br><br><img src="docs/assets/readme/notch.webp" alt="노치 아일랜드: 작업 중인 에이전트, 대기 중인 질문, 권한 요청, 끝난 실행" width="100%"></td>
-<td width="50%" valign="top"><b>네이티브 모바일 앱.</b> 모든 호스트와 채팅, 질문이 주머니 속에. 탭 한 번으로 답하세요.<br><br><img src="docs/assets/readme/phones.webp" alt="iPhone의 Sikemux: 팀, 기기, 채팅, 페이지" width="100%"></td>
-</tr>
-</table>
+### 채팅을 다른 에이전트에게 넘기세요
+
+Claude 한도가 끝났나요? 같은 채팅이 맥락을 유지한 채 Gemini, Codex 등 다른 에이전트에서 이어집니다.
+
+<img src="docs/assets/readme/handoff.webp" alt="Gemini 4 Neon에게 넘겨져 수정을 이어 가는 Claude 채팅" width="100%">
+
+### 계정 전체의 한도
+
+추가한 모든 요금제의 세션 및 주간 사용량을 보여 주므로, 한도에 막히기 전에 작업을 옮길 수 있습니다.
+
+<img src="docs/assets/readme/limits.webp" alt="세 계정에 걸친 Claude, Codex, Antigravity 한도" width="100%">
+
+### MacBook 노치 위에서
+
+작업 중인 에이전트, 질문, 권한 요청이 아일랜드에서 기다리고, 클릭 한 번이면 답할 수 있습니다.
+
+<img src="docs/assets/readme/notch.webp" alt="노치 아일랜드: 작업 중인 에이전트, 대기 중인 질문, 권한 요청, 끝난 실행" width="100%">
+
+### 네이티브 모바일 앱
+
+모든 호스트와 채팅, 질문이 주머니 속에. 탭 한 번으로 답하세요.
+
+<img src="docs/assets/readme/phones.webp" alt="iPhone의 Sikemux: 팀, 기기, 채팅, 페이지" width="100%">
 
 ## 설치
 

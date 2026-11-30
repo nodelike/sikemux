@@ -9,7 +9,7 @@
 
 **Zéro Electron. Vos propres abonnements. Un îlot dans l'encoche du MacBook et des apps mobiles natives.**
 
-*Votre usine logicielle, à vous.*
+_Votre usine logicielle, à vous._
 
 [![Latest release](https://img.shields.io/github/v/release/nodelike/sikemux?display_name=tag&color=a277ff)](https://github.com/nodelike/sikemux/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-a277ff)](LICENSE)
@@ -45,20 +45,29 @@
 
 ## À l'œuvre
 
-<table>
-<tr>
-<td width="50%" valign="top"><b>Passez un chat à un autre agent.</b> Plus de Claude ? Le même chat continue dans Gemini, Codex ou un autre, avec son contexte.<br><br><img src="docs/assets/readme/handoff.webp" alt="Un chat Claude passé à Gemini 4 Neon, qui poursuit le correctif" width="100%"></td>
-<td width="50%" valign="top"><b>Chaque harnais, chaque compte.</b> Choisissez l'agent, le modèle et l'effort pour chaque chat, sur celui de vos comptes qui a encore de la marge.<br><br><img src="docs/assets/readme/models.webp" alt="Le menu des modèles passant de Claude aux modèles Gemini d'Antigravity" width="100%"></td>
-</tr>
-<tr>
-<td width="50%" valign="top"><b>Une équipe avec un chef.</b> @Chief recrute des workers, chacun dans son propre worktree, et garde leur arbre dans le rail.<br><br><p align="center"><img src="docs/assets/readme/fleet.webp" alt="Le rail avec @Chief, ses workers en dessous et des agents au travail" width="62%"></p></td>
-<td width="50%" valign="top"><b>Les limites de tous vos comptes.</b> L'usage par session et par semaine de chaque abonnement ajouté, pour déplacer le travail avant de buter sur un mur.<br><br><p align="center"><img src="docs/assets/readme/limits.webp" alt="Les limites de Claude, Codex et Antigravity sur trois comptes" width="62%"></p></td>
-</tr>
-<tr>
-<td width="50%" valign="top"><b>Dans l'encoche du MacBook.</b> Agents au travail, questions et autorisations attendent sur l'îlot, à un clic d'une réponse.<br><br><img src="docs/assets/readme/notch.webp" alt="L'îlot de l'encoche : agents au travail, questions en attente, une autorisation, une exécution terminée" width="100%"></td>
-<td width="50%" valign="top"><b>Des apps mobiles natives.</b> Chaque hôte, chat et question dans votre poche, avec une réponse d'un simple toucher.<br><br><img src="docs/assets/readme/phones.webp" alt="Sikemux sur iPhone : l'équipe, un appareil, un chat et une page" width="100%"></td>
-</tr>
-</table>
+### Passez un chat à un autre agent
+
+Plus de Claude ? Le même chat continue dans Gemini, Codex ou un autre, avec son contexte.
+
+<img src="docs/assets/readme/handoff.webp" alt="Un chat Claude passé à Gemini 4 Neon, qui poursuit le correctif" width="100%">
+
+### Les limites de tous vos comptes
+
+L'usage par session et par semaine de chaque abonnement ajouté, pour déplacer le travail avant de buter sur un mur.
+
+<img src="docs/assets/readme/limits.webp" alt="Les limites de Claude, Codex et Antigravity sur trois comptes" width="100%">
+
+### Dans l'encoche du MacBook
+
+Agents au travail, questions et autorisations attendent sur l'îlot, à un clic d'une réponse.
+
+<img src="docs/assets/readme/notch.webp" alt="L'îlot de l'encoche : agents au travail, questions en attente, une autorisation, une exécution terminée" width="100%">
+
+### Des apps mobiles natives
+
+Chaque hôte, chat et question dans votre poche, avec une réponse d'un simple toucher.
+
+<img src="docs/assets/readme/phones.webp" alt="Sikemux sur iPhone : l'équipe, un appareil, un chat et une page" width="100%">
 
 ## Installation
 

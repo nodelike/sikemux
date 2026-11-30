@@ -9,7 +9,7 @@
 
 **Zero Electron. Suas próprias assinaturas. Uma ilha no notch do MacBook e apps nativos para celular.**
 
-*Sua própria fábrica de software.*
+_Sua própria fábrica de software._
 
 [![Latest release](https://img.shields.io/github/v/release/nodelike/sikemux?display_name=tag&color=a277ff)](https://github.com/nodelike/sikemux/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-a277ff)](LICENSE)
@@ -45,20 +45,29 @@
 
 ## Veja funcionando
 
-<table>
-<tr>
-<td width="50%" valign="top"><b>Passe um chat para outro agente.</b> Acabou o Claude? O mesmo chat continua no Gemini, no Codex ou em qualquer outro, com o contexto.<br><br><img src="docs/assets/readme/handoff.webp" alt="Um chat do Claude passado para o Gemini 4 Neon, que continua a correção" width="100%"></td>
-<td width="50%" valign="top"><b>Todo harness, toda conta.</b> Escolha agente, modelo e esforço por chat, na conta que ainda tiver folga.<br><br><img src="docs/assets/readme/models.webp" alt="O menu de modelos trocando do Claude para os modelos Gemini do Antigravity" width="100%"></td>
-</tr>
-<tr>
-<td width="50%" valign="top"><b>Um time com chefe.</b> O @Chief escala trabalhadores, cada um no seu próprio worktree, e mostra a árvore deles na barra lateral.<br><br><p align="center"><img src="docs/assets/readme/fleet.webp" alt="A barra lateral com o @Chief, seus trabalhadores abaixo e agentes trabalhando" width="62%"></p></td>
-<td width="50%" valign="top"><b>Limites de todas as contas.</b> Uso por sessão e semanal de cada plano que você adicionou, para mover o trabalho antes de bater no limite.<br><br><p align="center"><img src="docs/assets/readme/limits.webp" alt="Limites do Claude, Codex e Antigravity em três contas" width="62%"></p></td>
-</tr>
-<tr>
-<td width="50%" valign="top"><b>No notch do MacBook.</b> Agentes trabalhando, perguntas e permissões esperam na ilha, a um clique de uma resposta.<br><br><img src="docs/assets/readme/notch.webp" alt="A ilha do notch: agentes trabalhando, perguntas esperando, uma permissão e uma execução concluída" width="100%"></td>
-<td width="50%" valign="top"><b>Apps nativos para celular.</b> Todo host, chat e pergunta no seu bolso, respondidos com um toque.<br><br><img src="docs/assets/readme/phones.webp" alt="Sikemux no iPhone: o time, um dispositivo, um chat e uma página" width="100%"></td>
-</tr>
-</table>
+### Passe um chat para outro agente
+
+Acabou o Claude? O mesmo chat continua no Gemini, no Codex ou em qualquer outro, com o contexto.
+
+<img src="docs/assets/readme/handoff.webp" alt="Um chat do Claude passado para o Gemini 4 Neon, que continua a correção" width="100%">
+
+### Limites de todas as contas
+
+Uso por sessão e semanal de cada plano que você adicionou, para mover o trabalho antes de bater no limite.
+
+<img src="docs/assets/readme/limits.webp" alt="Limites do Claude, Codex e Antigravity em três contas" width="100%">
+
+### No notch do MacBook
+
+Agentes trabalhando, perguntas e permissões esperam na ilha, a um clique de uma resposta.
+
+<img src="docs/assets/readme/notch.webp" alt="A ilha do notch: agentes trabalhando, perguntas esperando, uma permissão e uma execução concluída" width="100%">
+
+### Apps nativos para celular
+
+Todo host, chat e pergunta no seu bolso, respondidos com um toque.
+
+<img src="docs/assets/readme/phones.webp" alt="Sikemux no iPhone: o time, um dispositivo, um chat e uma página" width="100%">
 
 ## Instalação
 

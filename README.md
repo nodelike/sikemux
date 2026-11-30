@@ -45,20 +45,29 @@ English · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [한�
 
 ## See it work
 
-<table>
-<tr>
-<td width="50%" valign="top"><b>Hand a chat to another agent.</b> Out of Claude? The same chat carries on in Gemini, Codex or any other, with its context.<br><br><img src="docs/assets/readme/handoff.webp" alt="A Claude chat handed to Gemini 4 Neon, which carries on the fix" width="100%"></td>
-<td width="50%" valign="top"><b>Every harness, every account.</b> Pick the agent, model and effort per chat, on whichever of your accounts has room.<br><br><img src="docs/assets/readme/models.webp" alt="The model menu switching from Claude to Antigravity's Gemini models" width="100%"></td>
-</tr>
-<tr>
-<td width="50%" valign="top"><b>A team with a chief.</b> @Chief staffs workers in their own worktrees and keeps their tree in the rail.<br><br><p align="center"><img src="docs/assets/readme/fleet.webp" alt="The rail with @Chief, its workers under it and agents at work" width="62%"></p></td>
-<td width="50%" valign="top"><b>Limits across accounts.</b> Session and weekly use for every plan you've added, so work moves before a wall.<br><br><p align="center"><img src="docs/assets/readme/limits.webp" alt="Claude, Codex and Antigravity limits across three accounts" width="62%"></p></td>
-</tr>
-<tr>
-<td width="50%" valign="top"><b>On the MacBook notch.</b> Agents at work, asks and permissions wait on the island, one click from an answer.<br><br><img src="docs/assets/readme/notch.webp" alt="The notch island: agents working, asks waiting, a permission, a finished run" width="100%"></td>
-<td width="50%" valign="top"><b>Native phone apps.</b> Every host, chat and ask in your pocket, answered with a tap.<br><br><img src="docs/assets/readme/phones.webp" alt="Sikemux on iPhone: the team, a device, a chat and a page" width="100%"></td>
-</tr>
-</table>
+### Hand a chat to another agent
+
+Out of Claude? The same chat carries on in Gemini, Codex or any other, with its context.
+
+<img src="docs/assets/readme/handoff.webp" alt="A Claude chat handed to Gemini 4 Neon, which carries on the fix" width="100%">
+
+### Limits across accounts
+
+Session and weekly use for every plan you've added, so work moves before a wall.
+
+<img src="docs/assets/readme/limits.webp" alt="Claude, Codex and Antigravity limits across three accounts" width="100%">
+
+### On the MacBook notch
+
+Agents at work, asks and permissions wait on the island, one click from an answer.
+
+<img src="docs/assets/readme/notch.webp" alt="The notch island: agents working, asks waiting, a permission, a finished run" width="100%">
+
+### Native phone apps
+
+Every host, chat and ask in your pocket, answered with a tap.
+
+<img src="docs/assets/readme/phones.webp" alt="Sikemux on iPhone: the team, a device, a chat and a page" width="100%">
 
 ## Install
 

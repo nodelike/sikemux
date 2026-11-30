@@ -9,7 +9,7 @@
 
 **Electron なし。自分のサブスクリプションで。MacBook のノッチアイランドとネイティブのスマホアプリ。**
 
-*自前のソフトウェア工場。*
+_自前のソフトウェア工場。_
 
 [![Latest release](https://img.shields.io/github/v/release/nodelike/sikemux?display_name=tag&color=a277ff)](https://github.com/nodelike/sikemux/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-a277ff)](LICENSE)
@@ -45,20 +45,29 @@
 
 ## 動いているところ
 
-<table>
-<tr>
-<td width="50%" valign="top"><b>チャットを別のエージェントに引き継ぐ。</b> Claude の上限に達したら？ 同じチャットがコンテキストごと Gemini、Codex などで続きます。<br><br><img src="docs/assets/readme/handoff.webp" alt="Claude のチャットを Gemini 4 Neon に引き継ぎ、修正の続きを進めているところ" width="100%"></td>
-<td width="50%" valign="top"><b>どのハーネスも、どのアカウントも。</b> エージェント、モデル、推論の強さをチャットごとに選び、空きのあるアカウントで動かせます。<br><br><img src="docs/assets/readme/models.webp" alt="モデルメニューを Claude から Antigravity の Gemini モデルに切り替えているところ" width="100%"></td>
-</tr>
-<tr>
-<td width="50%" valign="top"><b>チーフのいるチーム。</b> @Chief がワーカーを集めてそれぞれ専用の worktree で作業させ、そのツリーをレールに表示します。<br><br><p align="center"><img src="docs/assets/readme/fleet.webp" alt="@Chief とその下のワーカー、作業中のエージェントが並ぶレール" width="62%"></p></td>
-<td width="50%" valign="top"><b>アカウントをまたいだ上限。</b> 追加したすべてのプランについてセッションと週の使用量がわかるので、上限に当たる前に作業を移せます。<br><br><p align="center"><img src="docs/assets/readme/limits.webp" alt="3 つのアカウントにまたがる Claude、Codex、Antigravity の上限" width="62%"></p></td>
-</tr>
-<tr>
-<td width="50%" valign="top"><b>MacBook のノッチに。</b> 作業中のエージェント、質問、権限の確認がアイランドで待ち、ワンクリックで答えられます。<br><br><img src="docs/assets/readme/notch.webp" alt="ノッチアイランド：作業中のエージェント、待っている質問、権限の確認、完了した実行" width="100%"></td>
-<td width="50%" valign="top"><b>ネイティブのスマホアプリ。</b> すべてのホスト、チャット、質問がポケットの中に。タップひとつで答えられます。<br><br><img src="docs/assets/readme/phones.webp" alt="iPhone の Sikemux：チーム、デバイス、チャット、ページ" width="100%"></td>
-</tr>
-</table>
+### チャットを別のエージェントに引き継ぐ
+
+Claude の上限に達したら？ 同じチャットがコンテキストごと Gemini、Codex などで続きます。
+
+<img src="docs/assets/readme/handoff.webp" alt="Claude のチャットを Gemini 4 Neon に引き継ぎ、修正の続きを進めているところ" width="100%">
+
+### アカウントをまたいだ上限
+
+追加したすべてのプランについてセッションと週の使用量がわかるので、上限に当たる前に作業を移せます。
+
+<img src="docs/assets/readme/limits.webp" alt="3 つのアカウントにまたがる Claude、Codex、Antigravity の上限" width="100%">
+
+### MacBook のノッチに
+
+作業中のエージェント、質問、権限の確認がアイランドで待ち、ワンクリックで答えられます。
+
+<img src="docs/assets/readme/notch.webp" alt="ノッチアイランド：作業中のエージェント、待っている質問、権限の確認、完了した実行" width="100%">
+
+### ネイティブのスマホアプリ
+
+すべてのホスト、チャット、質問がポケットの中に。タップひとつで答えられます。
+
+<img src="docs/assets/readme/phones.webp" alt="iPhone の Sikemux：チーム、デバイス、チャット、ページ" width="100%">
 
 ## インストール
 

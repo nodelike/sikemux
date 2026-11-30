@@ -9,7 +9,7 @@
 
 **没有 Electron。用你自己的订阅。MacBook 刘海上的浮岛，还有原生手机应用。**
 
-*你自己的软件工厂。*
+_你自己的软件工厂。_
 
 [![Latest release](https://img.shields.io/github/v/release/nodelike/sikemux?display_name=tag&color=a277ff)](https://github.com/nodelike/sikemux/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-a277ff)](LICENSE)
@@ -45,20 +45,29 @@
 
 ## 看它怎么工作
 
-<table>
-<tr>
-<td width="50%" valign="top"><b>把对话交给另一个智能体。</b> Claude 额度用完了？同一段对话带着上下文，在 Gemini、Codex 或其他任何智能体里继续。<br><br><img src="docs/assets/readme/handoff.webp" alt="一段 Claude 对话交给 Gemini 4 Neon，由它继续完成修复" width="100%"></td>
-<td width="50%" valign="top"><b>每种 harness，每个账号。</b> 每段对话单独选择智能体、模型和推理强度，用你哪个账号还有余量就用哪个。<br><br><img src="docs/assets/readme/models.webp" alt="模型菜单从 Claude 切换到 Antigravity 的 Gemini 模型" width="100%"></td>
-</tr>
-<tr>
-<td width="50%" valign="top"><b>有 Chief 的团队。</b> @Chief 安排工作智能体，各自在自己的 worktree 里干活，并把它们的层级树放在侧栏里。<br><br><p align="center"><img src="docs/assets/readme/fleet.webp" alt="侧栏里的 @Chief，下面是它的工作智能体，智能体们正在工作" width="62%"></p></td>
-<td width="50%" valign="top"><b>跨账号的额度。</b> 你添加的每个套餐的会话用量和每周用量都能看到，在撞上上限之前就把工作挪走。<br><br><p align="center"><img src="docs/assets/readme/limits.webp" alt="三个账号下 Claude、Codex 和 Antigravity 的额度" width="62%"></p></td>
-</tr>
-<tr>
-<td width="50%" valign="top"><b>在 MacBook 刘海上。</b> 正在工作的智能体、待回答的提问和权限请求都等在浮岛上，点一下就能回答。<br><br><img src="docs/assets/readme/notch.webp" alt="刘海浮岛：工作中的智能体、等待回答的提问、一个权限请求、一次已完成的运行" width="100%"></td>
-<td width="50%" valign="top"><b>原生手机应用。</b> 每台主机、每段对话、每个提问都在你口袋里，点一下就能回答。<br><br><img src="docs/assets/readme/phones.webp" alt="iPhone 上的 Sikemux：团队、一台设备、一段对话和一个页面" width="100%"></td>
-</tr>
-</table>
+### 把对话交给另一个智能体
+
+Claude 额度用完了？同一段对话带着上下文，在 Gemini、Codex 或其他任何智能体里继续。
+
+<img src="docs/assets/readme/handoff.webp" alt="一段 Claude 对话交给 Gemini 4 Neon，由它继续完成修复" width="100%">
+
+### 跨账号的额度
+
+你添加的每个套餐的会话用量和每周用量都能看到，在撞上上限之前就把工作挪走。
+
+<img src="docs/assets/readme/limits.webp" alt="三个账号下 Claude、Codex 和 Antigravity 的额度" width="100%">
+
+### 在 MacBook 刘海上
+
+正在工作的智能体、待回答的提问和权限请求都等在浮岛上，点一下就能回答。
+
+<img src="docs/assets/readme/notch.webp" alt="刘海浮岛：工作中的智能体、等待回答的提问、一个权限请求、一次已完成的运行" width="100%">
+
+### 原生手机应用
+
+每台主机、每段对话、每个提问都在你口袋里，点一下就能回答。
+
+<img src="docs/assets/readme/phones.webp" alt="iPhone 上的 Sikemux：团队、一台设备、一段对话和一个页面" width="100%">
 
 ## 安装
 

@@ -9,7 +9,7 @@
 
 **Sıfır Electron. Kendi abonelikleriniz. MacBook çentiğinde bir ada ve yerel telefon uygulamaları.**
 
-*Yazılım fabrikanıza kendiniz sahip olun.*
+_Yazılım fabrikanıza kendiniz sahip olun._
 
 [![Latest release](https://img.shields.io/github/v/release/nodelike/sikemux?display_name=tag&color=a277ff)](https://github.com/nodelike/sikemux/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-a277ff)](LICENSE)
@@ -45,20 +45,29 @@
 
 ## Nasıl çalıştığını görün
 
-<table>
-<tr>
-<td width="50%" valign="top"><b>Sohbeti başka bir ajana devredin.</b> Claude kotanız mı bitti? Aynı sohbet, bağlamıyla birlikte Gemini'de, Codex'te veya başka herhangi birinde devam eder.<br><br><img src="docs/assets/readme/handoff.webp" alt="Gemini 4 Neon'a devredilen ve düzeltmeyi sürdüren bir Claude sohbeti" width="100%"></td>
-<td width="50%" valign="top"><b>Her araç, her hesap.</b> Ajanı, modeli ve düşünme düzeyini sohbet başına seçin; hangi hesabınızda yer varsa onda çalıştırın.<br><br><img src="docs/assets/readme/models.webp" alt="Claude'dan Antigravity'nin Gemini modellerine geçen model menüsü" width="100%"></td>
-</tr>
-<tr>
-<td width="50%" valign="top"><b>Şefi olan bir ekip.</b> @Chief, her biri kendi worktree'sinde çalışan işçiler görevlendirir ve onların ağacını kenar çubuğunda tutar.<br><br><p align="center"><img src="docs/assets/readme/fleet.webp" alt="@Chief, altındaki işçiler ve çalışan ajanlarla kenar çubuğu" width="62%"></p></td>
-<td width="50%" valign="top"><b>Hesaplar genelinde limitler.</b> Eklediğiniz her planın oturum ve haftalık kullanımı; böylece iş, duvara çarpmadan başka yere geçer.<br><br><p align="center"><img src="docs/assets/readme/limits.webp" alt="Üç hesapta Claude, Codex ve Antigravity limitleri" width="62%"></p></td>
-</tr>
-<tr>
-<td width="50%" valign="top"><b>MacBook çentiğinde.</b> Çalışan ajanlar, sorular ve izinler adada bekler; yanıt bir tık uzaktadır.<br><br><img src="docs/assets/readme/notch.webp" alt="Çentik adası: çalışan ajanlar, bekleyen sorular, bir izin isteği, biten bir çalışma" width="100%"></td>
-<td width="50%" valign="top"><b>Yerel telefon uygulamaları.</b> Her ana bilgisayar, sohbet ve soru cebinizde; tek dokunuşla yanıtlayın.<br><br><img src="docs/assets/readme/phones.webp" alt="iPhone'da Sikemux: ekip, bir cihaz, bir sohbet ve bir sayfa" width="100%"></td>
-</tr>
-</table>
+### Sohbeti başka bir ajana devredin
+
+Claude kotanız mı bitti? Aynı sohbet, bağlamıyla birlikte Gemini'de, Codex'te veya başka herhangi birinde devam eder.
+
+<img src="docs/assets/readme/handoff.webp" alt="Gemini 4 Neon'a devredilen ve düzeltmeyi sürdüren bir Claude sohbeti" width="100%">
+
+### Hesaplar genelinde limitler
+
+Eklediğiniz her planın oturum ve haftalık kullanımı; böylece iş, duvara çarpmadan başka yere geçer.
+
+<img src="docs/assets/readme/limits.webp" alt="Üç hesapta Claude, Codex ve Antigravity limitleri" width="100%">
+
+### MacBook çentiğinde
+
+Çalışan ajanlar, sorular ve izinler adada bekler; yanıt bir tık uzaktadır.
+
+<img src="docs/assets/readme/notch.webp" alt="Çentik adası: çalışan ajanlar, bekleyen sorular, bir izin isteği, biten bir çalışma" width="100%">
+
+### Yerel telefon uygulamaları
+
+Her ana bilgisayar, sohbet ve soru cebinizde; tek dokunuşla yanıtlayın.
+
+<img src="docs/assets/readme/phones.webp" alt="iPhone'da Sikemux: ekip, bir cihaz, bir sohbet ve bir sayfa" width="100%">
 
 ## Kurulum
 

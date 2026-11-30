@@ -9,7 +9,7 @@
 
 **Никакого Electron. Ваши собственные подписки. Островок в вырезе MacBook и нативные мобильные приложения.**
 
-*Своя фабрика софта.*
+_Своя фабрика софта._
 
 [![Latest release](https://img.shields.io/github/v/release/nodelike/sikemux?display_name=tag&color=a277ff)](https://github.com/nodelike/sikemux/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-a277ff)](LICENSE)
@@ -45,20 +45,29 @@
 
 ## В деле
 
-<table>
-<tr>
-<td width="50%" valign="top"><b>Передайте чат другому агенту.</b> Закончился Claude? Тот же чат продолжится в Gemini, Codex или любом другом, вместе с контекстом.<br><br><img src="docs/assets/readme/handoff.webp" alt="Чат Claude, переданный Gemini 4 Neon, который продолжает исправление" width="100%"></td>
-<td width="50%" valign="top"><b>Любая обвязка, любой аккаунт.</b> Выбирайте агента, модель и уровень усилий для каждого чата, на том из ваших аккаунтов, где ещё есть запас.<br><br><img src="docs/assets/readme/models.webp" alt="Меню моделей переключается с Claude на модели Gemini в Antigravity" width="100%"></td>
-</tr>
-<tr>
-<td width="50%" valign="top"><b>Команда с шефом.</b> @Chief набирает исполнителей, каждого в своём worktree, и держит их дерево на боковой панели.<br><br><p align="center"><img src="docs/assets/readme/fleet.webp" alt="Боковая панель с @Chief, его исполнителями под ним и работающими агентами" width="62%"></p></td>
-<td width="50%" valign="top"><b>Лимиты по всем аккаунтам.</b> Расход за сессию и за неделю для каждого добавленного тарифа, чтобы перенести работу до того, как упрётесь в стену.<br><br><p align="center"><img src="docs/assets/readme/limits.webp" alt="Лимиты Claude, Codex и Antigravity на трёх аккаунтах" width="62%"></p></td>
-</tr>
-<tr>
-<td width="50%" valign="top"><b>В вырезе MacBook.</b> Работающие агенты, вопросы и запросы разрешений ждут на островке, в одном клике от ответа.<br><br><img src="docs/assets/readme/notch.webp" alt="Островок в вырезе: агенты за работой, вопросы в ожидании, запрос разрешения, завершённый запуск" width="100%"></td>
-<td width="50%" valign="top"><b>Нативные мобильные приложения.</b> Все хосты, чаты и вопросы у вас в кармане, ответ одним касанием.<br><br><img src="docs/assets/readme/phones.webp" alt="Sikemux на iPhone: команда, устройство, чат и страница" width="100%"></td>
-</tr>
-</table>
+### Передайте чат другому агенту
+
+Закончился Claude? Тот же чат продолжится в Gemini, Codex или любом другом, вместе с контекстом.
+
+<img src="docs/assets/readme/handoff.webp" alt="Чат Claude, переданный Gemini 4 Neon, который продолжает исправление" width="100%">
+
+### Лимиты по всем аккаунтам
+
+Расход за сессию и за неделю для каждого добавленного тарифа, чтобы перенести работу до того, как упрётесь в стену.
+
+<img src="docs/assets/readme/limits.webp" alt="Лимиты Claude, Codex и Antigravity на трёх аккаунтах" width="100%">
+
+### В вырезе MacBook
+
+Работающие агенты, вопросы и запросы разрешений ждут на островке, в одном клике от ответа.
+
+<img src="docs/assets/readme/notch.webp" alt="Островок в вырезе: агенты за работой, вопросы в ожидании, запрос разрешения, завершённый запуск" width="100%">
+
+### Нативные мобильные приложения
+
+Все хосты, чаты и вопросы у вас в кармане, ответ одним касанием.
+
+<img src="docs/assets/readme/phones.webp" alt="Sikemux на iPhone: команда, устройство, чат и страница" width="100%">
 
 ## Установка
 
