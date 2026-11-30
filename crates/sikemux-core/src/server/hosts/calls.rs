@@ -65,6 +65,7 @@ host_asks! {
     Receipt "receipt" ReceiptParams;
     Workers "workers" route::WorkersParams;
     Machine "machine" machine::MachineParams;
+    Status "status" machine::StatusParams;
     LeadMoved "leadMoved" rehome::LeadMovedParams;
     ChiefCopy "chiefCopy" chief_copy::ChiefCopy;
     RecordCopy "recordCopy" record::RecordCopy;
@@ -197,6 +198,10 @@ async fn dispatch(
         Machine::METHOD => {
             read::<Machine>(params)?;
             serde_json::to_value(machine::machine_here()).map_err(|error| error.to_string())
+        }
+        Status::METHOD => {
+            read::<Status>(params)?;
+            machine::status_answer(core).await
         }
         Happened::METHOD => answered(route::happened_here(core, host, read::<Happened>(params)?)),
         Team::METHOD => answered(route::team_here(core, host, read::<Team>(params)?)),

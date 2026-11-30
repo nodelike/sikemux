@@ -5,6 +5,7 @@ use crate::server::agent_now::AgentNowCore;
 use crate::server::chat_state::ChatParts;
 use crate::server::device_view::DeviceViewCore;
 use crate::server::parts::Parts;
+use crate::server::remote_state::RemoteParts;
 use crate::server::workspace_state::{WorkspaceCore, WorkspaceParts};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -269,9 +270,14 @@ pub(crate) async fn list(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
         let caller = request.agent_id.clone().unwrap_or_default();
         let rows = rows(&core, (!all).then_some(project.as_str()), &caller);
         let now = super::now::text_of_path(&core, &project, full);
+        let hosts = hosts_summary(&core, full);
         if !full {
             let lines: Vec<String> = rows.iter().map(line).collect();
-            return Ok(json!({ "project": project, "now": now, "agents": lines }));
+            let mut out = json!({ "project": project, "now": now, "agents": lines });
+            if let (Some(hosts), Some(fields)) = (hosts, out.as_object_mut()) {
+                fields.insert("hosts".into(), hosts);
+            }
+            return Ok(out);
         }
         let rows: Vec<Value> = rows
             .into_iter()
@@ -287,7 +293,7 @@ pub(crate) async fn list(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
             })
             .collect();
         let updates = core.updates().status();
-        Ok(json!({
+        let mut out = json!({
             "project": project,
             "now": now,
             "core": {
@@ -296,7 +302,11 @@ pub(crate) async fn list(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
                 "tookOver": since(Some(updates.running_since).filter(|at| *at != 0), epoch_ms()),
             },
             "agents": rows,
-        }))
+        });
+        if let (Some(hosts), Some(fields)) = (hosts, out.as_object_mut()) {
+            fields.insert("hosts".into(), hosts);
+        }
+        Ok(out)
     })
     .await
     .map_err(|error| error.to_string())
@@ -342,12 +352,140 @@ fn line(row: &Value) -> String {
     {
         line.push_str(&format!("; asks the person {ask}"));
     }
+    if row.get("unreachable") == Some(&Value::Bool(true)) {
+        match field("lastHeard") {
+            Some(last) => line.push_str(&format!("; unreachable (last heard {last})")),
+            None => line.push_str("; unreachable"),
+        }
+    }
     if row.get("you").is_some() {
         line.push_str("; you");
     } else if row.get("canMessage") == Some(&Value::Bool(false)) {
         line.push_str("; can't message");
     }
     line
+}
+
+fn hosts_summary(core: &Core, full: bool) -> Option<Value> {
+    use super::hosts::machine::{status_here, HostStatus, PROTOCOL_GEN};
+    const GIB: u64 = 1 << 30;
+
+    let links = core.remote().links();
+    if links.is_empty() {
+        return None;
+    }
+    let now = epoch_ms();
+    let local = status_here(core);
+    let compact_line = |name: &str, status: &HostStatus| -> String {
+        let total_gb = (status.memory_total + GIB / 2) / GIB;
+        let free_gb = (status.memory_free() + GIB / 2) / GIB;
+        let mut parts = vec![
+            format!("{}/{}", status.os, status.arch),
+            format!("{}c", status.cores),
+            format!("{free_gb}/{total_gb} GB free"),
+            format!("active {}", status.active_agents),
+        ];
+        if status.builds_in_use > 0 {
+            parts.push(format!("builds {}", status.builds_in_use));
+        }
+        let hot = status.pressure.hot_axes();
+        if !hot.is_empty() {
+            let axes = hot
+                .into_iter()
+                .map(|(axis, level)| format!("{axis}:{}", level.as_str()))
+                .collect::<Vec<_>>()
+                .join(",");
+            if let Some(culprit) = &status.heaviest_agent {
+                parts.push(format!("pressure {axes} (heaviest @{})", culprit.name));
+            } else {
+                parts.push(format!("pressure {axes}"));
+            }
+        }
+        if !status.capabilities.is_empty() {
+            parts.push(format!("caps {}", status.capabilities.join("/")));
+        }
+        if !status.tools.is_empty() {
+            parts.push(format!("tools {}", status.tools.join("/")));
+        }
+        if !status.clis.is_empty() {
+            let clis = status
+                .clis
+                .iter()
+                .map(|entry| format!("{}:{}%", entry.cli, entry.room_pct))
+                .collect::<Vec<_>>()
+                .join(",");
+            parts.push(format!("clis {clis}"));
+        }
+        if status.protocol_gen != PROTOCOL_GEN {
+            parts.push(format!(
+                "update peer (gen {} != {PROTOCOL_GEN})",
+                status.protocol_gen
+            ));
+        }
+        format!("{name} ({})", parts.join(", "))
+    };
+    if !full {
+        let mut lines = vec![compact_line("this", &local)];
+        for link in links {
+            let connected = core.hosts().is_connected(&link.id);
+            let peer = core.hosts().machines.peer(&link.id);
+            if connected {
+                if let Some(peer) = peer {
+                    lines.push(compact_line(&link.name, &peer.status));
+                } else if let Some(gen) = core.hosts().machines.incompatible_gen(&link.id) {
+                    lines.push(format!(
+                        "{} (connected; update peer: gen {gen} != {PROTOCOL_GEN})",
+                        link.name
+                    ));
+                } else {
+                    lines.push(format!("{} ({}, connected)", link.name, link.platform));
+                }
+            } else {
+                let last = core
+                    .hosts()
+                    .last_heard(&link.id)
+                    .or(link.last_seen)
+                    .and_then(|at| since(Some(at), now));
+                match last {
+                    Some(last) => lines.push(format!("{} (away, last heard {last})", link.name)),
+                    None => lines.push(format!("{} (away)", link.name)),
+                }
+            }
+        }
+        return Some(Value::Array(lines.into_iter().map(Value::String).collect()));
+    }
+    let mut entries = vec![json!({
+        "name": "this",
+        "self": true,
+        "reach": "connected",
+        "status": local,
+    })];
+    for link in links {
+        let connected = core.hosts().is_connected(&link.id);
+        let peer = core.hosts().machines.peer(&link.id);
+        let last_heard_ms = core
+            .hosts()
+            .last_heard(&link.id)
+            .or_else(|| peer.as_ref().map(|peer| peer.heard_at))
+            .or(link.last_seen);
+        let mut entry = json!({
+            "name": link.name,
+            "id": link.id,
+            "self": false,
+            "reach": if connected { "connected" } else { "away" },
+            "lastHeard": since(last_heard_ms, now),
+        });
+        if let Some(fields) = entry.as_object_mut() {
+            if let Some(peer) = peer {
+                fields.insert("status".into(), json!(peer.status));
+            }
+            if let Some(gen) = core.hosts().machines.incompatible_gen(&link.id) {
+                fields.insert("incompatibleProtocolGen".into(), gen.into());
+            }
+        }
+        entries.push(entry);
+    }
+    Some(Value::Array(entries))
 }
 
 /// The agents in `project`, or in every project without one, as `agent_list` answers
@@ -374,15 +512,20 @@ pub(crate) fn rows(core: &Core, project: Option<&str>, caller: &str) -> Vec<Valu
         .filter(|agent| project.is_none_or(|project| agent.project == project))
         .map(|agent| {
             let host = host_of(core, agent);
-            let reachable = core
-                .hosts()
-                .team
-                .get(&agent.agent_id)
+            let foreign = core.hosts().team.get(&agent.agent_id);
+            let reachable = foreign
+                .as_ref()
                 .is_none_or(|foreign| core.hosts().reachable(&foreign.host));
+            let last_heard = foreign.as_ref().and_then(|foreign| {
+                foreign
+                    .last_heard
+                    .or(foreign.active_at)
+                    .or_else(|| core.hosts().last_heard(&foreign.host))
+            });
             let status = if reachable {
                 status_word(standing(agent, core))
             } else {
-                "out of reach"
+                "unreachable"
             };
             let mut row = json!({
                 "name": agent.name,
@@ -400,6 +543,12 @@ pub(crate) fn rows(core: &Core, project: Option<&str>, caller: &str) -> Vec<Valu
                 "canMessage": agent.reach != Reach::Stopped && agent.agent_id != caller,
             });
             if let Some(fields) = row.as_object_mut() {
+                if !reachable {
+                    fields.insert("unreachable".into(), true.into());
+                    if let Some(last) = since(last_heard, now) {
+                        fields.insert("lastHeard".into(), last.into());
+                    }
+                }
                 if let Some(branch) = branches.get(&agent.agent_id) {
                     fields.insert("branch".into(), branch.clone().into());
                 }

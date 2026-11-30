@@ -82,11 +82,13 @@ pub(crate) async fn reopen(
         core.open_agents(),
     );
     let id = super::call_id();
+    let now = epoch_ms();
     core.hosts().team.add(Foreign {
         name: named.name.clone(),
         status: AgentStatus::Starting,
         said: None,
-        active_at: Some(epoch_ms()),
+        active_at: Some(now),
+        last_heard: Some(now),
         landed: None,
         pending: Some(id.clone()),
         ..closed.clone()
@@ -216,6 +218,7 @@ pub(super) async fn reopen_here(
         provider: ran.provider.clone(),
         model: None,
         effort: None,
+        title: None,
         reports: params.reports,
         cwd: resumed.cwd,
         prompt: params.prompt,

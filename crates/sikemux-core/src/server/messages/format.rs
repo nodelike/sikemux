@@ -65,6 +65,8 @@ pub(crate) struct Carried {
     pub answered: Option<Answered>,
     /// The question of its own that a lead answers.
     pub question: Option<Answering>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_on: Option<String>,
 }
 
 /// A lead's answer to the question `id`, and why it decided so.
@@ -155,7 +157,12 @@ impl Letter {
         }
     }
 
-    pub(super) fn carried(&self, to: &str, question: Option<Answering>) -> Carried {
+    pub(super) fn carried(
+        &self,
+        to: &str,
+        question: Option<Answering>,
+        run_on: Option<String>,
+    ) -> Carried {
         Carried {
             to: to.to_owned(),
             kind: self.kind,
@@ -166,6 +173,7 @@ impl Letter {
             note: self.note.clone(),
             answered: self.answers.clone(),
             question,
+            run_on,
         }
     }
 }

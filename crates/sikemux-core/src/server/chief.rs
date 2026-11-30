@@ -11,6 +11,7 @@ pub(crate) use super::board::goal::Overrule;
 use crate::server::chat_state::ChatParts;
 use crate::server::device_view::DeviceViewCore;
 use crate::server::parts::Parts;
+use crate::server::remote_state::RemoteParts;
 use crate::server::workspace_state::{WorkspaceCore, WorkspaceParts};
 pub use sikemux_calls::chief::{OpenChiefParams, OpenedChief};
 use std::collections::{HashMap, HashSet};
@@ -67,6 +68,7 @@ pub(crate) const SEAT: &str = "You are @Chief, this project's chief in Sikemux. 
 - A bug the person reports a second time is fixed with a check that reproduces their report, and the fix names each earlier one and why it missed.
 - End every failure report with its cause in Sikemux and who has it, or \"agent slip, no change\".
 - Pick for each worker the cheapest agent and model that will do its job well, a connected provider's included, and keep work off an account near its limit.
+- When linked hosts are available, offload independent builds, tests, and parallel workers to healthy peers with agent_spawn host (check agent_list for live host pressure, tools, and CLIs); keep interactive browser/simulator work on a host with desk/sim.
 - When a smaller change or a deletion solves the problem, choose it.
 - Sikemux offers on the Playbook to move a rule between the person's own and the project's; never move one yourself or ask about it.
 - Keep personal facts (emails, orgs, accounts, role, `vault:<id>` pointers) and cross-project habits (model routing, writing style, review preferences) with memory_add using scope: \"personal\" and person: true (pinned: true for core identity), never project-only decide.
@@ -160,6 +162,9 @@ struct Seat {
     /// Standing roles it was last told of, and when.
     #[serde(default)]
     standing_roles: Option<(String, u64)>,
+    /// Linked hosts band summary last told, and when.
+    #[serde(default)]
+    hosts_told: Option<(String, u64)>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -640,6 +645,7 @@ pub(crate) async fn digest(core: &Arc<Core>, chief: &str) -> Vec<ChatContext> {
         Ok(can_start_untold(&core, &chief)
             .into_iter()
             .chain(standing_roles_untold(&core, &chief))
+            .chain(hosts_untold(&core, &chief))
             .chain(digest)
             .collect())
     })
@@ -730,6 +736,108 @@ fn standing_roles_untold(core: &Core, chief: &str) -> Option<ChatContext> {
     (told != Some(true)).then(|| {
         crate::sessions::for_agent::sikemux_context("standing-roles", "Standing roles", &text)
     })
+}
+
+/// Band-transition-only linked hosts summary, deduped against `forgot_at` so prompt caches stay
+/// stable and @Chief only hears connect/disconnect or pressure-band transitions.
+fn hosts_untold(core: &Core, chief: &str) -> Option<ChatContext> {
+    use super::hosts::machine::{status_here, HostStatus, PROTOCOL_GEN};
+    const GIB: u64 = 1 << 30;
+    const HOSTS_CHARS: usize = 900;
+
+    let links = core.remote().links();
+    if links.is_empty() {
+        core.chiefs().seat(chief, |seat| {
+            seat.hosts_told = None;
+        });
+        return None;
+    }
+    let band_line = |name: &str, status: &HostStatus| -> String {
+        let total_gb = (status.memory_total + GIB / 2) / GIB;
+        let mut parts = vec![
+            format!("{}/{}", status.os, status.arch),
+            format!("{}c", status.cores),
+            format!("{total_gb}GB"),
+        ];
+        if !status.capabilities.is_empty() {
+            parts.push(status.capabilities.join("/"));
+        }
+        let key_tools: Vec<&str> = status
+            .tools
+            .iter()
+            .filter(|tool| {
+                matches!(
+                    tool.as_str(),
+                    "cargo" | "node" | "docker" | "kache" | "sccache"
+                )
+            })
+            .map(String::as_str)
+            .collect();
+        if !key_tools.is_empty() {
+            parts.push(format!("tools:{}", key_tools.join("/")));
+        }
+        if !status.clis.is_empty() {
+            let clis = status
+                .clis
+                .iter()
+                .map(|entry| {
+                    let band = match entry.room_pct {
+                        0 => "full",
+                        1..=20 => "low",
+                        _ => "ok",
+                    };
+                    format!("{}:{band}", entry.cli)
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            parts.push(format!("clis:{clis}"));
+        }
+        let hot = status.pressure.hot_axes();
+        if !hot.is_empty() {
+            let axes = hot
+                .into_iter()
+                .map(|(axis, level)| format!("{axis}:{}", level.as_str()))
+                .collect::<Vec<_>>()
+                .join(",");
+            if let Some(culprit) = &status.heaviest_agent {
+                parts.push(format!("pressure:{axes} heaviest:@{}", culprit.name));
+            } else {
+                parts.push(format!("pressure:{axes}"));
+            }
+        }
+        if status.protocol_gen != PROTOCOL_GEN {
+            parts.push(format!("update-peer:gen{}", status.protocol_gen));
+        }
+        format!("{name} ({})", parts.join(", "))
+    };
+    let mut lines = vec![band_line("this", &status_here(core))];
+    let mut sorted_links = links;
+    sorted_links.sort_by(|a, b| a.name.cmp(&b.name));
+    for link in sorted_links {
+        if core.hosts().is_connected(&link.id) {
+            if let Some(status) = core.hosts().machines.get(&link.id) {
+                lines.push(band_line(&link.name, &status));
+            } else if let Some(gen) = core.hosts().machines.incompatible_gen(&link.id) {
+                lines.push(format!("{} (connected, update-peer:gen{gen})", link.name));
+            } else {
+                lines.push(format!("{} (connected, {})", link.name, link.platform));
+            }
+        } else {
+            lines.push(format!("{} (away)", link.name));
+        }
+    }
+    let text = crate::text::clipped(&lines.join("; "), HOSTS_CHARS);
+    let forgot = (core.chats().get(chief)).map_or(0, |chat| chat.meter.forgot_at());
+    let now = epoch_ms();
+    let told = core.chiefs().seat(chief, |seat| {
+        let told = (seat.hosts_told.as_ref()).is_some_and(|(was, at)| *was == text && *at > forgot);
+        if !told {
+            seat.hosts_told = Some((text.clone(), now));
+        }
+        told
+    });
+    (told != Some(true))
+        .then(|| crate::sessions::for_agent::sikemux_context("hosts", "Linked hosts", &text))
 }
 
 /// Confirms or rolls back a chief's in-flight digest depending on whether the prompt was sent.

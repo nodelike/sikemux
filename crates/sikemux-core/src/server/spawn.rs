@@ -303,6 +303,7 @@ pub(crate) struct ForHost {
     pub provider: String,
     pub model: Option<String>,
     pub effort: Option<String>,
+    pub title: Option<String>,
     pub reports: bool,
     pub cwd: PathBuf,
     pub prompt: String,
@@ -357,7 +358,7 @@ pub(crate) fn start_for_host(core: &Arc<Core>, plan: ForHost) -> Result<Value, S
             parent: Some(&plan.lead_id),
             provider: &plan.provider,
             reports: plan.reports,
-            task: None,
+            task: plan.title.as_deref(),
         },
         open(core),
     );
@@ -367,6 +368,9 @@ pub(crate) fn start_for_host(core: &Arc<Core>, plan: ForHost) -> Result<Value, S
         core.names().forget(&plan.agent_id);
         error.to_string()
     })?;
+    if let Some(title) = plan.title {
+        super::workspace::retitle(core, &plan.agent_id, Some(title), false);
+    }
     core.changed(What::Event(&Event::ChatBegun { chat: chat.info() }));
     core.changed(What::View);
     let answer = json!({

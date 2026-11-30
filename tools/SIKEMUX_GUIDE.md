@@ -959,17 +959,9 @@ naming the `commit` that did it, or none when it needed no change.
 
 ### Starting an agent on another host
 
-`agent_spawn` with `host`, a linked host's name, starts it there on that host's
-own sign-in for `cli`; a refusal lists the hosts with their memory. It works in
-its own checkout cut from your commit: your unpushed commits go with it, but
-uncommitted work stays behind unless you pass `uncommitted: true` in a checkout
-only you work in. Its name comes with the host's, such as `@Otter on studio`.
-Each time its turn ends its new commits come back to a branch here named like
-`sikemux/studio/otter`; merge what you want yourself. A host with 8 GB or less
-can't build the Rust core, so send it light work. Its agent should keep notes
-in its checkout, not the temp folder, and wait with `process_start` and
-`trigger_add`, not shell loops. `agent_spawn` with `resume` set to a closed
-worker's name reopens it there.
+`agent_list` includes a `hosts` summary whenever linked hosts exist, showing OS/arch, free memory, pressure, active work, cached build tools and signed-in CLIs. `agent_spawn` with `host` starts a worker on that linked host using its own sign-in for `cli`; a refusal lists the linked hosts with their size. It works in its own checkout cut from your commit: your unpushed commits go with it, and uncommitted work stays behind unless you pass `uncommitted: true` in a checkout only you work in. Its name comes with the host's, such as `@Otter on studio`.
+
+A remote worker lands back onto your branch with `git_commit` `land: true` (and optional `push: true`): Sikemux bundles its commits back to your host's land queue, where checks and push run using your host's credentials — remote hosts need no GitHub keys. Unlanded commits also come back at turn end on a branch named like `sikemux/studio/otter`. `agent_send` with `runOn` works on remote workers too. If a linked host drops mid-turn, the worker is marked `unreachable` with its `lastHeard` time; Sikemux never silently replays ambiguous in-flight turns. A host with 8 GB or less can't build the Rust core, so send it light work. `agent_spawn` with `resume` set to a closed worker's name reopens it there.
 
 ### Finding and resuming an earlier session
 

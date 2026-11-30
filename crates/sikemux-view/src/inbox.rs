@@ -418,6 +418,9 @@ pub struct RemoteAgent {
     pub host_id: String,
     /// Its host answers now.
     pub reachable: bool,
+    /// When this host last heard from it or its host, in Unix milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_heard: Option<u64>,
 }
 
 /// What happened while the person was away.

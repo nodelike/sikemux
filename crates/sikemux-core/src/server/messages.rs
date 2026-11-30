@@ -417,11 +417,8 @@ pub(crate) async fn send(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
         Found::ClosedElsewhere(name) => return reopen_elsewhere(core, request, &name).await,
     };
     let from = letter.from_id.clone();
-    if target.reach == Reach::Remote && switching {
-        return Err("it runs on another host, so runOn cannot switch it from here".into());
-    }
     if target.reach == Reach::Remote {
-        return carry(core, &target, letter, answers).await;
+        return carry(core, &target, letter, answers, run_on.map(str::to_owned)).await;
     }
     let switched = match run_on {
         Some(run_on) => {
@@ -644,6 +641,7 @@ async fn carry(
     target: &Listed,
     letter: Letter,
     question: Option<Answering>,
+    run_on: Option<String>,
 ) -> Result<Value, String> {
     core.harness().mailbox.note_sent(&letter, &target.agent_id);
     let queued = Queued {
@@ -660,7 +658,7 @@ async fn carry(
     let sent = super::hosts::route::deliver(
         core,
         &target.agent_id,
-        letter.carried(&target.agent_id, question),
+        letter.carried(&target.agent_id, question, run_on),
     )
     .await;
     let outcome = match &sent {
@@ -738,9 +736,20 @@ pub(crate) async fn from_host(
         letter.kind = MessageKind::Answer;
         letter.note = Some(lead_answer_note(&letter.from_name, &asked));
     }
+    let switched = match carried.run_on.as_deref() {
+        Some(run_on) => {
+            let shown = at_name(&name);
+            let switched = super::chat::switch::switch(core, &target.agent_id, run_on).await;
+            Some(switched.map_err(|why| format!("{shown} was not switched or sent this: {why}"))?)
+        }
+        None => None,
+    };
     let from = letter.from_id.clone();
     let answer = letter.text.clone();
-    let sent = deliver(core, &target, letter).await?;
+    let mut sent = deliver(core, &target, letter).await?;
+    if let (Some(switched), Some(fields)) = (switched, sent.as_object_mut()) {
+        fields.insert("runsOn".into(), switched.into());
+    }
     if let Some(answering) = carried.question {
         settle_answer(core, from, target.agent_id.clone(), answering, answer).await;
     }
@@ -858,9 +867,9 @@ pub(crate) async fn answer(
         return Box::pin(deliver(core, &target, letter)).await;
     }
     if target.reach == Reach::Remote {
-        let mut delivered = carry(core, &target, letter, None).await?;
+        let mut delivered = carry(core, &target, letter, None, None).await?;
         for letter in rest {
-            delivered = carry(core, &target, letter, None).await?;
+            delivered = carry(core, &target, letter, None, None).await?;
         }
         return Ok(delivered);
     }

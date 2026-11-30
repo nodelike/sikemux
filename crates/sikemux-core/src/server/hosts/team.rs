@@ -47,6 +47,8 @@ pub(crate) struct Foreign {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub said: Option<Said>,
     pub active_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_heard: Option<u64>,
     /// The checkout of its lead's project here that its commits come back to.
     pub repo: Option<PathBuf>,
     /// The branch its latest commits came back on and how many there are,

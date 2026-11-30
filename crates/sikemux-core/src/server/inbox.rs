@@ -263,11 +263,18 @@ fn remote_agents(core: &Core) -> Vec<RemoteAgent> {
         .all()
         .into_iter()
         .filter(|foreign| foreign.role == Role::Worker)
-        .map(|foreign| RemoteAgent {
-            shown: foreign_shown(core, &foreign),
-            host: super::hosts::name_of(core, &foreign.host),
-            reachable: core.hosts().reachable(&foreign.host),
-            host_id: foreign.host,
+        .map(|foreign| {
+            let last_heard = foreign
+                .last_heard
+                .or(foreign.active_at)
+                .or_else(|| core.hosts().last_heard(&foreign.host));
+            RemoteAgent {
+                shown: foreign_shown(core, &foreign),
+                host: super::hosts::name_of(core, &foreign.host),
+                reachable: core.hosts().reachable(&foreign.host),
+                last_heard,
+                host_id: foreign.host,
+            }
         })
         .collect()
 }

@@ -19,7 +19,7 @@ pub mod install;
 mod join;
 mod link;
 mod listed;
-mod machine;
+pub(crate) mod machine;
 pub mod open;
 mod outbox;
 pub(crate) mod peers;
@@ -87,9 +87,15 @@ const DUPLICATE: u32 = 3;
 const DIALED_AT_ONCE_MS: u64 = 10_000;
 /// How a host refuses an ask it does not know, as older hosts do.
 const UNKNOWN_ASK: &str = "this host does not know ";
-const REDIAL: Backoff = Backoff {
-    first: Duration::from_secs(2),
-    cap: Duration::from_secs(15),
+const STABLE_CONNECTION_MS: u64 = 60_000;
+const FLAP_GRACE_MS: u64 = 20_000;
+const FLAP_REDIAL: Backoff = Backoff {
+    first: Duration::from_secs(1),
+    cap: Duration::from_secs(4),
+};
+const AWAY_REDIAL: Backoff = Backoff {
+    first: Duration::from_secs(5),
+    cap: Duration::from_secs(5 * 60),
 };
 /// How a linked host is tried again when only its projects are wanted, while the window is open.
 const REDIAL_FOR_COPIES: Backoff = Backoff {
@@ -110,6 +116,8 @@ struct Down {
     retry_at: u64,
     /// Dials in a row that failed.
     failures: u32,
+    /// Fast-retry grace window after a stable link drops.
+    flap_until: Option<u64>,
     /// Why the last of them failed.
     last: Option<DialFailure>,
     /// Its workers' leads were told it is out of reach.
@@ -129,6 +137,8 @@ struct State {
     worked: HashMap<String, u64>,
     /// When the connection kept to each host was taken.
     adopted: HashMap<String, u64>,
+    /// When this host last heard from each linked host.
+    last_heard: HashMap<String, u64>,
     /// Workers whose start is being asked after, so one asks at a time.
     settling: HashSet<String>,
     /// Hosts back in reach whose teammates here were told they were away, until each says
@@ -238,6 +248,21 @@ impl Hosts {
         self.state.locked().connections.get(host).cloned()
     }
 
+    pub(crate) fn is_connected(&self, host: &str) -> bool {
+        self.state.locked().connections.contains_key(host)
+    }
+
+    pub(crate) fn last_heard(&self, host: &str) -> Option<u64> {
+        self.state.locked().last_heard.get(host).copied()
+    }
+
+    pub(crate) fn note_heard(&self, host: &str) {
+        self.state
+            .locked()
+            .last_heard
+            .insert(host.to_owned(), epoch_ms());
+    }
+
     /// Whether `host` is reachable, as far as this host knows: connected, or
     /// not yet found out of reach.
     pub(crate) fn reachable(&self, host: &str) -> bool {
@@ -313,16 +338,23 @@ impl Hosts {
         self.wake.now();
     }
 
-    fn note_down(&self, host: &str) {
+    fn note_down(&self, host: &str, was_stable: bool) {
         let now = epoch_ms();
+        let flap_until = was_stable.then_some(now + FLAP_GRACE_MS);
         self.state
             .locked()
             .down
             .entry(host.to_owned())
+            .and_modify(|down| {
+                if flap_until.is_some() {
+                    down.flap_until = flap_until;
+                }
+            })
             .or_insert(Down {
                 since: now,
                 retry_at: now,
                 failures: 0,
+                flap_until,
                 last: None,
                 told: false,
             });
@@ -597,7 +629,7 @@ async fn connection(core: &Arc<Core>, host: &str) -> Result<Connection, Failed> 
     match dial(core, host, &link.addresses).await {
         Ok(connection) => Ok(adopt(core, host, connection)),
         Err(error) => {
-            core.hosts().note_down(host);
+            core.hosts().note_down(host, false);
             changed(core);
             Err(Failed::Unreachable(format!(
                 "{} is out of reach: {error}",
@@ -843,7 +875,9 @@ fn adopt(core: &Arc<Core>, host: &str, connection: Connection) -> Connection {
             .insert(host.to_owned(), connection.clone())
             .filter(|old| old.stable_id() != connection.stable_id());
         state.held.retain(|(held, _), _| held != host);
-        state.adopted.insert(host.to_owned(), epoch_ms());
+        let now = epoch_ms();
+        state.adopted.insert(host.to_owned(), now);
+        state.last_heard.insert(host.to_owned(), now);
         let was_down = state.down.remove(host);
         if was_down.as_ref().is_some_and(|down| down.told) {
             state.told_away.insert(host.to_owned());
@@ -867,7 +901,8 @@ fn adopt(core: &Arc<Core>, host: &str, connection: Connection) -> Connection {
     flush(core, host);
     core.hosts().copies.reached(host);
     route::resync(core, host);
-    machine::ask_machine(core, host);
+    tokio::task::spawn_blocking(machine::refresh_tools_cache);
+    machine::ask_status(core, host);
     spawn::settle_pending_on(core, host);
     route::ask_after_workers(core, host);
     if was_down.is_some_and(|down| down.told) {
@@ -896,6 +931,7 @@ async fn answer_asks(core: Arc<Core>, host: String, connection: Connection) {
         let Ok(incoming) = incoming else {
             continue;
         };
+        core.hosts().note_heard(&host);
         let Ok(slot) = answering.clone().acquire_owned().await else {
             return;
         };
@@ -923,19 +959,25 @@ async fn answer_asks(core: Arc<Core>, host: String, connection: Connection) {
 
 async fn until_closed(core: Arc<Core>, host: String, connection: Connection) {
     let closed = connection.closed().await;
-    let current = {
+    let (current, was_stable) = {
         let mut state = core.hosts().state.locked();
         let current = state
             .connections
             .get(&host)
             .is_some_and(|known| known.stable_id() == connection.stable_id());
+        let was_stable = current
+            && state
+                .adopted
+                .get(&host)
+                .is_some_and(|at| epoch_ms().saturating_sub(*at) >= STABLE_CONNECTION_MS);
         if current {
             state.connections.remove(&host);
+            state.last_heard.insert(host.clone(), epoch_ms());
         }
-        current
+        (current, was_stable)
     };
     if current {
-        core.hosts().note_down(&host);
+        core.hosts().note_down(&host, was_stable);
         if let iroh::endpoint::ConnectionError::ApplicationClosed(close) = closed {
             if DialFailure::closed(&close) == DialFailure::NotLinked {
                 if let Some(down) = core.hosts().state.locked().down.get_mut(&host) {
@@ -987,9 +1029,11 @@ pub(crate) fn unlinked(core: &Core, host: &str, why: &str) {
     core.hosts().outbox.forget(host);
     core.hosts().receipts.forget(host);
     core.hosts().copies.forget(host);
+    core.hosts().machines.forget(host);
     let connection = {
         let mut state = core.hosts().state.locked();
         state.down.remove(host);
+        state.last_heard.remove(host);
         state.connections.remove(host)
     };
     if let Some(connection) = connection {
@@ -1069,9 +1113,13 @@ pub(crate) fn settle(core: &Arc<Core>) {
                 since: now,
                 retry_at: now,
                 failures: 0,
+                flap_until: None,
                 last: None,
                 told: false,
             });
+            if down.last == Some(DialFailure::NotLinked) {
+                continue;
+            }
             if !down.told && core.hosts().team.has_host(&link.id) {
                 if now >= down.since + OUT_OF_REACH_MS {
                     down.told = true;
@@ -1081,11 +1129,16 @@ pub(crate) fn settle(core: &Arc<Core>) {
                 }
             }
             if down.retry_at <= now {
+                let in_flap = down.flap_until.is_some_and(|until| now < until);
                 state.dialing.insert(link.id.clone());
-                redial.push((
-                    link.clone(),
-                    if needed { REDIAL } else { REDIAL_FOR_COPIES },
-                ));
+                let backoff = if in_flap {
+                    FLAP_REDIAL
+                } else if needed {
+                    AWAY_REDIAL
+                } else {
+                    REDIAL_FOR_COPIES
+                };
+                redial.push((link.clone(), backoff));
             } else {
                 next = sooner(next, Some(down.retry_at));
             }
@@ -1165,6 +1218,7 @@ impl crate::server::part::Part for Hosts {
             on_wake(core, |core| &core.hosts().relink, account::relink),
             on_wake(core, |core| &core.hosts().copies.wake, copies::share),
             on_wake(core, |core| &core.hosts().rows, route::tell_rows_soon),
+            tokio::spawn(machine::refresh_loop(core.clone())),
         ]
     }
 }

@@ -156,6 +156,7 @@ pub(crate) async fn spawn(
             },
             model,
             effort,
+            title: text(params, "title").map(str::to_owned),
             reports,
             prompt,
             branch: text(params, "branch").map(str::to_owned),
@@ -203,6 +204,7 @@ pub(crate) struct Handing {
     pub lead: LeadParams,
     pub model: Option<String>,
     pub effort: Option<String>,
+    pub title: Option<String>,
     pub reports: bool,
     pub prompt: String,
     pub branch: Option<String>,
@@ -232,6 +234,7 @@ pub(crate) async fn hand_over(
         lead,
         model,
         effort,
+        title,
         reports,
         prompt,
         branch,
@@ -239,6 +242,7 @@ pub(crate) async fn hand_over(
         wait,
     } = handing;
     let id = super::call_id();
+    let now = epoch_ms();
     core.hosts().team.add(Foreign {
         agent_id: agent_id.clone(),
         host: link.id.clone(),
@@ -249,7 +253,8 @@ pub(crate) async fn hand_over(
         role: Role::Worker,
         status: AgentStatus::Starting,
         said: None,
-        active_at: Some(epoch_ms()),
+        active_at: Some(now),
+        last_heard: Some(now),
         repo: Some(packed.repo.clone()),
         landed: None,
         landed_head: None,
@@ -264,6 +269,7 @@ pub(crate) async fn hand_over(
         cli: provider,
         model,
         effort,
+        title,
         reports,
         prompt,
         branch,
@@ -353,6 +359,7 @@ pub(super) fn started_as(core: &Core, agent_id: &str, given: &str, answer: &Valu
     core.hosts().team.update(agent_id, |worker| {
         worker.name = name.clone();
         worker.pending = None;
+        worker.last_heard = Some(epoch_ms());
     });
     super::changed(core);
     name
@@ -492,6 +499,8 @@ pub(super) struct SpawnParams {
     model: Option<String>,
     #[serde(default)]
     effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
     reports: bool,
     prompt: String,
     #[serde(default)]
@@ -574,6 +583,12 @@ pub(super) async fn start_here(
         effort: (params.effort.as_deref()).and_then(|effort| {
             crate::agent_accounts::defaults::clean_effort(&params.cli.trim().to_lowercase(), effort)
         }),
+        title: params
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+            .map(|title| crate::text::clipped(title, 80)),
         reports: params.reports,
         cwd,
         prompt: params.prompt.clone(),
@@ -706,6 +721,7 @@ pub(super) fn take_lead(core: &Core, host: &str, lead: &LeadParams, project: &st
             status: AgentStatus::Working,
             said: None,
             active_at: Some(epoch_ms()),
+            last_heard: Some(epoch_ms()),
             repo: None,
             landed: None,
             landed_head: None,

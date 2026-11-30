@@ -45,7 +45,7 @@ pub(super) async fn deliver_as(
     text: String,
 ) -> Result<Value, String> {
     if target.reach == Reach::Remote {
-        return carry(core, target, letter, None).await;
+        return carry(core, target, letter, None, None).await;
     }
     letter.awaited |= agent_stop::may_start(core, &letter.from_id, &target.agent_id);
     let queued = Queued {

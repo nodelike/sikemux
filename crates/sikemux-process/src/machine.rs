@@ -53,6 +53,30 @@ pub fn memory() -> Option<Memory> {
     system::memory()
 }
 
+pub fn native_arch() -> &'static str {
+    static ARCH: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    ARCH.get_or_init(system::native_arch)
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PsiAvgs {
+    pub some_avg10: f32,
+    pub full_avg10: Option<f32>,
+}
+
+pub fn linux_psi(resource: &str) -> Option<PsiAvgs> {
+    system::psi(resource)
+}
+
+fn normalize_arch(raw: &str) -> &'static str {
+    match raw {
+        "arm64" | "aarch64" => "arm64",
+        "x86_64" | "amd64" => "x86_64",
+        "x86" | "i386" | "i686" => "x86",
+        _ => std::env::consts::ARCH,
+    }
+}
+
 /// Past this many runnable threads per core, the computer is overloaded and agents' heavy work waits.
 pub const OVERLOADED_PER_CORE: f64 = 1.5;
 
@@ -404,6 +428,19 @@ mod system {
         }
     }
 
+    pub(super) fn native_arch() -> &'static str {
+        if sysctl::<i32>(c"sysctl.proc_translated") == Some(1)
+            || sysctl::<i32>(c"hw.optional.arm64") == Some(1)
+        {
+            return "arm64";
+        }
+        super::normalize_arch(std::env::consts::ARCH)
+    }
+
+    pub(super) fn psi(_resource: &str) -> Option<super::PsiAvgs> {
+        None
+    }
+
     pub(super) fn about() -> About {
         let chip = sysctl_text(c"machdep.cpu.brand_string")
             .map(|chip| chip.trim_start_matches("Apple ").to_owned());
@@ -532,6 +569,37 @@ mod system {
         (!named.is_empty()).then(|| named.join(", "))
     }
 
+    pub(super) fn native_arch() -> &'static str {
+        let mut info = std::mem::MaybeUninit::<libc::utsname>::zeroed();
+        // SAFETY: `info` is a writable utsname buffer.
+        if unsafe { libc::uname(info.as_mut_ptr()) } == 0 {
+            // SAFETY: uname succeeded and NUL-terminated `machine`.
+            let info = unsafe { info.assume_init() };
+            let raw = unsafe { std::ffi::CStr::from_ptr(info.machine.as_ptr()) };
+            if let Ok(text) = raw.to_str() {
+                return super::normalize_arch(text);
+            }
+        }
+        super::normalize_arch(std::env::consts::ARCH)
+    }
+
+    pub(super) fn psi(resource: &str) -> Option<super::PsiAvgs> {
+        let content = fs::read_to_string(format!("/proc/pressure/{resource}")).ok()?;
+        let parse_avg10 = |prefix: &str| -> Option<f32> {
+            let line = content.lines().find(|line| line.starts_with(prefix))?;
+            line.split_whitespace()
+                .find_map(|tok| tok.strip_prefix("avg10="))?
+                .parse()
+                .ok()
+        };
+        let some_avg10 = parse_avg10("some ")?;
+        let full_avg10 = parse_avg10("full ");
+        Some(super::PsiAvgs {
+            some_avg10,
+            full_avg10,
+        })
+    }
+
     pub(super) fn about() -> About {
         let vendor = read("/sys/class/dmi/id/sys_vendor").filter(|vendor| !is_placeholder(vendor));
         let product =
@@ -582,6 +650,14 @@ mod system {
     }
 
     pub(super) fn memory() -> Option<Memory> {
+        None
+    }
+
+    pub(super) fn native_arch() -> &'static str {
+        super::normalize_arch(std::env::consts::ARCH)
+    }
+
+    pub(super) fn psi(_resource: &str) -> Option<super::PsiAvgs> {
         None
     }
 

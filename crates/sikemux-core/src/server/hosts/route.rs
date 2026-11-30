@@ -326,6 +326,7 @@ pub(super) struct HappenedParams {
 /// sent that, with the name it goes by there once the person renamed it.
 fn heard(foreign: &mut Foreign, status: AgentStatus, said: Option<Said>) {
     foreign.status = status;
+    foreign.last_heard = Some(epoch_ms());
     let renamed = (said.as_ref())
         .and_then(|said| said.shown.name.as_deref())
         .filter(|name| *name != foreign.name);
@@ -676,19 +677,51 @@ pub(crate) async fn deliver(
     let (host, shown) = placed(core, agent_id)?;
     let host_name = name_of(core, &host);
     let keep = carried.kind == MessageKind::Report;
+    let switching = carried.run_on.is_some();
+    let kind = carried.kind;
     let from = carried.from_id.clone();
     let params = serde_json::to_value(&carried).map_err(|error| error.to_string())?;
     let id = call_id();
+    if switching && !goes_now(core, &host, &from) {
+        return Err(format!(
+            "{shown} was not switched or sent this: {host_name} is out of reach"
+        ));
+    }
     if goes_now(core, &host, &from) {
         match call(core, &host, "deliver", params.clone(), None, ASK_WAIT, &id).await {
             Ok(mut answer) => {
+                core.hosts().team.update(agent_id, |foreign| {
+                    foreign.last_heard = Some(epoch_ms());
+                });
                 if let Some(fields) = answer.as_object_mut() {
                     fields.insert("to".into(), shown.into());
                     fields.insert("host".into(), host_name.into());
                 }
                 return Ok(answer);
             }
+            Err(error) if switching => {
+                return Err(format!("{shown} was not switched or sent this: {error}"));
+            }
             Err(error) if !error.passing() => return Err(error.to_string()),
+            Err(Failed::Unknown(_)) if kind == MessageKind::Message => {
+                let last_heard = core
+                    .hosts()
+                    .team
+                    .get(agent_id)
+                    .and_then(|foreign| foreign.last_heard.or(foreign.active_at))
+                    .or_else(|| core.hosts().last_heard(&host));
+                return Ok(json!({
+                    "to": shown,
+                    "agentId": agent_id,
+                    "host": host_name,
+                    "delivery": "ambiguous",
+                    "unreachable": true,
+                    "lastHeard": last_heard,
+                    "note": format!(
+                        "The connection to {host_name} dropped before it confirmed delivery to {shown}. Sikemux did not resend it to avoid duplicating a turn; check agent_list or agent_read once {host_name} is back before retrying."
+                    ),
+                }));
+            }
             Err(_) => {}
         }
     }
@@ -956,6 +989,7 @@ pub(super) fn hire_here(core: &Core, host: &str, params: HireParams) -> CoreResu
         status: AgentStatus::Starting,
         said: None,
         active_at: Some(epoch_ms()),
+        last_heard: Some(epoch_ms()),
         repo: lead.repo,
         landed: None,
         landed_head: None,
@@ -1360,6 +1394,7 @@ mod tests {
             status: AgentStatus::Starting,
             said: None,
             active_at: None,
+            last_heard: None,
             repo: None,
             landed: None,
             landed_head: None,
@@ -1390,6 +1425,7 @@ mod tests {
             host: "studio".into(),
             host_id: foreign.host.clone(),
             reachable: true,
+            last_heard: None,
         })
     }
 

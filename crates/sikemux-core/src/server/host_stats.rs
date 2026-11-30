@@ -74,6 +74,15 @@ const PRESSURE_FOR_MS: u64 = 60_000;
 const PRESSURE_CALM_FOR_MS: u64 = 3 * 60_000;
 const DISK_PARTS_EVERY: Duration = Duration::from_secs(30 * 60);
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HeaviestAgentSample {
+    pub agent_id: String,
+    pub name: String,
+    pub command: Option<String>,
+    pub memory_bytes: u64,
+    pub cpu_pct: u16,
+}
+
 pub(crate) struct HostWatch {
     state: Mutex<State>,
     about: OnceLock<HostAbout>,
@@ -157,6 +166,65 @@ impl HostWatch {
             self.state.locked().pressure,
             Some(Pressure::Warn | Pressure::Critical)
         )
+    }
+
+    pub(crate) fn memory_pressure(&self) -> Option<Pressure> {
+        self.state.locked().pressure
+    }
+
+    pub(crate) fn latest_sample(&self) -> (HostSample, u64, u64) {
+        let state = self.state.locked();
+        (state.now, state.memory_total, state.disk_total)
+    }
+
+    pub(crate) fn heaviest_agent(&self, core: &Core, by_cpu: bool) -> Option<HeaviestAgentSample> {
+        if self.watched() {
+            let state = self.state.locked();
+            let picked = if by_cpu {
+                state
+                    .agents
+                    .iter()
+                    .max_by_key(|agent| (agent.cpu, agent.memory))
+            } else {
+                state
+                    .agents
+                    .iter()
+                    .max_by_key(|agent| (agent.memory, agent.cpu))
+            };
+            if let Some(agent) = picked {
+                return Some(HeaviestAgentSample {
+                    agent_id: agent.agent_id.clone(),
+                    name: core.names().name_or_id(&agent.agent_id),
+                    command: agent.command.clone(),
+                    memory_bytes: agent.memory,
+                    cpu_pct: (agent.cpu / 10).min(100),
+                });
+            }
+        }
+        let roots = super::callers::agent_roots();
+        if roots.is_empty() {
+            return None;
+        }
+        let usages = procs::usages();
+        let zero_busy = vec![0u64; usages.len()];
+        let tree = Tree::new(&usages, &zero_busy, &roots);
+        let mut by_agent: HashMap<&str, u64> = HashMap::new();
+        for (usage, owner) in usages.iter().zip(&tree.owner) {
+            if let Some(agent_id) = *owner {
+                *by_agent.entry(agent_id).or_default() += usage.memory;
+            }
+        }
+        let (&agent_id, &memory_bytes) = by_agent.iter().max_by_key(|(_, mem)| **mem)?;
+        if memory_bytes == 0 {
+            return None;
+        }
+        Some(HeaviestAgentSample {
+            agent_id: agent_id.to_owned(),
+            name: core.names().name_or_id(agent_id),
+            command: None,
+            memory_bytes,
+            cpu_pct: 0,
+        })
     }
 
     fn watched(&self) -> bool {
