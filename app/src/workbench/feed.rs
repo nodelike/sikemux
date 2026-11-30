@@ -487,6 +487,18 @@ impl Workbench {
         if topic == Topic::Pages {
             self.pages_moved(&place, cx);
         }
+        if topic == Topic::AgentSignIn {
+            crate::accounts::pages_moved_on(self, &place, cx);
+        }
+        if topic == Topic::AgentAccounts {
+            crate::accounts::book_moved_on(self, &place, cx);
+        }
+        if topic == Topic::AgentStatus {
+            crate::accounts::statuses_moved_on(self, &place, cx);
+            if self.agent_setup.found.is_some() {
+                crate::agents::setup::read(self, cx);
+            }
+        }
         if place != Place::This {
             return;
         }
@@ -495,18 +507,6 @@ impl Workbench {
         }
         if topic == Topic::Lsp {
             crate::editor::diagnostics_changed(self, paths.as_deref().unwrap_or_default(), cx);
-        }
-        if topic == Topic::AgentSignIn {
-            crate::accounts::pages_moved(self, cx);
-        }
-        if topic == Topic::AgentAccounts {
-            crate::accounts::book_moved(self, cx);
-        }
-        if topic == Topic::AgentStatus {
-            crate::accounts::statuses_moved(self, cx);
-            if self.agent_setup.found.is_some() {
-                crate::agents::setup::read(self, cx);
-            }
         }
         if topic == Topic::Vault {
             crate::settings::agent_vault_changed(self, cx);

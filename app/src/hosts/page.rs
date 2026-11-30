@@ -85,6 +85,17 @@ pub fn pane(
     _window: &Window,
     cx: &mut Context<Workbench>,
 ) -> AnyElement {
+    if bench.agent_setup.found.is_none() && !bench.agent_setup.checking {
+        let this = cx.entity();
+        cx.defer(move |cx| {
+            this.update(cx, |bench, cx| {
+                if bench.agent_setup.found.is_none() && !bench.agent_setup.checking {
+                    bench.agent_setup.checking = true;
+                    crate::agents::setup::read(bench, cx);
+                }
+            });
+        });
+    }
     let listed = model::hosts(bench);
     let chosen = chosen_key(bench, &listed);
     let host = listed

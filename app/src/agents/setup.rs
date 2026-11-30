@@ -14,10 +14,12 @@ use sikemux_agents::agent_accounts::status::FREE_MODELS;
 use sikemux_calls::agent_accounts::Account;
 use sikemux_calls::agent_accounts::Forget;
 use sikemux_calls::agent_accounts::Installed;
+use sikemux_calls::agent_updates::InstallAgent;
 use sikemux_calls::agent_updates::UpdateAgents;
 use sikemux_calls::agent_updates::Updating;
 use sikemux_calls::call;
 use sikemux_calls::params::NoParams;
+use sikemux_calls::plugins::SyncSignInHarnessParams;
 use sikemux_view::prefs::PreferenceChange;
 use sikemux_wire::protocol::{SessionId, TerminalSpawn};
 use tokio::sync::oneshot;
@@ -72,6 +74,11 @@ impl Found {
             self.updating,
             Some(Updating::Queued | Updating::Running { .. })
         )
+    }
+
+    /// Whether Sikemux knows how to install it.
+    pub fn has_install(&self) -> bool {
+        self.install.is_some()
     }
 }
 
@@ -157,6 +164,8 @@ pub struct Setup {
     following: bool,
     /// The last exits heard, for a command whose spawn reply came after its exit.
     exits: Vec<(SessionId, Option<u32>)>,
+    /// Open in-transcript sign-in cards waiting on a remote harness install `(host_id, kind) -> card_agent_id`.
+    card_waits: HashMap<(Option<String>, String), String>,
 }
 
 /// How an install running with no sheet is going.
@@ -331,8 +340,7 @@ pub fn read(bench: &Workbench, cx: &mut Context<Workbench>) {
             let elsewhere = there
                 .into_iter()
                 .filter_map(|(host, listed)| {
-                    let mut found = found_of(bench, listed.ok()?);
-                    found.retain(|agent| agent.status != AgentStatus::Missing);
+                    let found = found_of(bench, listed.ok()?);
                     Some(Elsewhere { host, found })
                 })
                 .collect();
@@ -348,8 +356,9 @@ pub fn read(bench: &Workbench, cx: &mut Context<Workbench>) {
     .detach();
 }
 
-/// Each agent whose update waits or runs, by the host it is on, none for this one.
-fn updating_kinds(setup: &Setup) -> Vec<(Option<String>, String)> {
+/// Each agent whose install or update waits or runs, by the host it is on, none for this one,
+/// along with whether it was missing before it finished.
+fn updating_kinds(setup: &Setup) -> Vec<(Option<String>, String, bool)> {
     let here = (setup.found.iter().flatten()).map(|agent| (None, agent));
     let there = (setup.elsewhere.iter()).flat_map(|host| {
         host.found
@@ -358,17 +367,26 @@ fn updating_kinds(setup: &Setup) -> Vec<(Option<String>, String)> {
     });
     here.chain(there)
         .filter(|(_, agent)| agent.updating_now())
-        .map(|(host, agent)| (host, agent.kind.clone()))
+        .map(|(host, agent)| {
+            (
+                host,
+                agent.kind.clone(),
+                matches!(
+                    agent.status,
+                    AgentStatus::Missing | AgentStatus::Broken { .. }
+                ),
+            )
+        })
         .collect()
 }
 
-/// Says which updates finished since the last read, and how.
+/// Says which installs or updates finished since the last read, and how.
 fn tell_updated(
     bench: &mut Workbench,
-    was: Vec<(Option<String>, String)>,
+    was: Vec<(Option<String>, String, bool)>,
     cx: &mut Context<Workbench>,
 ) {
-    for (host, kind) in was {
+    for (host, kind, was_missing) in was {
         let found = match &host {
             None => bench.agent_setup.found.as_deref(),
             Some(host) => (bench.agent_setup.elsewhere.iter())
@@ -382,30 +400,83 @@ fn tell_updated(
         if agent.updating_now() {
             continue;
         }
+        let failed = match &agent.updating {
+            Some(Updating::Failed { reason }) => Some(reason.clone()),
+            _ => None,
+        };
+        let missing_now = matches!(
+            agent.status,
+            AgentStatus::Missing | AgentStatus::Broken { .. }
+        );
+        let ready_now = matches!(agent.status, AgentStatus::Ready { .. });
+        if let Some(card_agent_id) = bench
+            .agent_setup
+            .card_waits
+            .remove(&(host.clone(), kind.clone()))
+        {
+            bench
+                .chat_target(&card_agent_id)
+                .call_typed::<call::SyncSignInHarness>(SyncSignInHarnessParams {
+                    kind: kind.clone(),
+                    host_id: host.clone(),
+                    missing: missing_now,
+                    signed_in: ready_now,
+                    failed: failed.clone(),
+                });
+        }
         let on = host.map(|host| bench.host_name(&host));
         let agent_name = &agent.label;
-        let note = match (&agent.updating, &agent.version, on) {
-            (Some(Updating::Failed { .. }), _, None) => {
+        let note = match (&agent.updating, &agent.version, on, was_missing) {
+            (Some(Updating::Failed { .. }), _, None, true) => {
+                crate::toast::error(t!("{agent} did not install", agent = agent_name))
+            }
+            (Some(Updating::Failed { .. }), _, Some(host), true) => crate::toast::error(t!(
+                "{agent} did not install on {host}",
+                agent = agent_name,
+                host = host
+            )),
+            (Some(Updating::Failed { .. }), _, None, false) => {
                 crate::toast::error(t!("{agent} did not update", agent = agent_name))
             }
-            (Some(Updating::Failed { .. }), _, Some(host)) => crate::toast::error(t!(
+            (Some(Updating::Failed { .. }), _, Some(host), false) => crate::toast::error(t!(
                 "{agent} did not update on {host}",
                 agent = agent_name,
                 host = host
             )),
-            (_, Some(version), None) => crate::toast::success(t!(
+            (_, Some(version), None, true) => crate::toast::success(t!(
+                "{agent} {version} installed",
+                agent = agent_name,
+                version = version
+            )),
+            (_, Some(version), Some(host), true) => crate::toast::success(t!(
+                "{agent} {version} installed on {host}",
+                agent = agent_name,
+                version = version,
+                host = host
+            )),
+            (_, None, None, true) => {
+                crate::toast::success(t!("{agent} installed", agent = agent_name))
+            }
+            (_, None, Some(host), true) => crate::toast::success(t!(
+                "{agent} installed on {host}",
+                agent = agent_name,
+                host = host
+            )),
+            (_, Some(version), None, false) => crate::toast::success(t!(
                 "{agent} updated to {version}",
                 agent = agent_name,
                 version = version
             )),
-            (_, Some(version), Some(host)) => crate::toast::success(t!(
+            (_, Some(version), Some(host), false) => crate::toast::success(t!(
                 "{agent} updated to {version} on {host}",
                 agent = agent_name,
                 version = version,
                 host = host
             )),
-            (_, None, None) => crate::toast::success(t!("{agent} updated", agent = agent_name)),
-            (_, None, Some(host)) => crate::toast::success(t!(
+            (_, None, None, false) => {
+                crate::toast::success(t!("{agent} updated", agent = agent_name))
+            }
+            (_, None, Some(host), false) => crate::toast::success(t!(
                 "{agent} updated on {host}",
                 agent = agent_name,
                 host = host
@@ -430,6 +501,73 @@ fn follow_updates(bench: &mut Workbench, cx: &mut Context<Workbench>) {
             .await;
         let _ = bench.update(cx, |bench, cx| {
             bench.agent_setup.following = false;
+            read(bench, cx);
+        });
+    })
+    .detach();
+}
+
+/// Installs the agent `kind` on the host at `place` through the owner-only `installAgent` RPC.
+pub fn install(bench: &mut Workbench, place: Place, kind: String, cx: &mut Context<Workbench>) {
+    install_for_card(bench, place, kind, None, cx);
+}
+
+/// Installs `kind` on `place` and notifies an open sign-in card on `card_agent_id` once done.
+pub fn install_for_card(
+    bench: &mut Workbench,
+    place: Place,
+    kind: String,
+    card_agent_id: Option<String>,
+    cx: &mut Context<Workbench>,
+) {
+    let host_key = match &place {
+        Place::This => None,
+        Place::Account(host) => Some(host.clone()),
+    };
+    if let Some(card_agent_id) = card_agent_id {
+        bench
+            .agent_setup
+            .card_waits
+            .insert((host_key.clone(), kind.clone()), card_agent_id);
+    }
+    let label = bench.agent_name(&kind).to_owned();
+    let note = match &host_key {
+        Some(host) => crate::toast::info(t!(
+            "Installing {agent} on {host}…",
+            agent = label,
+            host = bench.host_name(host)
+        )),
+        None => crate::toast::info(t!("Installing {agent}…", agent = label)),
+    };
+    bench.notify(note, cx);
+    let asked = Target::new(&bench.asks, place).request_typed::<call::InstallAgent>(InstallAgent {
+        kind: kind.clone(),
+        arch: None,
+    });
+    cx.spawn(async move |bench, cx| {
+        let answer = asked.await;
+        let _ = bench.update(cx, |bench, cx| {
+            if let Err(error) = answer {
+                if let Some(card_agent_id) = bench
+                    .agent_setup
+                    .card_waits
+                    .remove(&(host_key.clone(), kind.clone()))
+                {
+                    bench
+                        .chat_target(&card_agent_id)
+                        .call_typed::<call::SyncSignInHarness>(SyncSignInHarnessParams {
+                            kind,
+                            host_id: host_key,
+                            missing: true,
+                            signed_in: false,
+                            failed: Some(error.clone()),
+                        });
+                }
+                bench.notify(
+                    crate::toast::error(t!("Could not install: {error}", error = error)),
+                    cx,
+                );
+            }
             read(bench, cx);
         });
     })

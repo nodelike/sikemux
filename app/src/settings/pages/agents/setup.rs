@@ -18,7 +18,9 @@ use sikemux_calls::custom_agents::RemoveParams;
 use sikemux_view::catalog::CatalogAgent;
 use std::collections::BTreeMap;
 
-use crate::agents::setup::{installing, run, signing_in, update, update_everywhere, Found, Sheet};
+use crate::agents::setup::{
+    install, installing, run, signing_in, update, update_everywhere, Found, Sheet,
+};
 use crate::core::Target;
 use crate::hosts::Place;
 use crate::icons::Icon;
@@ -91,6 +93,7 @@ const STARTERS: [&str; 3] = ["claude", "codex", "antigravity"];
 /// that adds an agent of the person's own.
 pub struct Fields {
     open: Option<String>,
+    accounts_host: Place,
     editing: Option<String>,
     program: Entity<InputState>,
     /// The form for a custom agent is showing.
@@ -125,6 +128,7 @@ impl Fields {
         });
         Self {
             open: None,
+            accounts_host: Place::This,
             editing: None,
             program,
             adding: false,
@@ -597,7 +601,10 @@ fn state(bench: &Workbench, agent: &Agent, this: &Entity<Workbench>, cx: &App) -
             .child(word)
             .into_any_element()
     };
-    if agent.installed().any(|found| found.updating_now()) {
+    let any_busy = (agent.here.into_iter())
+        .chain(agent.hosts.iter().map(|(_, _, found)| *found))
+        .any(|found| found.updating_now());
+    if any_busy {
         return ui::sign_in::spinner("agent-updating", cx);
     }
     let custom = (bench.reads.catalog.kind(agent.kind)).is_some_and(|entry| entry.custom);
@@ -677,33 +684,141 @@ fn detail(
             .text_color(t.text_tertiary)
             .child(text)
     };
-    let place = |name: SharedString, found: &Found| {
+    let place_row = |place: Place, host_id: &str, name: SharedString, found: &Found| {
         let tone = match found.status {
             AgentStatus::Ready { .. } | AgentStatus::Unknown => None,
             AgentStatus::SignedOut => Some((ui::Tone::Pending, t!("signed out"))),
             AgentStatus::Missing => Some((ui::Tone::Idle, t!("not installed"))),
             AgentStatus::Broken { .. } => Some((ui::Tone::Failed, t!("doesn't start"))),
         };
+        let action: Option<AnyElement> = if let Some(Updating::Running { said }) = &found.updating {
+            Some(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(SPACE_1H)
+                    .child(ui::sign_in::spinner("host-busy", cx))
+                    .child(meta(
+                        said.clone()
+                            .unwrap_or_else(|| t!("Working…").to_owned())
+                            .into(),
+                    ))
+                    .into_any_element(),
+            )
+        } else if matches!(found.updating, Some(Updating::Queued)) {
+            Some(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(SPACE_1H)
+                    .child(ui::sign_in::spinner("host-queued", cx))
+                    .child(meta(t!("Queued…").into()))
+                    .into_any_element(),
+            )
+        } else {
+            match &found.status {
+                AgentStatus::Missing | AgentStatus::Broken { .. } if found.has_install() => {
+                    let label = match found.status {
+                        AgentStatus::Missing => t!("Install"),
+                        _ => t!("Reinstall"),
+                    };
+                    let btn_id =
+                        SharedString::from(format!("agent-host-install-{}-{host_id}", agent.kind));
+                    match &place {
+                        Place::This => installing(found).map(|sheet| {
+                            let this = this.clone();
+                            ui::Button::new(btn_id, label, ui::Variant::Outline)
+                                .sized(22., 8., 11.)
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    let sheet = sheet.clone();
+                                    this.update(cx, |bench, cx| run(bench, sheet, cx));
+                                })
+                                .into_any_element()
+                        }),
+                        Place::Account(_) => {
+                            let (this, place, kind) =
+                                (this.clone(), place.clone(), agent.kind.to_owned());
+                            Some(
+                                ui::Button::new(btn_id, label, ui::Variant::Outline)
+                                    .sized(22., 8., 11.)
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        let (place, kind) = (place.clone(), kind.clone());
+                                        this.update(cx, |bench, cx| {
+                                            install(bench, place, kind, cx);
+                                        });
+                                    })
+                                    .into_any_element(),
+                            )
+                        }
+                    }
+                }
+                AgentStatus::SignedOut => {
+                    let (this, place, kind) = (this.clone(), place.clone(), agent.kind.to_owned());
+                    Some(
+                        ui::Button::new(
+                            SharedString::from(format!(
+                                "agent-host-signin-{}-{host_id}",
+                                agent.kind
+                            )),
+                            t!("Sign in"),
+                            ui::Variant::Outline,
+                        )
+                        .sized(22., 8., 11.)
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            let (place, kind) = (place.clone(), kind.clone());
+                            this.update(cx, |bench, cx| {
+                                crate::accounts::sign_in_harness_on(
+                                    bench, &place, &kind, true, None, window, cx,
+                                );
+                            });
+                        })
+                        .into_any_element(),
+                    )
+                }
+                _ => None,
+            }
+        };
         div()
             .flex()
             .items_center()
-            .gap(SPACE_1H)
+            .gap(SPACE_2)
+            .py(px(2.))
             .text_size(theme::ui_text(TEXT_XS))
             .text_color(t.text_primary)
-            .children(tone.map(|(tone, _)| ui::dot(tone, cx)))
-            .child(name)
-            .children(found.version.clone().map(|version| meta(version.into())))
-            .children(tone.map(|(_, word)| meta(word.into())))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(SPACE_1H)
+                    .child(ui::dot(tone.map_or(ui::Tone::Ok, |(tone, _)| tone), cx))
+                    .child(name)
+                    .children(found.version.clone().map(|version| meta(version.into())))
+                    .children(tone.map(|(_, word)| meta(word.into()))),
+            )
+            .children(action)
     };
     let places = div()
         .flex()
-        .flex_wrap()
-        .items_center()
-        .gap_x(SPACE_4)
-        .gap_y(SPACE_1)
-        .children(agent.here.map(|found| place(t!("This host").into(), found)))
-        .children((agent.hosts.iter()).map(|(_, host, found)| place(host.clone().into(), found)));
-    let reasons: Vec<String> = (agent.installed())
+        .flex_col()
+        .gap(SPACE_1)
+        .children(
+            agent
+                .here
+                .map(|found| place_row(Place::This, "this", t!("This host").into(), found)),
+        )
+        .children((agent.hosts.iter()).map(|(host_id, host, found)| {
+            place_row(
+                Place::Account((*host_id).to_owned()),
+                host_id,
+                host.clone().into(),
+                found,
+            )
+        }));
+    let reasons: Vec<String> = (agent.here.into_iter())
+        .chain(agent.hosts.iter().map(|(_, _, found)| *found))
         .filter_map(|found| match (&found.status, &found.updating) {
             (AgentStatus::Broken { reason }, _) => Some(reason.clone()),
             (_, Some(Updating::Failed { reason })) => Some(reason.clone()),
@@ -724,7 +839,63 @@ fn detail(
         }));
     let signs_in =
         (bench.reads.catalog.agents()).any(|kind| kind.kind == agent.kind && kind.accounts);
-    let accounts = signs_in.then(|| super::accounts::list(bench, agent.kind, this, cx));
+    let accounts = signs_in.then(|| {
+        let mut host_places: Vec<(Place, SharedString)> =
+            vec![(Place::This, SharedString::from(t!("This host")))];
+        for (host_id, host_name, _) in &agent.hosts {
+            host_places.push((
+                Place::Account((*host_id).to_owned()),
+                SharedString::from(host_name.clone()),
+            ));
+        }
+        let chosen_index = host_places
+            .iter()
+            .position(|(place, _)| *place == fields.accounts_host)
+            .unwrap_or(0);
+        let active_place = host_places
+            .get(chosen_index)
+            .map(|(place, _)| place.clone())
+            .unwrap_or(Place::This);
+        let picker = (host_places.len() > 1).then(|| {
+            let options: Vec<(SharedString, Option<u64>)> = host_places
+                .iter()
+                .map(|(_, label)| (label.clone(), None))
+                .collect();
+            let places_for_click: Vec<Place> =
+                host_places.iter().map(|(place, _)| place.clone()).collect();
+            let this = this.clone();
+            div().pb(SPACE_1H).child(
+                ui::Segmented::words(
+                    SharedString::from(format!("accounts-host-{}", agent.kind)),
+                    options,
+                    chosen_index,
+                )
+                .on_select(move |at: &usize, _, cx| {
+                    let Some(place) = places_for_click.get(*at).cloned() else {
+                        return;
+                    };
+                    this.update(cx, |bench, cx| {
+                        crate::accounts::read_on(bench, &place, cx);
+                        super::change_fields(bench, cx, |fields, _| {
+                            fields.setup.accounts_host = place;
+                        });
+                    });
+                }),
+            )
+        });
+        div()
+            .flex()
+            .flex_col()
+            .children(picker)
+            .child(super::accounts::list_on(
+                bench,
+                &active_place,
+                agent.kind,
+                this,
+                cx,
+            ))
+            .into_any_element()
+    });
     let runs_row = match (bench.reads.catalog.kind(agent.kind)).filter(|entry| entry.custom) {
         Some(own) => custom_command(agent, own, fields, this, cx),
         None => runs(bench, agent, fields, this, cx),
