@@ -635,13 +635,17 @@ function kotlinPropertyName(exportName) {
 function brushExpr(color, gradient) {
   if (gradient?.radial) {
     const stops = gradient.stops
-      .map((s) => `${flt(s.offset)} to ${colorLiteral(s.color, s.opacity ?? 1)}`)
+      .map(
+        (s) => `${flt(s.offset)} to ${colorLiteral(s.color, s.opacity ?? 1)}`,
+      )
       .join(", ");
     return `Brush.radialGradient(${stops}, center = Offset(${flt(gradient.center[0])}, ${flt(gradient.center[1])}), radius = ${flt(gradient.radius)})`;
   }
   if (gradient) {
     const stops = gradient.stops
-      .map((s) => `${flt(s.offset)} to ${colorLiteral(s.color, s.opacity ?? 1)}`)
+      .map(
+        (s) => `${flt(s.offset)} to ${colorLiteral(s.color, s.opacity ?? 1)}`,
+      )
       .join(", ");
     return `Brush.linearGradient(${stops}, start = Offset(${flt(gradient.start[0])}, ${flt(gradient.start[1])}), end = Offset(${flt(gradient.end[0])}, ${flt(gradient.end[1])}))`;
   }

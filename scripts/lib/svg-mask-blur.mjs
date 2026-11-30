@@ -24,7 +24,10 @@ function applyTransform(x, y, transform) {
   if (!transform) return { x, y, scale: 1 };
   const mat = transform.match(/matrix\(([^)]+)\)/);
   if (mat) {
-    const [a, b, c, d, e, f] = mat[1].trim().split(/[\s,]+/).map(Number);
+    const [a, b, c, d, e, f] = mat[1]
+      .trim()
+      .split(/[\s,]+/)
+      .map(Number);
     const sx = Math.hypot(a, b);
     const sy = Math.hypot(c, d);
     return {
@@ -35,7 +38,10 @@ function applyTransform(x, y, transform) {
   }
   const rot = transform.match(/rotate\(([^)]+)\)/);
   if (rot) {
-    const [deg, rx = 0, ry = 0] = rot[1].trim().split(/[\s,]+/).map(Number);
+    const [deg, rx = 0, ry = 0] = rot[1]
+      .trim()
+      .split(/[\s,]+/)
+      .map(Number);
     const rad = (deg * Math.PI) / 180;
     const cos = Math.cos(rad);
     const sin = Math.sin(rad);
@@ -75,7 +81,8 @@ function pathBounds(d) {
 
 function gaussianStops(color, r0, sigma) {
   const radius = Math.max(r0 + 2.4 * sigma, 1);
-  const peak = sigma > 0 ? Math.min(1, 1 - Math.exp(-(r0 * r0) / (2 * sigma * sigma))) : 1;
+  const peak =
+    sigma > 0 ? Math.min(1, 1 - Math.exp(-(r0 * r0) / (2 * sigma * sigma))) : 1;
   const clamp = (v) => fixed(Math.min(1, Math.max(0, v)));
   const raw = [
     [0, peak],

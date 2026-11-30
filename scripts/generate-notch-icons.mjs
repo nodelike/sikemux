@@ -251,7 +251,10 @@ function gradients(svg) {
 }
 
 function stopLiteral(stop) {
-  const opacity = stop.opacity !== undefined && stop.opacity !== 1 ? `, opacity: ${stop.opacity}` : "";
+  const opacity =
+    stop.opacity !== undefined && stop.opacity !== 1
+      ? `, opacity: ${stop.opacity}`
+      : "";
   return `.init(offset: ${stop.offset}, hex: ${swiftString(stop.colour ?? stop.color)}${opacity})`;
 }
 
@@ -335,7 +338,10 @@ for (const [key, file] of Object.entries(MARK_FILES)) {
     (shape) => `        ${shapeLiteral(shape, "fill", null, svgGradients)},`,
   );
   const scale = Math.max(vw, vh) || 1;
-  for (const layer of maskedBlurLayers(svg, (value) => value && colour(value))) {
+  for (const layer of maskedBlurLayers(
+    svg,
+    (value) => value && colour(value),
+  )) {
     const stops = layer.stops.map(stopLiteral).join(", ");
     const cx = fixed((layer.center[0] - vx) / vw);
     const cy = fixed((layer.center[1] - vy) / vh);
