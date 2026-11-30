@@ -60,12 +60,12 @@ pub(crate) async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
             });
         }
     }
-    let id = (open_cards(core).into_iter())
-        .find(|(_, card)| card.agent_id == agent)
-        .map_or_else(
-            || uuid::Uuid::new_v4().simple().to_string(),
-            |(_, card)| card.id,
-        );
+    for (_, earlier) in open_cards(core) {
+        if earlier.agent_id == agent {
+            chief::drop_lines(core, &format!("{KEY}{}", earlier.id));
+        }
+    }
+    let id = uuid::Uuid::new_v4().simple().to_string();
     let name = (core.names().get(&agent)).map_or_else(|| agent.clone(), |named| named.name);
     let card = SignInCard {
         id,

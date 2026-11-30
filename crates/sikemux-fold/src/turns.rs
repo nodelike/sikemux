@@ -38,8 +38,8 @@ fn is_reply_or_sent(part: &ChatPart) -> bool {
 }
 
 /// A page the agent or one of its workers showed, an MCP app a call opened, a GIF it sent, where a goal began or ended, a rule kept from the
-/// person's words, a decision or its Overrule, a week's count, a subagent still at work and the line of background
-/// tasks that ended stay in view when the turn around them folds.
+/// person's words, a decision or its Overrule, a week's count, a sign-in card, a subagent still at work and the line of
+/// background tasks that ended stay in view when the turn around them folds.
 fn outlives(part: &ChatPart) -> bool {
     match part {
         ChatPart::Tool { page, app, gif, .. } => page.is_some() || app.is_some() || gif.is_some(),
@@ -53,6 +53,7 @@ fn outlives(part: &ChatPart) -> bool {
                 || notice.week.is_some()
                 || notice.rule_change.is_some()
                 || notice.worker_page.is_some()
+                || notice.sign_in.is_some()
         }
         _ => false,
     }

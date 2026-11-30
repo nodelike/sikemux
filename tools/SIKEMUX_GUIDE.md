@@ -729,6 +729,9 @@ For anything else, run the `aws` CLI yourself, read-only.
   connector you need, by id or name, and `why` in a few words. A card in your
   chat, and your lead's, signs the person in. End your turn; you are messaged
   once all of them are back.
+- Whenever you need the person signed in, call `sign_in` yourself, even if
+  another agent already asked. Never send them to Settings or to another chat's
+  card.
 - A picture in a GitHub pull request or issue must be pushed, not a local
   path. Commit it with a temporary index to a side branch such as `pr-assets`
   (a folder per pull request), never the pull request's own branch, and link

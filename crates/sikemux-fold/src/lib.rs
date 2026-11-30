@@ -2912,6 +2912,9 @@ impl Fold {
             if self.sign_in_again(card) {
                 return;
             }
+            if card.open() {
+                self.earlier_sign_ins_leave(&card.agent_id);
+            }
         }
         if let Some(page) = notice.worker_page.as_ref() {
             (self.page_workers).insert(page.id.clone(), page.agent_id.clone());
@@ -3145,6 +3148,23 @@ impl Fold {
         }
         self.main.touch(position);
         self.note_main_change(&None, position);
+    }
+
+    /// An agent that asks again has one open sign-in card, where it asked last.
+    fn earlier_sign_ins_leave(&mut self, agent: &str) {
+        let mut earlier = Vec::new();
+        for (position, row) in self.main.rows.iter().enumerate() {
+            for (at, part) in row.msg.parts.iter().enumerate() {
+                if matches!(part, ChatPart::AgentNotice { notice, .. }
+                    if notice.sign_in.as_ref().is_some_and(|card| card.agent_id == agent && card.open()))
+                {
+                    earlier.push((position, at));
+                }
+            }
+        }
+        for &(position, at) in earlier.iter().rev() {
+            self.drop_main_part(position, at);
+        }
     }
 
     /// A sign-in card moved on: the row that holds it shows it as it is now. Answers whether the

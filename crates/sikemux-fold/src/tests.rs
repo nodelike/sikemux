@@ -3534,6 +3534,49 @@ fn pages_shown_during_a_turn_stay_out_of_its_fold() {
     assert_eq!(pages, vec!["Revenue", "Segmented switch: darker fills"]);
 }
 
+#[test]
+fn a_sign_in_card_stays_in_view_where_it_was_last_asked() {
+    let ask = |id: &str| {
+        crate::update::sign_in_notice(sikemux_view::chat::SignInCard {
+            id: id.into(),
+            agent_id: "agent-lead".into(),
+            name: "Chief".into(),
+            why: "push the update".into(),
+            connectors: vec![sikemux_view::chat::SignInConnector {
+                id: "sikemux.aws".into(),
+                name: "AWS".into(),
+                state: sikemux_view::chat::SignInState::Waiting,
+            }],
+            skipped: false,
+        })
+    };
+    let in_view = |chat: &mut Chat| -> Vec<String> {
+        (chat.rows().iter())
+            .flat_map(|row| {
+                (row.parts.iter().enumerate()).filter(|(at, _)| {
+                    (row.fold.as_ref()).is_none_or(|fold| fold.shown.contains(&(*at as u64)))
+                })
+            })
+            .filter_map(|(_, part)| match part {
+                ChatPart::AgentNotice { notice, .. } => {
+                    notice.sign_in.as_ref().map(|card| card.id.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let mut chat = Chat::new();
+    for (turn, card) in ["first", "second"].into_iter().enumerate() {
+        chat.prompt(json!({ "text": "push it", "paths": [] }))
+            .turn_started()
+            .update(say("agent_thought_chunk", "AWS signed out."))
+            .update(ask(card))
+            .update(chunk("Waiting on you.", &format!("m{turn}")))
+            .turn_completed(Some("end_turn"));
+        assert_eq!(in_view(&mut chat), [card]);
+    }
+}
+
 mod window {
     use super::*;
 
