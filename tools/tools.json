@@ -1580,7 +1580,7 @@
       "description": "Check a page before you show it.",
       "properties": {
         "path": {
-          "description": "Absolute path of your HTML",
+          "description": "Absolute HTML or .md path",
           "type": "string",
           "minLength": 1,
           "maxLength": 4096
@@ -1591,13 +1591,16 @@
           "maximum": 1600
         },
         "script": {
-          "description": "Runs in the page with its theme; returns its result",
+          "description": "Runs in page; returns result",
           "type": "string",
           "minLength": 1,
           "maxLength": 20000
         },
         "picture": {
           "description": "false leaves the picture out",
+          "type": "boolean"
+        },
+        "fullPage": {
           "type": "boolean"
         },
         "selector": {
@@ -1615,7 +1618,7 @@
       "description": "Open a page in a desk tab.",
       "properties": {
         "path": {
-          "description": "Absolute HTML path; with title",
+          "description": "Absolute HTML/.md path; with title",
           "type": "string",
           "minLength": 1,
           "maxLength": 4096
