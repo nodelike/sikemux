@@ -56,14 +56,25 @@ pub(crate) async fn spawn(
     host: &str,
     prompt: String,
 ) -> Result<Value, String> {
+    if let Some(wanted) = text(&request.params, "resume") {
+        return super::reopen::reopen(core, request, Some(host), wanted, prompt).await;
+    }
+    let link = find(core, host)?;
+    spawn_on(core, request, link, prompt, None).await
+}
+
+pub(crate) async fn spawn_on(
+    core: &Arc<Core>,
+    request: &HarnessRequest,
+    link: StoredLink,
+    prompt: String,
+    placed_because: Option<String>,
+) -> Result<Value, String> {
     let lead_id = request
         .agent_id
         .clone()
         .ok_or("agent_spawn needs the calling agent's id")?;
     let params = &request.params;
-    if let Some(wanted) = text(params, "resume") {
-        return super::reopen::reopen(core, request, Some(host), wanted, prompt).await;
-    }
     if text(params, "mode") == Some("terminal") {
         return Err("an agent on another host runs as a chat; leave out mode".into());
     }
@@ -72,7 +83,6 @@ pub(crate) async fn spawn(
             "a worker on another host runs on that host's own sign-ins; leave out provider".into(),
         );
     }
-    let link = find(core, host)?;
     let model = text(params, "model").map(str::to_owned);
     let effort = text(params, "effort").map(str::to_owned);
     let reports = !matches!(params.get("report"), Some(Value::Bool(false)));
@@ -167,19 +177,23 @@ pub(crate) async fn spawn(
     .await?;
     let shown = format!("{} on {}", crate::server::names::at_name(&name), link.name);
     if pending {
-        return Ok(json!({
+        let mut out = json!({
             "name": shown,
             "agentId": agent_id,
             "host": link.name,
             "started": "not known yet",
             "note": format!("{} did not answer in time, so whether {shown} started is not known yet. Do not start it again: Sikemux asks {} until it knows, and tells you whether it started. It starts from {started_from}.", link.name, link.name),
-        }));
+        });
+        if let (Some(reason), Some(fields)) = (placed_because, out.as_object_mut()) {
+            fields.insert("placedBecause".into(), reason.into());
+        }
+        return Ok(out);
     }
     let branch = answer
         .get("branch")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    Ok(json!({
+    let mut out = json!({
         "name": shown,
         "agentId": agent_id,
         "host": link.name,
@@ -192,7 +206,11 @@ pub(crate) async fn spawn(
             if branch.is_empty() { String::new() } else { format!(" on its branch {branch}") },
             if reports { " and its final answer comes to you as a message, unless it ends on something set to wake it and asks nothing" } else { "" },
         ),
-    }))
+    });
+    if let (Some(reason), Some(fields)) = (placed_because, out.as_object_mut()) {
+        fields.insert("placedBecause".into(), reason.into());
+    }
+    Ok(out)
 }
 
 /// A worker this host named, to start on a linked host.

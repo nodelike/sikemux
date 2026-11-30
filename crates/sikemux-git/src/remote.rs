@@ -152,6 +152,18 @@ pub fn main_remote(path: &str) -> Option<String> {
     git_ok(path, &["remote", "get-url", &remote]).ok()
 }
 
+/// The earliest root commit of the repository at `path`, shared across clones regardless of
+/// remote URL spelling.
+pub fn root_commit(path: &str) -> Option<String> {
+    git_ok(path, &["rev-list", "--max-parents=0", "HEAD"])
+        .ok()?
+        .lines()
+        .map(str::trim)
+        .filter(|root| !root.is_empty())
+        .min()
+        .map(str::to_owned)
+}
+
 /// What a project is known by on every host (ADR 0023): its `upstream`, else
 /// `origin`, else first remote, normalised, else its repository's first commit, which every copy shares,
 /// then its folder within the repository when it is not the top, so one
@@ -161,13 +173,7 @@ pub fn project_identity(path: &str) -> Option<String> {
     let remote = identity_url(path);
     let repository = match remote {
         Some(url) => normalized_remote(&url),
-        None => git_ok(path, &["rev-list", "--max-parents=0", "HEAD"])
-            .ok()?
-            .lines()
-            .map(str::trim)
-            .filter(|root| !root.is_empty())
-            .min()?
-            .to_owned(),
+        None => root_commit(path)?,
     };
     let within = git_ok(path, &["rev-parse", "--show-prefix"]).unwrap_or_default();
     match within.trim().trim_end_matches('/') {

@@ -40,6 +40,8 @@ pub(crate) struct Held {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     identity: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    root_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     git: Option<ProjectGit>,
     /// The project's chief on that host, by agent id, once it has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -131,6 +133,25 @@ impl Copies {
                 ))
             })
             .collect()
+    }
+
+    /// Whether `host` holds a warm copy of the repository identified by `identity` or
+    /// `root_commit` (trunk root-commit fallback when remote URL spelling differs).
+    pub(crate) fn has_repo(
+        &self,
+        host: &str,
+        identity: Option<&str>,
+        root_commit: Option<&str>,
+    ) -> bool {
+        self.heard
+            .locked()
+            .get(host)
+            .into_iter()
+            .flatten()
+            .any(|held| {
+                identity.is_some_and(|id| held.identity.as_deref() == Some(id))
+                    || root_commit.is_some_and(|root| held.root_commit.as_deref() == Some(root))
+            })
     }
 
     /// The linked hosts that said they hold the repository `identity`.
@@ -305,19 +326,26 @@ pub(super) fn holds_copy(core: &Core, identity: &str) -> bool {
 fn held_here(core: &Core) -> Vec<Held> {
     let ids_from = crate::server::memory::free_here(core);
     (core.workspaces().projects().into_iter())
-        .map(|project| Held {
-            git: core.git().shown(&project.path.to_string_lossy()).1,
-            id: project.id,
-            name: project.name,
-            path: project.path,
-            copy: (project.identity.as_deref()).is_some_and(|identity| holds_copy(core, identity)),
-            identity: project.identity,
-            chief_count: project.chief_count,
-            chief_wrote: (project.chief.as_deref())
-                .and_then(|chief| crate::server::chief::person_wrote_at(core, chief))
-                .unwrap_or(0),
-            chief: project.chief,
-            ids_from,
+        .map(|project| {
+            let path_str = project.path.to_string_lossy();
+            let git = core.git().shown(&path_str).1;
+            let root_commit = crate::git::remote::root_commit(&path_str);
+            Held {
+                git,
+                id: project.id,
+                name: project.name,
+                path: project.path,
+                copy: (project.identity.as_deref())
+                    .is_some_and(|identity| holds_copy(core, identity)),
+                root_commit,
+                identity: project.identity,
+                chief_count: project.chief_count,
+                chief_wrote: (project.chief.as_deref())
+                    .and_then(|chief| crate::server::chief::person_wrote_at(core, chief))
+                    .unwrap_or(0),
+                chief: project.chief,
+                ids_from,
+            }
         })
         .collect()
 }

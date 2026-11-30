@@ -268,11 +268,17 @@ fn remote_agents(core: &Core) -> Vec<RemoteAgent> {
                 .last_heard
                 .or(foreign.active_at)
                 .or_else(|| core.hosts().last_heard(&foreign.host));
+            let pressure_hint = core
+                .hosts()
+                .machines
+                .get(&foreign.host)
+                .and_then(|status| status.pressure_hint());
             RemoteAgent {
                 shown: foreign_shown(core, &foreign),
                 host: super::hosts::name_of(core, &foreign.host),
                 reachable: core.hosts().reachable(&foreign.host),
                 last_heard,
+                pressure_hint,
                 host_id: foreign.host,
             }
         })

@@ -1726,7 +1726,7 @@
       "name": "agent_list",
       "row": {"verb": "list", "kind": "read", "icon": "agents", "target": ["{models} models", "agents"]},
       "method": "agent.list",
-      "description": "List Sikemux agents and linked hosts.",
+      "description": "List agents and hosts.",
       "properties": {
         "allProjects": {
           "type": "boolean"
@@ -1878,7 +1878,7 @@
           "maxLength": 4096
         },
         "host": {
-          "description": "Linked host name or key from agent_list",
+          "description": "Host, auto, or os/arch",
           "type": "string",
           "minLength": 1,
           "maxLength": 200

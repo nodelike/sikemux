@@ -70,6 +70,10 @@ pub(crate) struct HostPressure {
 }
 
 impl HostPressure {
+    pub(crate) fn max_level(&self) -> PressureLevel {
+        self.memory.max(self.cpu).max(self.io).max(self.disk)
+    }
+
     pub(crate) fn hot_axes(&self) -> Vec<(&'static str, PressureLevel)> {
         [
             ("mem", self.memory),
@@ -135,6 +139,59 @@ impl HostStatus {
 
     pub(crate) fn memory_free(&self) -> u64 {
         self.memory_total.saturating_sub(self.memory_used)
+    }
+
+    pub(crate) fn cli_room(&self, cli: &str) -> Option<u8> {
+        self.clis
+            .iter()
+            .find(|entry| entry.cli.eq_ignore_ascii_case(cli))
+            .map(|entry| entry.room_pct)
+    }
+
+    pub(crate) fn has_tool(&self, tool: &str) -> bool {
+        self.tools
+            .iter()
+            .any(|entry| entry.eq_ignore_ascii_case(tool))
+    }
+
+    pub(crate) fn has_capability(&self, capability: &str) -> bool {
+        self.capabilities
+            .iter()
+            .any(|entry| entry.eq_ignore_ascii_case(capability))
+    }
+
+    pub(crate) fn pressure_hint(&self) -> Option<String> {
+        let hot = self.pressure.hot_axes();
+        if hot.is_empty() {
+            return None;
+        }
+        let axes = hot
+            .into_iter()
+            .map(|(axis, level)| format!("{axis}:{}", level.as_str()))
+            .collect::<Vec<_>>()
+            .join(",");
+        match &self.heaviest_agent {
+            Some(culprit) => {
+                let mut detail = Vec::new();
+                if let Some(cmd) = &culprit.command {
+                    detail.push(crate::text::clipped(cmd, 32));
+                }
+                if culprit.memory_bytes >= GIB {
+                    let gb = (culprit.memory_bytes + GIB / 2) / GIB;
+                    detail.push(format!("{gb}GB"));
+                }
+                if detail.is_empty() {
+                    Some(format!("{axes} · heaviest @{}", culprit.name))
+                } else {
+                    Some(format!(
+                        "{axes} · heaviest @{} ({})",
+                        culprit.name,
+                        detail.join(", ")
+                    ))
+                }
+            }
+            None => Some(axes),
+        }
     }
 }
 

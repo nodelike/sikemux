@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use super::included;
 use crate::git::Git;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use clone::bring;
 
 pub const CLONING_PREFIX: &str = ".sikemux-cloning-";
@@ -141,7 +141,7 @@ pub fn hold_builds(folder: &Path) -> Option<Vec<File>> {
     lock_builds(folder, true)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn hold_builds_shared(folder: &Path) -> Option<Vec<File>> {
     lock_builds(folder, false)
 }
@@ -177,7 +177,10 @@ fn chosen(main: &Path, tree: &Path, ignored: &[PathBuf], listed: &[PathBuf]) -> 
         .iter()
         .filter(|folder| builds_from(main, tree, folder))
         .chain(opted_in)
-        .filter(|folder| !rooted_in_place(&main.join(folder)))
+        .filter(|folder| {
+            !folder.components().any(|part| part.as_os_str() == ".git")
+                && !rooted_in_place(&main.join(folder))
+        })
         .cloned()
         .collect();
     folders.sort();
@@ -230,7 +233,7 @@ fn subfolders(folder: &Path) -> impl Iterator<Item = PathBuf> {
 
 /// Links installed packages to the main checkout's, since copying them would
 /// be slow and fill the disk.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn bring(from: &Path, to: &Path, _staged: &Path) -> std::io::Result<()> {
     if to.file_name() != Some(NODE_MODULES.as_ref())
         || to.symlink_metadata().is_ok()
@@ -239,6 +242,152 @@ fn bring(from: &Path, to: &Path, _staged: &Path) -> std::io::Result<()> {
         return Ok(());
     }
     sikemux_agents::os::symlink(from, to)
+}
+
+#[cfg(target_os = "linux")]
+mod clone {
+    use std::fs::{self, File};
+    use std::io;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Path;
+
+    use super::{hold_builds_shared, NODE_MODULES};
+
+    const FICLONE: libc::c_ulong = 0x4004_9409;
+
+    pub fn bring(from: &Path, to: &Path, staged: &Path) -> io::Result<()> {
+        let (Some(parent), Some(staging)) = (to.parent(), staged.parent()) else {
+            return Ok(());
+        };
+        let source = from.symlink_metadata()?;
+        if !source.is_dir() || to.symlink_metadata().is_ok() {
+            return Ok(());
+        }
+        let same_dev = parent
+            .metadata()
+            .is_ok_and(|parent| parent.dev() == source.dev());
+        if !same_dev {
+            return fallback_link(from, to);
+        }
+        fs::create_dir_all(staging)?;
+        if staged.symlink_metadata().is_ok() {
+            let _ = fs::remove_dir_all(staged);
+        }
+        let cloned = {
+            let Some(_held) = hold_builds_shared(from) else {
+                return Ok(());
+            };
+            if to.symlink_metadata().is_ok() {
+                return Ok(());
+            }
+            reflink_tree(from, staged, to)
+        };
+        match cloned {
+            Ok(()) => {
+                if to.symlink_metadata().is_ok() {
+                    let _ = fs::remove_dir_all(staged);
+                    return Ok(());
+                }
+                if let Err(error) = fs::rename(staged, to) {
+                    let _ = fs::remove_dir_all(staged);
+                    if error.kind() != io::ErrorKind::AlreadyExists {
+                        return Err(error);
+                    }
+                }
+                Ok(())
+            }
+            Err(error) if is_unsupported(&error) => {
+                let _ = fs::remove_dir_all(staged);
+                fallback_link(from, to)
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                let _ = fs::remove_dir_all(staged);
+                Ok(())
+            }
+            Err(error) => {
+                let _ = fs::remove_dir_all(staged);
+                Err(error)
+            }
+        }
+    }
+
+    fn fallback_link(from: &Path, to: &Path) -> io::Result<()> {
+        if to.file_name() != Some(NODE_MODULES.as_ref())
+            || to.symlink_metadata().is_ok()
+            || !to.parent().is_some_and(Path::is_dir)
+        {
+            return Ok(());
+        }
+        sikemux_agents::os::symlink(from, to)
+    }
+
+    fn is_unsupported(error: &io::Error) -> bool {
+        matches!(
+            error.raw_os_error(),
+            Some(libc::EOPNOTSUPP | libc::EXDEV | libc::EINVAL | libc::ENOSYS)
+        )
+    }
+
+    fn reflink_tree(from: &Path, to: &Path, target: &Path) -> io::Result<()> {
+        if target.symlink_metadata().is_ok() {
+            return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+        }
+        fs::create_dir(to)?;
+        for entry in fs::read_dir(from)? {
+            if target.symlink_metadata().is_ok() {
+                return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+            }
+            let entry = entry?;
+            let name = entry.file_name();
+            if name == ".cargo-lock" || name == ".git" {
+                continue;
+            }
+            let src = entry.path();
+            let dst = to.join(&name);
+            let kind = match entry.file_type() {
+                Ok(kind) => kind,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            if kind.is_dir() {
+                reflink_tree(&src, &dst, target)?;
+            } else if kind.is_symlink() {
+                if let Ok(link_target) = fs::read_link(&src) {
+                    let _ = std::os::unix::fs::symlink(link_target, &dst);
+                }
+            } else if kind.is_file() {
+                if let Err(error) = reflink_file(&src, &dst) {
+                    if error.kind() != io::ErrorKind::NotFound {
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        if let Ok(meta) = from.metadata() {
+            let _ = fs::set_permissions(to, meta.permissions());
+        }
+        Ok(())
+    }
+
+    fn reflink_file(src: &Path, dst: &Path) -> io::Result<()> {
+        let src_file = File::open(src)?;
+        let dst_file = File::create(dst)?;
+        // SAFETY: FICLONE takes the source fd by value on Linux filesystems.
+        let status = unsafe { libc::ioctl(dst_file.as_raw_fd(), FICLONE, src_file.as_raw_fd()) };
+        if status != 0 {
+            let error = io::Error::last_os_error();
+            let _ = fs::remove_file(dst);
+            return Err(error);
+        }
+        if let Ok(meta) = src_file.metadata() {
+            let _ = dst_file.set_permissions(meta.permissions());
+            if let Ok(modified) = meta.modified() {
+                let _ = dst_file.set_modified(modified);
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -311,7 +460,7 @@ mod clone {
             }
             let entry = entry?;
             let name = entry.file_name();
-            if name == ".cargo-lock" {
+            if name == ".cargo-lock" || name == ".git" {
                 continue;
             }
             let inside = to.join(&name);

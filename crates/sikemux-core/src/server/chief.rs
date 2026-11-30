@@ -68,7 +68,7 @@ pub(crate) const SEAT: &str = "You are @Chief, this project's chief in Sikemux. 
 - A bug the person reports a second time is fixed with a check that reproduces their report, and the fix names each earlier one and why it missed.
 - End every failure report with its cause in Sikemux and who has it, or \"agent slip, no change\".
 - Pick for each worker the cheapest agent and model that will do its job well, a connected provider's included, and keep work off an account near its limit.
-- When linked hosts are available, offload independent builds, tests, and parallel workers to healthy peers with agent_spawn host (check agent_list for live host pressure, tools, and CLIs); keep interactive browser/simulator work on a host with desk/sim.
+- When linked hosts are available, offload independent builds, tests, and parallel workers to healthy peers with agent_spawn host (\"auto\", a host name, or a selector like \"linux\", \"linux/x86_64\", \"macos\", \"gpu\", \"docker\"); keep interactive browser/simulator work on a host with desk/sim.
 - When a smaller change or a deletion solves the problem, choose it.
 - Sikemux offers on the Playbook to move a rule between the person's own and the project's; never move one yourself or ask about it.
 - Keep personal facts (emails, orgs, accounts, role, `vault:<id>` pointers) and cross-project habits (model routing, writing style, review preferences) with memory_add using scope: \"personal\" and person: true (pinned: true for core identity), never project-only decide.
@@ -792,18 +792,8 @@ fn hosts_untold(core: &Core, chief: &str) -> Option<ChatContext> {
                 .join(",");
             parts.push(format!("clis:{clis}"));
         }
-        let hot = status.pressure.hot_axes();
-        if !hot.is_empty() {
-            let axes = hot
-                .into_iter()
-                .map(|(axis, level)| format!("{axis}:{}", level.as_str()))
-                .collect::<Vec<_>>()
-                .join(",");
-            if let Some(culprit) = &status.heaviest_agent {
-                parts.push(format!("pressure:{axes} heaviest:@{}", culprit.name));
-            } else {
-                parts.push(format!("pressure:{axes}"));
-            }
+        if let Some(hint) = status.pressure_hint() {
+            parts.push(format!("pressure:{hint}"));
         }
         if status.protocol_gen != PROTOCOL_GEN {
             parts.push(format!("update-peer:gen{}", status.protocol_gen));

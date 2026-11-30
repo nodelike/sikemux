@@ -685,8 +685,58 @@ pub(crate) async fn spawn(core: &Arc<Core>, request: &HarnessRequest) -> Result<
         }
         _ => return Err("prompt must be the new agent's task, as nonempty text".into()),
     };
+    let mut placed_local: Option<(String, super::hosts::place::PendingGuard)> = None;
     if let Some(host) = text_param(&request.params, "host", 200)? {
-        return elsewhere::spawn(core, request, host, prompt).await;
+        if text_param(&request.params, "resume", MAX_SESSION_ID_CHARS)?.is_some() {
+            return elsewhere::spawn(core, request, host, prompt).await;
+        }
+        let lead_id = request
+            .agent_id
+            .clone()
+            .ok_or("agent_spawn needs the calling agent's id")?;
+        let (cli, cwd) = {
+            let (core, request) = (core.clone(), request.clone());
+            let cli_param = text_param(&request.params, "cli", 64)?.map(|cli| cli.to_lowercase());
+            blocking(move || {
+                let (lead, cwd) = lead_of(&core, &lead_id, &request.project)?;
+                let cli = cli_param
+                    .or_else(|| lead.cli().map(str::to_owned))
+                    .ok_or("cli must name the agent to start, such as claude or codex")?;
+                Ok((cli, cwd))
+            })
+            .await
+            .map_err(|error| error.to_string())?
+        };
+        let title = text_param(&request.params, "title", MAX_TITLE_CHARS * 4)?;
+        let resolved = {
+            let (core, host, prompt) = (core.clone(), host.to_owned(), prompt.clone());
+            let title = title.map(str::to_owned);
+            blocking(move || {
+                super::hosts::place::resolve(&core, &host, &cli, &cwd, &prompt, title.as_deref())
+                    .map_err(Into::into)
+            })
+            .await
+            .map_err(|error| error.to_string())?
+        };
+        match resolved {
+            super::hosts::place::Target::ExplicitRemote { link, _guard } => {
+                return elsewhere::spawn_on(core, request, link, prompt, None).await;
+            }
+            super::hosts::place::Target::PlacedRemote {
+                link,
+                placed_because,
+                _guard,
+            } => {
+                return elsewhere::spawn_on(core, request, link, prompt, Some(placed_because))
+                    .await;
+            }
+            super::hosts::place::Target::PlacedLocal {
+                placed_because,
+                _guard,
+            } => {
+                placed_local = Some((placed_because, _guard));
+            }
+        }
     }
     let resume = text_param(&request.params, "resume", MAX_SESSION_ID_CHARS)?.map(str::to_owned);
     match request.params.get("mode") {
@@ -825,13 +875,19 @@ pub(crate) async fn spawn(core: &Arc<Core>, request: &HarnessRequest) -> Result<
             if unproved { UNPROVED_SETUP } else { "" },
         ),
     });
-    let answer = match (&saved, &request.agent_id) {
+    let mut answer = match (&saved, &request.agent_id) {
         (None, Some(lead)) => {
             let answer = with_overlap(core, lead, &started.agent_id, &prompt, answer).await;
             with_team(core, lead, &started.agent_id, answer)
         }
         _ => answer,
     };
+    if let Some((placed_because, _guard)) = placed_local {
+        if let Some(fields) = answer.as_object_mut() {
+            fields.insert("host".into(), "this".into());
+            fields.insert("placedBecause".into(), placed_because.into());
+        }
+    }
     let core = core.clone();
     tokio::spawn(async move { hand_task(&core, started, prompt).await });
     Ok(woken_by_answers(answer, reports))

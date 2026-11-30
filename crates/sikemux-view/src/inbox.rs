@@ -421,6 +421,9 @@ pub struct RemoteAgent {
     /// When this host last heard from it or its host, in Unix milliseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_heard: Option<u64>,
+    /// Elevated or severe host pressure summary and heaviest agent culprit, when hot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pressure_hint: Option<String>,
 }
 
 /// What happened while the person was away.

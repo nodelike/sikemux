@@ -23,6 +23,7 @@ pub(crate) mod machine;
 pub mod open;
 mod outbox;
 pub(crate) mod peers;
+pub(crate) mod place;
 pub(crate) mod probe;
 mod receipts;
 pub(crate) mod record;
@@ -157,6 +158,10 @@ pub(crate) struct Hosts {
     pub(crate) copies: copies::Copies,
     /// How big each linked host is, by its key.
     pub(crate) machines: machine::Machines,
+    /// In-flight spawns per host (30 s TTL) so parallel bursts fan out across peers.
+    pub(crate) pending_dispatches: place::PendingDispatches,
+    /// Serializes placement candidate read + pending-dispatch reservation.
+    pub(crate) placement_lock: Mutex<()>,
     /// Tries hosts out of reach again and tells leads when one stays away.
     pub(crate) wake: Wake,
     /// Links with the account's other hosts, when it may have one not linked.
@@ -194,6 +199,8 @@ impl Hosts {
             peers: peers::Peers::default(),
             copies: copies::Copies::new(data_dir),
             machines: machine::Machines::default(),
+            pending_dispatches: place::PendingDispatches::default(),
+            placement_lock: Mutex::new(()),
             wake: Wake::default(),
             relink: Wake::default(),
             linking: AtomicBool::new(false),

@@ -1779,10 +1779,24 @@ fn host_tag(bench: &Workbench, agent: &AgentRow, cx: &App) -> Option<AnyElement>
         return None;
     };
     let host = bench.host_name(key);
-    let said = match agent.reachable {
+    let mut said: String = match agent.reachable {
         true => t!("Runs on {host}", host = host),
         false => t!("Runs on {host}, out of reach", host = host),
     };
+    if !agent.reachable {
+        if let Some(at) = agent.last_heard {
+            let secs = sikemux_process::clock::epoch_ms().saturating_sub(at) / 1000;
+            let ago = match secs {
+                0..60 => "just now".to_owned(),
+                60..3600 => format!("{}m ago", secs / 60),
+                3600..86_400 => format!("{}h ago", secs / 3600),
+                _ => format!("{}d ago", secs / 86_400),
+            };
+            said.push_str(&format!(" · last heard {ago}"));
+        }
+    } else if let Some(hint) = agent.pressure_hint.as_deref() {
+        said.push_str(&format!(" · {hint}"));
+    }
     Some(host_mark(format!("host-of-{}", agent.id), said.into(), cx))
 }
 

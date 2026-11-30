@@ -1426,6 +1426,7 @@ mod tests {
             host_id: foreign.host.clone(),
             reachable: true,
             last_heard: None,
+            pressure_hint: None,
         })
     }
 
