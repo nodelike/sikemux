@@ -28,16 +28,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.nodelike.sikemux.core.AgentShown
-import com.nodelike.sikemux.core.RecentInfo
 import com.nodelike.sikemux.core.RemoteAgent
 import com.nodelike.sikemux.core.TurnPhase
-import com.nodelike.sikemux.core.formatAgeShort
-import com.nodelike.sikemux.design.ListRow
 import com.nodelike.sikemux.design.ShimmerText
 import com.nodelike.sikemux.design.SikemuxRadius
 import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
-import com.nodelike.sikemux.design.WorkingSquares
 import com.nodelike.sikemux.haptics.LocalHaptics
 
 @Composable
@@ -53,6 +49,7 @@ fun ChatAgentRow(
     foldOpen: Boolean = true,
     onToggleFold: (() -> Unit)? = null,
     teamNeedsYou: Boolean = false,
+    faceMotion: Boolean = true,
 ) {
     val haptics = LocalHaptics.current
     val snoozed = shown.snoozedUntil != null
@@ -77,14 +74,19 @@ fun ChatAgentRow(
                 }
             },
         modifier = modifier,
-        mark = { AgentFaceMark(provider = shown.cli, faded = snoozed || settled, size = 20.dp) },
+        mark = {
+            AgentFaceMark(
+                provider = shown.cli,
+                chief = shown.chief == true,
+                faded = snoozed || settled,
+                face = shown.face,
+                turn = shown.turn,
+                group = shown.group,
+                moves = faceMotion,
+            )
+        },
         end = { ChatAgentRowEnd(shown, nowMs, hostTag, teamNeedsYou) },
-        after =
-            if (foldCount != null && foldCount > 0 && onToggleFold != null) {
-                { TreeFoldButton(count = foldCount, open = foldOpen, onToggle = onToggleFold) }
-            } else {
-                null
-            },
+        after = foldAfter(foldCount, foldOpen, onToggleFold),
     )
 }
 
@@ -121,6 +123,7 @@ fun TerminalAgentRow(
     foldOpen: Boolean = true,
     onToggleFold: (() -> Unit)? = null,
     teamNeedsYou: Boolean = false,
+    faceMotion: Boolean = true,
 ) {
     val haptics = LocalHaptics.current
     val snoozed = shown.snoozedUntil != null
@@ -145,7 +148,17 @@ fun TerminalAgentRow(
                 }
             },
         modifier = modifier,
-        mark = { AgentFaceMark(provider = shown.cli, faded = snoozed || settled, size = 20.dp) },
+        mark = {
+            AgentFaceMark(
+                provider = shown.cli,
+                chief = shown.chief == true,
+                faded = snoozed || settled,
+                face = shown.face,
+                turn = shown.turn,
+                group = shown.group,
+                moves = faceMotion,
+            )
+        },
         end = {
             if (hostTag != null) HostTag(name = hostTag)
             val wakeAt = shown.snoozedUntil
@@ -156,12 +169,7 @@ fun TerminalAgentRow(
                 TurnMark(turn = shown.turn, nowMs = nowMs)
             }
         },
-        after =
-            if (foldCount != null && foldCount > 0 && onToggleFold != null) {
-                { TreeFoldButton(count = foldCount, open = foldOpen, onToggle = onToggleFold) }
-            } else {
-                null
-            },
+        after = foldAfter(foldCount, foldOpen, onToggleFold),
     )
 }
 
@@ -177,6 +185,7 @@ fun WorkerAgentRow(
     foldCount: Int? = null,
     foldOpen: Boolean = true,
     onToggleFold: (() -> Unit)? = null,
+    faceMotion: Boolean = true,
 ) {
     val palette = SikemuxTheme.palette
     val typography = SikemuxTheme.typography
@@ -207,8 +216,12 @@ fun WorkerAgentRow(
             mark = {
                 AgentFaceMark(
                     provider = worker.cli,
+                    chief = worker.chief == true,
                     faded = !worker.reachable,
-                    size = 20.dp,
+                    face = worker.face,
+                    turn = worker.turn,
+                    group = worker.group,
+                    moves = faceMotion,
                 )
             },
             end = {
@@ -219,12 +232,7 @@ fun WorkerAgentRow(
                     TurnMark(turn = worker.turn, nowMs = nowMs)
                 }
             },
-            after =
-                if (foldCount != null && foldCount > 0 && onToggleFold != null) {
-                    { TreeFoldButton(count = foldCount, open = foldOpen, onToggle = onToggleFold) }
-                } else {
-                    null
-                },
+            after = foldAfter(foldCount, foldOpen, onToggleFold),
         )
         if (told && !paired) {
             Text(
@@ -235,52 +243,6 @@ fun WorkerAgentRow(
             )
         }
     }
-}
-
-@Composable
-fun RecentChatRow(
-    chat: RecentInfo,
-    nowMs: Long,
-    resuming: Boolean,
-    onResume: () -> Unit,
-    modifier: Modifier = Modifier,
-    projectName: String? = null,
-    hostTag: String? = null,
-) {
-    val palette = SikemuxTheme.palette
-    val typography = SikemuxTheme.typography
-    val haptics = LocalHaptics.current
-
-    ListRow(
-        modifier = modifier,
-        title = chat.title,
-        place = projectName,
-        mark = { AgentFaceMark(provider = chat.provider, size = 20.dp) },
-        end = {
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s1h),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                if (hostTag != null) {
-                    HostTag(name = hostTag)
-                }
-                if (resuming) {
-                    WorkingSquares()
-                } else {
-                    Text(
-                        text = formatAgeShort(chat.activeAt, nowMs),
-                        style = typography.ui(12f).copy(fontFeatureSettings = "tnum"),
-                        color = palette.tertiary,
-                        maxLines = 1,
-                    )
-                }
-            }
-        },
-        onClick = {
-            haptics.tabSwitch()
-            onResume()
-        },
-    )
 }
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -395,5 +357,16 @@ private fun AgentRowFrame(
         }
     }
 }
+
+private fun foldAfter(
+    foldCount: Int?,
+    foldOpen: Boolean,
+    onToggleFold: (() -> Unit)?,
+): (@Composable () -> Unit)? =
+    if (foldCount != null && foldCount > 0 && onToggleFold != null) {
+        { TreeFoldButton(count = foldCount, open = foldOpen, onToggle = onToggleFold) }
+    } else {
+        null
+    }
 
 fun atHandle(raw: String): String = if (raw.startsWith("@")) raw else "@$raw"

@@ -13,7 +13,6 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.contentDescription
@@ -22,17 +21,24 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.nodelike.sikemux.core.AgentFace
+import com.nodelike.sikemux.core.AgentGroup
+import com.nodelike.sikemux.core.DeviceView
 import com.nodelike.sikemux.core.HostKind
 import com.nodelike.sikemux.core.InLine
+import com.nodelike.sikemux.core.TurnPhase
+import com.nodelike.sikemux.core.TurnState
+import com.nodelike.sikemux.design.AgentBuddyMark
 import com.nodelike.sikemux.design.BrandMark
+import com.nodelike.sikemux.design.BuddyArt
+import com.nodelike.sikemux.design.BuddyFace
+import com.nodelike.sikemux.design.BuddyState
 import com.nodelike.sikemux.design.PhoneIcons
-import com.nodelike.sikemux.design.SikemuxMark
 import com.nodelike.sikemux.design.SikemuxRadius
 import com.nodelike.sikemux.design.SikemuxTheme
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
-import java.util.Locale
 import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.roundToInt
@@ -178,21 +184,69 @@ fun AgentFaceMark(
     chief: Boolean = false,
     faded: Boolean = false,
     size: Dp = 20.dp,
+    face: AgentFace? = null,
+    agentId: String? = null,
+    view: DeviceView? = null,
+    turn: TurnState? = null,
+    group: AgentGroup? = null,
+    asking: Boolean = false,
+    moves: Boolean = view?.faceStyle?.motion ?: false,
 ) {
-    val palette = SikemuxTheme.palette
-    val contentModifier = if (faded) modifier.alpha(0.55f) else modifier
-    if (chief) {
-        Box(contentAlignment = Alignment.Center, modifier = contentModifier.size(size)) {
-            SikemuxMark(size = size * 0.9f, tint = palette.accent)
-        }
-        return
+    val resolved = resolveAgentBuddyFace(face = face, agentId = agentId, view = view)
+    val state = buddyStateOf(turn = turn, group = group, asking = asking)
+    AgentBuddyMark(
+        provider = provider,
+        face = resolved,
+        modifier = modifier,
+        chief = chief,
+        state = state,
+        moves = moves && !faded,
+        faded = faded,
+        size = size,
+    )
+}
+
+internal fun resolveAgentBuddyFace(
+    face: AgentFace?,
+    agentId: String?,
+    view: DeviceView?,
+): BuddyFace? {
+    val direct = face?.toBuddyFace()
+    if (direct != null) return direct
+    if (agentId == null || view == null) return null
+    val listed = view.workspace.agents.orEmpty().firstOrNull { it.id == agentId }
+    val shown = view.inbox.agents.firstOrNull { it.agentId == agentId }
+    return when {
+        listed != null -> listed.face?.toBuddyFace()
+        shown != null -> shown.face?.toBuddyFace()
+        view.faceStyle.on -> BuddyArt.styledFace(agentId, view.faceStyle.pack, view.faceStyle.shape)
+        else -> null
     }
-    val vector = PhoneIcons.agentMark(provider.lowercase(Locale.US))
-    if (vector != null) {
-        val tint = if (PhoneIcons.isMulticolor(vector.name)) null else palette.secondary
-        BrandMark(vector = vector, size = size, tint = tint, modifier = contentModifier)
-    } else {
-        BrandMark(vector = PhoneIcons.Agent, size = size * 0.85f, tint = palette.secondary, modifier = contentModifier)
+}
+
+private fun AgentFace.toBuddyFace(): BuddyFace = BuddyFace(pack, shape, color.toInt(), box)
+
+internal fun buddyStateOf(
+    turn: TurnState?,
+    group: AgentGroup?,
+    asking: Boolean = false,
+): BuddyState {
+    if (asking) return BuddyState.Waiting
+    if (turn != null) {
+        if (turn.seen == true) return BuddyState.Idle
+        return when (turn.state) {
+            TurnPhase.WORKING -> BuddyState.Working
+            TurnPhase.NEEDS_YOU -> BuddyState.Waiting
+            TurnPhase.DONE -> BuddyState.Done
+            TurnPhase.FAILED -> BuddyState.Error
+            else -> BuddyState.Idle
+        }
+    }
+    return when (group) {
+        AgentGroup.BLOCKED -> BuddyState.Waiting
+        AgentGroup.WORKING -> BuddyState.Working
+        AgentGroup.DONE -> BuddyState.Done
+        else -> BuddyState.Idle
     }
 }
 

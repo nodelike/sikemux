@@ -19,6 +19,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.nodelike.sikemux.core.AccountMove
+import com.nodelike.sikemux.core.AgentFace
 import com.nodelike.sikemux.core.AgentNotice
 import com.nodelike.sikemux.core.ChatMessage
 import com.nodelike.sikemux.core.ContextHandoff
@@ -27,7 +28,10 @@ import com.nodelike.sikemux.core.NoticeSeverity
 import com.nodelike.sikemux.core.NoticeState
 import com.nodelike.sikemux.core.TaskNotice
 import com.nodelike.sikemux.core.TeamLine
+import com.nodelike.sikemux.design.AgentBuddyMark
 import com.nodelike.sikemux.design.BrandMark
+import com.nodelike.sikemux.design.BuddyFace
+import com.nodelike.sikemux.design.BuddyState
 import com.nodelike.sikemux.design.Hairline
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxTheme
@@ -45,6 +49,7 @@ fun WorkSummaryRow(
     chief: Boolean,
     onToggle: () -> Unit,
     modifier: Modifier = Modifier,
+    face: AgentFace? = null,
 ) {
     val palette = SikemuxTheme.palette
     val typography = SikemuxTheme.typography
@@ -62,7 +67,7 @@ fun WorkSummaryRow(
                         onToggle()
                     },
         ) {
-            AgentMarkIcon(provider = provider, chief = chief, sizeDp = 17f)
+            AgentMarkIcon(provider = provider, chief = chief, sizeDp = 17f, face = face)
             Text(text = worked, style = typography.ui(12.5f), color = ink)
             if (calls > 0L) {
                 Text(text = "·", style = typography.ui(12.5f), color = ink)
@@ -87,6 +92,7 @@ fun TeamFoldLineRow(
     onToggle: () -> Unit,
     onShowAll: () -> Unit,
     modifier: Modifier = Modifier,
+    crew: TranscriptCrew = TranscriptCrew.Empty,
 ) {
     val palette = SikemuxTheme.palette
     val typography = SikemuxTheme.typography
@@ -112,7 +118,15 @@ fun TeamFoldLineRow(
                 modifier = Modifier.rotate(if (open) 90f else 0f),
             )
             Row(horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically) {
-                line.agents.forEach { agent -> AgentMarkIcon(provider = agent.cli, chief = false, sizeDp = 15f) }
+                line.agents.forEach { agent ->
+                    val known = crew.agent(agent.agentId)
+                    AgentMarkIcon(
+                        provider = agent.cli,
+                        chief = known?.chief == true,
+                        sizeDp = 15f,
+                        face = known?.face,
+                    )
+                }
                 if (line.more > 0L) {
                     Text(text = "+${line.more}", style = typography.ui(11f), color = palette.inkDim)
                 }
@@ -156,16 +170,20 @@ fun AgentMarkIcon(
     chief: Boolean,
     sizeDp: Float,
     modifier: Modifier = Modifier,
+    face: AgentFace? = null,
+    state: BuddyState = BuddyState.Idle,
+    moves: Boolean = false,
 ) {
-    val palette = SikemuxTheme.palette
-    val icon = if (chief) PhoneIcons.Brand else PhoneIcons.agentMark(provider) ?: PhoneIcons.Agent
-    val tint =
-        when {
-            chief -> palette.accent
-            PhoneIcons.isMulticolor(icon.name) -> null
-            else -> palette.secondary
-        }
-    BrandMark(vector = icon, size = sizeDp.dp, tint = tint, modifier = modifier)
+    val buddy = face?.let { BuddyFace(it.pack, it.shape, it.color.toInt(), it.box) }
+    AgentBuddyMark(
+        provider = provider,
+        face = buddy,
+        modifier = modifier,
+        chief = chief,
+        state = state,
+        moves = moves,
+        size = sizeDp.dp,
+    )
 }
 
 @Composable

@@ -354,6 +354,7 @@ android {
                 layout.buildDirectory.dir("generated/uniffi"),
                 layout.buildDirectory.dir("generated/wire"),
                 layout.buildDirectory.dir("generated/icons"),
+                layout.buildDirectory.dir("generated/buddies"),
             )
         }
     }

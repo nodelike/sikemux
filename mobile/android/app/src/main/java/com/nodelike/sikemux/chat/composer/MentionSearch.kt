@@ -225,7 +225,7 @@ class MentionSearch(
         write: Write,
     ): MentionRows {
         val agents = shown.workspace.agents.orEmpty()
-        val turns = shown.inbox.agents.associate { it.agentId to it.turn }
+        val shownById = shown.inbox.agents.associateBy { it.agentId }
         val here = project
         val places = listOfNotNull(here) + shown.workspace.projects.filter { it.id != here?.id }
         val mates =
@@ -243,13 +243,14 @@ class MentionSearch(
                             it.id == agent.project
                         }?.name
                     }
+                val inboxAgent = shownById[agent.id]
                 MentionRow(
                     Mentions.AGENT + agent.id,
                     "@$name",
-                    MentionMark.Agent(agent.provider),
+                    MentionMark.Agent(agent.provider, face = agent.face, chief = inboxAgent?.chief == true),
                     detail = agent.title,
                     group = group,
-                    turn = turns[agent.id],
+                    turn = inboxAgent?.turn,
                 ) {
                     write("@$name", Mentions.AGENT + agent.id, null, null)
                 }

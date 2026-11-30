@@ -140,7 +140,13 @@ internal fun LettersMessageRow(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                AgentMarkIcon(provider = letter.cli, chief = false, sizeDp = 16f)
+                                val sender = crew.agent(letter.agentId)
+                                AgentMarkIcon(
+                                    provider = letter.cli,
+                                    chief = sender?.chief == true,
+                                    sizeDp = 16f,
+                                    face = sender?.face,
+                                )
                                 Text(
                                     text = ChatWords.formatHandle(letter.name),
                                     style = typography.ui(12.5f, FontWeight.SemiBold),

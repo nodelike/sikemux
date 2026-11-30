@@ -35,12 +35,14 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.nodelike.sikemux.core.AgentFace
 import com.nodelike.sikemux.core.ChatAccounts
 import com.nodelike.sikemux.core.ChatConnection
 import com.nodelike.sikemux.core.ChatFailure
 import com.nodelike.sikemux.core.FailureKind
 import com.nodelike.sikemux.core.QueuedMessage
 import com.nodelike.sikemux.design.BrandMark
+import com.nodelike.sikemux.design.BuddyState
 import com.nodelike.sikemux.design.LocalAnimationsActive
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.ShimmerText
@@ -54,12 +56,14 @@ fun ActivityStatusLine(
     doing: DoingLine,
     sinceMs: Long,
     modifier: Modifier = Modifier,
+    face: AgentFace? = null,
+    moves: Boolean = false,
 ) {
     val palette = SikemuxTheme.palette
     val typography = SikemuxTheme.typography
     val animate = LocalAnimationsActive.current && !SikemuxTheme.reducedMotion
     val breathState =
-        if (animate) {
+        if (animate && (chief || face == null)) {
             val anim = rememberInfiniteTransition(label = "activityBreath")
             anim.animateFloat(
                 initialValue = 1f,
@@ -80,6 +84,9 @@ fun ActivityStatusLine(
             provider = provider,
             chief = chief,
             sizeDp = 20f,
+            face = face,
+            state = BuddyState.Working,
+            moves = moves,
             modifier = Modifier.graphicsLayer { alpha = breathState?.value ?: 1f },
         )
         ShimmerText(

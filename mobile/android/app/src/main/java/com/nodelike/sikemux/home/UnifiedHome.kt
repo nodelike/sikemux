@@ -195,7 +195,16 @@ private fun DefaultUnifiedAsksTab(
                 title = call.headline ?: call.question,
                 name = call.asker.name,
                 place = project,
-                mark = { AgentFaceMark(provider = call.asker.cli, size = 20.dp) },
+                mark = {
+                    AgentFaceMark(
+                        provider = call.asker.cli,
+                        chief = call.asker.chief == true,
+                        size = 20.dp,
+                        agentId = call.asker.agentId,
+                        view = host.view,
+                        asking = true,
+                    )
+                },
                 end = {
                     if (showHostTags) HostTag(name = host.name)
                     Text(

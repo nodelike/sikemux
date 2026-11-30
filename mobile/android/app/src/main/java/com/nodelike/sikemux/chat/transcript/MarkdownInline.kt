@@ -157,19 +157,12 @@ private class InlineMarkdownBuilder(
                                 callbacks.onOpenAgent(agent.id)
                             },
                             mark = {
-                                val icon =
-                                    if (agent.chief) {
-                                        PhoneIcons.Brand
-                                    } else {
-                                        PhoneIcons.agentMark(agent.provider) ?: PhoneIcons.Agent
-                                    }
-                                val tint =
-                                    when {
-                                        agent.chief -> palette.accent
-                                        PhoneIcons.isMulticolor(icon.name) -> null
-                                        else -> palette.secondary
-                                    }
-                                BrandMark(vector = icon, size = 13.dp, tint = tint)
+                                AgentMarkIcon(
+                                    provider = agent.provider,
+                                    chief = agent.chief,
+                                    sizeDp = 13f,
+                                    face = agent.face,
+                                )
                             },
                         )
                     }

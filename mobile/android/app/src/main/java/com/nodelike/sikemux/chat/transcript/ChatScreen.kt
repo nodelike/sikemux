@@ -20,13 +20,14 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.ImageBitmap
+import com.nodelike.sikemux.core.AgentFace
 import com.nodelike.sikemux.core.ChatConnection
 import com.nodelike.sikemux.core.ChatRole
-import com.nodelike.sikemux.core.DeviceAccess
 import com.nodelike.sikemux.core.HostFiles
 import com.nodelike.sikemux.core.HostPhase
 import com.nodelike.sikemux.core.Hub
 import com.nodelike.sikemux.core.SubagentCard
+import com.nodelike.sikemux.core.TurnState
 import com.nodelike.sikemux.design.Hairline
 import com.nodelike.sikemux.design.LocalAnimationsActive
 import com.nodelike.sikemux.design.SikemuxTheme
@@ -63,6 +64,9 @@ internal data class ChatScreenHeaderInfo(
     val listedPresent: Boolean,
     val crew: TranscriptCrew,
     val crumbs: List<NamedAgentInfo>,
+    val face: AgentFace? = null,
+    val faceMotion: Boolean = false,
+    val turn: TurnState? = null,
 )
 
 @Composable
@@ -135,6 +139,9 @@ fun ChatScreen(
             onBack = navigation.onBack,
             onOpenAgent = navigation.onOpenAgent,
             onOpenMenu = { menuOpen = true },
+            face = header.face,
+            turn = header.turn,
+            faceMotion = header.faceMotion,
         )
         Hairline(color = palette.border.copy(alpha = 0.7f))
 
@@ -196,42 +203,6 @@ fun ChatScreen(
         onOpenRecent = { recentSheetOpen = true },
         onDismissLive = { liveSheetOpen = false },
         onDismissRecent = { recentSheetOpen = false },
-    )
-}
-
-@Composable
-private fun rememberHeaderInfo(
-    hub: Hub,
-    session: ChatSession,
-    view: com.nodelike.sikemux.core.DeviceView?,
-    state: ChatSessionState,
-    info: com.nodelike.sikemux.core.ChatInfo?,
-): ChatScreenHeaderInfo {
-    val device = hub.device(session.core)
-    val hostName = device?.displayName ?: "the host"
-    val watchOnly = device?.access == DeviceAccess.WATCH
-    val listed = remember(view, session.agentId) { view?.inbox?.agents?.firstOrNull { it.agentId == session.agentId } }
-    val provider = info?.provider ?: "agent"
-    val isChief = state.rows.head.chief == true || listed?.chief == true
-    val crew = remember(view, session.agentId) { TranscriptCrew.fromView(view).writtenBy(session.agentId) }
-    val crumbs =
-        remember(view, session.agentId, listed?.project) {
-            TranscriptCrew.crumbs(session.agentId, listed?.project, view)
-        }
-    val ownTitle = state.rows.head.title ?: if (listed?.titled == true) listed.title else null
-    val fallbackHeading = if (info?.name == null) listed?.title ?: provider else null
-    val heading = if (isChief) "Chief of Staff" else ownTitle ?: fallbackHeading
-    val handle = info?.name?.let(ChatWords::formatHandle) ?: if (isChief) "@Chief" else null
-    return ChatScreenHeaderInfo(
-        hostName = hostName,
-        watchOnly = watchOnly,
-        provider = provider,
-        isChief = isChief,
-        heading = heading,
-        handle = handle,
-        listedPresent = listed != null,
-        crew = crew,
-        crumbs = crumbs,
     )
 }
 
@@ -333,6 +304,7 @@ private fun buildRowContext(
         session,
         header.provider,
         header.isChief,
+        header.face,
         header.crew,
         finding,
         state.rows.subagentRows,
@@ -347,6 +319,7 @@ private fun buildRowContext(
             agentId = session.agentId,
             provider = header.provider,
             chief = header.isChief,
+            face = header.face,
             crew = header.crew,
             finding = finding,
             subagentRows = state.rows.subagentRows,

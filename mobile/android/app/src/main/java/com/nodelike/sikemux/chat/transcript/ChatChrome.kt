@@ -20,10 +20,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.nodelike.sikemux.core.AgentFace
 import com.nodelike.sikemux.core.ChatAccounts
+import com.nodelike.sikemux.core.TurnPhase
+import com.nodelike.sikemux.core.TurnState
 import com.nodelike.sikemux.design.ActionButton
 import com.nodelike.sikemux.design.AgentInlinePill
 import com.nodelike.sikemux.design.BrandMark
+import com.nodelike.sikemux.design.BuddyState
 import com.nodelike.sikemux.design.IconActionButton
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxTheme
@@ -38,9 +42,13 @@ internal fun ChatHeaderBar(
     onBack: () -> Unit,
     onOpenAgent: (String) -> Unit,
     onOpenMenu: () -> Unit,
+    face: AgentFace? = null,
+    turn: TurnState? = null,
+    faceMotion: Boolean = false,
 ) {
     val palette = SikemuxTheme.palette
     val typography = SikemuxTheme.typography
+    val headerState = buddyStateFromTurn(turn)
     Row(
         horizontalArrangement = Arrangement.spacedBy(4.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -58,11 +66,25 @@ internal fun ChatHeaderBar(
                 AgentInlinePill(
                     agentName = crumb.written,
                     onClick = { onOpenAgent(crumb.id) },
-                    mark = { AgentMarkIcon(provider = crumb.provider, chief = crumb.chief, sizeDp = 12f) },
+                    mark = {
+                        AgentMarkIcon(
+                            provider = crumb.provider,
+                            chief = crumb.chief,
+                            sizeDp = 12f,
+                            face = crumb.face,
+                        )
+                    },
                 )
                 BrandMark(vector = PhoneIcons.Chevron, size = 9.dp, tint = palette.inkFaint)
             }
-            AgentMarkIcon(provider = provider, chief = chief, sizeDp = 17f)
+            AgentMarkIcon(
+                provider = provider,
+                chief = chief,
+                sizeDp = 17f,
+                face = face,
+                state = headerState,
+                moves = faceMotion,
+            )
             Text(
                 text = heading ?: handle ?: provider,
                 style = typography.ui(16f, FontWeight.SemiBold),
@@ -93,6 +115,8 @@ internal fun TranscriptFooterBody(
     onFailedTurn: (FailedTurnAction) -> Unit,
     onMoveAccount: (String) -> Unit,
     onHandOff: (String) -> Unit,
+    face: AgentFace? = null,
+    faceMotion: Boolean = false,
 ) {
     val rows = state.rows
     val activity =
@@ -104,7 +128,14 @@ internal fun TranscriptFooterBody(
     Column(modifier = Modifier.fillMaxWidth().padding(bottom = 28.dp)) {
         if (rows.head.queued.isNotEmpty()) QueuedMessagesFooter(rows.head.queued)
         if (activity != null) {
-            ActivityStatusLine(provider = provider, chief = chief, doing = activity, sinceMs = state.turnSinceMs)
+            ActivityStatusLine(
+                provider = provider,
+                chief = chief,
+                doing = activity,
+                sinceMs = state.turnSinceMs,
+                face = face,
+                moves = faceMotion,
+            )
         }
         TroubleSection(
             rows = rows,
@@ -117,6 +148,17 @@ internal fun TranscriptFooterBody(
             onMoveAccount = onMoveAccount,
             onHandOff = onHandOff,
         )
+    }
+}
+
+private fun buddyStateFromTurn(turn: TurnState?): BuddyState {
+    if (turn == null || turn.seen == true) return BuddyState.Idle
+    return when (turn.state) {
+        TurnPhase.WORKING -> BuddyState.Working
+        TurnPhase.NEEDS_YOU -> BuddyState.Waiting
+        TurnPhase.DONE -> BuddyState.Done
+        TurnPhase.FAILED -> BuddyState.Error
+        else -> BuddyState.Idle
     }
 }
 

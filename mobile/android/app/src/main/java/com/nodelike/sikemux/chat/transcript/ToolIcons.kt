@@ -19,7 +19,6 @@ import com.nodelike.sikemux.core.ToolCall
 import com.nodelike.sikemux.core.ToolRow
 import com.nodelike.sikemux.core.ToolStatus
 import com.nodelike.sikemux.design.AgentInlinePill
-import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxPalette
 import com.nodelike.sikemux.design.SikemuxTheme
@@ -145,15 +144,12 @@ fun AgentPillsRow(
                     onOpenAgent(id)
                 },
                 mark = {
-                    val icon =
-                        if (isChief) PhoneIcons.Brand else PhoneIcons.agentMark(agentProvider) ?: PhoneIcons.Agent
-                    val tint =
-                        when {
-                            isChief -> palette.accent
-                            PhoneIcons.isMulticolor(icon.name) -> null
-                            else -> palette.secondary
-                        }
-                    BrandMark(vector = icon, size = 12.dp, tint = tint)
+                    AgentMarkIcon(
+                        provider = agentProvider,
+                        chief = isChief,
+                        sizeDp = 12f,
+                        face = known?.face,
+                    )
                 },
             )
         }

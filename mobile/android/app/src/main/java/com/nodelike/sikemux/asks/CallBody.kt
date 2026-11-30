@@ -66,7 +66,7 @@ fun CallBody(
     val palette = SikemuxTheme.palette
     val chosen = draft.chosen(call)
     Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(SikemuxSpace.s4)) {
-        CallWho(call, nowMs, onOpenChat)
+        CallWho(call, crew, nowMs, onOpenChat)
         QuestionLines(call, crew, onOpenLink, onOpenAgent)
         call.link?.let { link ->
             CallLinkTile(link) {
@@ -121,6 +121,7 @@ fun CallBody(
 @Composable
 private fun CallWho(
     call: PersonCall,
+    crew: AskCrew,
     nowMs: Long,
     onOpenChat: () -> Unit,
 ) {
@@ -131,12 +132,20 @@ private fun CallWho(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier.fillMaxWidth(),
     ) {
-        AgentInlinePill(agentName = call.asker.name, mark = { AskerMark(call.asker, size = 14.dp) })
+        val askerFace = crew.named.firstOrNull { it.id == call.asker.agentId }?.face
+        AgentInlinePill(
+            agentName = call.asker.name,
+            mark = { AskerMark(call.asker, size = 14.dp, face = askerFace) },
+        )
         Text(text = "·", style = meta, color = palette.tertiary)
         Text(text = formatAgeShort(call.raisedAt, nowMs), style = meta, color = palette.warn)
         call.about?.let { about ->
+            val aboutFace = crew.named.firstOrNull { it.id == about.agentId }?.face
             Text(text = CallWords.ABOUT, style = meta, color = palette.tertiary)
-            AgentInlinePill(agentName = about.name, mark = { AskerMark(about, size = 14.dp) })
+            AgentInlinePill(
+                agentName = about.name,
+                mark = { AskerMark(about, size = 14.dp, face = aboutFace) },
+            )
         }
         Spacer(modifier = Modifier.weight(1f))
         SikemuxChip(title = CallWords.OPEN_CHAT, onClick = onOpenChat)

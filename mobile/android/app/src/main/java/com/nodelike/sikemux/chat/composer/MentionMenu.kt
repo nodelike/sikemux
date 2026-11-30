@@ -31,7 +31,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
@@ -43,7 +42,9 @@ import androidx.compose.ui.unit.sp
 import com.nodelike.sikemux.core.TurnPhase
 import com.nodelike.sikemux.core.TurnState
 import com.nodelike.sikemux.core.formatAgeShort
+import com.nodelike.sikemux.design.AgentBuddyMark
 import com.nodelike.sikemux.design.BrandMark
+import com.nodelike.sikemux.design.BuddyFace
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxRadius
 import com.nodelike.sikemux.design.SikemuxTheme
@@ -239,21 +240,15 @@ private fun RowMark(mark: MentionMark) {
                 tint = SikemuxTheme.palette.tertiary,
                 modifier = Modifier.size(15.dp),
             )
-        is MentionMark.Agent -> BrandMark(providerMark(mark.provider), size = 16.dp, tint = null)
+        is MentionMark.Agent -> {
+            val buddy = mark.face?.let { BuddyFace(it.pack, it.shape, it.color.toInt(), it.box) }
+            AgentBuddyMark(
+                provider = mark.provider,
+                face = buddy,
+                chief = mark.chief,
+                size = 18.dp,
+                logoSize = 16.dp,
+            )
+        }
     }
 }
-
-private fun providerMark(provider: String): ImageVector =
-    when (provider) {
-        "claude" -> PhoneIcons.Claude
-        "codex" -> PhoneIcons.Codex
-        "pi" -> PhoneIcons.Pi
-        "opencode" -> PhoneIcons.OpenCode
-        "omp" -> PhoneIcons.Omp
-        "grok" -> PhoneIcons.Grok
-        "muse" -> PhoneIcons.Muse
-        "antigravity" -> PhoneIcons.Antigravity
-        "hermes" -> PhoneIcons.Hermes
-        "gemini" -> PhoneIcons.Gemini
-        else -> PhoneIcons.Agent
-    }

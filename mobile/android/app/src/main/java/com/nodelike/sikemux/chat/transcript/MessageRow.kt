@@ -11,6 +11,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.unit.dp
+import com.nodelike.sikemux.core.AgentFace
 import com.nodelike.sikemux.core.ChatMessage
 import com.nodelike.sikemux.core.ChatPart
 import com.nodelike.sikemux.core.ChatRole
@@ -48,6 +49,7 @@ data class TranscriptRowContext(
     val agentId: String?,
     val provider: String,
     val chief: Boolean,
+    val face: AgentFace? = null,
     val crew: TranscriptCrew,
     val finding: Finding?,
     val subagentRows: Map<String, List<ChatMessage>>,
@@ -77,6 +79,7 @@ fun MessageRow(
                 all = look.teamAll,
                 onToggle = { callbacks.onToggleTeam(look.teamId) },
                 onShowAll = { callbacks.onShowTeamAll(look.teamId) },
+                crew = ctx.crew,
             )
         }
         if (look.summary != null) {
@@ -88,6 +91,7 @@ fun MessageRow(
                 provider = ctx.provider,
                 chief = ctx.chief,
                 onToggle = { callbacks.onToggleWork(look.summary.id) },
+                face = ctx.face,
             )
         }
         if (!look.hidden) {

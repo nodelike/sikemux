@@ -7,9 +7,77 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import com.nodelike.sikemux.core.AgentFace
+import com.nodelike.sikemux.core.ChatInfo
 import com.nodelike.sikemux.core.ChatPart
+import com.nodelike.sikemux.core.DeviceAccess
+import com.nodelike.sikemux.core.DeviceView
+import com.nodelike.sikemux.core.FaceStyle
+import com.nodelike.sikemux.core.Hub
 import com.nodelike.sikemux.core.SubagentCard
+import com.nodelike.sikemux.design.BuddyArt
 import kotlinx.coroutines.CoroutineScope
+
+@Composable
+internal fun rememberHeaderInfo(
+    hub: Hub,
+    session: ChatSession,
+    view: DeviceView?,
+    state: ChatSessionState,
+    info: ChatInfo?,
+): ChatScreenHeaderInfo {
+    val device = hub.device(session.core)
+    val hostName = device?.displayName ?: "the host"
+    val watchOnly = device?.access == DeviceAccess.WATCH
+    val listed = remember(view, session.agentId) { view?.inbox?.agents?.firstOrNull { it.agentId == session.agentId } }
+    val provider = info?.provider ?: "agent"
+    val isChief = state.rows.head.chief == true || listed?.chief == true
+    val crew = remember(view, session.agentId) { TranscriptCrew.fromView(view).writtenBy(session.agentId) }
+    val crumbs =
+        remember(view, session.agentId, listed?.project) {
+            TranscriptCrew.crumbs(session.agentId, listed?.project, view)
+        }
+    val ownTitle = state.rows.head.title ?: if (listed?.titled == true) listed.title else null
+    val fallbackHeading = if (info?.name == null) listed?.title ?: provider else null
+    val heading = if (isChief) "Chief of Staff" else ownTitle ?: fallbackHeading
+    val handle = info?.name?.let(ChatWords::formatHandle) ?: if (isChief) "@Chief" else null
+    val saved = remember(view, session.agentId) { view?.workspace?.agents?.firstOrNull { it.id == session.agentId } }
+    val face =
+        remember(listed?.face, saved, view?.faceStyle, session.agentId) {
+            resolveHeaderFace(listed?.face, saved != null, saved?.face, view?.faceStyle, session.agentId)
+        }
+    return ChatScreenHeaderInfo(
+        hostName = hostName,
+        watchOnly = watchOnly,
+        provider = provider,
+        isChief = isChief,
+        heading = heading,
+        handle = handle,
+        listedPresent = listed != null,
+        crew = crew,
+        crumbs = crumbs,
+        face = face,
+        faceMotion = view?.faceStyle?.motion ?: false,
+        turn = state.rows.head.turn ?: listed?.turn,
+    )
+}
+
+private fun resolveHeaderFace(
+    listedFace: AgentFace?,
+    hasSaved: Boolean,
+    savedFace: AgentFace?,
+    faceStyle: FaceStyle?,
+    agentId: String,
+): AgentFace? =
+    when {
+        listedFace != null -> listedFace
+        hasSaved -> savedFace
+        faceStyle?.on == true ->
+            BuddyArt.styledFace(agentId, faceStyle.pack, faceStyle.shape)?.let {
+                AgentFace(it.pack, it.shape, it.color.toLong(), it.box)
+            }
+        else -> null
+    }
 
 @Composable
 internal fun ChatScreenBody(
@@ -76,6 +144,8 @@ internal fun ChatScreenBody(
                             onFailedTurn = session::failedTurn,
                             onMoveAccount = session::moveToAccount,
                             onHandOff = session::handOff,
+                            face = header.face,
+                            faceMotion = header.faceMotion,
                         )
                     },
                 )

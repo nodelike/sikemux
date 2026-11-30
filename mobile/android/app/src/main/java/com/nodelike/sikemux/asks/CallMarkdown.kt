@@ -21,11 +21,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.nodelike.sikemux.core.AgentFace
 import com.nodelike.sikemux.core.DeviceView
+import com.nodelike.sikemux.design.AgentBuddyMark
 import com.nodelike.sikemux.design.AgentInlinePill
-import com.nodelike.sikemux.design.BrandMark
+import com.nodelike.sikemux.design.BuddyFace
 import com.nodelike.sikemux.design.JetBrainsMonoFamily
-import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxPalette
 import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.design.mixedWith
@@ -37,6 +38,7 @@ data class AskAgent(
     val written: String,
     val chief: Boolean,
     val provider: String,
+    val face: AgentFace? = null,
 )
 
 @Immutable
@@ -90,6 +92,7 @@ data class AskCrew(
         fun fromView(view: DeviceView?): AskCrew {
             if (view == null) return Empty
             val seen = HashSet<String>()
+            val workspaceFaces = view.workspace.agents.orEmpty().associate { it.id to it.face }
             val agents =
                 view.inbox.agents.mapNotNull { agent ->
                     val raw = if (agent.chief == true) "Chief" else agent.name
@@ -100,6 +103,7 @@ data class AskCrew(
                         written = handle,
                         chief = agent.chief == true,
                         provider = agent.cli,
+                        face = agent.face ?: workspaceFaces[agent.agentId],
                     )
                 }.sortedByDescending { it.written.length }
             return AskCrew(agents)
@@ -352,7 +356,7 @@ private class CallMdBuilder(
                                 Haptics.tabSwitch()
                                 onOpenAgent(agent.id)
                             },
-                            mark = { AskAgentMark(agent, palette) },
+                            mark = { AskAgentMark(agent) },
                         )
                     }
                 appendInlineContent(id, agent.written)
@@ -364,18 +368,14 @@ private class CallMdBuilder(
 }
 
 @Composable
-private fun AskAgentMark(
-    agent: AskAgent,
-    palette: SikemuxPalette,
-) {
-    val icon = if (agent.chief) PhoneIcons.Brand else PhoneIcons.agentMark(agent.provider) ?: PhoneIcons.Agent
-    val tint =
-        when {
-            agent.chief -> palette.accent
-            PhoneIcons.isMulticolor(icon.name) -> null
-            else -> palette.secondary
-        }
-    BrandMark(vector = icon, size = 13.dp, tint = tint)
+private fun AskAgentMark(agent: AskAgent) {
+    val buddy = agent.face?.let { BuddyFace(it.pack, it.shape, it.color.toInt(), it.box) }
+    AgentBuddyMark(
+        provider = agent.provider,
+        face = buddy,
+        chief = agent.chief,
+        size = 13.dp,
+    )
 }
 
 private val BULLET_PREFIX = Regex("^\\s*[-*+]\\s+")

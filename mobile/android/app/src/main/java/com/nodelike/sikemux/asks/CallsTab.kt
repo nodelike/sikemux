@@ -109,7 +109,7 @@ private fun AskRow(
         detailLines = 2,
         under = ask.projectName,
         onClick = onClick,
-        mark = { AskerMark(ask.call.asker) },
+        mark = { AskerMark(ask.call.asker, face = ask.askerFace, asking = true, moves = ask.faceMotion) },
         end = {
             Row(
                 horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s1h),

@@ -157,6 +157,7 @@ private fun TreeAgentFeedRow(
         if (shouldShowHostTag(hostCount, entry.host.core, row.teamHostCore)) entry.host.name else null
     val toggleFold: (() -> Unit)? = if (hasFold) ({ foldedStore.toggle(teamFoldKey(entry.id)) }) else null
 
+    val faceMotion = entry.host.view?.faceStyle?.motion ?: true
     Box(modifier = if (entry.host.stale) Modifier.alpha(0.6f) else Modifier) {
         TreeLines(depth = placed.depth, lines = placed.lines, open = placed.open) {
             when {
@@ -171,6 +172,7 @@ private fun TreeAgentFeedRow(
                         foldCount = if (hasFold) placed.below else null,
                         foldOpen = foldOpen,
                         onToggleFold = toggleFold,
+                        faceMotion = faceMotion,
                     )
                 }
                 entry.agent != null && entry.agent.session == null -> {
@@ -185,6 +187,7 @@ private fun TreeAgentFeedRow(
                         foldOpen = foldOpen,
                         onToggleFold = toggleFold,
                         teamNeedsYou = teamNeedsYou,
+                        faceMotion = faceMotion,
                     )
                 }
                 entry.agent != null -> {
@@ -199,6 +202,7 @@ private fun TreeAgentFeedRow(
                         foldOpen = foldOpen,
                         onToggleFold = toggleFold,
                         teamNeedsYou = teamNeedsYou,
+                        faceMotion = faceMotion,
                     )
                 }
             }

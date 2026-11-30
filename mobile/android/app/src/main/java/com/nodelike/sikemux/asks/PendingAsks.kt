@@ -2,10 +2,12 @@ package com.nodelike.sikemux.asks
 
 import androidx.compose.runtime.Immutable
 import com.nodelike.sikemux.core.ActiveHostSelection
+import com.nodelike.sikemux.core.AgentFace
 import com.nodelike.sikemux.core.CallState
 import com.nodelike.sikemux.core.HostSnapshot
 import com.nodelike.sikemux.core.PairedDevice
 import com.nodelike.sikemux.core.PersonCall
+import com.nodelike.sikemux.design.BuddyArt
 
 @Immutable
 data class PendingAsk(
@@ -13,6 +15,8 @@ data class PendingAsk(
     val call: PersonCall,
     val projectName: String?,
     val hostName: String?,
+    val askerFace: AgentFace? = null,
+    val faceMotion: Boolean = false,
 ) {
     val key: String get() = "$core/${call.id}"
 }
@@ -56,14 +60,30 @@ fun pendingAsks(
         hosts.flatMap { device ->
             val view = snapshots[device.core]?.view ?: return@flatMap emptyList()
             val projectNames = view.workspace.projects.associate { it.path to it.name }
+            val workspaceFaces = view.workspace.agents.orEmpty().associate { it.id to it.face }
+            val inboxFaces = view.inbox.agents.associate { it.agentId to it.face }
+            val style = view.faceStyle
             view.calls.orEmpty()
                 .filter { it.state == CallState.OPEN && (projectPath == null || it.project == projectPath) }
                 .map { call ->
+                    val id = call.asker.agentId
+                    val face =
+                        when {
+                            id in workspaceFaces -> workspaceFaces[id]
+                            id in inboxFaces -> inboxFaces[id]
+                            style.on ->
+                                BuddyArt.styledFace(id, style.pack, style.shape)?.let {
+                                    AgentFace(it.pack, it.shape, it.color.toLong(), it.box)
+                                }
+                            else -> null
+                        }
                     PendingAsk(
                         core = device.core,
                         call = call,
                         projectName = projectNames[call.project],
                         hostName = if (showsHost) device.name ?: device.core.take(HOST_ID_LENGTH) else null,
+                        askerFace = face,
+                        faceMotion = style.motion,
                     )
                 }
         }

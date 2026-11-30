@@ -79,6 +79,7 @@ cd "$repo"
 if [ "$skip_codegen" -eq 0 ]; then
   node scripts/generate-wire-types.mjs
   node scripts/generate-android-icons.mjs
+  node scripts/generate-android-buddies.mjs
 fi
 
 exports_map="$android/scripts/android-exports.map"

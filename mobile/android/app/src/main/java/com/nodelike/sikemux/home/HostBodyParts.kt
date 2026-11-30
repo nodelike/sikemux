@@ -144,7 +144,16 @@ internal fun DefaultSingleHostAsksTab(
                 title = call.headline ?: call.question,
                 name = call.asker.name,
                 place = view.workspace.projects.firstOrNull { it.path == call.project }?.name,
-                mark = { AgentFaceMark(provider = call.asker.cli, size = 20.dp) },
+                mark = {
+                    AgentFaceMark(
+                        provider = call.asker.cli,
+                        chief = call.asker.chief == true,
+                        size = 20.dp,
+                        agentId = call.asker.agentId,
+                        view = view,
+                        asking = true,
+                    )
+                },
                 end = {
                     Text(
                         text = formatAgeShort(call.raisedAt, nowMs),

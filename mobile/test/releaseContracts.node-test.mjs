@@ -126,6 +126,7 @@ test("mobile-ci.yml watches every native Android and iOS build input", () => {
     '"crates/sikemux-wire/**"',
     '"crates/sikemux-client/**"',
     "scripts/generate-wire-types.mjs",
+    "scripts/generate-android-buddies.mjs",
     "scripts/generate-android-icons.mjs",
     "scripts/generate-notch-icons.mjs",
     ".github/workflows/mobile-ci.yml",

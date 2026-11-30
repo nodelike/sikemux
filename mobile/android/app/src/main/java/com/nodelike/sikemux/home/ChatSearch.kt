@@ -320,7 +320,17 @@ private fun SearchHitRow(
                 ListRow(
                     title = if (agent.chief == true) CHIEF_ROLE else agent.title,
                     name = agent.name,
-                    mark = { AgentFaceMark(provider = agent.cli, chief = agent.chief == true, size = 20.dp) },
+                    mark = {
+                        AgentFaceMark(
+                            provider = agent.cli,
+                            chief = agent.chief == true,
+                            size = 20.dp,
+                            face = agent.face,
+                            turn = agent.turn,
+                            group = agent.group,
+                            moves = false,
+                        )
+                    },
                     onClick = { onOpenAgent(agent.agentId, foundLine) },
                 )
                 if (foundLine != null) {
