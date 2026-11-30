@@ -20,7 +20,7 @@ internal object ShowcaseFixtures {
           "calls": ${studioCallsJson(now)},
           "inbox": ${studioInboxJson(now)},
           "layout": {},
-          "faceStyle": {"on": true, "pack": "all", "shape": "mixed", "motion": true}
+          "faceStyle": {"on": true, "pack": "glow", "shape": "mixed", "motion": true}
         }
         """.trimIndent()
 
@@ -78,7 +78,7 @@ internal object ShowcaseFixtures {
             "needs": {}
           },
           "layout": {},
-          "faceStyle": {"on": true, "pack": "all", "shape": "mixed", "motion": true}
+          "faceStyle": {"on": true, "pack": "glow", "shape": "mixed", "motion": true}
         }
         """.trimIndent()
 

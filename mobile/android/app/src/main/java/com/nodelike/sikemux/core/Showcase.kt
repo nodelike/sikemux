@@ -122,7 +122,7 @@ data class ShowcaseWorld(
                 """"sessions":[],"chats":[],"attentions":[],""" +
                 """"recent":[],"inbox":{"items":[],"working":0,"away":false,"agentMessages":{},""" +
                 """"remoteAgents":[],"agents":[],"projects":{},"needs":{}},""" +
-                """"layout":{},"faceStyle":{"on":true,"pack":"all","shape":"mixed","motion":true}}"""
+                """"layout":{},"faceStyle":{"on":true,"pack":"glow","shape":"mixed","motion":true}}"""
     }
 }
 
