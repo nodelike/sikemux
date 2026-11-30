@@ -1900,6 +1900,17 @@ pub(super) const SPECS: &[(&str, Spec)] = &[
         },
     ),
     (
+        "rundeck_create",
+        Spec {
+            verb: "create",
+            kind: "edit",
+            icon: "square-plus",
+            target: &["job in {project}"],
+            detail: &[],
+            plugin: Some("sikemux.rundeck"),
+        },
+    ),
+    (
         "rundeck_executions",
         Spec {
             verb: "list",

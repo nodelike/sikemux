@@ -26,9 +26,13 @@ const MOST_JOBS_WITH_OPTIONS: usize = 40;
 const CLOSEST_NAMES: usize = 5;
 
 pub fn path_of(detail: &JobDetail) -> String {
-    match detail.group.as_deref() {
-        Some(group) if !group.is_empty() => format!("{group}/{}", detail.name),
-        _ => detail.name.clone(),
+    path_in(detail.group.as_deref(), &detail.name)
+}
+
+pub fn path_in(group: Option<&str>, name: &str) -> String {
+    match group {
+        Some(group) if !group.is_empty() => format!("{group}/{name}"),
+        _ => name.to_owned(),
     }
 }
 
@@ -468,11 +472,11 @@ fn check_options(detail: &JobDetail, given: &HashMap<String, String>) -> Rundeck
     Ok(())
 }
 
-/// Where a job asked to run lands, read as the run itself reads it.
+/// Where a job asked to run, change or be created lands, read as the call itself reads it.
 #[derive(Serialize)]
 pub struct Place {
-    path: String,
-    production: bool,
+    pub path: String,
+    pub production: bool,
 }
 
 /// A job asked to run or change; `definition` is what would replace it.

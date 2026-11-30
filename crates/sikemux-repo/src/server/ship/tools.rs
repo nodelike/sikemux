@@ -171,8 +171,12 @@ async fn tool_ship(core: &Arc<Core>, name: &str, arguments: &Value) -> Result<To
             };
             ToolShip::Checked(ShipKind::ProductionWrite, Some(target))
         }
-        "rundeck_run" | "rundeck_import" | "rundeck_edit" => {
-            let place = plugged::call(core, RUNDECK, "agentJobPlace", arguments.clone())
+        "rundeck_run" | "rundeck_import" | "rundeck_edit" | "rundeck_create" => {
+            let look = match name {
+                "rundeck_create" => "agentNewJobPlace",
+                _ => "agentJobPlace",
+            };
+            let place = plugged::call(core, RUNDECK, look, arguments.clone())
                 .await
                 .map_err(|failure| plugged::explain(&failure));
             match rundeck_target(place) {

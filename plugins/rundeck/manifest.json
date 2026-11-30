@@ -134,6 +134,18 @@
       "required": ["job", "revision", "changes"]
     },
     {
+      "name": "rundeck_create",
+      "row": {"verb": "create", "kind": "edit", "icon": "square-plus", "target": ["job in {project}"]},
+      "method": "agentCreate",
+      "description": "Create a new job. Refused if the project already has one at that group/name; change that one with rundeck edit or import.",
+      "properties": {
+        "project": { "type": "string", "description": "The project to create it in." },
+        "definition": { "type": "object", "description": "Rundeck's job JSON: name, sequence, and group and the rest as needed. id and uuid are dropped." },
+        "production": { "type": "boolean", "description": "True only after the person agreed to change this production job." }
+      },
+      "required": ["project", "definition"]
+    },
+    {
       "name": "rundeck_executions",
       "row": {"verb": "list", "kind": "read", "icon": "activity", "target": ["runs of {job}", "{project} runs", "running jobs"]},
       "method": "agentExecutions",

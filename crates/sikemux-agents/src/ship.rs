@@ -2508,7 +2508,7 @@ pub fn ordinary_deploy(ship: &Ship) -> bool {
     }
     if matches!(
         ship.what.split_whitespace().next(),
-        Some("rundeck_import" | "rundeck_edit")
+        Some("rundeck_import" | "rundeck_edit" | "rundeck_create")
     ) {
         return false;
     }

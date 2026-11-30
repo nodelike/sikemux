@@ -107,6 +107,10 @@ impl Plugin for Rundeck {
                     ))
                     .await
                 }
+                "agentNewJobPlace" => reply(definition::new_job_place(
+                    params(input)?,
+                    &saved.settings.prod_envs,
+                )?),
                 "agentRun" => {
                     answer(agent::run(
                         session,
@@ -118,6 +122,14 @@ impl Plugin for Rundeck {
                 "agentExport" => answer(definition::export(session, params(input)?)).await,
                 "agentImport" => {
                     answer(definition::import(
+                        session,
+                        params(input)?,
+                        &saved.settings.prod_envs,
+                    ))
+                    .await
+                }
+                "agentCreate" => {
+                    answer(definition::create(
                         session,
                         params(input)?,
                         &saved.settings.prod_envs,
