@@ -110,6 +110,16 @@ jobs:
               exit 1
             }
 
+      # Each store keeps a build number for good once it has taken it, so the number is claimed
+      # before either builds, and a run that fails later never hands it to the next one.
+      - name: Claim the nightly's build number
+        if: needs.plan.outputs.channel == 'nightly'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.plan.outputs.sha }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: gh api --silent -X POST "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/mobile-claim-$VERSION" -f "sha=$SHA"
+
   # No job that installs or builds the dependencies holds a signing key, and no job that holds one
   # runs them or anything they built: the builds come out unsigned, and the jobs on the release
   # environment sign and upload them with the Android SDK, the JDK and Xcode alone.
@@ -166,6 +176,16 @@ jobs:
           fi
           test -d "$ANDROID_HOME/ndk/$ndk"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$ndk" >>"$GITHUB_ENV"
+
+      - name: Restore Mobile CI's Gradle cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-android-${{ hashFiles('mobile/android/gradle/wrapper/gradle-wrapper.properties', 'mobile/android/gradle/libs.versions.toml', 'mobile/android/build.gradle.kts', 'mobile/android/app/build.gradle.kts') }}
+          restore-keys: |
+            gradle-android-
 
       - name: Build the Rust client and Android codegen
         run: mobile/android/scripts/build-core.sh --profile mobile --abis arm64-v8a,x86_64
@@ -343,6 +363,7 @@ jobs:
           fi
           if [[ "$CHANNEL" == "nightly" ]]; then
             gh release upload nightly dist/nightly-android.json --clobber
+            gh api --silent -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/mobile-claim-$VERSION" || true
           fi
 
       # Last, because Google Play never takes the same version code twice: everything that can be

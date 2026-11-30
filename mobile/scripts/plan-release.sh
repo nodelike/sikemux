@@ -35,7 +35,8 @@ nightly() {
     rm -f mobile/ios/project.yml.bak
     base="$major.$minor.$((patch + 1))"
   fi
-  n="$(git tag -l "mobile-v$base-nightly.*" | sed 's/.*-nightly\.//' | sort -n | tail -1)"
+  # A run that failed after one store took its build still used up that nightly's number.
+  n="$(git tag -l "mobile-v$base-nightly.*" "mobile-claim-$base-nightly.*" | sed 's/.*-nightly\.//' | sort -n | tail -1)"
   version="$base-nightly.$((${n:-0} + 1))"
 
   {
