@@ -1,0 +1,247 @@
+package com.nodelike.sikemux.artifacts
+
+import androidx.compose.runtime.Stable
+import com.nodelike.sikemux.core.KeptView
+import com.nodelike.sikemux.core.ListedPage
+import com.nodelike.sikemux.core.PageShare
+import com.nodelike.sikemux.core.PagesParams
+import com.nodelike.sikemux.core.SharePageParams
+import com.nodelike.sikemux.core.problemOf
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.builtins.ListSerializer
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
+
+@Serializable
+private data class CachedHtml(
+    val versions: Long,
+    val html: String,
+)
+
+@Stable
+class ArtifactStore(
+    private val source: ArtifactSource,
+    private val kept: KeptView,
+    private val scope: CoroutineScope,
+    private val clockMs: () -> Long = System::currentTimeMillis,
+    private val staleMs: Long = STALE_MS,
+    private val readTimeoutMs: Long = READ_TIMEOUT_MS,
+) {
+    private val _lists = MutableStateFlow<Map<ArtifactListKey, ArtifactList>>(emptyMap())
+    val lists: StateFlow<Map<ArtifactListKey, ArtifactList>> = _lists.asStateFlow()
+
+    private val _refreshing = MutableStateFlow<Set<ArtifactListKey>>(emptySet())
+    val refreshing: StateFlow<Set<ArtifactListKey>> = _refreshing.asStateFlow()
+
+    private val fetchedAt = ConcurrentHashMap<ArtifactListKey, Long>()
+    private val loads = ConcurrentHashMap<ArtifactListKey, Long>()
+    private val loadSeq = AtomicLong()
+    private val pages =
+        object : LinkedHashMap<String, MutableStateFlow<ArtifactPage>>(PAGES_KEPT, LOAD_FACTOR, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, MutableStateFlow<ArtifactPage>>) =
+                size > PAGES_KEPT
+        }
+
+    suspend fun load(
+        key: ArtifactListKey,
+        force: Boolean = false,
+    ) {
+        if (key.cached && _lists.value[key] == null) hydrate(key)
+        val last = fetchedAt[key]
+        if (!force && last != null && clockMs() - last < staleMs) return
+        val seq = loadSeq.incrementAndGet()
+        loads[key] = seq
+        _refreshing.update { it + key }
+        try {
+            val listed = source.list(key.core, PagesParams(project = key.project, words = key.words?.ifBlank { null }))
+            if (loads[key] != seq) return
+            fetchedAt[key] = clockMs()
+            settle(key, listed)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            if (loads[key] == seq) setList(key) { it.copy(hasLoaded = true, problem = problemOf(error)) }
+        } finally {
+            if (loads[key] == seq) _refreshing.update { it - key }
+        }
+    }
+
+    fun refresh(key: ArtifactListKey) {
+        scope.launch { load(key, force = true) }
+    }
+
+    fun page(
+        core: String,
+        id: String,
+    ): StateFlow<ArtifactPage> = pageFlow(core, id).asStateFlow()
+
+    suspend fun open(
+        core: String,
+        id: String,
+        versions: Long?,
+    ) {
+        val flow = pageFlow(core, id)
+        val shown = shownOrCached(flow, core, id)
+        if (shown != null && shown.versions == versions) return
+        if (shown == null) flow.value = ArtifactPage.Loading
+        val doc =
+            try {
+                withTimeoutOrNull(readTimeoutMs) { source.read(core, id, readTimeoutMs) }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                if (shown == null) flow.value = ArtifactPage.Failed(problemOf(error))
+                return
+            }
+        val html = doc?.html
+        if (html == null) {
+            val problem = if (doc == null) ArtifactWords.TIMED_OUT else ArtifactWords.COULD_NOT_LOAD
+            if (shown == null) flow.value = ArtifactPage.Failed(problem)
+            return
+        }
+        val read = ArtifactPage.Ready(html, doc.page?.versions ?: versions ?: 0L)
+        if (read != shown) {
+            flow.value = read
+            kept.saveCached(
+                htmlDiskKey(core, id),
+                CachedHtml(read.versions, html),
+                CachedHtml.serializer(),
+                HTML_MAX_BYTES,
+            )
+        }
+        doc.page?.let { record(ArtifactItem.of(core, it)) }
+    }
+
+    private suspend fun shownOrCached(
+        flow: MutableStateFlow<ArtifactPage>,
+        core: String,
+        id: String,
+    ): ArtifactPage.Ready? {
+        (flow.value as? ArtifactPage.Ready)?.let { return it }
+        val cached = kept.loadCached(htmlDiskKey(core, id), CachedHtml.serializer()) ?: return null
+        return ArtifactPage.Ready(cached.html, cached.versions).also { flow.value = it }
+    }
+
+    fun keep(
+        item: ArtifactItem,
+        keep: Boolean,
+        done: (String?) -> Unit,
+    ) = change(item, item.copy(life = if (keep) ArtifactLife.Kept else ArtifactLife.WithAsk), done) {
+        source.keep(item.core, item.id, keep)
+    }
+
+    fun stopShare(
+        item: ArtifactItem,
+        done: (String?) -> Unit,
+    ) = change(item, item.copy(shared = null), done) { source.stopShare(item.core, item.id) }
+
+    fun share(
+        item: ArtifactItem,
+        lifetimeMs: Long,
+        anyone: Boolean,
+        done: (Result<PageShare>) -> Unit,
+    ) {
+        scope.launch {
+            val shared =
+                runCatchingHost {
+                    source.share(
+                        item.core,
+                        SharePageParams(id = item.id, lifetimeMs = lifetimeMs, anyone = anyone, told = true),
+                    )
+                }
+            shared.onSuccess { record(item.copy(shared = it, life = ArtifactLife.Kept)) }
+            done(shared)
+        }
+    }
+
+    private fun change(
+        before: ArtifactItem,
+        after: ArtifactItem,
+        done: (String?) -> Unit,
+        send: suspend () -> Unit,
+    ) {
+        record(after)
+        scope.launch {
+            val sent = runCatchingHost { send() }
+            sent.onFailure { record(before) }.onSuccess { refreshHost(before.core) }
+            done(sent.exceptionOrNull()?.let(::problemOf))
+        }
+    }
+
+    private suspend fun hydrate(key: ArtifactListKey) {
+        val cached = kept.loadCached(key.diskKey, pagesSerializer) ?: return
+        val items = cached.map { ArtifactItem.of(key.core, it) }
+        _lists.update {
+                lists ->
+            if (lists[key] != null) lists else lists + (key to ArtifactList(items, hasLoaded = true))
+        }
+    }
+
+    private fun settle(
+        key: ArtifactListKey,
+        listed: List<ListedPage>,
+    ) {
+        val items = listed.map { ArtifactItem.of(key.core, it) }
+        if (_lists.value[key] == ArtifactList(items, hasLoaded = true)) return
+        _lists.update { it + (key to ArtifactList(items, hasLoaded = true)) }
+        if (key.cached) kept.saveCached(key.diskKey, listed, pagesSerializer)
+    }
+
+    private fun record(item: ArtifactItem) {
+        _lists.update { lists ->
+            lists.mapValues { (key, list) ->
+                if (key.core != item.core || list.items.none { it.id == item.id && it != item }) {
+                    list
+                } else {
+                    list.copy(items = list.items.map { if (it.id == item.id) item else it })
+                }
+            }
+        }
+    }
+
+    private fun refreshHost(core: String) {
+        _lists.value.keys.filter { it.core == core }.forEach(::refresh)
+    }
+
+    private fun setList(
+        key: ArtifactListKey,
+        change: (ArtifactList) -> ArtifactList,
+    ) = _lists.update { it + (key to change(it[key] ?: ArtifactList())) }
+
+    private fun pageFlow(
+        core: String,
+        id: String,
+    ): MutableStateFlow<ArtifactPage> =
+        synchronized(pages) { pages.getOrPut("$core/$id") { MutableStateFlow(ArtifactPage.Loading) } }
+
+    private fun htmlDiskKey(
+        core: String,
+        id: String,
+    ): String = "$core:artifacts:html:$id"
+
+    private suspend fun <T> runCatchingHost(block: suspend () -> T): Result<T> =
+        try {
+            Result.success(block())
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            Result.failure(error)
+        }
+
+    private companion object {
+        const val STALE_MS = 15_000L
+        const val READ_TIMEOUT_MS = 25_000L
+        const val HTML_MAX_BYTES = 1_536_000L
+        const val PAGES_KEPT = 24
+        const val LOAD_FACTOR = 0.75f
+        val pagesSerializer = ListSerializer(ListedPage.serializer())
+    }
+}

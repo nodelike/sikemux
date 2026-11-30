@@ -1,0 +1,168 @@
+package com.nodelike.sikemux.asks
+
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.nodelike.sikemux.core.CallKind
+import com.nodelike.sikemux.core.CallState
+import com.nodelike.sikemux.design.PhoneIcons
+import com.nodelike.sikemux.design.SikemuxSpace
+import com.nodelike.sikemux.design.SikemuxTheme
+import com.nodelike.sikemux.haptics.Haptics
+import kotlinx.coroutines.delay
+
+@Composable
+fun CallScreen(
+    store: CallStore,
+    core: String,
+    callId: String,
+    onBack: () -> Unit,
+    onOpenCall: (core: String, callId: String) -> Unit,
+    onOpenChat: (core: String, agentId: String) -> Unit,
+    onSecure: (Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val pending by store.asks.collectAsStateWithLifecycle()
+    val drafts by store.drafts.collectAsStateWithLifecycle()
+    val seenIds by store.seen.collectAsStateWithLifecycle()
+    val ask = pending.find(core, callId)
+    val latestBack by rememberUpdatedState(onBack)
+    BackHandler(onBack = onBack)
+    LaunchedEffect(ask == null, pending.loaded) {
+        val stillOpen = store.hostCall(core, callId)?.state == CallState.OPEN
+        if (ask == null && pending.loaded && !stillOpen) latestBack()
+    }
+    val call = ask?.call ?: store.hostCall(core, callId)?.takeIf { it.state == CallState.OPEN }
+    val secret = call?.secret == true
+    DisposableEffect(secret) {
+        onSecure(secret)
+        onDispose { if (secret) onSecure(false) }
+    }
+    LaunchedEffect(core, callId, call != null) { call?.let { store.see(core, it) } }
+    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(AGE_TICK_MS)
+            nowMs = System.currentTimeMillis()
+        }
+    }
+    val palette = SikemuxTheme.palette
+    val uriHandler = LocalUriHandler.current
+    Column(modifier = modifier.fillMaxSize().background(palette.ground).imePadding()) {
+        CallHeader(title = call?.let(CallWords::pageTitle).orEmpty(), onBack = onBack)
+        if (call == null) return@Column
+        val draft = drafts[call.id] ?: CallDraft()
+        val canAnswer = store.canAnswer(core)
+        val seen = call.kind != CallKind.PRODUCTION || call.id in seenIds
+        val next = ask?.let(pending::after)
+        val go = {
+            draft.answer(call)?.let { params ->
+                Haptics.tabSwitch()
+                store.answer(core, call, params)
+            }
+            Unit
+        }
+        CallBody(
+            call = call,
+            draft = draft,
+            seen = seen,
+            canAnswer = canAnswer,
+            hasNext = next != null,
+            nowMs = nowMs,
+            onDraft = { change -> store.edit(call.id, change) },
+            onGo = { if (draft.ready(call, canAnswer, seen)) go() },
+            onNext = {
+                Haptics.tabSwitch()
+                next?.let { onOpenCall(it.core, it.call.id) }
+            },
+            onOpenChat = { onOpenChat(core, CallWords.desk(call)) },
+            onOpenLink = { url -> runCatching { uriHandler.openUri(url) } },
+            modifier =
+                Modifier
+                    .weight(1f)
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = SikemuxSpace.s4, vertical = SikemuxSpace.s3),
+        )
+        draft.problem?.let {
+            Text(
+                text = it,
+                style = SikemuxTheme.typography.meta,
+                color = palette.danger,
+                modifier = Modifier.padding(horizontal = SikemuxSpace.s4, vertical = SikemuxSpace.s1),
+            )
+        }
+        CallComposer(
+            text = draft.typed,
+            hint = CallWords.composerHint(call, draft.chosen(call)),
+            secret = secret,
+            canSend = draft.ready(call, canAnswer, seen) && draft.typed.isNotBlank(),
+            onText = { typed -> store.edit(call.id) { it.copy(typed = typed, problem = null) } },
+            onSend = go,
+            modifier = Modifier.padding(SikemuxSpace.s3),
+        )
+    }
+}
+
+@Composable
+private fun CallHeader(
+    title: String,
+    onBack: () -> Unit,
+) {
+    val palette = SikemuxTheme.palette
+    val typography = SikemuxTheme.typography
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s2),
+        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = SikemuxSpace.s2),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier =
+                Modifier
+                    .clickable(role = Role.Button, onClick = onBack)
+                    .padding(horizontal = SikemuxSpace.s1h, vertical = SikemuxSpace.s2),
+        ) {
+            Icon(PhoneIcons.Back, contentDescription = null, tint = palette.accent, modifier = Modifier.size(20.dp))
+            Text(text = CallWords.BACK, style = typography.ui(16f), color = palette.accent)
+        }
+        Text(
+            text = title,
+            style = typography.ui(16f, FontWeight.SemiBold),
+            color = palette.ink,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+    }
+}
+
+private const val AGE_TICK_MS = 60_000L
