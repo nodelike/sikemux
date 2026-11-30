@@ -4,7 +4,6 @@ import WebKit
 
 struct ArtifactWebView: UIViewRepresentable {
     let html: String
-    let background: UIColor
     let onFinish: @MainActor () -> Void
     let onFail: @MainActor (String) -> Void
 
@@ -21,10 +20,10 @@ struct ArtifactWebView: UIViewRepresentable {
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = context.coordinator
         webView.uiDelegate = context.coordinator
-        webView.isOpaque = false
-        webView.backgroundColor = background
-        webView.scrollView.backgroundColor = background
-        webView.underPageBackgroundColor = background
+        webView.isOpaque = true
+        webView.backgroundColor = .white
+        webView.scrollView.backgroundColor = .white
+        webView.underPageBackgroundColor = .white
         webView.scrollView.contentInsetAdjustmentBehavior = .automatic
         return webView
     }
@@ -32,9 +31,6 @@ struct ArtifactWebView: UIViewRepresentable {
     func updateUIView(_ webView: WKWebView, context: Context) {
         context.coordinator.onFinish = onFinish
         context.coordinator.onFail = onFail
-        webView.backgroundColor = background
-        webView.scrollView.backgroundColor = background
-        webView.underPageBackgroundColor = background
 
         if context.coordinator.lastLoadedHTML != html {
             context.coordinator.lastLoadedHTML = html

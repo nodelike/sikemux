@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
+import android.graphics.Color
 import android.net.Uri
 import android.view.ViewGroup
 import android.webkit.WebResourceRequest
@@ -15,9 +16,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.viewinterop.AndroidView
-import com.nodelike.sikemux.design.SikemuxTheme
 
 @Composable
 fun ArtifactWebView(
@@ -25,11 +24,10 @@ fun ArtifactWebView(
     onShown: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val ground = SikemuxTheme.palette.ground.toArgb()
     val shown by rememberUpdatedState(onShown)
     AndroidView(
         modifier = modifier,
-        factory = { context -> sandboxedWebView(context, ground) { shown() } },
+        factory = { context -> sandboxedWebView(context) { shown() } },
         update = { view ->
             if (view.tag != page.htmlKey) {
                 view.tag = page.htmlKey
@@ -50,11 +48,10 @@ fun ArtifactWebView(
 @SuppressLint("SetJavaScriptEnabled")
 private fun sandboxedWebView(
     context: Context,
-    background: Int,
     onShown: () -> Unit,
 ): WebView =
     WebView(context).apply {
-        setBackgroundColor(background)
+        setBackgroundColor(Color.WHITE)
         settings.javaScriptEnabled = true
         settings.domStorageEnabled = false
         settings.allowFileAccess = false

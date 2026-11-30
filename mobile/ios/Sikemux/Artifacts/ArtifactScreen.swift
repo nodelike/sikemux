@@ -1,5 +1,4 @@
 import SwiftUI
-import UIKit
 
 struct ArtifactScreen: View {
     let core: String
@@ -50,7 +49,6 @@ private struct ArtifactViewer: View {
                 if let html {
                     ArtifactWebView(
                         html: html,
-                        background: UIColor(palette.ground),
                         onFinish: { webFinished = true },
                         onFail: { message in
                             webFinished = true
