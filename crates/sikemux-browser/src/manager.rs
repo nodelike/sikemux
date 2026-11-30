@@ -1362,11 +1362,16 @@ impl BrowserManager {
 
     pub fn set_pinned(&self, agent_id: &str, tab_id: &str, pinned: bool) -> BrowserResult<()> {
         validate_agent_id(agent_id)?;
-        let changed = {
+        let (changed, old_preview) = {
             let mut agents = self.agents.locked();
             let agent = agents
                 .get_mut(agent_id)
                 .ok_or(Error::BadArg("unknown browser tab"))?;
+            let old_preview = if !pinned {
+                agent.strip.preview_tab().filter(|id| id != tab_id)
+            } else {
+                None
+            };
             let page = agent
                 .strip
                 .pages
@@ -1383,8 +1388,11 @@ impl BrowserManager {
                     page.preview = true;
                 }
             }
-            was != (page.pinned, page.preview)
+            (was != (page.pinned, page.preview), old_preview)
         };
+        if let Some(old) = old_preview {
+            let _ = self.close_tab(agent_id, &old);
+        }
         if changed {
             self.announce();
         }
@@ -1409,7 +1417,7 @@ impl BrowserManager {
                     .strip
                     .order
                     .iter()
-                    .filter(|id| id.as_str() != keep_tab_id && !agent.strip.is_pinned(id))
+                    .filter(|id| id.as_str() != keep_tab_id)
                     .cloned()
                     .collect()
             })

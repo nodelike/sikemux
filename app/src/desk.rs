@@ -1,6 +1,7 @@
 //! An agent's desk, beside it in its tab: the pages its browser holds, one in front.
 
 mod address;
+mod artifact_bar;
 mod dialog;
 mod downloads;
 mod pins;
@@ -128,6 +129,7 @@ pub struct Desks {
     opening_artifacts: HashMap<String, OpeningArtifact>,
     opening_seq: u64,
     pending_artifacts: HashMap<String, PendingArtifact>,
+    bar_narrow: std::cell::RefCell<HashMap<String, bool>>,
     strips_revision: u64,
     _theming: Subscription,
 }
@@ -139,9 +141,8 @@ pub(crate) struct OpeningArtifact {
     pub(crate) title: Option<String>,
 }
 
-/// A newly arrived artifact held back by the active read-guard so Phase 2 chrome can offer a
-/// non-intrusive switch pill without interrupting the person's current read.
-#[allow(dead_code)]
+/// A newly arrived artifact held back by the active read-guard so the header bar can offer a
+/// quiet switch pill without interrupting the person's current read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PendingArtifact {
     pub(crate) id: String,
@@ -480,6 +481,7 @@ impl Desks {
             opening_artifacts: HashMap::new(),
             opening_seq: 0,
             pending_artifacts: HashMap::new(),
+            bar_narrow: Default::default(),
             strips_revision: 0,
             _theming: theming,
         }
@@ -549,10 +551,24 @@ impl Desks {
         self.pins_shown.forget(agent);
         self.opening_artifacts.remove(agent);
         self.pending_artifacts.remove(agent);
+        self.bar_narrow.borrow_mut().remove(agent);
         self.strips_revision = self.strips_revision.wrapping_add(1);
     }
 
-    #[allow(dead_code)]
+    pub(crate) fn bar_narrow(&self, agent: &str) -> bool {
+        self.bar_narrow
+            .borrow()
+            .get(agent)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn set_bar_narrow(&self, agent: &str, narrow: bool) -> bool {
+        let mut map = self.bar_narrow.borrow_mut();
+        let prev = map.insert(agent.to_owned(), narrow);
+        prev != Some(narrow)
+    }
+
     pub(crate) fn pending_artifact(&self, agent: &str) -> Option<&PendingArtifact> {
         self.pending_artifacts.get(agent)
     }
@@ -2473,29 +2489,86 @@ impl Workbench {
         &self,
         agent: &str,
         tab: &str,
+        title: &str,
         pinned: bool,
         cx: &mut Context<Self>,
     ) {
-        self.with_engine(cx, |engine| engine.set_pinned(agent, tab, pinned));
+        let Some(engine) = self.desks.read(cx).engine.clone() else {
+            return;
+        };
+        if let Err(error) = engine.set_pinned(agent, tab, pinned) {
+            eprintln!("sikemux: the desk's browser refused: {error}");
+            return;
+        }
+        let note = if pinned {
+            if title.is_empty() {
+                t!("Pinned tab").to_owned()
+            } else {
+                t!("Pinned · {title}", title = title)
+            }
+        } else {
+            t!("Unpinned · now the preview tab").to_owned()
+        };
+        self.notify(toast::info(note), cx);
     }
 
-    #[allow(dead_code)]
     pub(crate) fn close_other_desk_tabs(
         &self,
         agent: &str,
         keep_tab: &str,
         cx: &mut Context<Self>,
     ) {
-        self.with_engine(cx, |engine| {
-            engine.close_other_tabs(agent, keep_tab).map(|_| ())
-        });
+        let Some(engine) = self.desks.read(cx).engine.clone() else {
+            return;
+        };
+        match engine.close_other_tabs(agent, keep_tab) {
+            Ok(0) => self.notify(toast::info(t!("No other tabs to close")), cx),
+            Ok(1) => self.notify(toast::info(t!("Closed 1 other tab")), cx),
+            Ok(count) => self.notify(
+                toast::info(t!("Closed {count} other tabs", count = count)),
+                cx,
+            ),
+            Err(error) => eprintln!("sikemux: the desk's browser refused: {error}"),
+        }
     }
 
-    #[allow(dead_code)]
     pub(crate) fn close_unpinned_desk_artifacts(&self, agent: &str, cx: &mut Context<Self>) {
-        self.with_engine(cx, |engine| {
-            engine.close_unpinned_artifacts(agent).map(|_| ())
+        let Some(engine) = self.desks.read(cx).engine.clone() else {
+            return;
+        };
+        match engine.close_unpinned_artifacts(agent) {
+            Ok(0) => self.notify(toast::info(t!("No unpinned artifacts")), cx),
+            Ok(1) => self.notify(toast::info(t!("Closed 1 unpinned artifact")), cx),
+            Ok(count) => self.notify(
+                toast::info(t!("Closed {count} unpinned artifacts", count = count)),
+                cx,
+            ),
+            Err(error) => eprintln!("sikemux: the desk's browser refused: {error}"),
+        }
+    }
+
+    /// Returns `(has_unpinned_artifact_tabs, other_browser_tabs_count)` for `agent`'s desk.
+    pub(crate) fn desk_artifact_tab_counts(
+        &self,
+        agent: &str,
+        keep_tab: Option<&str>,
+        cx: &App,
+    ) -> (bool, usize) {
+        let desks = self.desks.read(cx);
+        let Some(strip) = desks.strips.get(agent) else {
+            return (false, 0);
+        };
+        let has_unpinned = strip.tabs.iter().any(|tab| {
+            !tab.pinned
+                && (tab.preview
+                    || tab.artifact_group.is_some()
+                    || tab.local_file.as_deref().and_then(page_id_of).is_some())
         });
+        let others = match keep_tab {
+            Some(keep) => strip.tabs.iter().filter(|tab| tab.id != keep).count(),
+            None => strip.tabs.len().saturating_sub(1),
+        };
+        (has_unpinned, others)
     }
 
     pub(crate) fn bring_page_forward<Url>(
@@ -3040,19 +3113,33 @@ fn head(
             page.url.clone()
         };
         let shown = lit && page.active && front_item.is_none();
-        let (switch_agent, switch_tab) = (agent.to_owned(), page.id.clone());
+        let artifact_id = page.local_file.as_deref().and_then(page_id_of);
+        let is_artifact = artifact_id.is_some() || page.preview || page.artifact_group.is_some();
+        let is_preview = is_artifact && !page.pinned;
+        let (switch_agent, switch_tab, switch_title) =
+            (agent.to_owned(), page.id.clone(), label.clone());
         let (close_agent, close_tab) = (agent.to_owned(), page.id.clone());
         let favicon = page
             .favicon
             .as_deref()
             .and_then(|icon| bench.desks.read(cx).favicon(icon));
+        let t = Tokens::get(cx);
+        let mark_ink = if shown {
+            t.text_secondary
+        } else {
+            t.text_tertiary
+        };
         let mark = match favicon {
             _ if page.loading => Spinner::new()
                 .with_size(px(13.))
-                .color(Tokens::get(cx).text_tertiary)
+                .color(t.text_tertiary)
                 .into_any_element(),
-            None if page.local_file.is_some() => ui::icon(Icon::Presentation, 13.)
-                .text_color(Tokens::get(cx).text_tertiary)
+            _ if is_artifact && page.pinned => ui::icon(Icon::Pin, 11.5)
+                .text_color(mark_ink)
+                .flex_none()
+                .into_any_element(),
+            None if is_artifact || page.local_file.is_some() => ui::icon(Icon::Presentation, 12.5)
+                .text_color(mark_ink)
                 .flex_none()
                 .into_any_element(),
             favicon => ui::favicon(favicon, 13., cx),
@@ -3061,19 +3148,54 @@ fn head(
             .as_ref()
             .filter(|_| page.acting)
             .map(|(tint, row)| (*tint, row.mark(16., cx)));
-        let can_promote = page.preview && !page.pinned;
-        let tab = pill(
+        let pin_action = is_artifact.then(|| {
+            let (pin_agent, pin_tab, pin_title) =
+                (agent.to_owned(), page.id.clone(), label.clone());
+            let next_pinned = !page.pinned;
+            let pin_id = SharedString::from(format!("desk-tab-{}-pin", page.id));
+            let pin_icon = if page.pinned { Icon::PinOff } else { Icon::Pin };
+            let pin_tip = if page.pinned {
+                t!("Unpin tab")
+            } else {
+                t!("Pin tab")
+            };
+            tab_pin_button(
+                pin_id,
+                pin_icon,
+                pin_tip,
+                cx.listener(move |bench, _, _, cx| {
+                    bench.set_tab_pinned(&pin_agent, &pin_tab, &pin_title, next_pinned, cx);
+                }),
+                cx,
+            )
+            .into_any_element()
+        });
+        let tab_tip = if is_preview {
+            Some(t!("{title} · preview, double-click to pin", title = label))
+        } else {
+            None
+        };
+        let artifact_menu = is_artifact.then(|| ArtifactTabMenu {
+            page_id: artifact_id.map(str::to_owned),
+            title: label.clone(),
+            pinned: page.pinned,
+            local_file: page.local_file.clone(),
+        });
+        let tab = pill_with_options(
             SharedString::from(format!("desk-tab-{}", page.id)),
             mark,
             label,
             shown,
+            is_preview,
             at_work,
+            pin_action,
             ui::spot(|| format!("desk-close-{agent}-{}", page.title)),
             cx.listener(move |bench, _, _, cx| {
                 bench.with_engine(cx, |engine| engine.close_tab(&close_agent, &close_tab))
             }),
             cx,
         )
+        .when_some(tab_tip, |tab, tip| tab.tooltip(ui::tooltip(tip)))
         .children(ui::spot(|| format!("desk-page-{agent}-{}", page.title)))
         .clicks(
             cx.listener(move |bench, event: &gpui_kit::ClickEvent, _, cx| {
@@ -3082,8 +3204,8 @@ fn head(
                     desks.clear_pending_artifact(&switch_agent, cx);
                     desks.turn_to_pages(&switch_agent, cx);
                 });
-                if event.click_count() >= 2 && can_promote {
-                    bench.set_tab_pinned(&switch_agent, &switch_tab, true, cx);
+                if event.click_count() >= 2 && is_preview {
+                    bench.set_tab_pinned(&switch_agent, &switch_tab, &switch_title, true, cx);
                 }
                 bench.with_engine(cx, |engine| {
                     engine.note_tab_interacted(&switch_tab);
@@ -3097,6 +3219,7 @@ fn head(
             DeskTab::Page {
                 id: page.id.clone(),
                 url: page.url.clone(),
+                artifact: artifact_menu,
             },
             None,
         )));
@@ -3496,42 +3619,59 @@ fn pages_desk(
     let artifact = opening
         .as_ref()
         .map(|pending| {
-            let listed = bench.pages.page(&pending.id).map(|page| page.title.clone());
+            let listed = bench.pages.page(&pending.id);
             let title = listed
+                .map(|page| page.title.clone())
                 .or_else(|| pending.title.clone())
                 .filter(|title| !title.is_empty())
                 .unwrap_or_else(|| t!("Artifact").to_owned());
-            (pending.id.clone(), title)
+            let group = listed
+                .filter(|page| !page.title.is_empty())
+                .map(|page| (page.agent_id.clone(), page.title.clone()));
+            (pending.id.clone(), title, group, None)
         })
         .or_else(|| {
             front.and_then(|tab| {
                 let id = page_id_of(tab.local_file.as_deref()?)?;
-                let listed = bench.pages.page(id).map(|page| page.title.clone());
-                let title = listed.unwrap_or_else(|| tab.title.clone());
+                let listed = bench.pages.page(id);
+                let title = listed
+                    .map(|page| page.title.clone())
+                    .unwrap_or_else(|| tab.title.clone());
                 let title = if title.is_empty() {
                     t!("Artifact").to_owned()
                 } else {
                     title
                 };
-                Some((id.to_owned(), title))
+                let group = tab.artifact_group.clone().or_else(|| {
+                    listed
+                        .filter(|page| !page.title.is_empty())
+                        .map(|page| (page.agent_id.clone(), page.title.clone()))
+                });
+                Some((id.to_owned(), title, group, Some(tab.id.clone())))
             })
         });
-    let title = artifact.as_ref().map(|(_, title)| title.clone());
-    let keeping = artifact.and_then(|(id, title)| keep_and_share(bench, agent, id, title, cx));
     let shown = opening
         .as_ref()
         .map(|pending| pending.id.clone())
         .or_else(|| bench.page_on_desk(agent, cx));
     let foot = shown.as_ref().map(|_| page_foot(bench, agent, cx));
     let asked = (shown.as_deref()).and_then(|page| bench.asked_about(page, agent, cx));
-    let page = bench.desks.read(cx).pages.get(agent);
     let shown_front = front.filter(|_| opening.is_none());
     let bar = second_row(cx)
-        .map(|bar| match title {
-            Some(title) => bar
-                .child(artifact_title(title, cx))
-                .children(asked.map(|call| back_to_ask(call.id, agent, cx)))
-                .children(keeping.into_iter().flatten()),
+        .map(|bar| match artifact {
+            Some((id, title, group, tab_id)) => artifact_bar::populate(
+                bar,
+                bench,
+                agent,
+                artifact_bar::ArtifactBarInput {
+                    id,
+                    title,
+                    group,
+                    tab_id,
+                    asked_call_id: asked.map(|call| call.id),
+                },
+                cx,
+            ),
             None => navigation(bar, bench, agent, shown_front, window, cx),
         })
         .children(shown_front.map(|tab| width::chip(bench, agent, &tab.id, cx)))
@@ -3548,6 +3688,7 @@ fn pages_desk(
             .glyph(13.)
             .on_click(move |_, _, cx| cx.open_url(&address))
         }));
+    let page = bench.desks.read(cx).pages.get(agent);
     let show_bar = !no_pages || opening.is_some();
     let body = div()
         .flex_1()
@@ -3773,29 +3914,6 @@ fn profile_pill(
         )
 }
 
-/// The artifact's icon and its title in front, at the start of its bar, the title in full on hover.
-fn artifact_title(title: String, cx: &App) -> impl IntoElement {
-    let t = Tokens::get(cx);
-    div()
-        .flex_1()
-        .min_w_0()
-        .pl(SPACE_1)
-        .flex()
-        .items_center()
-        .gap(SPACE_1H)
-        .child(
-            ui::icon(Icon::Presentation, 13.)
-                .text_color(t.text_tertiary)
-                .flex_none(),
-        )
-        .child(div().flex_none().text_color(t.text_tertiary).child("·"))
-        .child(
-            ui::pane_title(title.clone(), t.text_primary)
-                .flex_1()
-                .tooltip(ui::tooltip(title)),
-        )
-}
-
 /// The way from the artifact in front back to the ask linking it.
 fn back_to_ask(id: String, agent: &str, cx: &Context<Workbench>) -> impl IntoElement {
     let agent = agent.to_owned();
@@ -3803,52 +3921,6 @@ fn back_to_ask(id: String, agent: &str, cx: &Context<Workbench>) -> impl IntoEle
         .icon(Icon::Bell)
         .sized(24., 8., 12.)
         .on_click(cx.listener(move |bench, _, _, cx| bench.open_in_asks(&id, &agent, cx)))
-}
-
-/// Keep and Share for the artifact of the agent's tab in front.
-fn keep_and_share(
-    bench: &Workbench,
-    agent: &str,
-    id: String,
-    title: String,
-    cx: &mut Context<Workbench>,
-) -> Option<[IconButton; 2]> {
-    let Some(listed) = bench.pages.page(&id) else {
-        let folder = crate::calls::project_of(bench, agent)?;
-        let this = cx.weak_entity();
-        cx.defer(move |cx| {
-            let _ = this.update(cx, |bench, cx| {
-                bench.want_pages(&folder, bench.target(), cx)
-            });
-        });
-        return None;
-    };
-    let (life, shared) = (listed.life, listed.shared.is_some());
-    let kept = life == PageLife::Kept;
-    let accent = Tokens::get(cx).accent;
-    let icon = match kept {
-        true => Icon::Pin,
-        false => Icon::Timer,
-    };
-    let label = match shared {
-        true => t!("Kept while it is shared").to_owned(),
-        false => crate::pages::keep_label(life),
-    };
-    let page = id.clone();
-    let keep = IconButton::new("page-keep", icon, label)
-        .glyph(13.)
-        .when(kept, |button| button.tint(accent))
-        .disabled(shared)
-        .on_click(cx.listener(move |bench, _, _, cx| bench.keep_page(&page, !kept, cx)));
-    let label = match shared {
-        true => t!("Shared"),
-        false => t!("Share"),
-    };
-    let share = IconButton::new("page-share", Icon::Share, label)
-        .glyph(13.)
-        .when(shared, |button| button.tint(accent))
-        .on_click(cx.listener(move |bench, _, _, cx| bench.open_page_share(&id, &title, cx)));
-    Some([keep, share])
 }
 
 /// The composer over the artifacts of `agent`'s desk, made the first time an artifact shows on it.
@@ -4141,12 +4213,36 @@ fn pill(
     close: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
     cx: &App,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
+    pill_with_options(
+        id, mark, label, shown, false, at_work, None, close_spot, close, cx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pill_with_options(
+    id: SharedString,
+    mark: AnyElement,
+    label: String,
+    shown: bool,
+    italic: bool,
+    at_work: Option<(Hsla, AnyElement)>,
+    extra_action: Option<AnyElement>,
+    close_spot: Option<AnyElement>,
+    close: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
+    cx: &App,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
     let close_id = SharedString::from(format!("{id}-close"));
-    pill_face(id, mark, label, shown, at_work, true, cx).child(
+    let hover_room = if extra_action.is_some() {
+        Some(px(38.))
+    } else {
+        Some(SPACE_4)
+    };
+    pill_face(id, mark, label, shown, italic, at_work, hover_room, cx).child(
         ui::hover_actions(DESK_PILL)
             .right(px(2.))
             .top_0()
             .bottom_0()
+            .children(extra_action)
             .child(
                 div()
                     .relative()
@@ -4156,19 +4252,52 @@ fn pill(
     )
 }
 
+fn tab_pin_button(
+    id: SharedString,
+    glyph: Icon,
+    label: &'static str,
+    on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
+    cx: &App,
+) -> impl IntoElement {
+    let t = Tokens::get(cx).clone();
+    gpui_kit::base::Button::new(id)
+        .group("tab-pin")
+        .tooltip(ui::tooltip(label))
+        .accessibility_label(label)
+        .size(px(20.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(radius_2())
+        .text_color(t.text_tertiary)
+        .hover(move |style| style.text_color(t.text_primary).bg(t.surface_hover))
+        .on_click(move |event, window, cx| {
+            cx.stop_propagation();
+            on_click(event, window, cx)
+        })
+        .child(
+            ui::icon(glyph, 11.)
+                .text_color(t.text_tertiary)
+                .group_hover("tab-pin", move |style| style.text_color(t.text_primary)),
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn pill_face(
     id: SharedString,
     mark: AnyElement,
     label: String,
     shown: bool,
+    italic: bool,
     at_work: Option<(Hsla, AnyElement)>,
-    closes: bool,
+    hover_room: Option<gpui_kit::Pixels>,
     cx: &App,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     let t = Tokens::get(cx).clone();
-    // The name gives the × its room, unless the mark that gives way to it already holds it.
+    // The name gives hover actions their room, unless the mark that gives way to them already holds it.
     // Padding the tab instead would change how much of it shrinks, and so its width.
-    let gives_room = closes && at_work.is_none();
+    let room = hover_room.filter(|_| at_work.is_none());
     let rest = t.text_primary.opacity(0.05);
     let tinted = at_work.as_ref().map(|(tint, _)| *tint);
     div()
@@ -4210,22 +4339,34 @@ fn pill_face(
                 .overflow_hidden()
                 .text_ellipsis()
                 .whitespace_nowrap()
-                .when(gives_room, |name| {
-                    name.group_hover(DESK_PILL, |name| name.pr(SPACE_4))
+                .when(italic, |name| name.italic())
+                .when_some(room, |name, room| {
+                    name.group_hover(DESK_PILL, move |name| name.pr(room))
                 }),
         )
         .children(at_work.map(|(_, mark)| ui::gives_way(DESK_PILL, mark)))
 }
 
+struct ArtifactTabMenu {
+    page_id: Option<String>,
+    title: String,
+    pinned: bool,
+    local_file: Option<PathBuf>,
+}
+
 /// A tab of a desk's strip, as its menu needs it.
 enum DeskTab {
-    Page { id: String, url: String },
+    Page {
+        id: String,
+        url: String,
+        artifact: Option<ArtifactTabMenu>,
+    },
     Item(DeskItem),
     Simulator,
 }
 
 /// What right-clicking a desk's tab offers, as the Mac's desk tab menu does: a file's paths
-/// and Reveal in Finder, a page's link, then Close.
+/// and Reveal in Finder, an artifact's pin/keep/bulk-close/link controls, a page's link, then Close.
 fn tab_menu(
     bench: WeakEntity<Workbench>,
     agent: &str,
@@ -4233,7 +4374,7 @@ fn tab_menu(
     root: Option<PathBuf>,
 ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
     let agent = agent.to_owned();
-    move |popup, _, _| {
+    move |popup, _, cx| {
         let copy = |text: String, said: &'static str| {
             move |_: &gpui_kit::ClickEvent, window: &mut Window, cx: &mut App| {
                 cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
@@ -4291,15 +4432,153 @@ fn tab_menu(
                     .separator()
                     .item(close)
             }
-            DeskTab::Page { url, .. } => popup
-                .item(
-                    PopupMenuItem::new(t!("Copy Link"))
-                        .icon(Icon::Copy)
-                        .disabled(url.is_empty() || url == sikemux_browser::BLANK_URL)
-                        .on_click(copy(url.clone(), t!("Copied link"))),
-                )
-                .separator()
-                .item(close),
+            DeskTab::Page {
+                id,
+                url,
+                artifact: Some(artifact),
+            } => {
+                let (has_unpinned, other_tabs, kept, shared, share_url) = bench
+                    .upgrade()
+                    .map(|workbench| {
+                        let read = workbench.read(cx);
+                        let (has_unpinned, other_tabs) =
+                            read.desk_artifact_tab_counts(&agent, Some(id), cx);
+                        let listed = artifact
+                            .page_id
+                            .as_deref()
+                            .and_then(|page_id| read.pages.page(page_id));
+                        let kept = listed.is_some_and(|p| p.life == PageLife::Kept);
+                        let shared = listed.is_some_and(|p| p.shared.is_some());
+                        let share_url = listed
+                            .and_then(|p| p.shared.as_ref())
+                            .map(|share| share.url.clone());
+                        (has_unpinned, other_tabs, kept, shared, share_url)
+                    })
+                    .unwrap_or((false, 0, false, false, None));
+
+                let copy_target = share_url
+                    .or_else(|| {
+                        artifact
+                            .local_file
+                            .as_deref()
+                            .and_then(|path| url::Url::from_file_path(path).ok())
+                            .map(String::from)
+                    })
+                    .unwrap_or_else(|| url.clone());
+
+                let (bench_pin, agent_pin, tab_pin, title_pin) = (
+                    bench.clone(),
+                    agent.clone(),
+                    id.clone(),
+                    artifact.title.clone(),
+                );
+                let next_pinned = !artifact.pinned;
+                let pin_item = if artifact.pinned {
+                    ui::MenuRow::new(t!("Unpin tab"))
+                        .icon(Icon::PinOff)
+                        .item(cx)
+                } else {
+                    ui::MenuRow::new(t!("Pin tab"))
+                        .icon(Icon::Pin)
+                        .hint(t!("dbl-click"))
+                        .item(cx)
+                }
+                .on_click(move |_, _, cx| {
+                    let _ = bench_pin.update(cx, |bench, cx| {
+                        bench.set_tab_pinned(&agent_pin, &tab_pin, &title_pin, next_pinned, cx);
+                    });
+                });
+
+                let keep_item = artifact.page_id.as_ref().map(|page_id| {
+                    let (bench_keep, page_id) = (bench.clone(), page_id.clone());
+                    let label = if kept {
+                        t!("Kept in Artifacts")
+                    } else {
+                        t!("Keep in Artifacts")
+                    };
+                    PopupMenuItem::new(label)
+                        .icon(Icon::Bookmark)
+                        .checked(kept)
+                        .disabled(shared)
+                        .on_click(move |_, _, cx| {
+                            let _ = bench_keep
+                                .update(cx, |bench, cx| bench.keep_page(&page_id, !kept, cx));
+                        })
+                });
+
+                let (bench_others, agent_others, tab_others) =
+                    (bench.clone(), agent.clone(), id.clone());
+                let (bench_unpinned, agent_unpinned) = (bench.clone(), agent.clone());
+
+                popup
+                    .min_w(px(220.))
+                    .item(pin_item)
+                    .when_some(keep_item, |menu, item| menu.item(item))
+                    .separator()
+                    .item(
+                        PopupMenuItem::new(t!("Close other tabs"))
+                            .disabled(other_tabs == 0)
+                            .on_click(move |_, _, cx| {
+                                let _ = bench_others.update(cx, |bench, cx| {
+                                    bench.close_other_desk_tabs(&agent_others, &tab_others, cx);
+                                });
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new(t!("Close unpinned artifacts"))
+                            .disabled(!has_unpinned)
+                            .on_click(move |_, _, cx| {
+                                let _ = bench_unpinned.update(cx, |bench, cx| {
+                                    bench.close_unpinned_desk_artifacts(&agent_unpinned, cx);
+                                });
+                            }),
+                    )
+                    .separator()
+                    .item(
+                        PopupMenuItem::new(t!("Copy link"))
+                            .icon(Icon::Link)
+                            .disabled(
+                                copy_target.is_empty() || copy_target == sikemux_browser::BLANK_URL,
+                            )
+                            .on_click(copy(copy_target, t!("Copied link"))),
+                    )
+                    .item(close)
+            }
+            DeskTab::Page {
+                id,
+                url,
+                artifact: None,
+            } => {
+                let other_tabs = bench
+                    .upgrade()
+                    .map(|workbench| {
+                        workbench
+                            .read(cx)
+                            .desk_artifact_tab_counts(&agent, Some(id), cx)
+                            .1
+                    })
+                    .unwrap_or(0);
+                let (bench_others, agent_others, tab_others) =
+                    (bench.clone(), agent.clone(), id.clone());
+                popup
+                    .item(
+                        PopupMenuItem::new(t!("Copy Link"))
+                            .icon(Icon::Copy)
+                            .disabled(url.is_empty() || url == sikemux_browser::BLANK_URL)
+                            .on_click(copy(url.clone(), t!("Copied link"))),
+                    )
+                    .separator()
+                    .item(
+                        PopupMenuItem::new(t!("Close other tabs"))
+                            .disabled(other_tabs == 0)
+                            .on_click(move |_, _, cx| {
+                                let _ = bench_others.update(cx, |bench, cx| {
+                                    bench.close_other_desk_tabs(&agent_others, &tab_others, cx);
+                                });
+                            }),
+                    )
+                    .item(close)
+            }
             DeskTab::Item(DeskItem::Terminal { .. } | DeskItem::Mod(_)) | DeskTab::Simulator => {
                 popup.item(close)
             }
@@ -4393,8 +4672,9 @@ fn calls_desk(bench: &Workbench, agent: &str, cx: &mut Context<Workbench>) -> An
                 crate::calls::kind_mark(call.kind, cx),
                 crate::calls::plain_name(call),
                 Some(&call.id) == opened.as_ref(),
-                None,
                 false,
+                None,
+                None,
                 cx,
             )
             .clicks(move |_, _, cx| cards.update(cx, |cards, cx| cards.open(&id, cx))),

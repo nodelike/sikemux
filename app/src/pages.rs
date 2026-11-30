@@ -33,7 +33,6 @@ pub(crate) struct Pages {
 }
 
 /// An artifact belonging to a chat session (own or spawned worker), enriched with desk tab state.
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct SessionArtifact {
     pub(crate) id: String,
@@ -73,6 +72,10 @@ impl Pages {
 
     pub(crate) fn session_listed_for(&self, agent: &str) -> Option<&Vec<ListedPage>> {
         self.session_listed.get(agent)?.as_ref()
+    }
+
+    pub(crate) fn has_requested_session(&self, agent: &str) -> bool {
+        self.session_listed.contains_key(agent)
     }
 
     /// Page `id`, as its project's or session's list last said.
@@ -213,17 +216,20 @@ impl Workbench {
                         let session_target = bench.chat_target(&agent);
                         bench.want_session_pages(&agent, session_target, cx);
                         let files = bench.desks.read(cx).page_files.clone();
-                        Some(bench.bring_artifact_forward(
-                            &agent,
-                            resolved_title,
-                            group,
-                            pin,
-                            cx,
-                            move |_| async move { files.kept_url(&id, &page, local) },
+                        Some((
+                            resolved_title.clone(),
+                            bench.bring_artifact_forward(
+                                &agent,
+                                resolved_title,
+                                group,
+                                pin,
+                                cx,
+                                move |_| async move { files.kept_url(&id, &page, local) },
+                            ),
                         ))
                     });
                     match opening {
-                        Ok(Some(opening)) => opening.await,
+                        Ok(Some((opened_title, opening))) => opening.await.map(|()| opened_title),
                         _ => return,
                     }
                 }
@@ -236,9 +242,20 @@ impl Workbench {
                         desks.finish_opening_artifact(&agent, seq, cx);
                     });
                 }
-                if let Err(error) = opened {
-                    let note = t!("The artifact did not open: {error}", error = error);
-                    bench.notify(toast::error(note), cx);
+                match opened {
+                    Ok(opened_title) if pin => {
+                        let note = if opened_title.is_empty() {
+                            t!("Opened pinned").to_owned()
+                        } else {
+                            t!("Opened pinned · {title}", title = opened_title)
+                        };
+                        bench.notify(toast::info(note), cx);
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        let note = t!("The artifact did not open: {error}", error = error);
+                        bench.notify(toast::error(note), cx);
+                    }
                 }
             });
         })
@@ -320,8 +337,7 @@ impl Workbench {
     }
 
     /// Artifacts from `agent` and its spawned workers, ordered newest-first, enriched with open
-    /// desk tab state for Phase 2's inline artifact switcher.
-    #[allow(dead_code)]
+    /// desk tab state for the inline artifact switcher.
     pub(crate) fn session_artifacts(&self, agent: &str, cx: &App) -> Vec<SessionArtifact> {
         let desks = self.desks.read(cx);
         let strip = desks.strips.get(agent);
@@ -456,7 +472,16 @@ impl Workbench {
             true => t!("The artifact was not kept"),
             false => t!("The artifact was not let go"),
         };
-        self.report(keeping, what, |_, _, _| {}, cx);
+        let done = match keep {
+            true => t!("Kept in Artifacts"),
+            false => t!("Not kept · goes after 7 days"),
+        };
+        self.report(
+            keeping,
+            what,
+            move |bench, _, cx| bench.notify(toast::info(done), cx),
+            cx,
+        );
     }
 
     /// Draws the list again, and the desks that show one of its pages.
@@ -479,11 +504,16 @@ pub(crate) fn life_words(life: PageLife, shown_at: u64) -> String {
     }
 }
 
-/// What an open page's Keep says: how long the page has left, or that it is kept.
+/// What an open page's Bookmark button says: how long the page has left, or that it is kept.
 pub(crate) fn keep_label(life: PageLife) -> String {
     match life {
-        PageLife::Kept => t!("Kept · press to let it go").into(),
-        PageLife::WithCall => t!("Keep · goes a day after you answer").into(),
-        PageLife::Goes { at } => t!("Keep · goes in {left}", left = ui::time::left_short(at)),
+        PageLife::Kept => t!("Kept in Artifacts · press to let it go").into(),
+        PageLife::WithCall => t!("Keep in Artifacts · goes a day after you answer").into(),
+        PageLife::Goes { at } => {
+            t!(
+                "Keep in Artifacts · goes in {left}",
+                left = ui::time::left_short(at)
+            )
+        }
     }
 }
