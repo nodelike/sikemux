@@ -1,0 +1,300 @@
+package com.nodelike.sikemux.home
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import com.nodelike.sikemux.core.ActiveHostSelection
+import com.nodelike.sikemux.core.DeviceAccess
+import com.nodelike.sikemux.core.HostJoins
+import com.nodelike.sikemux.core.HostSnapshot
+import com.nodelike.sikemux.core.Hub
+import com.nodelike.sikemux.core.PairedBackdrop
+import com.nodelike.sikemux.core.PairedDevice
+import com.nodelike.sikemux.core.ProjectInfo
+import com.nodelike.sikemux.core.summarizeHostStatus
+import com.nodelike.sikemux.design.PaneBackdrop
+import com.nodelike.sikemux.design.SikemuxPalette
+import com.nodelike.sikemux.design.SikemuxSpace
+import com.nodelike.sikemux.design.SikemuxTheme
+import com.nodelike.sikemux.updates.UpdatePill
+import com.nodelike.sikemux.updates.UpdateState
+
+@Composable
+fun HomeScreen(
+    hub: Hub,
+    accountState: AccountHostsState,
+    callbacks: HomeCallbacks,
+    modifier: Modifier = Modifier,
+    hostJoins: HostJoins? = null,
+    updateState: UpdateState = UpdateState.Idle,
+    accountButton: (@Composable () -> Unit)? = null,
+    asksTabContent: (@Composable (hosts: List<UnifiedHostEntry>, singleCore: String?, scope: ProjectInfo?) -> Unit)? =
+        null,
+    artifactsTabContent: (
+        @Composable (hosts: List<UnifiedHostEntry>, singleCore: String?, scope: ProjectInfo?) -> Unit
+    )? = null,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val pairedState by hub.paired.collectAsState()
+    val selection by hub.selection.collectAsState()
+    val snapshots by hub.snapshots.collectAsState()
+
+    val foldedStore = remember(context) { FoldedGroupsStore.create(context) }
+    val toast = remember(scope) { AwayToastController(scope) }
+
+    val devices = pairedState.devices
+    val deviceCores = remember(devices) { devices.map { it.core } }
+    DisposableEffect(hub, deviceCores) {
+        val watches = deviceCores.map { hub.watch(it) }
+        onDispose { watches.forEach { it.close() } }
+    }
+
+    val hostEntries =
+        remember(devices, snapshots, accountState.hosts) {
+            buildHostEntries(devices, snapshots, accountState.hosts)
+        }
+    val unpaired =
+        remember(accountState.hosts, devices) {
+            val pairedSet = devices.mapTo(HashSet()) { it.core }
+            accountState.hosts.filter { it.key !in pairedSet }
+        }
+    val renderAccountButton: @Composable () -> Unit =
+        accountButton ?: { DefaultAvatarButton(label = accountState.accountLabel, onClick = callbacks.onOpenAccount) }
+
+    if (hostEntries.isEmpty()) {
+        EmptyHome(
+            unpaired = unpaired,
+            loaded = accountState.loaded,
+            problem = accountState.problem,
+            accountLabel = accountState.accountLabel,
+            hostJoins = hostJoins,
+            callbacks = callbacks,
+            modifier = modifier,
+            accountButton = renderAccountButton,
+        )
+        return
+    }
+
+    HomePairedContent(
+        hostEntries = hostEntries,
+        selection = selection,
+        unpaired = unpaired,
+        accountState = accountState,
+        hub = hub,
+        hostJoins = hostJoins,
+        foldedStore = foldedStore,
+        toast = toast,
+        updateState = updateState,
+        callbacks = callbacks,
+        accountButton = renderAccountButton,
+        asksTabContent = asksTabContent,
+        artifactsTabContent = artifactsTabContent,
+        modifier = modifier,
+    )
+}
+
+@Composable
+private fun HomePairedContent(
+    hostEntries: List<UnifiedHostEntry>,
+    selection: ActiveHostSelection,
+    unpaired: List<AccountHostInfo>,
+    accountState: AccountHostsState,
+    hub: Hub,
+    hostJoins: HostJoins?,
+    foldedStore: FoldedGroupsStore,
+    toast: AwayToastController,
+    updateState: UpdateState,
+    callbacks: HomeCallbacks,
+    accountButton: @Composable () -> Unit,
+    asksTabContent: (@Composable (hosts: List<UnifiedHostEntry>, singleCore: String?, scope: ProjectInfo?) -> Unit)?,
+    artifactsTabContent: (
+        @Composable (hosts: List<UnifiedHostEntry>, singleCore: String?, scope: ProjectInfo?) -> Unit
+    )?,
+    modifier: Modifier = Modifier,
+) {
+    val selectedCore = resolveSelectedCore(hostEntries, selection)
+    val visitedCores = remember { mutableStateListOf<String>() }
+    if (selectedCore != null && selectedCore !in visitedCores) visitedCores.add(selectedCore)
+    val keptCores = visitedCores.filter { c -> hostEntries.any { it.core == c } }
+
+    var searchingCore by remember { mutableStateOf<String?>(null) }
+    var hostsSheetOpen by remember { mutableStateOf(false) }
+    var manageHostCore by remember { mutableStateOf<String?>(null) }
+    var newChatPickerOpen by remember { mutableStateOf(false) }
+
+    val activeEntry = selectedCore?.let { c -> hostEntries.firstOrNull { it.core == c } }
+    val activePalette =
+        remember(activeEntry?.device?.palette, activeEntry?.view?.workspace?.palette) {
+            SikemuxPalette.fromPublished(activeEntry?.view?.workspace?.palette ?: activeEntry?.device?.palette)
+        }
+    val activeBackdrop = activeEntry?.device?.backdrop
+    val activeBackdropLook = remember(activeBackdrop?.look) { resolveBackdropLook(activeBackdrop?.look) }
+    val fullAccessHosts = remember(hostEntries) { hostEntries.filter { it.device.access == DeviceAccess.FULL } }
+
+    fun selectHostCore(nextCore: String?) {
+        searchingCore = null
+        val target = if (nextCore == null) ActiveHostSelection.All else ActiveHostSelection.Single(nextCore)
+        hub.selectHost(target)
+    }
+
+    SikemuxTheme(palette = activePalette) {
+        Box(modifier = modifier.fillMaxSize().background(SikemuxTheme.palette.ground)) {
+            if (shouldRenderBackdrop(activeEntry, activeBackdrop)) {
+                PaneBackdrop(imagePath = activeBackdrop?.image?.uri, look = activeBackdropLook)
+            }
+
+            Column(modifier = Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
+                HomeTopBar(
+                    singleHost = hostEntries.size == 1,
+                    activeEntry = activeEntry,
+                    searching = searchingCore != null && searchingCore == selectedCore,
+                    fullAccessHosts = fullAccessHosts,
+                    onSearch = { if (selectedCore != null) searchingCore = selectedCore },
+                    onNewChatSingle = { entry -> callbacks.onOpenNewChat(entry.core, entry.device.project) },
+                    onNewChatAll = {
+                        val directCore = pickDirectNewChatCore(fullAccessHosts)
+                        if (directCore != null) {
+                            callbacks.onOpenNewChat(directCore, null)
+                        } else {
+                            newChatPickerOpen = true
+                        }
+                    },
+                    onOpenHosts = {
+                        manageHostCore = null
+                        hostsSheetOpen = true
+                    },
+                    accountButton = accountButton,
+                )
+
+                if (hostEntries.size > 1) {
+                    HostSwitcher(
+                        hosts = hostEntries,
+                        selectedCore = selectedCore,
+                        onSelect = ::selectHostCore,
+                        onOpenHosts = {
+                            manageHostCore = null
+                            hostsSheetOpen = true
+                        },
+                        onManageHost = { device ->
+                            manageHostCore = device.core
+                            hostsSheetOpen = true
+                        },
+                    )
+                }
+
+                UpdatePill(
+                    state = updateState,
+                    onAction = callbacks.onUpdateAction,
+                    modifier =
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = SikemuxSpace.s4, vertical = SikemuxSpace.s1),
+                )
+
+                HomePanesContainer(
+                    hostEntries = hostEntries,
+                    selectedCore = selectedCore,
+                    keptCores = keptCores,
+                    unpaired = unpaired,
+                    searchingCore = searchingCore,
+                    hub = hub,
+                    hostJoins = hostJoins,
+                    foldedStore = foldedStore,
+                    toast = toast,
+                    callbacks = callbacks,
+                    onCloseSearch = { searchingCore = null },
+                    asksTabContent = asksTabContent,
+                    artifactsTabContent = artifactsTabContent,
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                )
+            }
+        }
+
+        if (hostsSheetOpen) {
+            HostsSheet(
+                hosts = hostEntries,
+                accountState = accountState,
+                selectedCore = selectedCore,
+                initialManageCore = manageHostCore,
+                hub = hub,
+                hostJoins = hostJoins,
+                onSelect = ::selectHostCore,
+                onOpenPairing = callbacks.onOpenPairing,
+                onOpenHostSignIn = callbacks.onOpenHostSignIn,
+                onDismiss = {
+                    hostsSheetOpen = false
+                    manageHostCore = null
+                },
+            )
+        }
+
+        if (newChatPickerOpen) {
+            NewChatHostSheet(
+                hosts = fullAccessHosts,
+                onPick = { core -> callbacks.onOpenNewChat(core, null) },
+                onDismiss = { newChatPickerOpen = false },
+            )
+        }
+    }
+}
+
+private fun buildHostEntries(
+    devices: List<PairedDevice>,
+    snapshots: Map<String, HostSnapshot>,
+    accountHosts: List<AccountHostInfo>,
+): List<UnifiedHostEntry> {
+    val accountByKey = accountHosts.associateBy { it.key }
+    return devices.map { device ->
+        val snapshot = snapshots[device.core] ?: HostSnapshot(core = device.core)
+        val status = summarizeHostStatus(snapshot, device)
+        val showOnline = status.online || (status.stale && snapshot.quietReconnect)
+        val connecting = !showOnline && status.connecting && status.problem == null
+        val name = accountByKey[device.core]?.name?.takeIf { it.isNotBlank() } ?: device.displayName
+        UnifiedHostEntry(device.core, name, device, snapshot, status, showOnline, connecting)
+    }
+}
+
+private fun resolveSelectedCore(
+    hostEntries: List<UnifiedHostEntry>,
+    selection: ActiveHostSelection,
+): String? =
+    when {
+        hostEntries.size == 1 -> hostEntries.first().core
+        selection is ActiveHostSelection.Single ->
+            selection.core.takeIf { core -> hostEntries.any { it.core == core } }
+        else -> null
+    }
+
+private fun shouldRenderBackdrop(
+    activeEntry: UnifiedHostEntry?,
+    backdrop: PairedBackdrop?,
+): Boolean {
+    if (activeEntry == null) return false
+    return backdrop == null || backdrop.texture || backdrop.image != null
+}
+
+private fun pickDirectNewChatCore(fullAccessHosts: List<UnifiedHostEntry>): String? {
+    val onlineFull = fullAccessHosts.filter { it.showOnline }
+    return when {
+        onlineFull.size == 1 -> onlineFull.first().core
+        fullAccessHosts.size == 1 -> fullAccessHosts.first().core
+        else -> null
+    }
+}

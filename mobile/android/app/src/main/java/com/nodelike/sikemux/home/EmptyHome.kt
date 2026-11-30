@@ -1,0 +1,135 @@
+package com.nodelike.sikemux.home
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import com.nodelike.sikemux.core.HostJoins
+import com.nodelike.sikemux.design.BrandMark
+import com.nodelike.sikemux.design.IconActionButton
+import com.nodelike.sikemux.design.PhoneIcons
+import com.nodelike.sikemux.design.SikemuxChip
+import com.nodelike.sikemux.design.SikemuxSpace
+import com.nodelike.sikemux.design.SikemuxTheme
+import com.nodelike.sikemux.haptics.LocalHaptics
+
+@Composable
+fun EmptyHome(
+    unpaired: List<AccountHostInfo>,
+    loaded: Boolean,
+    problem: String?,
+    accountLabel: String?,
+    hostJoins: HostJoins?,
+    callbacks: HomeCallbacks,
+    modifier: Modifier = Modifier,
+    accountButton: @Composable () -> Unit,
+) {
+    val palette = SikemuxTheme.palette
+    val typography = SikemuxTheme.typography
+    val haptics = LocalHaptics.current
+    var addingAt by remember { mutableStateOf<Int?>(null) }
+    val adding = addingAt == unpaired.size
+    val empty = unpaired.isEmpty() && loaded
+
+    Column(
+        modifier =
+            modifier
+                .fillMaxSize()
+                .background(palette.ground)
+                .statusBarsPadding(),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier =
+                Modifier
+                    .fillMaxWidth()
+                    .padding(
+                        start = SikemuxSpace.s4,
+                        end = SikemuxSpace.s2,
+                        top = SikemuxSpace.s2,
+                        bottom = SikemuxSpace.s1,
+                    ),
+        ) {
+            Text(text = "Home", style = typography.title, color = palette.ink, modifier = Modifier.weight(1f))
+            if (unpaired.isNotEmpty()) {
+                IconActionButton(
+                    onClick = {
+                        haptics.tabSwitch()
+                        addingAt = unpaired.size
+                    },
+                    contentDescription = "Pair a host",
+                    tint = palette.ink,
+                ) {
+                    BrandMark(vector = PhoneIcons.Plus, size = 20.dp, tint = palette.ink)
+                }
+            }
+            accountButton()
+        }
+
+        Column(
+            verticalArrangement = Arrangement.spacedBy(SikemuxSpace.s2h),
+            modifier =
+                Modifier
+                    .weight(1f)
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = SikemuxSpace.s4, vertical = SikemuxSpace.s2),
+        ) {
+            unpaired.forEach { host -> AccountHostCard(host = host, hostJoins = hostJoins) }
+            if (unpaired.isEmpty() && !loaded) {
+                AccountNote(problem = problem, onRetry = callbacks.onRetryAccountHosts)
+            }
+            if (empty || adding) {
+                HostSlot(onDismiss = if (adding && unpaired.isNotEmpty()) ({ addingAt = null }) else null)
+                BringItIn(accountLabel = accountLabel, onCode = { callbacks.onOpenHostSignIn(null) })
+            }
+            if (unpaired.isNotEmpty() && problem != null) {
+                AccountNote(problem = problem, onRetry = callbacks.onRetryAccountHosts)
+            }
+        }
+    }
+}
+
+@Composable
+fun AccountNote(
+    problem: String?,
+    onRetry: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val palette = SikemuxTheme.palette
+    val typography = SikemuxTheme.typography
+    Row(
+        horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s2h, Alignment.CenterHorizontally),
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = modifier.fillMaxWidth().padding(vertical = SikemuxSpace.s6, horizontal = SikemuxSpace.s2),
+    ) {
+        if (problem == null) WorkingSquares()
+        Text(
+            text =
+                if (problem != null) {
+                    "Couldn't list the hosts on your account."
+                } else {
+                    "Looking for hosts on your account"
+                },
+            style = typography.meta,
+            color = palette.tertiary,
+            textAlign = TextAlign.Center,
+        )
+        if (problem != null) SikemuxChip(title = "Try again", onClick = onRetry)
+    }
+}
