@@ -13,10 +13,6 @@ pub trait Host: Send + Sync + 'static {
     fn cache_dir(&self) -> Option<PathBuf>;
     /// Where a recording goes when the agent names no path.
     fn videos_dir(&self) -> Option<PathBuf>;
-    /// The `:root` rule of the window's theme for agent-drawn pages.
-    fn page_theme(&self) -> String {
-        String::new()
-    }
     /// An agent's strip changed: its tabs, their pages or which one is shown.
     fn tabs_changed(&self);
     fn downloaded(&self, download: &BrowserDownload);

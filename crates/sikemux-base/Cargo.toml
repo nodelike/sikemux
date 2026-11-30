@@ -9,6 +9,7 @@ description = "What the core shares with the browser, simulator and voice crates
 base64.workspace = true
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 hex = "0.4"
+pulldown-cmark = { version = "0.13", default-features = false }
 regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["form", "gzip", "json", "query", "rustls-no-provider", "stream"] }
 serde = { version = "1", features = ["derive", "rc"] }

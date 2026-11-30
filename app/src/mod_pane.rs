@@ -359,7 +359,7 @@ impl ModPane {
             .unwrap_or_else(|_| "{}".to_owned())
             .replace('<', "\\u003c");
         let bridge = format!("({BRIDGE})({kept});");
-        let html = sikemux_base::pages::themed(html, &theme_rule(cx), Some(&bridge));
+        let html = sikemux_base::pages::themed_panel(html, &theme_rule(cx), Some(&bridge));
         if let Some(page) = &self.page {
             page.show(&html);
             return;

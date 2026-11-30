@@ -456,11 +456,6 @@ impl Desks {
             folder: home
                 .as_ref()
                 .map(|home| home.join(sikemux_base::pages::FOLDER).join("tabs")),
-            theme: Mutex::new(
-                cx.try_global::<Tokens>()
-                    .map(desk_theme)
-                    .unwrap_or_default(),
-            ),
             ground: Mutex::new(
                 cx.try_global::<Tokens>()
                     .map(crate::theme::page_ground_rgb)
@@ -482,7 +477,6 @@ impl Desks {
         let theming = cx.observe_global::<Tokens>({
             let page_files = page_files.clone();
             move |_, cx| {
-                *page_files.theme.locked() = desk_theme(Tokens::get(cx));
                 *page_files.ground.locked() = crate::theme::page_ground_rgb(Tokens::get(cx));
             }
         });
@@ -1087,10 +1081,6 @@ impl Host for DeskHost {
         Some(sikemux_process::paths::home()?.join("Movies"))
     }
 
-    fn page_theme(&self) -> String {
-        self.pages.theme()
-    }
-
     fn tabs_changed(&self) {
         let _ = self.heard.send(Heard::Tabs);
     }
@@ -1115,10 +1105,9 @@ impl Host for DeskHost {
     }
 }
 
-/// Where the pages agents show on their desks are kept, drawn in the window's theme.
+/// Where the pages agents show on their desks are kept.
 pub(crate) struct PageFiles {
     folder: Option<PathBuf>,
-    theme: Mutex<String>,
     /// What a tab's page shows until it draws, on Linux.
     ground: Mutex<[u8; 3]>,
     engine: OnceLock<Weak<BrowserManager>>,
@@ -1126,8 +1115,8 @@ pub(crate) struct PageFiles {
 
 impl PageFiles {
     /// An address for a page the core keeps, with the videos and sounds in `media` beside it.
-    /// Local pages are served straight from the core's folder with the window's theme applied on
-    /// serve; remote pages are staged into the tab folder and swept once closed.
+    /// Local pages are served straight from the core's folder; remote pages are staged into the
+    /// tab folder and swept once closed.
     pub(crate) fn kept_url(
         &self,
         id: &str,
@@ -1138,7 +1127,7 @@ impl PageFiles {
         let engine = self.engine()?;
         if local {
             if let Some(path) = page.path.as_deref().filter(|path| path.is_file()) {
-                return engine.themed_page_url(path, media, page.written_in.as_deref());
+                return engine.local_page_url(path, media, page.written_in.as_deref());
             }
             if page.html.is_empty() {
                 return Err("that page is gone".into());
@@ -1151,7 +1140,7 @@ impl PageFiles {
         std::fs::create_dir_all(folder).map_err(|error| error.to_string())?;
         let path = folder.join(format!("{id}.html"));
         std::fs::write(&path, &page.html).map_err(|error| error.to_string())?;
-        engine.themed_page_url(&path, media, page.written_in.as_deref())
+        engine.local_page_url(&path, media, page.written_in.as_deref())
     }
 
     /// Removes staged tab HTML files and old previews that no open tab serves.
@@ -1180,22 +1169,12 @@ impl PageFiles {
         }
     }
 
-    /// The `:root` rule of the theme pages are drawn in.
-    pub(crate) fn theme(&self) -> String {
-        self.theme.locked().clone()
-    }
-
     pub(crate) fn engine(&self) -> Result<Arc<BrowserManager>, String> {
         self.engine
             .get()
             .and_then(Weak::upgrade)
             .ok_or_else(|| "the browser has stopped".into())
     }
-}
-
-/// A tab has nothing behind it, so its pages draw the window's surface themselves.
-fn desk_theme(t: &Tokens) -> String {
-    crate::theme::page_rule(t, Some(crate::theme::page_ground(t)))
 }
 
 /// Where a desk's page shows: the engine lays the agent's tab in front over the frame.

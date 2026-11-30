@@ -482,8 +482,13 @@ pub fn build(
             size as f64 / MIB as f64
         ));
     }
-    let html = std::fs::read_to_string(source)
+    let raw = std::fs::read_to_string(source)
         .map_err(|_| format!("{} is not UTF-8 text", source.display()))?;
+    let html = if is_markdown_source(source) {
+        crate::markdown_page::render(&raw)
+    } else {
+        raw
+    };
     let folder = source.parent().unwrap_or(Path::new("/"));
     let mut inlined = HashMap::<String, String>::new();
     let mut missing = Vec::new();
@@ -546,13 +551,14 @@ pub fn build(
             missing.join(", ")
         ));
     }
+    let page = prepare(&page);
     if page.len() > MAX_PAGE_BYTES {
         return Err(format!(
             "with its pictures and fonts inlined the page is {:.1} MiB; the limit is 15 MiB. Each mention of a file inlines it again, so name a big picture once, and use smaller pictures and fonts",
             page.len() as f64 / MIB as f64
         ));
     }
-    Ok(page.into_owned())
+    Ok(page)
 }
 
 fn resolve(folder: &Path, reference: &str) -> PathBuf {
@@ -753,9 +759,73 @@ pub fn title(dir: &Path, id: &str) -> Option<String> {
     })
 }
 
-const BASE_CSS: &str = "html{background:var(--background,Canvas);color:var(--foreground,CanvasText);font-family:var(--font-sans,system-ui);font-size:14px;line-height:1.5;-webkit-font-smoothing:antialiased;-webkit-text-size-adjust:100%}html[data-sikemux-framed]{background:transparent;overflow:hidden!important}body{margin:0}code,kbd,pre,samp{font-family:var(--font-mono,ui-monospace)}";
+const PANEL_BASE_CSS: &str = "html{background:var(--background,Canvas);color:var(--foreground,CanvasText);font-family:var(--font-sans,system-ui);font-size:14px;line-height:1.5;-webkit-font-smoothing:antialiased;-webkit-text-size-adjust:100%}html[data-sikemux-framed]{background:transparent;overflow:hidden!important}body{margin:0}code,kbd,pre,samp{font-family:var(--font-mono,ui-monospace)}";
 
-/// The window's theme as the `:root` rule pages style against. Only custom
+/// Palette-neutral cascade base reset for HTML artifacts: zero hardcoded colors so any light or
+/// dark palette the author chooses shines through, while unlayered author CSS overrides every rule.
+const ARTIFACT_BASE_CSS: &str = concat!(
+    "@layer sikemux{",
+    "*,*::before,*::after{box-sizing:border-box}",
+    "html{-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale;-webkit-text-size-adjust:100%;font-family:system-ui,-apple-system,BlinkMacSystemFont,\"Segoe UI\",Roboto,sans-serif;line-height:1.6;tab-size:4}",
+    "body{margin:0;overflow-wrap:break-word}",
+    "h1,h2,h3,h4,h5,h6{line-height:1.25;letter-spacing:-0.015em;text-wrap:balance}",
+    "p,li{text-wrap:pretty}",
+    "img,svg,video,canvas{max-width:100%}",
+    "img,video{height:auto}",
+    "a{color:inherit;text-underline-offset:0.18em;text-decoration-thickness:1px;text-decoration-color:color-mix(in oklab,currentColor 40%,transparent)}",
+    "a:hover{text-decoration-color:currentColor}",
+    "hr{border:0;border-top:1px solid color-mix(in oklab,currentColor 14%,transparent);margin:1.75em 0}",
+    "blockquote{margin:1.25em 0;padding:0.25em 0 0.25em 1em;border-left:2px solid color-mix(in oklab,currentColor 24%,transparent)}",
+    "code,kbd,pre,samp{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}",
+    ":not(pre)>code{font-size:0.88em;padding:0.15em 0.38em;border-radius:4px;background:color-mix(in oklab,currentColor 7%,transparent)}",
+    "pre{overflow-x:auto;padding:0.9em 1.05em;border-radius:8px;background:color-mix(in oklab,currentColor 5%,transparent);border:1px solid color-mix(in oklab,currentColor 12%,transparent);line-height:1.5;font-size:0.88em}",
+    "pre code{background:transparent;padding:0;font-size:inherit}",
+    "table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}",
+    "th,td{padding:0.55em 0.75em;text-align:left;vertical-align:top;border-bottom:1px solid color-mix(in oklab,currentColor 14%,transparent)}",
+    "thead th{font-weight:600;font-size:0.86em;border-bottom:1px solid color-mix(in oklab,currentColor 26%,transparent)}",
+    "tbody tr:hover{background:color-mix(in oklab,currentColor 3.5%,transparent)}",
+    "td,th,time,[data-num]{font-variant-numeric:tabular-nums}",
+    "details{border-top:1px solid color-mix(in oklab,currentColor 14%,transparent);border-bottom:1px solid color-mix(in oklab,currentColor 14%,transparent);padding:0.55em 0}",
+    "details+details{border-top:0}",
+    "summary{cursor:pointer;font-weight:500;list-style:none;display:flex;align-items:center;gap:0.5em;user-select:none}",
+    "summary::-webkit-details-marker{display:none}",
+    "summary::before{content:\"\";width:0.42em;height:0.42em;border-right:1.5px solid color-mix(in oklab,currentColor 55%,transparent);border-bottom:1.5px solid color-mix(in oklab,currentColor 55%,transparent);transform:rotate(-45deg);transition:transform 140ms ease;flex:none;margin-right:0.15em}",
+    "details[open]>summary::before{transform:rotate(45deg)}",
+    "details[open]>summary{margin-bottom:0.65em}",
+    "button,input,select,textarea{font:inherit;color:inherit;letter-spacing:inherit}",
+    "button,input:not([type=\"checkbox\"]):not([type=\"radio\"]):not([type=\"range\"]):not([type=\"color\"]),select,textarea{border:1px solid color-mix(in oklab,currentColor 20%,transparent);border-radius:6px;background:color-mix(in oklab,currentColor 3.5%,transparent);padding:0.42em 0.72em;line-height:1.4}",
+    "button{cursor:pointer}",
+    "button:hover:not(:disabled){background:color-mix(in oklab,currentColor 7%,transparent);border-color:color-mix(in oklab,currentColor 30%,transparent)}",
+    "button:disabled,input:disabled,select:disabled,textarea:disabled{opacity:0.5;cursor:not-allowed}",
+    "select:not([multiple]):not([size]){appearance:none;-webkit-appearance:none;padding-right:2em;background-image:linear-gradient(45deg,transparent 50%,currentColor 50%),linear-gradient(135deg,currentColor 50%,transparent 50%);background-position:calc(100% - 0.95em) 50%,calc(100% - 0.65em) 50%;background-size:0.32em 0.32em,0.32em 0.32em;background-repeat:no-repeat}",
+    ":focus-visible{outline:2px solid color-mix(in oklab,currentColor 45%,transparent);outline-offset:2px}",
+    "*{scrollbar-width:thin;scrollbar-color:color-mix(in oklab,currentColor 22%,transparent) transparent}",
+    "::-webkit-scrollbar{width:8px;height:8px}::-webkit-scrollbar-track{background:transparent}::-webkit-scrollbar-thumb{background:color-mix(in oklab,currentColor 22%,transparent);border-radius:999px;border:2px solid transparent;background-clip:content-box}",
+    "}"
+);
+
+fn is_markdown_source(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown"))
+}
+
+fn head_prefix(html: &str, max_bytes: usize) -> &str {
+    let limit = html.len().min(max_bytes);
+    let end = (0..=limit)
+        .rev()
+        .find(|&i| html.is_char_boundary(i))
+        .unwrap_or(0);
+    html.get(..end).unwrap_or(html)
+}
+
+fn has_raw_opt_out(html: &str) -> bool {
+    head_prefix(html, 2048)
+        .to_ascii_lowercase()
+        .contains("data-sikemux-raw")
+}
+
+/// The window's theme as the `:root` rule host panels style against. Only custom
 /// property names pass, and no value can close the rule or the style element.
 pub fn theme_rule(dark: bool, variables: &BTreeMap<String, String>) -> String {
     let mut rule = format!(
@@ -795,14 +865,36 @@ pub fn network_closed(html: &str, origins: &[String]) -> String {
     )
 }
 
-/// A page as a window shows it: `theme`, a [`theme_rule`], and the base styles
-/// ahead of everything the agent wrote, with the window's own `script` first.
-pub fn themed(html: &str, theme: &str, script: Option<&str>) -> String {
+/// A host UI panel (such as a Mod panel) wearing Sikemux's live theme, ahead of its own markup.
+pub fn themed_panel(html: &str, theme: &str, script: Option<&str>) -> String {
     let script = script.map_or_else(String::new, |script| format!("<script>{script}</script>"));
     let markup = format!(
-        "<meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><style id=\"sikemux-theme\">{theme}</style><style>{BASE_CSS}</style>{script}"
+        "<meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><style id=\"sikemux-theme\">{theme}</style><style>{PANEL_BASE_CSS}</style>{script}"
     );
     insert_head(html, &markup)
+}
+
+/// Prepares an artifact document with UTF-8/viewport metadata and the palette-neutral
+/// `@layer sikemux` base reset (skipped when `<html data-sikemux-raw>` opts out).
+pub fn prepare(html: &str) -> String {
+    let prefix_lower = head_prefix(html, 8192).to_ascii_lowercase();
+    let mut head = String::new();
+    if !prefix_lower.contains("charset=") && !prefix_lower.contains("charset =") {
+        head.push_str("<meta charset=\"utf-8\">");
+    }
+    if !prefix_lower.contains("name=\"viewport\"") && !prefix_lower.contains("name='viewport'") {
+        head.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">");
+    }
+    if !has_raw_opt_out(html) && !prefix_lower.contains("id=\"sikemux-base\"") {
+        head.push_str("<style id=\"sikemux-base\">");
+        head.push_str(ARTIFACT_BASE_CSS);
+        head.push_str("</style>");
+    }
+    if head.is_empty() {
+        html.to_owned()
+    } else {
+        insert_head(html, &head)
+    }
 }
 
 /// Resolves a relative URL reference inside `root`, refusing absolute URLs, traversal and hidden names.

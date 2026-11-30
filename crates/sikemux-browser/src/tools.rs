@@ -56,8 +56,134 @@ const MAX_UPLOAD_FILES: usize = 20;
 const DRAG_STEPS: u32 = 12;
 const DRAG_STEP_DELAY: Duration = Duration::from_millis(16);
 const NARROW_VIEWPORT: u64 = 700;
+const PAGE_PREVIEW_WIDTH: u64 = 1120;
+const PAGE_PREVIEW_HEIGHT: u64 = 800;
 const PAGE_VIEWPORT_HEIGHT: u64 = 600;
 const PAGE_SCRIPT_LIMIT: Duration = Duration::from_secs(20);
+const PREVIEW_LINT_SCRIPT: &str = r#"
+    const warnings = [];
+    const doc = document.documentElement;
+    const sw = doc ? doc.scrollWidth : 0;
+    const cw = doc ? doc.clientWidth : 0;
+    if (cw > 0 && sw > cw + 2) {
+        warnings.push({ kind: "horizontalOverflow", scrollWidth: sw, clientWidth: cw, overflowPx: sw - cw });
+    }
+    if (document.fonts) {
+        const failed = [];
+        for (const f of document.fonts) {
+            if (f.status === "error") {
+                const name = String(f.family || "").replace(/^["']|["']$/g, "");
+                if (name && !failed.includes(name)) failed.push(name);
+            }
+        }
+        if (failed.length) warnings.push({ kind: "failedFonts", fonts: failed });
+    }
+    const parseColor = (s) => {
+        const m = String(s || "").match(/rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:[,/\s]+([\d.]+))?\s*\)/);
+        if (!m) return null;
+        return [+m[1], +m[2], +m[3], m[4] === undefined ? 1 : +m[4]];
+    };
+    const blend = (fg, bg) => {
+        const a = fg[3];
+        return [fg[0] * a + bg[0] * (1 - a), fg[1] * a + bg[1] * (1 - a), fg[2] * a + bg[2] * (1 - a), 1];
+    };
+    const lum = ([r, g, b]) => {
+        const c = [r, g, b].map((v) => {
+            const n = v / 255;
+            return n <= 0.03928 ? n / 12.92 : Math.pow((n + 0.055) / 1.055, 2.4);
+        });
+        return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+    };
+    const contrast = (a, b) => {
+        const l1 = lum(a), l2 = lum(b);
+        return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+    };
+    const effectiveBg = (el) => {
+        const layers = [];
+        for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
+            const c = parseColor(getComputedStyle(cur).backgroundColor);
+            if (c && c[3] > 0) {
+                layers.push(c);
+                if (c[3] >= 0.999) break;
+            }
+        }
+        let bg = [255, 255, 255, 1];
+        for (let i = layers.length - 1; i >= 0; i--) bg = blend(layers[i], bg);
+        return bg;
+    };
+    const isHidden = (el) => {
+        for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
+            if (cur.hidden) return true;
+            const cs = getComputedStyle(cur);
+            if (cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity) < 0.05) return true;
+            const parent = cur.parentElement;
+            if (parent && parent.tagName === "DETAILS" && !parent.open && cur.tagName !== "SUMMARY") return true;
+        }
+        return false;
+    };
+    let lowContrastCount = 0;
+    const lowContrastSamples = [];
+    const seen = new Set();
+    let unfoldedWords = 0;
+    if (document.body) {
+        const skip = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE", "SVG"]);
+        const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+        let node;
+        let checked = 0;
+        while ((node = walker.nextNode())) {
+            const txt = (node.nodeValue || "").trim();
+            if (!txt) continue;
+            const el = node.parentElement;
+            if (!el || skip.has(el.tagName) || el.closest("script,style,noscript,template,svg")) continue;
+            if (isHidden(el)) continue;
+            unfoldedWords += txt.split(/\s+/).filter(Boolean).length;
+            if (checked < 400 && !seen.has(el)) {
+                seen.add(el);
+                checked++;
+                const r = el.getBoundingClientRect();
+                if (r.width >= 1 && r.height >= 1) {
+                    const cs = getComputedStyle(el);
+                    const fgRaw = parseColor(cs.color);
+                    if (fgRaw) {
+                        const bg = effectiveBg(el);
+                        const fg = blend(fgRaw, bg);
+                        const ratio = contrast(fg, bg);
+                        if (ratio < 3.0) {
+                            lowContrastCount++;
+                            if (lowContrastSamples.length < 3) {
+                                lowContrastSamples.push({
+                                    text: txt.slice(0, 48),
+                                    contrast: Math.round(ratio * 100) / 100,
+                                    color: cs.color,
+                                    background: `rgb(${Math.round(bg[0])}, ${Math.round(bg[1])}, ${Math.round(bg[2])})`
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        const unstyled = [];
+        const controls = document.body.querySelectorAll('select, input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]), textarea, button');
+        for (const el of controls) {
+            if (isHidden(el)) continue;
+            const r = el.getBoundingClientRect();
+            if (r.width < 1 || r.height < 1) continue;
+            const cs = getComputedStyle(el);
+            const app = cs.appearance || cs.webkitAppearance || "";
+            const rawSelect = el.tagName === "SELECT" && !el.multiple && !(el.size > 1) && app !== "none";
+            const rawBevel = el.tagName !== "SELECT" && (cs.borderTopStyle === "inset" || cs.borderTopStyle === "outset");
+            if (rawSelect || rawBevel) unstyled.push(el.tagName.toLowerCase());
+        }
+        if (unstyled.length) {
+            warnings.push({ kind: "unstyledControls", count: unstyled.length, tags: Array.from(new Set(unstyled)) });
+        }
+    }
+    if (lowContrastCount > 0) {
+        warnings.push({ kind: "lowContrast", count: lowContrastCount, samples: lowContrastSamples });
+    }
+    return JSON.stringify({ unfoldedWords, warnings });
+"#;
 
 /// A write a page is about to make to a site, put to the core before it goes: what it does,
 /// the site's origin, and what it does with each address's query, which only the check of
@@ -1592,7 +1718,7 @@ async fn run(
             let width = params
                 .get("width")
                 .and_then(Value::as_u64)
-                .unwrap_or(crate::REPLY_COLUMN_WIDTH as u64);
+                .unwrap_or(PAGE_PREVIEW_WIDTH);
             let written_in = source.parent().unwrap_or(&source).to_path_buf();
             let html = tokio::task::spawn_blocking(move || {
                 let root_refs: Vec<&std::path::Path> = roots.iter().map(PathBuf::as_path).collect();
@@ -1600,17 +1726,17 @@ async fn run(
             })
             .await
             .map_err(|error| error.to_string())??;
-            let themed = sikemux_base::pages::themed(&html, &manager.host().page_theme(), None);
+            let prepared = sikemux_base::pages::prepare(&html);
             let preview_page = manager.temporary_page(
                 &format!("preview-{}.html", agent_id.replace(':', "-")),
-                themed,
+                prepared,
                 Some(&written_in),
             )?;
             let mut preview = crate::preview::Preview::open(
                 manager.host(),
                 agent_id,
                 preview_page.url(),
-                (width as f64, PAGE_VIEWPORT_HEIGHT as f64),
+                (width as f64, PAGE_PREVIEW_HEIGHT as f64),
                 crate::user_agent(),
                 true,
             )?;
@@ -1650,11 +1776,28 @@ async fn run(
             };
             let content_height = call(view, "contentHeight", &[]).await?;
             let console = read_records(view, "console", &[Value::Null, json!(false)]).await?;
+            let lint = native::run_helper(view, PREVIEW_LINT_SCRIPT)
+                .await
+                .ok()
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
             let mut result = json!({
                 "width": width,
+                "viewportHeight": PAGE_PREVIEW_HEIGHT,
                 "contentHeight": content_height,
                 "console": console,
             });
+            if let Some(lint) = lint.as_ref().and_then(Value::as_object) {
+                if let Some(words) = lint.get("unfoldedWords") {
+                    put(&mut result, "unfoldedWords", words.clone());
+                }
+                if let Some(warnings) = lint
+                    .get("warnings")
+                    .and_then(Value::as_array)
+                    .filter(|w| !w.is_empty())
+                {
+                    put(&mut result, "warnings", Value::Array(warnings.clone()));
+                }
+            }
             if let Some(ran) = ran {
                 put(&mut result, "script", ran);
             }
@@ -1693,20 +1836,25 @@ async fn run(
                 );
                 return Ok(result);
             }
-            let page_height = call(view, "pageHeight", &[])
-                .await?
-                .as_f64()
-                .ok_or("the page did not report its height")?;
-            let image = screenshot(view, Some(page_height), None).await?;
+            let full_page = params.get("fullPage").and_then(Value::as_bool) == Some(true);
+            let image = if full_page {
+                let page_height = call(view, "pageHeight", &[])
+                    .await?
+                    .as_f64()
+                    .ok_or("the page did not report its height")?;
+                if page_height > MAX_PAGE_HEIGHT {
+                    put(&mut result, "cutAt", json!(MAX_PAGE_HEIGHT));
+                }
+                screenshot(view, Some(page_height), None).await?
+            } else {
+                screenshot(view, None, None).await?
+            };
             put(&mut result, "mimeType", json!("image/jpeg"));
             put(
                 &mut result,
                 "data",
                 json!(base64::engine::general_purpose::STANDARD.encode(&image)),
             );
-            if page_height > MAX_PAGE_HEIGHT {
-                put(&mut result, "cutAt", json!(MAX_PAGE_HEIGHT));
-            }
             Ok(result)
         }
         _ => Err("unknown browser method".into()),

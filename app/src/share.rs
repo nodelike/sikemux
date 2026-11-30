@@ -201,7 +201,7 @@ impl Workbench {
                         lifetime_ms,
                         anyone,
                         told: true,
-                        theme: self.desks.read(cx).page_files.theme(),
+                        theme: String::new(),
                     });
                 Box::pin(async move { asked.await.map(|share| (share.url.clone(), Some(share))) })
             }

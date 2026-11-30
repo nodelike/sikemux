@@ -18,8 +18,6 @@ use sikemux_base::http::{content_type, parse_range, percent_decode};
 const MAX_SHARES: usize = 64;
 const MAX_REQUEST_HEAD: usize = 16 * 1024;
 
-pub type ThemeProvider = Arc<dyn Fn() -> String + Send + Sync>;
-
 /// An in-memory page served over loopback until dropped.
 pub struct TemporaryPage {
     url: String,
@@ -43,7 +41,6 @@ struct Share {
     token: String,
     media: Option<(String, PathBuf)>,
     written_in: Option<PathBuf>,
-    themed: bool,
     /// Dropping it stops the share's server.
     _stop: tokio::sync::oneshot::Sender<()>,
 }
@@ -63,19 +60,7 @@ impl LocalFiles {
         media: Option<&Path>,
         written_in: Option<&Path>,
     ) -> Result<String, String> {
-        self.page_url_with(path, None, media, written_in, None)
-    }
-
-    /// Like [`Self::page_url`], injecting `theme` into the served HTML document on the fly so no
-    /// themed copy has to be written to disk.
-    pub fn themed_page_url(
-        &self,
-        path: &Path,
-        media: Option<&Path>,
-        written_in: Option<&Path>,
-        theme: ThemeProvider,
-    ) -> Result<String, String> {
-        self.page_url_with(path, None, media, written_in, Some(theme))
+        self.page_url_within(path, None, media, written_in)
     }
 
     pub fn page_url_within(
@@ -84,17 +69,6 @@ impl LocalFiles {
         allowed_roots: Option<&[PathBuf]>,
         media: Option<&Path>,
         written_in: Option<&Path>,
-    ) -> Result<String, String> {
-        self.page_url_with(path, allowed_roots, media, written_in, None)
-    }
-
-    fn page_url_with(
-        &self,
-        path: &Path,
-        allowed_roots: Option<&[PathBuf]>,
-        media: Option<&Path>,
-        written_in: Option<&Path>,
-        theme: Option<ThemeProvider>,
     ) -> Result<String, String> {
         let resolved = if path.exists() {
             path.to_path_buf()
@@ -150,7 +124,8 @@ impl LocalFiles {
         if name.starts_with('.') {
             return Err("hidden files are not shown in a tab".into());
         }
-        let only = (theme.is_some() || !serves_its_folder(&root)).then(|| path.clone());
+        let only = (sikemux_base::pages::page_id_of(&path).is_some() || !serves_its_folder(&root))
+            .then(|| path.clone());
         let media = media.and_then(|media| {
             let name = media.file_name()?.to_string_lossy().into_owned();
             Some((name, sikemux_process::files::real_path(media).ok()?))
@@ -158,7 +133,7 @@ impl LocalFiles {
         let written_in = written_in
             .and_then(|folder| sikemux_process::files::real_path(folder).ok())
             .filter(|folder| !is_broad(folder));
-        let (port, token) = self.share(&root, only, media, written_in, theme)?;
+        let (port, token) = self.share(&root, only, media, written_in)?;
         let mut url =
             Url::parse(&format!("http://127.0.0.1:{port}/")).map_err(|error| error.to_string())?;
         url.path_segments_mut()
@@ -195,7 +170,6 @@ impl LocalFiles {
             memory: Some((name.to_owned(), Arc::new(html))),
             media: None,
             written_in,
-            theme: None,
             token: token.clone(),
             port,
         };
@@ -256,14 +230,10 @@ impl LocalFiles {
         only: Option<PathBuf>,
         media: Option<(String, PathBuf)>,
         written_in: Option<PathBuf>,
-        theme: Option<ThemeProvider>,
     ) -> Result<(u16, String), String> {
         let key = only.clone().unwrap_or_else(|| root.to_path_buf());
-        let themed = theme.is_some();
         let mut shares = self.shares.locked();
-        let same = |share: &&Share| {
-            share.media == media && share.written_in == written_in && share.themed == themed
-        };
+        let same = |share: &&Share| share.media == media && share.written_in == written_in;
         if let Some(share) = shares.get(&key).filter(same) {
             return Ok((share.port, share.token.clone()));
         }
@@ -289,7 +259,6 @@ impl LocalFiles {
             memory: None,
             media: media.clone(),
             written_in: written_in.clone(),
-            theme,
             token: token.clone(),
             port,
         };
@@ -308,7 +277,6 @@ impl LocalFiles {
             token: token.clone(),
             media,
             written_in,
-            themed,
             _stop: stop,
         };
         shares.insert(key, share);
@@ -375,7 +343,6 @@ struct Folder {
     /// A folder's name and where it is, served whole under that name.
     media: Option<(String, PathBuf)>,
     written_in: Option<PathBuf>,
-    theme: Option<ThemeProvider>,
     token: String,
     port: u16,
 }
@@ -383,7 +350,6 @@ struct Folder {
 #[derive(Debug, PartialEq)]
 enum Answer {
     File(PathBuf),
-    ThemedFile(PathBuf),
     Bytes(Arc<Vec<u8>>, &'static str),
     Redirect(String),
     Refused(u16),
@@ -421,37 +387,6 @@ impl Folder {
                     }
                 }
                 send_file(&mut stream, &path, request.range, head_only).await
-            }
-            Answer::ThemedFile(path) => {
-                let theme = self.theme.as_ref().map(|provider| provider());
-                if let (Some(theme), Ok(html)) = (theme, sikemux_base::pages::read_file_html(&path))
-                {
-                    let body = if html.contains("id=\"sikemux-theme\"") {
-                        html
-                    } else {
-                        sikemux_base::pages::themed(&html, &theme, None)
-                    };
-                    let kind = if sikemux_base::pages::is_compressed_page(&path) {
-                        "text/html; charset=utf-8"
-                    } else {
-                        content_type(&path)
-                    };
-                    send_bytes(&mut stream, body.as_bytes(), kind, request.range, head_only).await
-                } else if sikemux_base::pages::is_compressed_page(&path) {
-                    if let Ok(html) = sikemux_base::pages::read_file_html(&path) {
-                        return send_bytes(
-                            &mut stream,
-                            html.as_bytes(),
-                            "text/html; charset=utf-8",
-                            request.range,
-                            head_only,
-                        )
-                        .await;
-                    }
-                    send_file(&mut stream, &path, request.range, head_only).await
-                } else {
-                    send_file(&mut stream, &path, request.range, head_only).await
-                }
             }
             Answer::Bytes(bytes, kind) => {
                 send_bytes(&mut stream, &bytes, kind, request.range, head_only).await
@@ -548,14 +483,6 @@ impl Folder {
             return Answer::Refused(404);
         };
         if found.is_file() {
-            let matches_only = self.only.as_deref().is_some_and(|only| {
-                only == found.as_path()
-                    || sikemux_base::pages::page_id_of(only)
-                        .is_some_and(|id| sikemux_base::pages::page_id_of(&found) == Some(id))
-            });
-            if self.theme.is_some() && matches_only {
-                return Answer::ThemedFile(found);
-            }
             return Answer::File(found);
         }
         if !path.ends_with('/') {
@@ -776,7 +703,6 @@ mod tests {
             memory: None,
             media: None,
             written_in: None,
-            theme: None,
             token: "t0k".into(),
             port: 4000,
         };
@@ -924,7 +850,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn compressed_pages_are_decompressed_and_themed_over_loopback() {
+    async fn compressed_pages_are_decompressed_over_loopback() {
         let dir = tempfile::tempdir().unwrap();
         let pages = dir.path().join("pages");
         let source = dir.path().join("card.html");
@@ -936,11 +862,8 @@ mod tests {
         assert!(!legacy_path.exists());
 
         let files = LocalFiles::default();
-        let theme: ThemeProvider = Arc::new(|| ":root{color-scheme:dark;}".to_owned());
         // Opening via legacy `.html` path resolves transparently to `.html.zst`.
-        let url = files
-            .themed_page_url(&legacy_path, None, None, theme)
-            .unwrap();
+        let url = files.page_url(&legacy_path, None, None).unwrap();
         let parsed = Url::parse(&url).unwrap();
         let port = parsed.port().unwrap();
         let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
@@ -956,7 +879,7 @@ mod tests {
             response.contains("Content-Type: text/html; charset=utf-8"),
             "{response}"
         );
-        assert!(response.contains("id=\"sikemux-theme\""), "{response}");
+        assert!(!response.contains("id=\"sikemux-theme\""), "{response}");
         assert!(response.contains("<p>zstd page</p>"), "{response}");
     }
 }

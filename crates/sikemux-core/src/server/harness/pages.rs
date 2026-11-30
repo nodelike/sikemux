@@ -414,16 +414,11 @@ pub(crate) async fn share_page(core: &Core, params: SharePageParams) -> CoreResu
     let (_, dir) = pages_dir(core)?;
     let index = core.harness().page_index.clone();
     let initial = read_shared(index.clone(), dir.clone(), params.id.clone()).await?;
-    let theme = if params.theme.trim().is_empty() {
-        sikemux_corekit::themes::page_theme_rule(&core.look().palette())
-    } else {
-        params.theme
-    };
     let (link, existing) = match initial.link {
         Some(link) => (
             page_index::Link {
                 anyone: params.anyone,
-                theme,
+                theme: String::new(),
                 told: link.told || params.told,
                 ..link
             },
@@ -438,7 +433,7 @@ pub(crate) async fn share_page(core: &Core, params: SharePageParams) -> CoreResu
                     key,
                     anyone: params.anyone,
                     expires: epoch_ms() + lifetime,
-                    theme,
+                    theme: String::new(),
                     told: params.told,
                 },
                 false,
@@ -562,15 +557,14 @@ async fn read_latest(
     .await
 }
 
-/// Puts a page's latest version behind its link, in the theme it was shared in, with nothing it
-/// may fetch from the network.
+/// Puts a page's latest version behind its link, with nothing it may fetch from the network.
 async fn upload(
     core: &Core,
     link: &page_index::Link,
     title: &str,
     html: &str,
 ) -> Result<(), PutError> {
-    let html = crate::pages::network_closed(&crate::pages::themed(html, &link.theme, None), &[]);
+    let html = crate::pages::network_closed(&crate::pages::prepare(html), &[]);
     let at = (link.id.as_str(), link.key.as_str());
     let sharing = Sharing {
         anyone: link.anyone,
@@ -856,9 +850,6 @@ pub(crate) async fn read_page(core: &Core, params: PageParams) -> CoreResult<Pag
     })
     .await?;
     let desk = desk_for(core, params.agent, shown);
-    let theme = params
-        .standalone
-        .then(|| sikemux_corekit::themes::page_theme_rule(&core.look().palette()));
     blocking(move || {
         use base64::Engine as _;
         let path = crate::pages::page_file(&dir, &params.id)
@@ -868,7 +859,7 @@ pub(crate) async fn read_page(core: &Core, params: PageParams) -> CoreResult<Pag
         } else {
             let raw = crate::pages::read_file_html(&path)
                 .map_err(|_| CoreError::from("that page is gone"))?;
-            if let Some(theme) = theme {
+            if params.standalone {
                 let inlined = crate::pages::for_standalone(
                     &dir,
                     &params.id,
@@ -876,12 +867,7 @@ pub(crate) async fn read_page(core: &Core, params: PageParams) -> CoreResult<Pag
                     crate::pages::MAX_STANDALONE_HTML_BYTES,
                 )
                 .map_err(CoreError::from)?;
-                let themed = if inlined.contains("id=\"sikemux-theme\"") {
-                    inlined
-                } else {
-                    crate::pages::themed(&inlined, &theme, None)
-                };
-                crate::pages::network_closed(&themed, &[])
+                crate::pages::network_closed(&crate::pages::prepare(&inlined), &[])
             } else {
                 raw
             }

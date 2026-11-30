@@ -174,7 +174,7 @@ impl BrowserManager {
                                     let media = Some(sikemux_base::pages::media_folder(dir, id))
                                         .filter(|media| media.is_dir());
                                     let written_in = sikemux_base::pages::written_in(dir, id);
-                                    self.themed_page_url(
+                                    self.local_page_url(
                                         &resolved,
                                         media.as_deref(),
                                         written_in.as_deref(),
