@@ -32,9 +32,9 @@ import com.nodelike.sikemux.design.JetBrainsMonoFamily
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxPalette
 import com.nodelike.sikemux.design.SikemuxTheme
+import com.nodelike.sikemux.design.appendInline
 import com.nodelike.sikemux.design.mixedWith
 import com.nodelike.sikemux.haptics.Haptics
-import androidx.compose.foundation.text.appendInlineContent as composeAppendInlineContent
 
 @Composable
 fun RichProseText(
@@ -81,7 +81,7 @@ internal data class BuiltInline(
     val inlines: Map<String, InlineTextContent>,
 )
 
-private class InlineMarkdownBuilder(
+internal class InlineMarkdownBuilder(
     private val crew: TranscriptCrew,
     private val whyChips: List<WhyChip>,
     private val marks: FindMarks?,
@@ -369,9 +369,3 @@ private class InlineMarkdownBuilder(
         appendInline(id, words.key)
     }
 }
-
-// Compose throws on an empty alternate text, which icon-only inlines would otherwise pass.
-internal fun AnnotatedString.Builder.appendInline(
-    id: String,
-    alternateText: String,
-) = composeAppendInlineContent(id, alternateText.ifEmpty { "\uFFFC" })

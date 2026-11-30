@@ -122,13 +122,23 @@ internal class SvgDrawing(
             is SvgPaint.Solid -> Brush.linearGradient(listOf(paint.color, paint.color))
             is SvgPaint.Linear ->
                 Brush.linearGradient(
-                    colorStops = paint.stops.toTypedArray(),
+                    colorStops =
+                        if (paint.stops.size == 1) {
+                            arrayOf(paint.stops[0], paint.stops[0])
+                        } else {
+                            paint.stops.toTypedArray()
+                        },
                     start = Offset(bounds.left + paint.x1 * bounds.width, bounds.top + paint.y1 * bounds.height),
                     end = Offset(bounds.left + paint.x2 * bounds.width, bounds.top + paint.y2 * bounds.height),
                 )
             is SvgPaint.Radial ->
                 Brush.radialGradient(
-                    colorStops = paint.stops.toTypedArray(),
+                    colorStops =
+                        if (paint.stops.size == 1) {
+                            arrayOf(paint.stops[0], paint.stops[0])
+                        } else {
+                            paint.stops.toTypedArray()
+                        },
                     center = Offset(bounds.left + paint.cx * bounds.width, bounds.top + paint.cy * bounds.height),
                     radius = max(paint.r * max(bounds.width, bounds.height), 0.001f),
                 )

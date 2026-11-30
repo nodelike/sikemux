@@ -22,9 +22,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.text.appendInlineContent as composeAppendInlineContent
 
 @Composable
 fun InlinePill(
@@ -122,3 +124,9 @@ fun AgentInlinePill(
         modifier = modifier,
     )
 }
+
+// Compose throws on an empty alternate text, which icon-only inlines would otherwise pass.
+fun AnnotatedString.Builder.appendInline(
+    id: String,
+    alternateText: String,
+) = composeAppendInlineContent(id, alternateText.ifEmpty { "\uFFFC" })

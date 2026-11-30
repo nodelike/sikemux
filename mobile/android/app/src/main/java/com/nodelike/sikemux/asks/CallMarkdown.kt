@@ -20,7 +20,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.nodelike.sikemux.chat.transcript.appendInline
 import com.nodelike.sikemux.core.AgentFace
 import com.nodelike.sikemux.core.DeviceView
 import com.nodelike.sikemux.design.AgentBuddyMark
@@ -29,6 +28,7 @@ import com.nodelike.sikemux.design.BuddyFace
 import com.nodelike.sikemux.design.JetBrainsMonoFamily
 import com.nodelike.sikemux.design.SikemuxPalette
 import com.nodelike.sikemux.design.SikemuxTheme
+import com.nodelike.sikemux.design.appendInline
 import com.nodelike.sikemux.design.mixedWith
 import com.nodelike.sikemux.haptics.Haptics
 

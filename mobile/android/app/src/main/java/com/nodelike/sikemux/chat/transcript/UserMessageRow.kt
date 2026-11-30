@@ -46,6 +46,7 @@ import com.nodelike.sikemux.design.InlinePill
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxPalette
 import com.nodelike.sikemux.design.SikemuxTheme
+import com.nodelike.sikemux.design.appendInline
 import com.nodelike.sikemux.design.mixedWith
 import com.nodelike.sikemux.haptics.Haptics
 
@@ -189,7 +190,7 @@ private fun UserMessageMetaLine(
 
 private val imageNumberRegex = Regex("""\d+""")
 
-private fun buildSentText(
+internal fun buildSentText(
     text: String,
     spans: List<SentSpan>,
     typed: List<ChatPart.Text>,

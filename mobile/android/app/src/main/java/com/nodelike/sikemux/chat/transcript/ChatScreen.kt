@@ -265,9 +265,11 @@ private fun rememberShownEntries(
             if (outbox.rows.isEmpty() && !outbox.sending) {
                 state.rows
             } else {
+                val heldIds = state.rows.messages.mapTo(HashSet(state.rows.messages.size)) { it.id }
+                val extra = outbox.rows.filter { it.id !in heldIds }
                 state.rows.copy(
                     head = state.rows.head.copy(running = state.rows.running || outbox.sending),
-                    messages = state.rows.messages + outbox.rows,
+                    messages = state.rows.messages + extra,
                 )
             }
         val msgs = mergedRows.messages
