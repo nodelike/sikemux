@@ -3,9 +3,15 @@ use serde_json::{json, Value};
 /// Every Claude chat but a Fable one is launched with this window. Claude compacts about 33K
 /// tokens under it, so near 150K.
 pub const CLAUDE_WINDOW: u64 = 183_000;
-/// Antigravity ACP sessions are compacted once a turn finishes at or past this context size.
+/// Antigravity ACP sessions are compacted once context crosses this size (both mid-turn at
+/// clean step boundaries and right after a turn finishes idle).
 pub const ANTIGRAVITY_AUTO_COMPACT: u64 = 150_000;
-/// Env var honored by Antigravity CLI (ignored by `agy acp` as of 1.5.16, kept for terminal/future ACP).
+/// Minimum additional tokens after a mid-turn compaction before compacting again if the summary
+/// itself stayed near or above [`ANTIGRAVITY_AUTO_COMPACT`].
+pub const ANTIGRAVITY_MID_TURN_COMPACT_STEP: u64 = 30_000;
+/// Upper bound on automatic mid-turn compactions within a single turn.
+pub const ANTIGRAVITY_MAX_MID_TURN_COMPACTIONS: u32 = 8;
+/// Env var honored by Antigravity CLI (ignored by `agy acp` as of 1.5.20, kept for terminal/future ACP).
 pub const ANTIGRAVITY_COMPACT_ENV: (&str, &str) = ("AGY_CLI_AUTO_COMPACT_OVERRIDE", "150K");
 /// A Fable chat compacts near 250K instead: at 150K it ran out of room twice as fast as Opus,
 /// and its cheap cache reads make the larger context cost no more than the extra compactions.
