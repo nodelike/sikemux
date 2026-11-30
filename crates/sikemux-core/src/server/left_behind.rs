@@ -132,6 +132,18 @@ pub(crate) struct Unowned {
 /// chief of their project, told once per stretch with nobody; and when the next one falls due.
 pub(crate) fn asks(core: &Core, now: u64) -> (Vec<Unowned>, Option<u64>) {
     let nobody = super::now::asks::with_nobody_untold(core);
+    let mut folder_counts: HashMap<&str, usize> = HashMap::new();
+    for item in &nobody {
+        *folder_counts.entry(item.folder.as_str()).or_default() += 1;
+    }
+    let open_calls: Vec<sikemux_view::calls::PersonCall> = super::person_calls::shown(core)
+        .into_iter()
+        .filter(|call| {
+            call.state == sikemux_view::calls::CallState::Open
+                && !call.snoozed()
+                && call.kind != sikemux_view::calls::CallKind::Look
+        })
+        .collect();
     let mut told = Vec::new();
     let mut lines: HashMap<String, Vec<String>> = HashMap::new();
     let mut next: Option<u64> = None;
@@ -140,29 +152,41 @@ pub(crate) fn asks(core: &Core, now: u64) -> (Vec<Unowned>, Option<u64>) {
         folder,
         title,
         since,
-    } in nobody
+        last_owners,
+    } in &nobody
     {
-        let seated = super::chief::chief_at(core, &folder)
+        let seated = super::chief::chief_at(core, folder)
             .filter(|chief| core.workspaces().agent(chief).is_some());
         let Some(chief) = seated else {
             continue;
         };
-        let due = since + GRACE_MS;
+        let lone_in_folder = folder_counts.get(folder.as_str()).copied().unwrap_or(0) == 1;
+        if waiting_on_person_ask(
+            core,
+            &open_calls,
+            &chief,
+            folder,
+            last_owners,
+            lone_in_folder,
+        ) {
+            continue;
+        }
+        let due = *since + GRACE_MS;
         if now < due {
             next = Some(next.map_or(due, |next| next.min(due)));
             continue;
         }
-        told.push((folder, id));
+        told.push((folder.clone(), *id));
         (lines.entry(chief).or_default()).push(format!(
             "- #{id} {title} ({} min)",
-            now.saturating_sub(since) / 60_000
+            now.saturating_sub(*since) / 60_000
         ));
     }
     let notes = (lines.into_iter())
         .map(|(chief, lines)| Unowned {
             chief,
             text: format!(
-                "{} of the tasks the person asked for {} had nobody on them for over {} minutes:\n{}\n\nRoute each to a worker with its number as agent_spawn's or agent_send's task, close one already handled with task_update's asked, or say why it waits. You hear of each once until someone takes it.",
+                "{} of the tasks the person asked for {} had nobody on them for over {} minutes:\n{}\n\nRoute each to a worker with its number as agent_spawn's or agent_send's task, close one already handled with task_update's asked, or if blocked on the person raise an ask or vault_request (never prose). You hear of each once until someone takes it.",
                 lines.len(),
                 if lines.len() == 1 { "has" } else { "have" },
                 GRACE_MS / 60_000,
@@ -172,6 +196,42 @@ pub(crate) fn asks(core: &Core, now: u64) -> (Vec<Unowned>, Option<u64>) {
         .collect();
     super::now::asks::told(core, &told);
     (notes, next)
+}
+
+fn waiting_on_person_ask(
+    core: &Core,
+    open_calls: &[sikemux_view::calls::PersonCall],
+    chief: &str,
+    folder: &str,
+    last_owners: &[String],
+    lone_in_folder: bool,
+) -> bool {
+    let call_matches = open_calls.iter().any(|call| {
+        if call.project != folder {
+            return false;
+        }
+        let touches_owner = last_owners.iter().any(|owner| {
+            call.asker.agent_id == *owner
+                || call
+                    .about
+                    .as_ref()
+                    .is_some_and(|about| about.agent_id == *owner)
+        });
+        touches_owner || (lone_in_folder && call.asker.agent_id == chief)
+    });
+    if call_matches {
+        return true;
+    }
+    let vault_matches = last_owners
+        .iter()
+        .any(|owner| core.agent_vault().has_open_for(owner))
+        || (lone_in_folder
+            && (core.agent_vault().has_open_for(chief)
+                || core.agent_vault().has_open_in_project(folder)));
+    if vault_matches {
+        return true;
+    }
+    lone_in_folder && super::sign_in_asks::waiting(core, chief).is_some()
 }
 
 pub(crate) fn tell_chiefs(core: &Arc<Core>, notes: Vec<Unowned>) {
@@ -621,5 +681,142 @@ mod tests {
         let (left, _) = read(&core, &turns, &mut seen, later + GRACE_MS);
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].to, "lead");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn unowned_task_waiting_on_open_ask_or_vault_request_is_not_nudged() {
+        let core = Core::new(Default::default(), None).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let project = project(&core, dir.path()).await;
+        let path = project.path.to_string_lossy().into_owned();
+        name(&core, "chief", &path, None);
+        open(&core, "chief", &project.id, dir.path(), None);
+        core.workspaces()
+            .set_chief(&project.id, "chief", 1)
+            .expect("chief");
+        name(&core, "zenon", &path, Some("chief"));
+        open(&core, "zenon", &project.id, dir.path(), Some("chief"));
+
+        let task_id = crate::server::now::asks::asked(
+            &core,
+            "chief",
+            "Check Windows VM on nexus:8006",
+            &[],
+            None,
+        )
+        .expect("asked");
+        crate::server::now::asks::handed(
+            &core,
+            "chief",
+            &["zenon".into()],
+            &[],
+            Some("Check Windows VM"),
+            true,
+            true,
+        );
+        // Simulate zenon making progress then closing so the task enters nobody_since with last_owners=["zenon"].
+        core.inbox().started("zenon");
+        core.inbox().ended("zenon", None, None);
+        core.inbox().keep_work(
+            "zenon",
+            Work {
+                changes: WorkAt::Uncommitted,
+                head: None,
+                head_at: None,
+                project: path.clone(),
+                can_try: false,
+                own: Vec::new(),
+                shared: 0,
+            },
+        );
+        crate::server::now::asks::closing(&core, "zenon");
+        let untold = crate::server::now::asks::with_nobody_untold(&core);
+        assert_eq!(untold.len(), 1);
+        assert_eq!(untold[0].id, task_id);
+        let due = untold[0].since + GRACE_MS + 60_000;
+
+        // Open a non-blocking vault_request on the project -> nudge is suppressed.
+        let vreq = crate::server::agent_vault::tool_request(
+            &core,
+            &crate::cli::protocol::HarnessRequest {
+                id: "vreq-1".into(),
+                method: "vault.request".into(),
+                params: json!({
+                    "category": "secrets",
+                    "title": "NoVNC Password",
+                    "waitMs": 0
+                }),
+                project: path.clone(),
+                agent_id: Some("chief".into()),
+            },
+        )
+        .await
+        .expect("vault_request");
+        let req_id = vreq["requestId"].as_str().expect("requestId").to_owned();
+        let (notes, _) = asks(&core, due);
+        assert!(
+            notes.is_empty(),
+            "vault_request should suppress unowned nudge"
+        );
+
+        // Cancel vault_request, open an ask about @Zenon -> nudge still suppressed.
+        crate::server::agent_vault::cancel_request(
+            &core,
+            sikemux_calls::vault::VaultRequestCancelParams {
+                request_id: req_id,
+                reason: None,
+            },
+        )
+        .await
+        .expect("cancel");
+        core.harness().questions.hold(json!({
+            "id": "question-chief-about-zenon",
+            "agentId": "chief",
+            "name": "Chief",
+            "cli": "claude",
+            "project": path,
+            "header": "NoVNC access",
+            "asked": "Provide NoVNC credentials",
+            "text": "Provide NoVNC credentials",
+            "choices": [],
+            "blocked": true,
+            "secret": false,
+            "kind": "access",
+            "about": {
+                "agentId": "zenon",
+                "name": "Zenon",
+                "cli": "claude",
+                "chief": false
+            },
+            "at": due,
+            "stage": { "stage": "person", "lead": null }
+        }));
+        crate::server::questions::settle(&core);
+        let (notes, _) = asks(&core, due);
+        assert!(
+            notes.is_empty(),
+            "open ask about former owner should suppress nudge"
+        );
+
+        // Once the call closes without an owner taking the task, the nudge fires.
+        crate::server::questions::ask(
+            &core,
+            &crate::cli::protocol::HarnessRequest {
+                id: "withdraw-1".into(),
+                method: "agent.ask".into(),
+                params: json!({
+                    "edit": "question-chief-about-zenon",
+                    "withdraw": true
+                }),
+                project: path,
+                agent_id: Some("chief".into()),
+            },
+        )
+        .await
+        .expect("withdraw");
+        crate::server::questions::settle(&core);
+        let (notes, _) = asks(&core, due);
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].text.contains("raise an ask or vault_request"));
     }
 }

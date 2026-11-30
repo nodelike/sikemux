@@ -586,12 +586,21 @@ encrypted documents instead of asking for raw secrets in chat.
   `payments`, `documents`; optional `query` and `domain`). Returns IDs,
   `vault:<id>` / `vault:<id>.<field>` refs, titles, and field keys — never raw
   values.
-- `vault_request` renders a native host card in the chat transcript so the
-  person can enter or review information and save it directly into encrypted
-  Vault storage. Returns only `vault:<id>` and field keys, and always creates a
-  new entry after the person clicks Save.
-  - `fields` items take `key`, optional `label`, `kind`, `required`,
-    `sensitive`, `placeholder`, and optional `value`.
+- `vault_request` renders a native host card in your chat (and your lead's /
+  `@Chief`'s chat) so the person can enter or review information and save it
+  directly into encrypted Vault storage. Call it immediately when needed
+  credentials, secrets, or details are missing — never ask the person in prose
+  to open Settings → Vault or paste secrets in chat. Returns only `vault:<id>`
+  and field keys, and always creates a new entry after the person clicks Save.
+  - Omit `fields` to use category defaults, or pass objects with required `key`
+    and optional `label`, `kind`, `required`, `sensitive`, `placeholder`, and
+    `value`.
+  - `waitMs` controls how long the tool call waits inline before returning
+    (default `50000`, max `55000`; pass `0` to return immediately with
+    `status: "pending"`). Timing out or passing `0` NEVER cancels the card: it
+    stays open, keeps your agent alive, and Sikemux messages you with
+    `vault:<id>` once the person saves or declines. End your turn after
+    `status: "pending"`.
   - Prefilled `value` is allowed on non-sensitive `details` fields and on
     `documents` metadata fields (such as `document_number` / ID number) for
     1-click review and save; prefilled values are rejected on `secrets`,
@@ -1063,10 +1072,13 @@ agents it started, and only what follows reaches the person.
 
 ### Asking a question
 
-When you cannot go on without an answer, call `ask` with `question` and
+When a task is blocked on the person (access, credentials, manual step, login/CAPTCHA,
+or a taste/direction choice), NEVER end your turn with a prose blocker ("Blocked on...") —
+call `vault_request` for missing credentials/secrets/details, `sign_in` for connector
+sign-ins, or `ask` for everything else. Call `ask` with `question` and
 `choices` when the answer is one of a few, each a
 short `label`. `pick` names the one you recommend, and `kind` (`production`,
-`money`, `taste` or `access`) says why it is the person's to decide. The person
+`money`, `taste`, `access`, or `do`) says why it is the person's to decide. The person
 can always answer something else. Ask every question you have at once rather
 than one per turn: the answers come to you in one message. Put the question
 only in `ask`; do not write it out in your reply too.

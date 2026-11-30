@@ -35,6 +35,7 @@ pub(crate) fn project_of(bench: &Workbench, agent: &str) -> Option<String> {
 /// How many active calls wait on the person in agent `agent`'s chat.
 pub(crate) fn waiting_on_desk(bench: &Workbench, agent: &str) -> usize {
     bench.open_calls(&bench.place(), agent).len()
+        + crate::chat::vault_cards::pending_count_for(bench, agent)
 }
 
 /// The active calls waiting on the person in agent `agent`'s chat, oldest first.
@@ -70,15 +71,18 @@ pub struct Page {
     select: DocSelect,
     rendered: Option<Rc<RenderedCall>>,
     _cards: Subscription,
+    _vault: Subscription,
 }
 
 impl Page {
     pub(crate) fn new(bench: &Workbench, agent: &str, cx: &mut Context<Workbench>) -> Entity<Self> {
         let weak = cx.entity().downgrade();
         let cards = bench.calls.clone();
+        let vault = bench.vault_cards.signal().clone();
         let agent = agent.to_owned();
         cx.new(|cx| {
             let observed = cx.observe(&cards, |_, _, cx| cx.notify());
+            let observed_vault = cx.observe(&vault, |_, _, cx| cx.notify());
             Self {
                 bench: weak,
                 cards,
@@ -92,6 +96,7 @@ impl Page {
                 select: DocSelect::default(),
                 rendered: None,
                 _cards: observed,
+                _vault: observed_vault,
             }
         })
     }
@@ -121,12 +126,13 @@ impl Render for Page {
         let Some(bench) = self.bench.upgrade() else {
             return div().into_any_element();
         };
-        let (calls, snoozed, target) = {
+        let (calls, snoozed, target, vault_cards) = {
             let read = bench.read(cx);
             (
                 on_desk(read, &self.agent),
                 snoozed_on_desk(read, &self.agent),
                 read.target(),
+                crate::chat::vault_cards::cards_for(read, &self.agent, bench.downgrade(), cx),
             )
         };
         let through = Through {
@@ -170,8 +176,11 @@ impl Render for Page {
         let Some((open, nav)) = detail_view else {
             self.rendered = None;
             self.select.clear();
-            let header = list_header(calls.len(), &t, cx);
-            let list = queue_list(&calls, &snoozed, self.snoozed_open, &this, through, &t, cx);
+            let has_vault = !vault_cards.is_empty();
+            let header = list_header(calls.len() + vault_cards.len(), &t, cx);
+            let show_list = !calls.is_empty() || !snoozed.is_empty() || !has_vault;
+            let list = show_list
+                .then(|| queue_list(&calls, &snoozed, self.snoozed_open, &this, through, &t, cx));
             return div()
                 .size_full()
                 .flex()
@@ -184,7 +193,21 @@ impl Render for Page {
                         .min_h_0()
                         .overflow_y_scroll()
                         .track_scroll(&self.list_scroll)
-                        .child(list),
+                        .when(has_vault, |col| {
+                            col.child(
+                                div()
+                                    .w_full()
+                                    .max_w(px(COLUMN + 2. * SIDE))
+                                    .mx_auto()
+                                    .px(px(SIDE))
+                                    .pt(px(16.))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(SPACE_3)
+                                    .children(vault_cards),
+                            )
+                        })
+                        .children(list),
                 )
                 .into_any_element();
         };

@@ -313,7 +313,7 @@ pub(crate) fn task(
         awaited: false,
         calm: None,
         note: Some(format!(
-            "{lead_shown}, another agent in Sikemux, started you to do this; it is your lead, not the person: report to it. {answer}"
+            "{lead_shown}, another agent in Sikemux, started you to do this; it is your lead, not the person: report to it. If blocked on the person (missing credentials/secrets → vault_request; access, manual step or choice → ask), call the tool and end your turn instead of writing a prose blocker. {answer}"
         )),
     })
 }

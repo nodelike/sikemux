@@ -28,6 +28,8 @@ pub struct Asked {
     pub in_turn: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub owners: Vec<Holder>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub last_owners: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nobody_since: Option<u64>,
     /// The `nobody_since` its project's chief was last told of.

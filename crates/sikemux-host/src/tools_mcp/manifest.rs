@@ -1136,6 +1136,8 @@ fn variant_note(tool_name: &str, prop: &str) -> Option<&'static str> {
         ("agent_spawn", "checkout") => Some("omit with resume"),
         ("process_start", "label" | "cwd" | "needs") => Some("only with command"),
         ("ask", "withdraw") => Some("only with edit"),
+        ("vault_request", "fields") => Some("omit for category defaults; kind: text|email|phone|address|secret|password|totp|cardNumber|expiry|cvc|taxId|accountNumber|document|url"),
+        ("vault_request", "waitMs") => Some("wait inline ms; 0=return now, default 50000, max 55000; card stays open on timeout"),
         _ => None,
     }
 }

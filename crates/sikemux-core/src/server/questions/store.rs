@@ -447,6 +447,14 @@ impl Questions {
             .any(|question| question.agent_id == agent_id && question.tab.is_some())
     }
 
+    pub(crate) fn has_open_about(&self, agent_id: &str) -> bool {
+        self.state
+            .locked()
+            .open
+            .iter()
+            .any(|question| question.kind != Some(CallKind::Look) && question.is_about(agent_id))
+    }
+
     /// The open questions changed: the window is told, and they are kept.
     pub(super) fn changed(&self, state: &mut State) {
         self.kept.save(&QuestionsRecord {

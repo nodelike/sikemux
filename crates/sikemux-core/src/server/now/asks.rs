@@ -389,6 +389,10 @@ pub(crate) fn handed(
                 }
             }
             changed |= asked.nobody_since.take().is_some();
+            if !asked.last_owners.is_empty() {
+                asked.last_owners.clear();
+                changed = true;
+            }
             if let Some(task) = task.filter(|_| asked.name.is_none()) {
                 asked.name = Some(clipped_line(task, TITLE_CHARS));
                 changed = true;
@@ -532,6 +536,9 @@ pub(crate) fn closing(core: &Core, agent: &str) {
             }
             done |= asked.in_build_at.is_some();
             asked.owners.retain(|holder| holder.agent != agent);
+            if !asked.last_owners.iter().any(|prev| prev == agent) {
+                asked.last_owners.push(agent.to_owned());
+            }
             asked.in_turn &= !mid_turn;
             if !asked.owners.is_empty() || asked.commit.is_some() {
                 return true;
@@ -658,6 +665,7 @@ pub(crate) struct Untold {
     pub title: String,
     /// Since when nobody has it.
     pub since: u64,
+    pub last_owners: Vec<String>,
 }
 
 pub(crate) fn with_nobody_untold(core: &Core) -> Vec<Untold> {
@@ -672,6 +680,7 @@ pub(crate) fn with_nobody_untold(core: &Core) -> Vec<Untold> {
                 folder: board.folder().to_owned(),
                 title: card.title().to_owned(),
                 since,
+                last_owners: asked.last_owners.clone(),
             })
         })
         .collect()

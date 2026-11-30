@@ -13,6 +13,7 @@ use sikemux_process::sync::Locked;
 use tokio::sync::oneshot;
 
 use crate::server::activity::{Activity, ActivityCore};
+use crate::server::board_state::BoardParts;
 use crate::server::changed::{ChangedCore, Topic, What};
 use crate::server::parts::Parts;
 use crate::server::remote_state::RemoteParts;
@@ -67,18 +68,72 @@ pub(crate) struct OneTimeGrant {
     pub(crate) ephemeral_values: BTreeMap<String, String>,
 }
 
+pub(crate) fn notify_wait_changed(core: &Core) {
+    core.boards().wake.now();
+    core.changed(What::Agents);
+    core.changed(What::View);
+    crate::server::finished::moved(core);
+    crate::server::hosts::route::rows_moved(core);
+}
+
+fn shown_in(core: &Core, agent_id: &str, project: Option<&str>) -> Vec<String> {
+    let mut desks = vec![agent_id.to_owned()];
+    let open = core.workspaces().agent_ids();
+    let workspace_leads = core.workspaces().agent_leads();
+    let mut at = agent_id.to_owned();
+    let mut seen = vec![at.clone()];
+    while !crate::server::chief::is_chief(core, &at) {
+        let next = core
+            .names()
+            .leads_of(&at)
+            .into_iter()
+            .next()
+            .or_else(|| workspace_leads.get(&at).cloned())
+            .or_else(|| core.hosts().team.get(&at)?.parent);
+        let Some(lead) = next.filter(|lead| !seen.contains(lead)) else {
+            break;
+        };
+        seen.push(lead.clone());
+        at = lead;
+    }
+    if let Some(top) = seen.last().filter(|top| open.contains(*top)) {
+        if !desks.contains(top) {
+            desks.push(top.clone());
+        }
+    }
+    let chief = crate::server::chief::chief_over(core, agent_id).or_else(|| {
+        let folder = project?;
+        crate::server::chief::chief_at(core, folder).filter(|chief| open.contains(chief))
+    });
+    if let Some(chief) = chief {
+        if !desks.contains(&chief) {
+            desks.push(chief);
+        }
+    }
+    desks
+}
+
 pub(crate) fn list_requests(core: &Core, params: VaultRequestsParams) -> Vec<VaultPendingRequest> {
-    let state = core.agent_vault().flows.locked();
-    state
-        .requests
-        .values()
-        .filter(|open| {
+    let items: Vec<VaultPendingRequest> = {
+        let state = core.agent_vault().flows.locked();
+        state
+            .requests
+            .values()
+            .map(|open| open.view.clone())
+            .collect()
+    };
+    items
+        .into_iter()
+        .map(|mut view| {
+            view.shown_in = shown_in(core, &view.agent_id, Some(&view.project));
+            view
+        })
+        .filter(|view| {
             params
                 .agent_id
                 .as_deref()
-                .is_none_or(|id| open.view.agent_id == id)
+                .is_none_or(|id| view.agent_id == id || view.shown_in.iter().any(|s| s == id))
         })
-        .map(|open| open.view.clone())
         .collect()
 }
 
@@ -86,17 +141,26 @@ pub(crate) fn list_approvals(
     core: &Core,
     params: VaultApprovalsParams,
 ) -> Vec<VaultPendingApproval> {
-    let state = core.agent_vault().flows.locked();
-    state
-        .approvals
-        .values()
-        .filter(|open| {
+    let items: Vec<VaultPendingApproval> = {
+        let state = core.agent_vault().flows.locked();
+        state
+            .approvals
+            .values()
+            .map(|open| open.view.clone())
+            .collect()
+    };
+    items
+        .into_iter()
+        .map(|mut view| {
+            view.shown_in = shown_in(core, &view.agent_id, None);
+            view
+        })
+        .filter(|view| {
             params
                 .agent_id
                 .as_deref()
-                .is_none_or(|id| open.view.agent_id == id)
+                .is_none_or(|id| view.agent_id == id || view.shown_in.iter().any(|s| s == id))
         })
-        .map(|open| open.view.clone())
         .collect()
 }
 
@@ -202,7 +266,7 @@ pub(crate) async fn submit_request(
         .is_some_and(|tx| tx.send(resolution.clone()).is_ok());
 
     core.changed(What::Read(Topic::Vault));
-    core.changed(What::Agents);
+    notify_wait_changed(core);
 
     if !delivered_inline {
         let keys = summary
@@ -240,7 +304,7 @@ pub(crate) async fn cancel_request(
     };
     let delivered_inline = open.waiter.is_some_and(|tx| tx.send(resolution).is_ok());
     core.changed(What::Read(Topic::Vault));
-    core.changed(What::Agents);
+    notify_wait_changed(core);
     if !delivered_inline {
         let why = params
             .reason
@@ -329,7 +393,7 @@ pub(crate) async fn answer_approval(
         });
     }
     core.changed(What::Read(Topic::Vault));
-    core.changed(What::Agents);
+    notify_wait_changed(core);
     if !delivered_inline {
         let note = if params.approved {
             format!(
@@ -666,6 +730,7 @@ async fn gate_fill(
         requires_biometric,
         reason: reason.clone(),
         created_at: epoch_ms(),
+        shown_in: Vec::new(),
     };
     {
         let mut flows = core.agent_vault().flows.locked();
@@ -679,7 +744,7 @@ async fn gate_fill(
     }
     core.note_activity(agent_id, Activity::NeedsYou);
     core.changed(What::Read(Topic::Vault));
-    core.changed(What::Agents);
+    notify_wait_changed(core);
 
     match tokio::time::timeout(APPROVAL_WAIT, rx).await {
         Ok(Ok(resolution)) if resolution.approved => Ok(resolution.ephemeral_values),

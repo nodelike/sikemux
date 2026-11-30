@@ -1235,3 +1235,74 @@ async fn prefilled_document_and_details_vault_request_with_security_guards() {
     .await
     .is_err());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn non_blocking_vault_request_surfaces_in_lead_and_chief_chats() {
+    use crate::server::workspace::{AddProjectParams, AddProjectParamsExt};
+    use crate::server::workspace_state::WorkspaceParts;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let core = test_core(Some(dir.path()));
+    let project =
+        crate::server::workspace::add_project(&core, AddProjectParams::at(dir.path().to_owned()))
+            .await
+            .expect("project");
+    let folder = project.path.to_string_lossy().into_owned();
+    for (id, lead) in [("agent-chief", None), ("agent-zenon", Some("agent-chief"))] {
+        let draft = json!({
+            "id": id,
+            "provider": "claude",
+            "project": project.id,
+            "cwd": dir.path(),
+            "title": id,
+            "lead": lead,
+            "permissionMode": "auto",
+        })
+        .as_object()
+        .cloned()
+        .expect("draft");
+        core.workspaces().put_agent_draft(draft).expect("agent");
+    }
+    core.workspaces()
+        .set_chief(&project.id, "agent-chief", 1)
+        .expect("chief");
+
+    let answer = tool_request(
+        &core,
+        &HarnessRequest {
+            id: "vreq-nb".into(),
+            method: "vault.request".into(),
+            params: json!({
+                "category": "secrets",
+                "title": "NoVNC Auth",
+                "waitMs": 0
+            }),
+            project: folder,
+            agent_id: Some("agent-zenon".into()),
+        },
+    )
+    .await
+    .expect("tool_request");
+    assert_eq!(answer["status"], json!("pending"));
+
+    let visible_to_chief = requests(
+        &core,
+        VaultRequestsParams {
+            agent_id: Some("agent-chief".into()),
+        },
+    );
+    assert_eq!(visible_to_chief.len(), 1);
+    assert!(visible_to_chief[0]
+        .shown_in
+        .contains(&"agent-zenon".to_owned()));
+    assert!(visible_to_chief[0]
+        .shown_in
+        .contains(&"agent-chief".to_owned()));
+
+    let turn = crate::server::turn_state::now(&core, "agent-zenon").expect("turn_state");
+    assert_eq!(turn.state, sikemux_view::turn::TurnPhase::NeedsYou);
+    assert!(turn
+        .call
+        .as_ref()
+        .is_some_and(|c| c.question.contains("NoVNC Auth")));
+}

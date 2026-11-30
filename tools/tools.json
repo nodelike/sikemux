@@ -2163,7 +2163,7 @@
       "name": "ask",
       "row": {"verb": "ask", "kind": "think", "icon": "message", "target": ["{question}"]},
       "method": "agent.ask",
-      "description": "Ask your lead, else the person.",
+      "description": "Ask lead, else person (never prose).",
       "properties": {
         "question": {"type": "string", "minLength": 1, "maxLength": 8192},
         "choices": {
@@ -2860,7 +2860,7 @@
       "name": "vault_request",
       "row": {"verb": "ask", "kind": "think", "icon": "message", "target": ["for {title}", "for {category}"]},
       "method": "vault.request",
-      "description": "Request Vault info.",
+      "description": "Ask person to save creds/info to Vault.",
       "properties": {
         "category": {
           "type": "string",
@@ -2874,7 +2874,17 @@
         "fields": {
           "type": "array",
           "items": {
-            "type": "object"
+            "type": "object",
+            "properties": {
+              "key": {"type": "string", "minLength": 1, "maxLength": 64},
+              "label": {"type": "string", "maxLength": 120},
+              "kind": {"type": "string", "maxLength": 32},
+              "required": {"type": "boolean"},
+              "sensitive": {"type": "boolean"},
+              "placeholder": {"type": "string", "maxLength": 160},
+              "value": {"type": "string", "maxLength": 1024}
+            },
+            "required": ["key"]
           },
           "maxItems": 20
         },
@@ -2892,7 +2902,9 @@
           "maxLength": 400
         },
         "waitMs": {
-          "type": "integer"
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 55000
         }
       },
       "required": ["category", "title"]

@@ -370,9 +370,14 @@ fn a_worker_left_waiting_on_the_person_says_it_waits() {
         "Card #265 isn't part of my benchmark work, so I'm not taking it. Still waiting for the person to sign in on sanctum.",
         "I'm leaving card #266 for someone else; it's unrelated to the benchmark. Still waiting for the person to sign in on sanctum before I can start the build test.",
         "Fixed the probe.\n\nOnce that's done I'll check the setup and rerun the build test and the typing-lag test.",
+        "Blocked on NoVNC auth (401 Basic realm=\"NoVNC\"). To unblock: add the password to Vault.",
+        "Drop the NoVNC password in Vault and I'll resume.",
     ] {
         assert!(super::waits_in(said), "{said}");
     }
+    assert!(!super::waits_in(
+        "PR 1 is blocked by a stale-version test that main already fails."
+    ));
 }
 
 /// The shape of a reply whose three offers showed as one question, cut inside its bold.

@@ -174,7 +174,7 @@ pub(crate) async fn tool_request(
         .get("waitMs")
         .and_then(Value::as_u64)
         .unwrap_or(DEFAULT_REQUEST_WAIT_MS)
-        .clamp(1, MAX_REQUEST_WAIT_MS);
+        .min(MAX_REQUEST_WAIT_MS);
 
     let agent_name = core
         .names()
@@ -195,9 +195,20 @@ pub(crate) async fn tool_request(
         fields,
         proposed_document,
         created_at: epoch_ms(),
+        shown_in: Vec::new(),
     };
-    let (tx, rx) = oneshot::channel();
-    {
+    let rx = if wait_ms == 0 {
+        let mut flows = core.agent_vault().flows.locked();
+        flows.requests.insert(
+            id.clone(),
+            OpenRequest {
+                view: pending,
+                waiter: None,
+            },
+        );
+        None
+    } else {
+        let (tx, rx) = oneshot::channel();
         let mut flows = core.agent_vault().flows.locked();
         flows.requests.insert(
             id.clone(),
@@ -206,10 +217,19 @@ pub(crate) async fn tool_request(
                 waiter: Some(tx),
             },
         );
-    }
+        Some(rx)
+    };
     core.note_activity(&agent_id, Activity::NeedsYou);
     core.changed(What::Read(Topic::Vault));
-    core.changed(What::Agents);
+    super::flow::notify_wait_changed(core);
+
+    let Some(rx) = rx else {
+        return Ok(json!({
+            "status": "pending",
+            "requestId": id,
+            "note": "Native Vault card is open for the person. Stop here and end your turn: Sikemux keeps you open and will message you with the vault:<id> reference once saved."
+        }));
+    };
 
     match tokio::time::timeout(Duration::from_millis(wait_ms), rx).await {
         Ok(Ok(RequestResolution::Submitted {
@@ -246,7 +266,7 @@ pub(crate) async fn tool_request(
             Ok(json!({
                 "status": "pending",
                 "requestId": id,
-                "note": "Waiting for the person to fill and save the native Vault card. Stop here and wait: Sikemux will message you with the vault:<id> reference once saved."
+                "note": "Native Vault card is still open for the person. Stop here and end your turn: Sikemux keeps you open and will message you with the vault:<id> reference once saved."
             }))
         }
     }

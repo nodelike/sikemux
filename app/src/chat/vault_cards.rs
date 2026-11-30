@@ -243,23 +243,45 @@ pub fn sync(bench: &mut Workbench, window: &mut Window, cx: &mut Context<Workben
     }
 }
 
+fn matches_agent(agent: &str, owner: &str, shown_in: &[String]) -> bool {
+    owner == agent || shown_in.iter().any(|id| id == agent)
+}
+
+pub(crate) fn pending_count_for(bench: &Workbench, agent: &str) -> usize {
+    let reqs = bench
+        .feeds
+        .vault_requests()
+        .filter(|r| matches_agent(agent, &r.agent_id, &r.shown_in))
+        .count();
+    let apps = bench
+        .feeds
+        .vault_approvals()
+        .filter(|a| matches_agent(agent, &a.agent_id, &a.shown_in))
+        .count();
+    reqs + apps
+}
+
 /// Renders all open Vault first-entry and approval cards for `agent`.
-pub(super) fn cards_for(
+pub(crate) fn cards_for(
     bench: &Workbench,
     agent: &str,
     handle: WeakEntity<Workbench>,
     cx: &App,
 ) -> Vec<AnyElement> {
     let mut out = Vec::new();
-    for req in bench.feeds.vault_requests().filter(|r| r.agent_id == agent) {
+    for req in bench
+        .feeds
+        .vault_requests()
+        .filter(|r| matches_agent(agent, &r.agent_id, &r.shown_in))
+    {
         if let Some(form) = bench.vault_cards.requests.get(&req.id) {
-            out.push(render_request_card(req, form, handle.clone(), cx));
+            out.push(render_request_card(req, form, agent, handle.clone(), cx));
         }
     }
     for app in bench
         .feeds
         .vault_approvals()
-        .filter(|a| a.agent_id == agent)
+        .filter(|a| matches_agent(agent, &a.agent_id, &a.shown_in))
     {
         if let Some(form) = bench.vault_cards.approvals.get(&app.id) {
             out.push(render_approval_card(app, form, handle.clone(), cx));
@@ -640,6 +662,7 @@ fn file_ext_badge(filename: &str, t: &Tokens) -> Option<AnyElement> {
 fn render_request_card(
     req: &VaultPendingRequest,
     form: &RequestForm,
+    viewer_agent: &str,
     handle: WeakEntity<Workbench>,
     cx: &App,
 ) -> AnyElement {
@@ -655,10 +678,11 @@ fn render_request_card(
         VaultCategory::Documents | VaultCategory::Details => Icon::ShieldCheck,
     };
 
-    let subtitle = req
-        .reason
-        .clone()
-        .unwrap_or_else(|| t!("Requested by {who}", who = who));
+    let subtitle = match req.reason.as_deref() {
+        Some(reason) if req.agent_id != viewer_agent => format!("{who} · {reason}"),
+        Some(reason) => reason.to_owned(),
+        None => t!("Requested by {who}", who = who),
+    };
 
     let head = div()
         .flex()

@@ -524,6 +524,8 @@ pub struct VaultPendingRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proposed_document: Option<VaultProposedDocument>,
     pub created_at: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shown_in: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -596,6 +598,8 @@ pub struct VaultPendingApproval {
     pub requires_biometric: bool,
     pub reason: String,
     pub created_at: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shown_in: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

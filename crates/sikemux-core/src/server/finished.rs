@@ -175,6 +175,8 @@ fn at_rest(
         || core.seen().viewed(&agent.id)
         || super::goals::has_live_page(core, &agent.id)
         || core.harness().questions.has_open_tab_ask(&agent.id)
+        || core.harness().questions.has_open_about(&agent.id)
+        || core.agent_vault().has_open_for(&agent.id)
     {
         return false;
     }
@@ -445,5 +447,76 @@ mod tests {
         assert!(!at_rest(&core, &worker, &turn, &waited));
         assert!(mailbox.remote_lead_gone("agent-chief"));
         assert!(at_rest(&core, &worker, &turn, &waited));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_worker_with_an_open_vault_request_stays_open() {
+        let core = Core::new(Default::default(), None).unwrap();
+        let (worker, turn) = finished_worker("agent-zenon");
+        let waited = HashSet::new();
+        assert!(at_rest(&core, &worker, &turn, &waited));
+
+        let answer = crate::server::agent_vault::tool_request(
+            &core,
+            &crate::cli::protocol::HarnessRequest {
+                id: "vreq-test".into(),
+                method: "vault.request".into(),
+                params: json!({
+                    "category": "secrets",
+                    "title": "NoVNC Auth",
+                    "waitMs": 0
+                }),
+                project: "/shop".into(),
+                agent_id: Some(worker.id.clone()),
+            },
+        )
+        .await
+        .expect("vault_request");
+        assert_eq!(answer["status"], json!("pending"));
+        let request_id = answer["requestId"].as_str().expect("requestId").to_owned();
+        assert!(!at_rest(&core, &worker, &turn, &waited));
+        assert!(core.agent_now(&worker.id).waits_on_something());
+
+        crate::server::agent_vault::cancel_request(
+            &core,
+            sikemux_calls::vault::VaultRequestCancelParams {
+                request_id,
+                reason: None,
+            },
+        )
+        .await
+        .expect("cancel");
+        assert!(at_rest(&core, &worker, &turn, &waited));
+    }
+
+    #[test]
+    fn a_worker_with_an_open_ask_about_it_stays_open() {
+        let core = Core::new(Default::default(), None).unwrap();
+        let (worker, turn) = finished_worker("agent-zenon");
+        let waited = HashSet::new();
+        assert!(at_rest(&core, &worker, &turn, &waited));
+
+        core.harness().questions.hold(json!({
+            "id": "question-chief-about-zenon",
+            "agentId": "agent-chief",
+            "name": "Chief",
+            "cli": "claude",
+            "project": "/shop",
+            "asked": "Switch Tailscale to personal for NoVNC?",
+            "text": "Switch Tailscale to personal for NoVNC?",
+            "choices": [],
+            "blocked": true,
+            "secret": false,
+            "kind": "access",
+            "about": {
+                "agentId": "agent-zenon",
+                "name": "Zenon",
+                "cli": "claude",
+                "chief": false
+            },
+            "at": 100,
+            "stage": { "stage": "person", "lead": null }
+        }));
+        assert!(!at_rest(&core, &worker, &turn, &waited));
     }
 }

@@ -638,6 +638,7 @@ async fn edit(
                     release_takeover_tab(core, &call_tab.tab_id).await;
                 }
             }
+            super::finished::moved(core);
             return Ok(json!({ "withdrawn": question.id }));
         }
     };

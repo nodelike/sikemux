@@ -415,7 +415,11 @@ pub(super) fn remote_above() -> RemoteAbove {
             let (chats, sessions) = core.ranked_infos();
             inbox::view(core, &chats, &sessions).glance
         },
-        waits_on_answer: |core, agent_id| core.harness().questions.waits_on_answer(agent_id),
+        waits_on_answer: |core, agent_id| {
+            core.harness().questions.waits_on_answer(agent_id)
+                || core.agent_vault().has_open_for(agent_id)
+                || super::sign_in_asks::waiting(core, agent_id).is_some()
+        },
         hooks_connect: hooks::connect,
         hosts_halt: hosts::halt,
         hosts_unlink: hosts::unlink,
@@ -479,7 +483,11 @@ pub(super) fn repo_above() -> RepoAbove {
             core.inbox().staged(agent, head);
             core.changed(What::View);
         },
-        questions_waits_on_answer: |core, agent| core.harness().questions.waits_on_answer(agent),
+        questions_waits_on_answer: |core, agent| {
+            core.harness().questions.waits_on_answer(agent)
+                || core.agent_vault().has_open_for(agent)
+                || super::sign_in_asks::waiting(core, agent).is_some()
+        },
         mail_waiting: |core, agent| core.harness().mailbox.has_waiting(agent),
         board_agent_result: |core, agent| {
             board::agent_card(core, agent).and_then(|card| card.result)
@@ -580,6 +588,7 @@ pub(super) fn board_above() -> BoardAbove {
                     core.person_calls().question_snoozed_until(id).is_none()
                 })
                 || super::sign_in_asks::waiting(core, agent).is_some()
+                || core.agent_vault().has_open_for(agent)
         },
         questions_blocking: |core, agent| core.harness().questions.blocking(agent),
         questions_boards_changed: |core| core.harness().questions.boards_changed(),

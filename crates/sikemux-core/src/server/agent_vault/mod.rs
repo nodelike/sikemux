@@ -49,6 +49,79 @@ impl AgentVault {
             flows: Mutex::new(FlowState::default()),
         }
     }
+
+    pub(crate) fn has_open_for(&self, agent_id: &str) -> bool {
+        let flows = self.flows.locked();
+        flows
+            .requests
+            .values()
+            .any(|open| open.view.agent_id == agent_id)
+            || flows
+                .approvals
+                .values()
+                .any(|open| open.view.agent_id == agent_id)
+    }
+
+    pub(crate) fn waiting_for(&self, agent_id: &str) -> Option<(String, String, u64, usize)> {
+        let flows = self.flows.locked();
+        let reqs = flows
+            .requests
+            .values()
+            .filter(|open| open.view.agent_id == agent_id)
+            .map(|open| {
+                (
+                    open.view.id.clone(),
+                    format!("Vault: {}", open.view.title),
+                    open.view.created_at,
+                )
+            });
+        let apps = flows
+            .approvals
+            .values()
+            .filter(|open| open.view.agent_id == agent_id)
+            .map(|open| {
+                (
+                    open.view.id.clone(),
+                    format!("Approve Vault: {}", open.view.entry_title),
+                    open.view.created_at,
+                )
+            });
+        let all: Vec<(String, String, u64)> = reqs.chain(apps).collect();
+        let count = all.len();
+        let (id, label, since) = all.into_iter().min_by_key(|(_, _, at)| *at)?;
+        Some((id, label, since, count))
+    }
+
+    pub(crate) fn has_open_in_project(&self, project: &str) -> bool {
+        let flows = self.flows.locked();
+        flows
+            .requests
+            .values()
+            .any(|open| open.view.project == project)
+    }
+
+    pub(crate) fn all_waiting(&self) -> Vec<(String, String, String, Option<String>, u64)> {
+        let flows = self.flows.locked();
+        let reqs = flows.requests.values().map(|open| {
+            (
+                format!("vault-req:{}", open.view.id),
+                open.view.agent_id.clone(),
+                format!("Save {} to Vault", open.view.title),
+                open.view.reason.clone(),
+                open.view.created_at,
+            )
+        });
+        let apps = flows.approvals.values().map(|open| {
+            (
+                format!("vault-app:{}", open.view.id),
+                open.view.agent_id.clone(),
+                format!("Approve Vault fill: {}", open.view.entry_title),
+                Some(open.view.reason.clone()),
+                open.view.created_at,
+            )
+        });
+        reqs.chain(apps).collect()
+    }
 }
 
 impl Part for AgentVault {}

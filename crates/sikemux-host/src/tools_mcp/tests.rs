@@ -1785,6 +1785,22 @@ fn format_tool_schema_prints_nested_keys_length_caps_variants_and_family_actions
         "{memory}"
     );
 
+    let vault_req = manifest
+        .tool_schema_text(&[], false, "vault_request")
+        .expect("vault_request schema");
+    assert!(vault_req.contains("fields (object[] {key*"), "{vault_req}");
+    assert!(vault_req.contains("label (string"), "{vault_req}");
+    assert!(vault_req.contains("sensitive (boolean)"), "{vault_req}");
+    assert!(vault_req.contains("value (string"), "{vault_req}");
+    assert!(
+        vault_req.contains("omit for category defaults"),
+        "{vault_req}"
+    );
+    assert!(
+        vault_req.contains("waitMs (integer, wait inline ms; 0=return now"),
+        "{vault_req}"
+    );
+
     let bb_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../plugins/bitbucket/manifest.json");
     let bb_raw: Value =

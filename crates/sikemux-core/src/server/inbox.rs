@@ -1277,6 +1277,11 @@ fn needs(core: &Core, agents: &[Agent], sessions: &[SessionInfo]) -> Vec<InboxIt
         item.detail = Some(card.why);
         items.push(item);
     }
+    for (id, agent_id, what, detail, at) in core.agent_vault().all_waiting() {
+        let mut item = item(id, Case::Vault, what, at).by(&agent_id, find(&agent_id));
+        item.detail = detail.map(|text| clipped_line(&text, MAX_LINE_CHARS));
+        items.push(item);
+    }
     for waiting in core.ship().waiting() {
         if core
             .person_calls()

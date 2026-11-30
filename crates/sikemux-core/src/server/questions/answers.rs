@@ -328,6 +328,7 @@ pub(crate) async fn answer_all(core: &Arc<Core>, mut params: AnswersParams) -> R
             copy_to_lead(core, &letter.question, &letter.text).await;
         }
     }
+    crate::server::finished::moved(core);
     match failed {
         Some(error) => Err(error),
         None => Ok(()),

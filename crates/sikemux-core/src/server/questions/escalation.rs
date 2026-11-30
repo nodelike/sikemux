@@ -99,7 +99,7 @@ fn waits_in_reply(core: &Arc<Core>, agent_id: &str) {
         )
     });
     let text = format!(
-        "Your turn ended saying you wait, but nothing is set to wake you, so you would sit until someone writes to you. If you wait on something, set trigger_add for it now: process, agent or ci when it is one, else every with a check that prints once it is ready, and a timeout. A repeating check that already fired is no wait unless the turn it prompted ended saying you still wait, so remove it and set it again. If it is not yours to wait on, say plainly what is left for {lead} and end your turn.{}",
+        "Your turn ended saying you wait, but nothing is set to wake you, so you would sit until someone writes to you. If you are blocked on the person (missing credentials/secrets → vault_request; access, manual step, or choice → ask), call that tool now instead of waiting in prose. If you wait on a process, CI, or agent, set trigger_add for it now (process, agent or ci when it is one, else every with a check that prints once it is ready, and a timeout). A repeating check that already fired is no wait unless the turn it prompted ended saying you still wait, so remove it and set it again. If it is not yours to wait on, say plainly what is left for {lead} and end your turn.{}",
         browser_nudge.unwrap_or_default()
     );
     let (core, agent_id) = (core.clone(), agent_id.to_owned());
@@ -202,7 +202,16 @@ fn says_it_waits(sentence: &str) -> bool {
     ]) && !sentence.contains('@')
         && !sentence.contains("n't")
         && !has(&[" no ", " nothing ", " not "]);
-    waiting_on || i_wait || goes_on_once || still_going
+    let prose_blocker = has(&[
+        " to unblock ",
+        " blocked on you ",
+        " add to vault ",
+        " add it to vault ",
+        " add them to vault ",
+        " open settings ",
+    ]) || (has(&[" in vault ", " to vault "])
+        && has(&[" blocked ", " unblock ", " drop ", " add ", " save "]));
+    waiting_on || i_wait || goes_on_once || still_going || prose_blocker
 }
 
 /// The first offer of more work in an agent's reply, which a yes or a no answers.
