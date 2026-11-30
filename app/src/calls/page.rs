@@ -51,15 +51,20 @@ pub(crate) fn snoozed_on_desk(bench: &Workbench, agent: &str) -> Vec<PersonCall>
         .collect()
 }
 
-/// The Calls page of one agent's desk, over the calls its chat lists.
+/// The Calls page of one agent's desk: Option A Linear queue (list view → detail view with back
+/// navigation, prev/next stepping, inline hover snooze, and collapsed Snoozed fold).
 pub struct Page {
     bench: WeakEntity<Workbench>,
     cards: Entity<Cards>,
     agent: String,
-    /// The call shown last, so the one after it opens once it is answered.
-    last: Option<(String, u64)>,
-    /// Whether the collapsed Snoozed section at the bottom is expanded.
+    /// When set, the ask open in the detail view; when none, the queue list is shown.
+    detail: Option<String>,
+    /// Whether `detail` was an active (non-snoozed) ask on the last render, so answering or
+    /// snoozing it returns cleanly to the list.
+    detail_was_active: bool,
+    /// Whether the collapsed Snoozed section in the list is expanded.
     snoozed_open: bool,
+    list_scroll: ScrollHandle,
     scroll: ScrollHandle,
     focus: FocusHandle,
     select: DocSelect,
@@ -78,8 +83,10 @@ impl Page {
                 bench: weak,
                 cards,
                 agent,
-                last: None,
+                detail: None,
+                detail_was_active: false,
                 snoozed_open: false,
+                list_scroll: ScrollHandle::new(),
                 scroll: ScrollHandle::new(),
                 focus: cx.focus_handle(),
                 select: DocSelect::default(),
@@ -88,32 +95,23 @@ impl Page {
             }
         })
     }
-}
 
-impl Page {
-    /// Of `calls` (active, oldest first) and `snoozed`, the one open on the page: the one picked
-    /// (including a snoozed ask if clicked), else the one shown last among active calls, else the
-    /// next one after it, else the oldest active call.
-    pub(crate) fn shown_among<'a>(
-        &self,
-        calls: &'a [PersonCall],
-        snoozed: &'a [PersonCall],
-        cx: &App,
-    ) -> Option<&'a PersonCall> {
-        let by_id = |id: &str| calls.iter().find(|call| call.id == id);
-        let opened = self.cards.read(cx).opened.clone();
-        if let Some(id) = opened.as_deref() {
-            if let Some(call) = by_id(id).or_else(|| snoozed.iter().find(|call| call.id == id)) {
-                return Some(call);
-            }
-        }
-        match &self.last {
-            Some((id, _)) if by_id(id).is_some() => by_id(id),
-            Some((_, raised_at)) => (calls.iter())
-                .find(|call| call.raised_at >= *raised_at)
-                .or(calls.last()),
-            None => calls.first(),
-        }
+    pub(crate) fn open_detail(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.detail = Some(id.to_owned());
+        self.detail_was_active = false;
+        self.rendered = None;
+        self.select.clear();
+        self.scroll.set_offset(gpui_kit::point(px(0.), px(0.)));
+        self.cards.update(cx, |cards, cx| cards.open(id, cx));
+        cx.notify();
+    }
+
+    pub(crate) fn back_to_list(&mut self, cx: &mut Context<Self>) {
+        self.detail = None;
+        self.detail_was_active = false;
+        self.rendered = None;
+        self.select.clear();
+        cx.notify();
     }
 }
 
@@ -131,83 +129,68 @@ impl Render for Page {
                 read.target(),
             )
         };
-        let shown = self.shown_among(&calls, &snoozed, cx).cloned();
-        self.last = shown
-            .as_ref()
-            .filter(|call| !call.snoozed())
-            .map(|call| (call.id.clone(), call.raised_at));
-        let snoozed_block = (!snoozed.is_empty()).then(|| {
-            let rows: Vec<AnyElement> = snoozed
-                .iter()
-                .map(|call| {
-                    super::snoozed_row(
-                        "call-page-snoozed",
-                        &self.cards,
-                        call,
-                        None,
-                        &target,
-                        &self.bench,
-                        cx,
-                    )
-                })
-                .collect();
-            let this = cx.entity().downgrade();
-            super::snoozed_disclosure(
-                "calls-page-snoozed",
-                snoozed.len(),
-                self.snoozed_open,
-                move |cx| {
-                    let _ = this.update(cx, |page, cx| {
-                        page.snoozed_open = !page.snoozed_open;
-                        cx.notify();
-                    });
-                },
-                rows,
-                cx,
-            )
-        });
-        let Some(open) = shown else {
-            self.rendered = None;
-            self.select.clear();
-            return div()
-                .size_full()
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .flex_1()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .justify_center()
-                        .gap(SPACE_2)
-                        .child(ui::icon(Icon::Bell, 18.).text_color(t.text_disabled))
-                        .child(ui::meta(t!("Nothing waits on you"), cx)),
-                )
-                .when_some(snoozed_block, |page, block| {
-                    page.child(
-                        div()
-                            .w_full()
-                            .max_w(px(COLUMN + 2. * SIDE))
-                            .mx_auto()
-                            .px(px(SIDE))
-                            .pb(px(SIDE))
-                            .child(block),
-                    )
-                })
-                .into_any_element();
-        };
         let through = Through {
             target: &target,
             cards: &self.cards,
             bench: &self.bench,
         };
-        let next = (calls.iter())
-            .cycle()
-            .skip_while(|call| call.id != open.id)
-            .nth(1)
-            .filter(|call| call.id != open.id)
-            .map(|call| call.id.clone());
+        let this = cx.entity().downgrade();
+
+        // Resolve Detail view vs List view; if an active detail ask was answered or snoozed,
+        // return cleanly to the list.
+        let detail_view = if let Some(id) = self.detail.clone() {
+            if let Some(pos) = calls.iter().position(|call| call.id == id) {
+                self.detail_was_active = true;
+                let prev = pos
+                    .checked_sub(1)
+                    .and_then(|i| calls.get(i))
+                    .map(|call| call.id.clone());
+                let next = calls.get(pos + 1).map(|call| call.id.clone());
+                calls
+                    .get(pos)
+                    .cloned()
+                    .map(|call| (call, Some((pos + 1, calls.len(), prev, next))))
+            } else if !self.detail_was_active {
+                if let Some(call) = snoozed.iter().find(|call| call.id == id) {
+                    Some((call.clone(), None))
+                } else {
+                    self.detail = None;
+                    self.detail_was_active = false;
+                    None
+                }
+            } else {
+                self.detail = None;
+                self.detail_was_active = false;
+                None
+            }
+        } else {
+            None
+        };
+
+        let Some((open, nav)) = detail_view else {
+            self.rendered = None;
+            self.select.clear();
+            let header = list_header(calls.len(), &t, cx);
+            let list = queue_list(&calls, &snoozed, self.snoozed_open, &this, through, &t, cx);
+            return div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(header)
+                .child(
+                    div()
+                        .id("calls-queue-list")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.list_scroll)
+                        .child(list),
+                )
+                .into_any_element();
+        };
+
+        let header = detail_header(&open, nav.as_ref(), &this, &self.bench, &t, cx);
+        let next = nav.as_ref().and_then(|(_, _, _, next)| next.clone());
         let (rendered, changed) = RenderedCall::sync(&mut self.rendered, &open);
         if changed {
             self.select.clear();
@@ -215,7 +198,7 @@ impl Render for Page {
         let styles = ProseStyles::page(&open, through, window, cx);
         let prose = Prose::new(&rendered, styles, self.select.clone(), self.focus.clone());
         let question = question(&open, through, &prose, window, cx);
-        let answering = Answering::new(&open, next, through, &prose, window, cx);
+        let answering = Answering::new(&open, next, &this, through, &prose, window, cx);
         let shown = div()
             .id(SharedString::from(format!("calls-page-{}", open.id)))
             .key_context(prose::CONTEXT)
@@ -234,10 +217,7 @@ impl Render for Page {
                     .pt(px(SIDE))
                     .flex()
                     .flex_col()
-                    .child(ui::pinned_foot(question, answering.choices))
-                    .when_some(snoozed_block, |col, block| {
-                        col.child(div().pb(px(16.)).child(block))
-                    }),
+                    .child(ui::pinned_foot(question, answering.choices)),
             );
         let body = div()
             .relative()
@@ -245,8 +225,13 @@ impl Render for Page {
             .min_h_0()
             .child(shown)
             .child(prose.drag_overlay(self.scroll.clone()));
-        let page = div().size_full().relative().flex().flex_col();
-        let page = page.child(body);
+        let page = div()
+            .size_full()
+            .relative()
+            .flex()
+            .flex_col()
+            .child(header)
+            .child(body);
         match answering.with {
             With::Composer(composer) => {
                 let words = t!("Drop files to send with your answer");
@@ -256,6 +241,483 @@ impl Render for Page {
             With::Secret(field) => page.child(composer_row(field)).into_any_element(),
         }
     }
+}
+
+fn header_bar(inner: gpui_kit::Div, t: &Tokens) -> gpui_kit::Div {
+    div()
+        .h(px(38.))
+        .flex_none()
+        .w_full()
+        .border_b(crate::theme::border())
+        .border_color(t.border)
+        .child(
+            inner
+                .h_full()
+                .w_full()
+                .max_w(px(COLUMN + 2. * SIDE))
+                .mx_auto()
+                .px(px(12.))
+                .flex()
+                .items_center()
+                .gap(px(6.)),
+        )
+}
+
+fn list_header(active_count: usize, t: &Tokens, _cx: &App) -> gpui_kit::Div {
+    header_bar(
+        div()
+            .child(
+                div()
+                    .pl(px(10.))
+                    .text_size(theme::ui_text(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.text_primary)
+                    .child(t!("Asks")),
+            )
+            .child(
+                div()
+                    .text_size(theme::ui_text(12.))
+                    .font_features(theme::tabular())
+                    .text_color(t.text_tertiary)
+                    .child(t!("{count} waiting on you", count = active_count)),
+            ),
+        t,
+    )
+}
+
+fn detail_header(
+    call: &PersonCall,
+    nav: Option<&(usize, usize, Option<String>, Option<String>)>,
+    page: &WeakEntity<Page>,
+    bench: &WeakEntity<Workbench>,
+    t: &Tokens,
+    cx: &App,
+) -> gpui_kit::Div {
+    let hover = t.surface_hover;
+    let ink = t.text_primary;
+    let page_back = page.clone();
+    let back = BaseButton::new("calls-detail-back")
+        .h(px(24.))
+        .pl(px(4.))
+        .pr(px(8.))
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(4.))
+        .rounded(radius_2())
+        .text_size(theme::ui_text(12.5))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(t.text_secondary)
+        .hover(move |style| style.bg(hover).text_color(ink))
+        .on_click(move |_, _, cx| {
+            let _ = page_back.update(cx, |page, cx| page.back_to_list(cx));
+        })
+        .child(ui::icon(Icon::ArrowLeft, 13.))
+        .child(t!("Asks"));
+
+    let crumb = div()
+        .flex()
+        .items_center()
+        .gap(px(7.))
+        .min_w_0()
+        .pl(px(8.))
+        .border_l(crate::theme::border())
+        .border_color(t.border)
+        .child(kind_mark(call.kind, cx))
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_size(theme::ui_text(12.5))
+                .text_color(t.text_tertiary)
+                .child(prose::plain_name(call)),
+        );
+
+    let right: AnyElement = match nav {
+        Some((pos, total, prev, next)) => {
+            let nav_btn = |id: &'static str,
+                           target_id: Option<String>,
+                           rotate_up: bool,
+                           tip: &'static str| {
+                let page_nav = page.clone();
+                let enabled = target_id.is_some();
+                let color = if enabled {
+                    t.text_tertiary
+                } else {
+                    t.text_disabled
+                };
+                let icon =
+                    ui::icon(Icon::ChevronDown, 13.)
+                        .text_color(color)
+                        .when(rotate_up, |icon| {
+                            icon.with_transformation(gpui_kit::Transformation::rotate(
+                                gpui_kit::Radians(std::f32::consts::PI),
+                            ))
+                        });
+                BaseButton::new(id)
+                    .size(px(24.))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .rounded(radius_2())
+                    .disabled(!enabled)
+                    .when(enabled, |btn| {
+                        btn.hover(move |style| style.bg(hover))
+                            .tooltip(ui::tooltip(tip))
+                    })
+                    .on_click(move |_, _, cx| {
+                        if let Some(target_id) = &target_id {
+                            let _ = page_nav.update(cx, |page, cx| page.open_detail(target_id, cx));
+                        }
+                    })
+                    .child(icon)
+            };
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .px(px(2.))
+                        .text_size(theme::ui_text(11.5))
+                        .font_features(theme::tabular())
+                        .text_color(t.text_tertiary)
+                        .whitespace_nowrap()
+                        .child(t!("{pos} of {total}", pos = pos, total = total)),
+                )
+                .child(nav_btn(
+                    "calls-detail-prev",
+                    prev.clone(),
+                    true,
+                    t!("Previous ask"),
+                ))
+                .child(nav_btn(
+                    "calls-detail-next",
+                    next.clone(),
+                    false,
+                    t!("Next ask"),
+                ))
+                .child(super::snooze_control(call, bench, "call-detail", 22., cx))
+                .into_any_element()
+        }
+        None => {
+            let until = call.snoozed_until.map(|until| {
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .text_size(theme::ui_text(11.5))
+                    .font_features(theme::tabular())
+                    .text_color(t.text_tertiary)
+                    .whitespace_nowrap()
+                    .child(ui::icon(Icon::Clock, 12.).text_color(t.text_tertiary))
+                    .child(t!("Until {time}", time = ui::time::clock(until)))
+            });
+            let (bench_wake, id_wake) = (bench.clone(), call.id.clone());
+            let unsnooze = BaseButton::new(SharedString::from(format!(
+                "call-detail-unsnooze-{}",
+                call.id
+            )))
+            .h(px(22.))
+            .px(px(8.))
+            .flex()
+            .flex_none()
+            .items_center()
+            .rounded(radius_2())
+            .border(crate::theme::border())
+            .border_color(t.border)
+            .text_size(theme::ui_text(11.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(t.text_secondary)
+            .hover(move |style| style.bg(hover).text_color(ink))
+            .on_click(move |_, _, cx| {
+                let _ = bench_wake.update(cx, |bench, cx| bench.snooze_call(&id_wake, None, cx));
+            })
+            .child(t!("Unsnooze"));
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .children(until)
+                .child(unsnooze)
+                .into_any_element()
+        }
+    };
+
+    header_bar(
+        div()
+            .child(back)
+            .child(crumb)
+            .child(div().flex_1().min_w(px(8.)))
+            .child(right),
+        t,
+    )
+}
+
+fn queue_list(
+    calls: &[PersonCall],
+    snoozed: &[PersonCall],
+    snoozed_open: bool,
+    page: &WeakEntity<Page>,
+    through: Through,
+    t: &Tokens,
+    cx: &App,
+) -> gpui_kit::Div {
+    let active_body: AnyElement = if calls.is_empty() {
+        div()
+            .w_full()
+            .pt(px(72.))
+            .pb(px(40.))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(SPACE_2)
+            .child(ui::icon(Icon::Bell, 18.).text_color(t.text_disabled))
+            .child(ui::meta(t!("Nothing waits on you"), cx))
+            .into_any_element()
+    } else {
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(1.))
+            .children(
+                calls
+                    .iter()
+                    .map(|call| active_list_row(call, page, through, t, cx)),
+            )
+            .into_any_element()
+    };
+
+    let snoozed_block = (!snoozed.is_empty()).then(|| {
+        let rows: Vec<AnyElement> = snoozed
+            .iter()
+            .map(|call| snoozed_list_row(call, page, through, t, cx))
+            .collect();
+        let page_toggle = page.clone();
+        div().mt(px(10.)).child(super::snoozed_disclosure(
+            "calls-page-snoozed",
+            snoozed.len(),
+            snoozed_open,
+            move |cx| {
+                let _ = page_toggle.update(cx, |page, cx| {
+                    page.snoozed_open = !page.snoozed_open;
+                    cx.notify();
+                });
+            },
+            rows,
+            cx,
+        ))
+    });
+
+    div()
+        .w_full()
+        .max_w(px(COLUMN + 2. * SIDE))
+        .mx_auto()
+        .px(px(12.))
+        .pt(px(8.))
+        .pb(px(48.))
+        .flex()
+        .flex_col()
+        .child(active_body)
+        .children(snoozed_block)
+}
+
+fn active_list_row(
+    call: &PersonCall,
+    page: &WeakEntity<Page>,
+    through: Through,
+    t: &Tokens,
+    cx: &App,
+) -> AnyElement {
+    let row_group = SharedString::from(format!("ask-list-row-{}", call.id));
+    let hover = t.surface_hover;
+    let (page_open, id_open) = (page.clone(), call.id.clone());
+    let title = prose::plain_name(call);
+    let prod = (call.kind == CallKind::Production)
+        .then(|| ui::icon(Icon::Rocket, 12.).text_color(t.warn).flex_none());
+    let teammate = call
+        .from_person
+        .as_ref()
+        .map(|person| super::teammate_chip(person, true, through.bench, cx));
+    let tab_action = tab_row_controls(call, through, "call-list", t, cx);
+    let (tab_profile, tab_btn) = match tab_action {
+        Some((profile, action)) => (profile, Some(action)),
+        None => (None, None),
+    };
+    let age = div()
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_end()
+        .text_size(theme::ui_text(11.5))
+        .font_features(theme::tabular())
+        .text_color(t.text_tertiary)
+        .whitespace_nowrap()
+        .group_hover(row_group.clone(), |style| style.opacity(0.))
+        .child(ui::time::age(call.raised_at));
+    let snooze = div()
+        .absolute()
+        .right(px(-2.))
+        .top_0()
+        .bottom_0()
+        .flex()
+        .items_center()
+        .opacity(0.)
+        .group_hover(row_group.clone(), |style| style.opacity(1.))
+        .child(super::snooze_icon_control(call, through.bench, "call-list"));
+    let tail = div()
+        .relative()
+        .w(px(28.))
+        .h(px(24.))
+        .flex_none()
+        .child(age)
+        .child(snooze);
+
+    div()
+        .id(SharedString::from(format!("ask-row-{}", call.id)))
+        .group(row_group)
+        .w_full()
+        .h(px(44.))
+        .px(px(10.))
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .rounded(radius_2())
+        .hover(move |style| style.bg(hover))
+        .clicks(move |_, _, cx| {
+            let _ = page_open.update(cx, |page, cx| page.open_detail(&id_open, cx));
+        })
+        .child(
+            div()
+                .id(SharedString::from(format!("ask-row-asker-{}", call.id)))
+                .min_w(px(84.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .clicks_keep_cursor(|_, _, cx| cx.stop_propagation())
+                .child(asker_pill(call, through, cx)),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_size(theme::ui_text(13.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(t.text_primary)
+                .child(title),
+        )
+        .children(prod)
+        .child(div().flex_1().min_w(px(8.)))
+        .children(teammate)
+        .children(tab_profile)
+        .children(tab_btn.map(|btn| div().flex_none().child(btn)))
+        .child(tail)
+        .into_any_element()
+}
+
+fn snoozed_list_row(
+    call: &PersonCall,
+    page: &WeakEntity<Page>,
+    through: Through,
+    t: &Tokens,
+    cx: &App,
+) -> AnyElement {
+    let hover = t.surface_hover;
+    let ink = t.text_primary;
+    let (page_open, id_open) = (page.clone(), call.id.clone());
+    let (bench_wake, id_wake) = (through.bench.clone(), call.id.clone());
+    let title = prose::plain_name(call);
+    let teammate = call.from_person.as_ref().map(|person| {
+        div().opacity(0.55).flex_none().child(super::teammate_chip(
+            person,
+            false,
+            through.bench,
+            cx,
+        ))
+    });
+    let until = call.snoozed_until.map(|until| {
+        div()
+            .flex_none()
+            .text_size(theme::ui_text(11.5))
+            .font_features(theme::tabular())
+            .text_color(t.text_tertiary)
+            .whitespace_nowrap()
+            .child(t!("Until {time}", time = ui::time::clock(until)))
+    });
+    let unsnooze = BaseButton::new(SharedString::from(format!(
+        "call-list-unsnooze-{}",
+        call.id
+    )))
+    .h(px(22.))
+    .px(px(8.))
+    .flex()
+    .flex_none()
+    .items_center()
+    .rounded(radius_2())
+    .border(crate::theme::border())
+    .border_color(t.border)
+    .text_size(theme::ui_text(11.5))
+    .font_weight(FontWeight::MEDIUM)
+    .text_color(t.text_secondary)
+    .hover(move |style| style.bg(hover).text_color(ink))
+    .on_click(move |_, _, cx| {
+        cx.stop_propagation();
+        let _ = bench_wake.update(cx, |bench, cx| bench.snooze_call(&id_wake, None, cx));
+    })
+    .child(t!("Unsnooze"));
+
+    div()
+        .id(SharedString::from(format!("ask-snoozed-row-{}", call.id)))
+        .w_full()
+        .h(px(44.))
+        .px(px(10.))
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .rounded(radius_2())
+        .hover(move |style| style.bg(hover))
+        .clicks(move |_, _, cx| {
+            let _ = page_open.update(cx, |page, cx| page.open_detail(&id_open, cx));
+        })
+        .child(
+            div()
+                .id(SharedString::from(format!("ask-snoozed-asker-{}", call.id)))
+                .min_w(px(84.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .opacity(0.55)
+                .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .clicks_keep_cursor(|_, _, cx| cx.stop_propagation())
+                .child(asker_pill(call, through, cx)),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .opacity(0.55)
+                .text_size(theme::ui_text(13.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(t.text_primary)
+                .child(title),
+        )
+        .child(div().flex_1().min_w(px(8.)))
+        .children(teammate)
+        .children(until)
+        .child(unsnooze)
+        .into_any_element()
 }
 
 /// The composer floating over the end of the artifact in front of an agent's desk, which writes
@@ -292,8 +754,8 @@ impl Workbench {
         }
     }
 
-    /// Opens call `id` in the Asks of `agent`'s desk, or of its root desk when `agent` is a child
-    /// agent or its chat does not list it.
+    /// Opens call `id` in the Asks detail view of `agent`'s desk, or of its root desk when
+    /// `agent` is a child agent or its chat does not list it.
     pub(crate) fn open_in_asks(&mut self, id: &str, agent: &str, cx: &mut Context<Self>) {
         let elsewhere = (self.call_at(id))
             .filter(|(_, call)| self.is_child_agent(agent) || !listed_in(call, agent))
@@ -304,10 +766,16 @@ impl Workbench {
                 let target = self.root_desk_of(&desk).unwrap_or(desk);
                 if !self.is_child_agent(&target) {
                     self.open_agent(&target, cx);
+                    let page = crate::desk::call_page(self, &target, cx);
+                    page.update(cx, |page, cx| page.open_detail(id, cx));
                     self.show_calls(&target, cx);
                 }
             }
-            None => self.show_calls(agent, cx),
+            None => {
+                let page = crate::desk::call_page(self, agent, cx);
+                page.update(cx, |page, cx| page.open_detail(id, cx));
+                self.show_calls(agent, cx);
+            }
         }
     }
 }
@@ -371,6 +839,7 @@ impl Answering {
     fn new(
         open: &PersonCall,
         next: Option<String>,
+        page: &WeakEntity<Page>,
         through: Through,
         prose: &Prose<'_>,
         window: &mut Window,
@@ -405,7 +874,7 @@ impl Answering {
                     .flatten()
             }
         };
-        let choices = choices(open, next, through, prose, window, cx).pb(SPACE_3_PX);
+        let choices = choices(open, next, page, through, prose, window, cx).pb(SPACE_3_PX);
         let with = match reply {
             Some(view) => With::Composer(view.into_element().isolated().into_any_element()),
             None => match &field {
@@ -503,23 +972,13 @@ fn question(
                 .ok();
         })
     };
-    let snooze = super::snooze_control(call, through.bench, "call-page", 24., cx);
     let tail = div()
         .flex_1()
         .flex()
         .items_center()
         .gap(SPACE_1H)
         .children(changes(call, &t))
-        .children(super::snoozed_pill(call, &t))
-        .child(
-            div()
-                .ml_auto()
-                .flex()
-                .items_center()
-                .gap(SPACE_1)
-                .child(snooze)
-                .child(open_chat),
-        );
+        .child(div().ml_auto().child(open_chat));
     let who = who(call, through, Some(tail.into_any_element()), cx);
     let tab = call.tab.as_ref().map(|tab| {
         div().mt(px(16.)).child(tab_tile(
@@ -598,6 +1057,7 @@ fn question(
 fn choices(
     call: &PersonCall,
     next: Option<String>,
+    page: &WeakEntity<Page>,
     through: Through,
     prose: &Prose<'_>,
     window: &mut Window,
@@ -622,7 +1082,7 @@ fn choices(
         .then_some(call.action.as_deref())
         .flatten()
         .map(|action| runs(call, action, &t));
-    let go = go_row(call, (&chosen, noted), sending, next, through, cx);
+    let go = go_row(call, (&chosen, noted), sending, next, page, through, cx);
     div()
         .flex_none()
         .pt(px(14.))
@@ -887,6 +1347,7 @@ fn go_row(
     (chosen, noted): (&[String], bool),
     sending: bool,
     next: Option<String>,
+    page: &WeakEntity<Page>,
     through: Through,
     cx: &App,
 ) -> Option<gpui_kit::Div> {
@@ -1019,7 +1480,7 @@ fn go_row(
     }
     .map(|go| go.sized(30., 14., 13.));
     let next = next.map(|next| {
-        let cards = through.cards.clone();
+        let page = page.clone();
         Button::new(
             SharedString::from(format!("call-next-{}", call.id)),
             t!("Next ask"),
@@ -1027,10 +1488,7 @@ fn go_row(
         )
         .sized(30., 10., 12.5)
         .on_click(move |_, _, cx| {
-            cards.update(cx, |cards, cx| {
-                cards.opened = Some(next.clone());
-                cx.notify();
-            });
+            let _ = page.update(cx, |page, cx| page.open_detail(&next, cx));
         })
     });
     (go.is_some() || next.is_some()).then(|| {
@@ -1460,6 +1918,77 @@ pub(super) enum RowFrame {
     LastInBlock,
 }
 
+fn tab_row_controls(
+    call: &PersonCall,
+    through: Through,
+    id_prefix: &str,
+    t: &Tokens,
+    cx: &App,
+) -> Option<(Option<gpui_kit::Div>, AnyElement)> {
+    let tab = call.tab.as_ref()?;
+    let strong = through.bench.upgrade()?;
+    let bench_read = strong.read(cx);
+    let state = tab_takeover_state(bench_read, through.target.place(), tab, cx);
+    let profile = bench_read
+        .non_default_profile_name(tab.profile_id.as_deref())
+        .map(|name| profile_badge(name, t));
+    let action = match state {
+        TabTakeoverState::Waiting => {
+            let (bench_take, id_take) = (through.bench.clone(), call.id.clone());
+            Button::new(
+                SharedString::from(format!("{id_prefix}-takeover-{}", call.id)),
+                t!("Take over tab"),
+                Variant::Primary,
+            )
+            .icon(Icon::Hand)
+            .sized(22., 8., 11.5)
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                bench_take
+                    .update(cx, |bench, cx| bench.take_over_call_tab(&id_take, cx))
+                    .ok();
+            })
+            .into_any_element()
+        }
+        TabTakeoverState::Projected => {
+            let (bench_take, id_take) = (through.bench.clone(), call.id.clone());
+            BaseButton::new(SharedString::from(format!(
+                "{id_prefix}-on-desk-{}",
+                call.id
+            )))
+            .h(px(22.))
+            .px(px(8.))
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .rounded(radius_2())
+            .bg(t.surface_hover)
+            .text_size(theme::ui_text(11.5))
+            .text_color(t.text_secondary)
+            .child(div().size(px(6.)).rounded_full().bg(t.live))
+            .child(t!("On desk"))
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                bench_take
+                    .update(cx, |bench, cx| bench.take_over_call_tab(&id_take, cx))
+                    .ok();
+            })
+            .into_any_element()
+        }
+        TabTakeoverState::Remote(host) => div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .text_size(theme::ui_text(11.5))
+            .text_color(t.text_tertiary)
+            .child(ui::icon(Icon::Laptop, 11.).text_color(t.text_tertiary))
+            .child(t!("On {host}", host = host))
+            .into_any_element(),
+    };
+    Some((profile, action))
+}
+
 /// A call in its asker's chat, folded to one row: who asks, the question and its age, which
 /// offers Open in Asks while hovered and opens it on the agent's desk. Inside the open calls'
 /// block it drops its own frame and leaves its bell to the block's first row.
@@ -1513,68 +2042,7 @@ pub(super) fn chat_row(
             .into_any_element(),
     };
     let headline = prose::plain_headline(call);
-    let tab_controls: Option<(Option<gpui_kit::Div>, AnyElement)> =
-        call.tab.as_ref().and_then(|tab| {
-            let strong = through.bench.upgrade()?;
-            let bench_read = strong.read(cx);
-            let state = tab_takeover_state(bench_read, through.target.place(), tab, cx);
-            let profile = bench_read
-                .non_default_profile_name(tab.profile_id.as_deref())
-                .map(|name| profile_badge(name, t));
-            let action = match state {
-                TabTakeoverState::Waiting => {
-                    let (bench_take, id_take) = (through.bench.clone(), call.id.clone());
-                    Button::new(
-                        SharedString::from(format!("call-chat-takeover-{}", call.id)),
-                        t!("Take over tab"),
-                        Variant::Primary,
-                    )
-                    .icon(Icon::Hand)
-                    .sized(22., 8., 11.5)
-                    .on_click(move |_, _, cx| {
-                        cx.stop_propagation();
-                        bench_take
-                            .update(cx, |bench, cx| bench.take_over_call_tab(&id_take, cx))
-                            .ok();
-                    })
-                    .into_any_element()
-                }
-                TabTakeoverState::Projected => {
-                    let (bench_take, id_take) = (through.bench.clone(), call.id.clone());
-                    BaseButton::new(SharedString::from(format!("call-chat-on-desk-{}", call.id)))
-                        .h(px(22.))
-                        .px(px(8.))
-                        .flex()
-                        .items_center()
-                        .gap(px(5.))
-                        .rounded(radius_2())
-                        .bg(t.surface_hover)
-                        .text_size(theme::ui_text(11.5))
-                        .text_color(t.text_secondary)
-                        .child(div().size(px(6.)).rounded_full().bg(t.live))
-                        .child(t!("On desk"))
-                        .on_click(move |_, _, cx| {
-                            cx.stop_propagation();
-                            bench_take
-                                .update(cx, |bench, cx| bench.take_over_call_tab(&id_take, cx))
-                                .ok();
-                        })
-                        .into_any_element()
-                }
-                TabTakeoverState::Remote(host) => div()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .text_size(theme::ui_text(11.5))
-                    .text_color(t.text_tertiary)
-                    .child(ui::icon(Icon::Laptop, 11.).text_color(t.text_tertiary))
-                    .child(t!("On {host}", host = host))
-                    .into_any_element(),
-            };
-            Some((profile, action))
-        });
-    let (tab_profile, tab_action) = match tab_controls {
+    let (tab_profile, tab_action) = match tab_row_controls(call, through, "call-chat", t, cx) {
         Some((profile, action)) => (profile, Some(action)),
         None => (None, None),
     };

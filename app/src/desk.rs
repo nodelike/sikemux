@@ -5368,40 +5368,11 @@ pub(crate) fn call_page(
 
 fn calls_desk(bench: &Workbench, agent: &str, cx: &mut Context<Workbench>) -> AnyElement {
     let page = call_page(bench, agent, cx);
-    let row = format!("{agent}/calls");
-    let mut tabs = tab_row(bench, &row, cx);
-    let calls = crate::calls::on_desk(bench, agent);
-    let snoozed = crate::calls::snoozed_on_desk(bench, agent);
-    let opened = page
-        .read(cx)
-        .shown_among(&calls, &snoozed, cx)
-        .map(|call| call.id.clone());
-    let front = calls
-        .iter()
-        .position(|call| Some(&call.id) == opened.as_ref());
-    for call in &calls {
-        let id = call.id.clone();
-        let cards = bench.calls.clone();
-        tabs = tabs.child(
-            pill_face(
-                SharedString::from(format!("desk-call-{}", call.id)),
-                crate::calls::kind_mark(call.kind, cx),
-                crate::calls::plain_name(call),
-                Some(&call.id) == opened.as_ref(),
-                false,
-                None,
-                None,
-                cx,
-            )
-            .clicks(move |_, _, cx| cards.update(cx, |cards, cx| cards.open(&id, cx))),
-        );
-    }
     div()
         .flex_1()
         .min_h_0()
         .flex()
         .flex_col()
-        .child(second_row(cx).child(tab_strip(bench, &row, tabs, front, cx)))
         .child(div().flex_1().min_h_0().child(page))
         .into_any_element()
 }

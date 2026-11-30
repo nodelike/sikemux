@@ -37,8 +37,8 @@ use crate::workbench::Workbench;
 mod page;
 mod prose;
 pub(crate) mod reply;
-pub(crate) use page::{on_desk, project_of, snoozed_on_desk, waiting_on_desk, Foot, Page};
-pub(crate) use prose::{install, plain_line, plain_name};
+pub(crate) use page::{project_of, waiting_on_desk, Foot, Page};
+pub(crate) use prose::{install, plain_line};
 
 /// Whether agent `agent`'s chat lists `call`, as the core places it.
 pub(crate) fn listed_in(call: &PersonCall, agent: &str) -> bool {
@@ -1491,6 +1491,10 @@ fn who(
             bench,
             cx,
         ))
+        .when_some(call.from_person.as_ref(), |who, person| {
+            who.child(div().text_color(t.text_disabled).child("·"))
+                .child(teammate_chip(person, true, bench, cx))
+        })
         .child(div().text_color(t.text_disabled).child("·"))
         .child(ui::time::age(call.raised_at))
         .when_some(call.about.as_ref(), |who, about| {
@@ -2372,6 +2376,27 @@ fn popover(
     .into_any_element()
 }
 
+fn snooze_menu_items(
+    mut popup: gpui_kit::component::menu::PopupMenu,
+    id: &str,
+    bench: &WeakEntity<Workbench>,
+    cx: &mut Context<gpui_kit::component::menu::PopupMenu>,
+) -> gpui_kit::component::menu::PopupMenu {
+    popup = popup.label(t!("Snooze until"));
+    for preset in sikemux_calls::settling::ask_presets() {
+        let (bench, id, until) = (bench.clone(), id.to_owned(), preset.until);
+        popup = popup.item(
+            ui::MenuRow::new(preset.label)
+                .hint(ui::time::clock(until))
+                .item(cx)
+                .on_click(move |_, _, cx| {
+                    let _ = bench.update(cx, |bench, cx| bench.snooze_call(&id, Some(until), cx));
+                }),
+        );
+    }
+    popup
+}
+
 /// Quiet snooze preset menu on an active ask, or 1-click Unsnooze button on a snoozed ask.
 fn snooze_control(
     call: &PersonCall,
@@ -2407,23 +2432,76 @@ fn snooze_control(
         SharedString::from(format!("{id_prefix}-snooze-{id}")),
         Anchor::TopRight,
         trigger,
-        move |mut popup, _, cx| {
-            for preset in sikemux_calls::settling::ask_presets() {
-                let (bench, id, until) = (bench.clone(), id.clone(), preset.until);
-                popup = popup.item(
-                    ui::MenuRow::new(preset.label)
-                        .hint(ui::time::clock(until))
-                        .item(cx)
-                        .on_click(move |_, _, cx| {
-                            let _ = bench
-                                .update(cx, |bench, cx| bench.snooze_call(&id, Some(until), cx));
-                        }),
-                );
-            }
-            popup
-        },
+        move |popup, _, cx| snooze_menu_items(popup, &id, &bench, cx),
     )
     .into_any_element()
+}
+
+/// Quiet 24x24 clock icon button opening the snooze preset menu on an ask list row.
+fn snooze_icon_control(
+    call: &PersonCall,
+    bench: &WeakEntity<Workbench>,
+    id_prefix: &str,
+) -> AnyElement {
+    let (bench, id) = (bench.clone(), call.id.clone());
+    let trigger = ui::IconButton::new(
+        SharedString::from(format!("{id_prefix}-snooze-icon-{id}")),
+        Icon::Clock,
+        t!("Snooze"),
+    )
+    .small();
+    div()
+        .id(SharedString::from(format!("{id_prefix}-snooze-wrap-{id}")))
+        .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .clicks_keep_cursor(|_, _, cx| {
+            cx.stop_propagation();
+        })
+        .child(ui::menu_button(
+            SharedString::from(format!("{id_prefix}-snooze-menu-{id}")),
+            Anchor::TopRight,
+            trigger,
+            move |popup, _, cx| snooze_menu_items(popup, &id, &bench, cx),
+        ))
+        .into_any_element()
+}
+
+/// Teammate profile picture (with automatic initials fallback) and optional name for Team plan
+/// escalations.
+fn teammate_chip(
+    person: &sikemux_view::teammates::Teammate,
+    show_name: bool,
+    bench: &WeakEntity<Workbench>,
+    cx: &App,
+) -> AnyElement {
+    let t = Tokens::get(cx);
+    let dp = match bench.upgrade() {
+        Some(strong) => crate::task_list::face(person, 16., &strong.read(cx).asks, cx),
+        None => ui::initials(&person.name, &person.member, 16., cx).into_any_element(),
+    };
+    let ring = div()
+        .size(px(16.))
+        .flex_none()
+        .rounded_full()
+        .overflow_hidden()
+        .border(crate::theme::border())
+        .border_color(t.border_strong)
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(dp);
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .text_size(theme::ui_text(11.5))
+        .text_color(t.text_secondary)
+        .whitespace_nowrap()
+        .child(ring)
+        .when(show_name, |chip| chip.child(person.name.clone()))
+        .into_any_element()
 }
 
 /// Subtle badge naming when a snoozed ask resurfaces.
@@ -2467,11 +2545,11 @@ fn snoozed_disclosure(
         });
     let head = BaseButton::new(id)
         .w_full()
-        .h(px(28.))
-        .px(SPACE_2)
+        .h(px(30.))
+        .px(px(10.))
         .flex()
         .items_center()
-        .gap(SPACE_1H)
+        .gap(px(8.))
         .rounded(radius_2())
         .hover(move |style| style.bg(hover))
         .on_click(move |_, _, cx| {
