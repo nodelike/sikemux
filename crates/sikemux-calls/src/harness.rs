@@ -71,7 +71,8 @@ pub struct PageHtml {
 }
 
 /// A project's pages, or all projects' when `project` is empty, narrowed to those whose title
-/// holds every word in `words`.
+/// holds every word in `words`. When `agent` is set, returns only pages shown by that agent or
+/// its spawned workers, newest first.
 #[derive(Deserialize, Serialize, Default)]
 pub struct PagesParams {
     /// The project's folder, or empty for all projects.
@@ -79,6 +80,8 @@ pub struct PagesParams {
     pub project: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub words: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
 }
 
 /// The latest version of a page an agent showed.
@@ -92,6 +95,9 @@ pub struct ListedPage {
     /// The name of the agent that showed it.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub agent: String,
+    /// The id of the agent that showed it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub agent_id: String,
     pub shown_at: u64,
     pub versions: u64,
     #[serde(flatten)]

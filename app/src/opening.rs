@@ -682,8 +682,8 @@ impl Workbench {
         }
     }
 
-    /// Opens a page an agent kept in a tab on its desk. A chat's card for the page gets a
-    /// picture of the tab.
+    /// Opens a page an agent kept in a tab on its desk (reusing the preview slot), or captures
+    /// its card thumbnail offscreen without spawning a tab on quiet/shut/guarded desks.
     pub(crate) fn show_page(
         &self,
         request: HarnessRequest,
@@ -699,25 +699,75 @@ impl Workbench {
         if !sikemux_base::pages::is_page_id(&id) {
             return answer(Err("that is not a page the core keeps".into()));
         }
+        let title = request
+            .params
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let owner_agent = request
+            .params
+            .get("agent")
+            .and_then(Value::as_str)
+            .unwrap_or(&agent)
+            .to_owned();
         let page = Target::here(&self.asks)
             .request_typed::<call::ReadPage>(PageParams::new(&id).without_html().without_picture());
         let picture = request.params.get("picture") == Some(&Value::Bool(true));
-        let shut = request.params.get("quiet") == Some(&Value::Bool(true))
-            && !self.desk_open_anywhere(&agent);
-        let files = self.desks.read(cx).page_files.clone();
+        let quiet = request.params.get("quiet") == Some(&Value::Bool(true));
+        let desk_open = self.desk_open_anywhere(&agent);
+        let agent_in_front = self.agent_in_front(&agent);
+        let update_existing_only = picture && (quiet || (!desk_open && !agent_in_front));
+        let shut = update_existing_only && !desk_open;
+        let desks = self.desks.read(cx);
+        let files = desks.page_files.clone();
+        let told = desks.told.clone();
         crate::desk::spawn(async move {
             let shown = async {
                 let page = page.await?;
+                let resolved_title = if !title.is_empty() {
+                    title
+                } else {
+                    page.page
+                        .as_ref()
+                        .map(|listed| listed.title.clone())
+                        .unwrap_or_default()
+                };
+                let group = (!resolved_title.is_empty())
+                    .then(|| (owner_agent.clone(), resolved_title.clone()));
                 let url = files.kept_url(&id, &page, true)?;
                 let engine = files.engine()?;
-                files.hush(&agent, &url, shut);
-                crate::desk::show_once(&engine, &agent, &url, picture).await?;
-                if !picture {
-                    return Ok(json!({ "shut": shut }));
+                let outcome = engine
+                    .open_artifact(
+                        &agent,
+                        sikemux_browser::ArtifactOpen {
+                            url: &url,
+                            title: &resolved_title,
+                            group: group.clone(),
+                            front: picture && !update_existing_only,
+                            pin: false,
+                            respect_read_guard: picture,
+                            update_existing_only,
+                        },
+                    )
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let guarded = matches!(outcome, sikemux_browser::ArtifactOutcome::Guarded { .. });
+                if guarded {
+                    let _ = told.send(crate::desk::Heard::ArtifactGuarded {
+                        agent: agent.clone(),
+                        id: id.clone(),
+                        title: resolved_title,
+                        group,
+                    });
                 }
-                let taken = engine.front_picture(&agent).await.ok();
+                let shut = shut || matches!(outcome, sikemux_browser::ArtifactOutcome::Skipped);
+                if !picture {
+                    return Ok(json!({ "shut": shut, "guarded": guarded }));
+                }
+                let taken = engine.artifact_picture(&agent, &url).await.ok();
                 let picture = taken.and_then(|taken| crate::chat::page::thumbnail(&taken));
-                Ok(json!({ "picture": picture, "shut": shut }))
+                Ok(json!({ "picture": picture, "shut": shut, "guarded": guarded }))
             };
             answer(shown.await);
         });

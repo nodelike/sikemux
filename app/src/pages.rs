@@ -20,9 +20,10 @@ use crate::toast;
 use crate::ui;
 use crate::workbench::Workbench;
 
-/// The pages of each project held, by folder.
+/// The pages of each project held, by folder, plus per-agent session lists (agent + workers).
 pub(crate) struct Pages {
     listed: HashMap<String, Option<Vec<ListedPage>>>,
+    session_listed: HashMap<String, Option<Vec<ListedPage>>>,
     search: Search,
     /// Each artifact in a desk's tab: its agent, its id and whether its tab is in front.
     on_desks: BTreeSet<(String, String, bool)>,
@@ -31,10 +32,29 @@ pub(crate) struct Pages {
     arranged: RefCell<list::Arranged>,
 }
 
+/// An artifact belonging to a chat session (own or spawned worker), enriched with desk tab state.
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SessionArtifact {
+    pub(crate) id: String,
+    pub(crate) title: String,
+    pub(crate) agent_id: String,
+    pub(crate) agent_name: String,
+    pub(crate) shown_at: u64,
+    pub(crate) versions: u64,
+    pub(crate) life: PageLife,
+    pub(crate) shared: Option<PageShare>,
+    pub(crate) is_worker: bool,
+    pub(crate) is_open: bool,
+    pub(crate) is_pinned: bool,
+    pub(crate) is_active: bool,
+}
+
 impl Pages {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Workbench>) -> Self {
         Self {
             listed: HashMap::new(),
+            session_listed: HashMap::new(),
             search: Search::new(t!("Find an artifact"), window, cx),
             on_desks: BTreeSet::new(),
             pointed: false,
@@ -51,9 +71,18 @@ impl Pages {
         self.listed.get(folder)?.as_ref()
     }
 
-    /// Page `id`, as its project's list last said.
+    pub(crate) fn session_listed_for(&self, agent: &str) -> Option<&Vec<ListedPage>> {
+        self.session_listed.get(agent)?.as_ref()
+    }
+
+    /// Page `id`, as its project's or session's list last said.
     pub(crate) fn page(&self, id: &str) -> Option<&ListedPage> {
-        (self.listed.values().flatten().flatten()).find(|page| page.id == id)
+        self.listed
+            .values()
+            .chain(self.session_listed.values())
+            .flatten()
+            .flatten()
+            .find(|page| page.id == id)
     }
 
     /// The link page `id` is shared through, as its project's list last said.
@@ -64,24 +93,53 @@ impl Pages {
     /// Page `id` is shared through `share` now, or no longer, as the core answered, until its
     /// list is read again.
     pub(crate) fn shared_now(&mut self, id: &str, share: Option<PageShare>) {
-        let page = (self.listed.values_mut().flatten().flatten()).find(|page| page.id == id);
-        if let Some(page) = page {
-            if share.is_some() {
-                page.life = PageLife::Kept;
+        for page in self
+            .listed
+            .values_mut()
+            .chain(self.session_listed.values_mut())
+            .flatten()
+            .flatten()
+        {
+            if page.id == id {
+                if share.is_some() {
+                    page.life = PageLife::Kept;
+                }
+                page.shared = share.clone();
             }
-            page.shared = share;
         }
     }
 }
 
 impl Workbench {
-    /// Opens artifact `id`, which the core `at` keeps, as a tab on the desk of `agent`, such as
-    /// the one whose chat links it, else of the one that showed it.
+    /// Opens artifact `id`, which the core `at` keeps, into the preview slot on the desk of
+    /// `agent`, such as the one whose chat links it, else of the one that showed it.
     pub(crate) fn open_page(
         &mut self,
         id: &str,
         agent: Option<&str>,
         at: Target,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_page_with(id, agent, at, false, cx);
+    }
+
+    /// Opens artifact `id` as a pinned tab on `agent`'s desk.
+    pub(crate) fn open_page_pinned(
+        &mut self,
+        id: &str,
+        agent: Option<&str>,
+        at: Target,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_page_with(id, agent, at, true, cx);
+    }
+
+    pub(crate) fn open_page_with(
+        &mut self,
+        id: &str,
+        agent: Option<&str>,
+        at: Target,
+        pin: bool,
         cx: &mut Context<Self>,
     ) {
         let local = matches!(at.place(), crate::hosts::Place::This);
@@ -141,10 +199,28 @@ impl Workbench {
                             });
                             active = Some((agent.clone(), seq));
                         }
+                        let resolved_title = page
+                            .page
+                            .as_ref()
+                            .map(|listed| listed.title.clone())
+                            .or_else(|| title.clone())
+                            .unwrap_or_default();
+                        let group = page
+                            .page
+                            .as_ref()
+                            .filter(|listed| !listed.title.is_empty())
+                            .map(|listed| (listed.agent_id.clone(), listed.title.clone()));
+                        let session_target = bench.chat_target(&agent);
+                        bench.want_session_pages(&agent, session_target, cx);
                         let files = bench.desks.read(cx).page_files.clone();
-                        Some(bench.bring_page_forward(&agent, cx, move |_| async move {
-                            files.kept_url(&id, &page, local)
-                        }))
+                        Some(bench.bring_artifact_forward(
+                            &agent,
+                            resolved_title,
+                            group,
+                            pin,
+                            cx,
+                            move |_| async move { files.kept_url(&id, &page, local) },
+                        ))
                     });
                     match opening {
                         Ok(Some(opening)) => opening.await,
@@ -210,10 +286,13 @@ impl Workbench {
         }
     }
 
-    /// Reads every project's pages held again, as after the core says one moved.
+    /// Reads every project's and session's pages held again, as after the core says one moved.
     pub(crate) fn pages_moved(&self, cx: &mut Context<Self>) {
         for folder in self.pages.listed.keys() {
             self.reload_pages(folder, self.target(), cx);
+        }
+        for agent in self.pages.session_listed.keys() {
+            self.reload_session_pages(agent, self.chat_target(agent), cx);
         }
     }
 
@@ -226,10 +305,112 @@ impl Workbench {
         self.reload_pages(folder, target, cx);
     }
 
+    /// Reads all artifacts shown by `agent` and its spawned workers once, kept fresh via Topic::Pages.
+    pub(crate) fn want_session_pages(
+        &mut self,
+        agent: &str,
+        target: Target,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pages.session_listed.contains_key(agent) {
+            return;
+        }
+        self.pages.session_listed.insert(agent.to_owned(), None);
+        self.reload_session_pages(agent, target, cx);
+    }
+
+    /// Artifacts from `agent` and its spawned workers, ordered newest-first, enriched with open
+    /// desk tab state for Phase 2's inline artifact switcher.
+    #[allow(dead_code)]
+    pub(crate) fn session_artifacts(&self, agent: &str, cx: &App) -> Vec<SessionArtifact> {
+        let desks = self.desks.read(cx);
+        let strip = desks.strips.get(agent);
+        let tab_state = |page: &ListedPage| -> (bool, bool, bool) {
+            let Some(strip) = strip else {
+                return (false, false, false);
+            };
+            let matched = strip.tabs.iter().find(|tab| {
+                let id_match = tab
+                    .local_file
+                    .as_deref()
+                    .and_then(sikemux_base::pages::page_id_of)
+                    == Some(page.id.as_str());
+                let group_match = tab
+                    .artifact_group
+                    .as_ref()
+                    .is_some_and(|(owner, title)| *owner == page.agent_id && *title == page.title);
+                id_match || group_match
+            });
+            matched.map_or((false, false, false), |tab| (true, tab.pinned, tab.active))
+        };
+
+        if let Some(listed) = self.pages.session_listed_for(agent) {
+            return listed
+                .iter()
+                .map(|page| {
+                    let (is_open, is_pinned, is_active) = tab_state(page);
+                    SessionArtifact {
+                        id: page.id.clone(),
+                        title: page.title.clone(),
+                        agent_id: page.agent_id.clone(),
+                        agent_name: page.agent.clone(),
+                        shown_at: page.shown_at,
+                        versions: page.versions,
+                        life: page.life,
+                        shared: page.shared.clone(),
+                        is_worker: !page.agent_id.is_empty() && page.agent_id != agent,
+                        is_open,
+                        is_pinned,
+                        is_active,
+                    }
+                })
+                .collect();
+        }
+
+        let Some(strip) = strip else {
+            return Vec::new();
+        };
+        strip
+            .tabs
+            .iter()
+            .rev()
+            .filter_map(|tab| {
+                let id = sikemux_base::pages::page_id_of(tab.local_file.as_deref()?)?.to_owned();
+                let listed = self.pages.page(&id);
+                let title = listed
+                    .map(|p| p.title.clone())
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or_else(|| tab.title.clone());
+                let agent_id = tab
+                    .artifact_group
+                    .as_ref()
+                    .map(|(owner, _)| owner.clone())
+                    .or_else(|| listed.map(|p| p.agent_id.clone()))
+                    .unwrap_or_else(|| agent.to_owned());
+                let agent_name = listed.map(|p| p.agent.clone()).unwrap_or_default();
+                Some(SessionArtifact {
+                    id,
+                    title,
+                    is_worker: !agent_id.is_empty() && agent_id != agent,
+                    agent_id,
+                    agent_name,
+                    shown_at: listed.map_or(0, |p| p.shown_at),
+                    versions: listed.map_or(1, |p| p.versions),
+                    life: listed.map_or(PageLife::WithCall, |p| p.life),
+                    shared: listed.and_then(|p| p.shared.clone()),
+                    is_open: true,
+                    is_pinned: tab.pinned,
+                    is_active: tab.active,
+                })
+            })
+            .collect()
+    }
+
     fn reload_pages(&self, folder: &str, target: Target, cx: &mut Context<Self>) {
         let asked = target.request_typed::<call::ListPages>(PagesParams {
             project: folder.to_owned(),
             words: String::new(),
+            agent: None,
         });
         let folder = folder.to_owned();
         cx.spawn(async move |bench, cx| {
@@ -239,6 +420,25 @@ impl Workbench {
             let _ = bench.update(cx, |bench, cx| {
                 bench.pages.listed.insert(folder, Some(pages));
                 bench.redraw_pages(cx);
+            });
+        })
+        .detach();
+    }
+
+    fn reload_session_pages(&self, agent: &str, target: Target, cx: &mut Context<Self>) {
+        let asked = target.request_typed::<call::ListPages>(PagesParams {
+            project: String::new(),
+            words: String::new(),
+            agent: Some(agent.to_owned()),
+        });
+        let agent = agent.to_owned();
+        cx.spawn(async move |bench, cx| {
+            let Ok(pages) = asked.await else {
+                return;
+            };
+            let _ = bench.update(cx, |bench, cx| {
+                bench.pages.session_listed.insert(agent, Some(pages));
+                bench.parts.redraw_stage(cx);
             });
         })
         .detach();

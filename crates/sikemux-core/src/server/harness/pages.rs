@@ -25,7 +25,8 @@ const UPLOAD_BACKOFF: Backoff = Backoff {
     first: Duration::from_secs(2),
     cap: Duration::from_secs(5 * 60),
 };
-const PAGE_ON_SHUT_DESK: &str = "The person did not start this turn, so the page waits in a tab on your desk, which stays shut. To have them look, raise a call with ask and this page's id in page.";
+const PAGE_ON_SHUT_DESK: &str = "The person did not start this turn, so your reply shows a card for the page without opening a desk tab. To have them look, raise a call with ask and this page's id in page.";
+const PAGE_GUARDED: &str = "The person is reading another page on your desk, so their view was left where it is and your reply shows a card for this page. Do not describe or restate it; write only what it does not already say.";
 pub(super) const PAGE_NO_WINDOW: &str = "No Sikemux window is open to show it on your desk.";
 
 /// Coordinates background retries and direct share/stop calls so two versions never cross and a
@@ -111,9 +112,10 @@ pub(super) async fn show_page(
     let asker = request.agent_id.clone();
     let ask = (asker.as_deref()).and_then(|agent_id| core.chats().get(agent_id)?.answering());
     let keep = request.params.get("keep").and_then(Value::as_bool) == Some(true);
-    let page = match request.params.get("id").and_then(Value::as_str) {
+    let (page, owner_agent) = match request.params.get("id").and_then(Value::as_str) {
         Some(id) => {
             let id = id.trim().to_owned();
+            let fallback_agent = asker.clone().unwrap_or_default();
             blocking(move || {
                 let kept = crate::pages::page_file(&dir, &id).is_some();
                 if !kept {
@@ -125,13 +127,17 @@ pub(super) async fn show_page(
                     Ok(changed) => changed,
                     Err(error) => return Ok(Err(error)),
                 };
+                let owner = index
+                    .shown_by(&id)
+                    .map(|(agent, _)| agent)
+                    .unwrap_or(fallback_agent);
                 let title = index
                     .shown_again(&id, ask, changed, keep)
                     .ok()
                     .flatten()
                     .or_else(|| crate::pages::title(&dir, &id))
                     .unwrap_or_else(|| "Page".to_owned());
-                Ok(Ok(crate::pages::PageRef { id, title }))
+                Ok(Ok((crate::pages::PageRef { id, title }, owner)))
             })
             .await
             .map_err(|error| error.to_string())??
@@ -142,9 +148,10 @@ pub(super) async fn show_page(
                 return Err("path must be absolute".into());
             }
             let title = required_text(&request.params, "title")?.to_owned();
+            let owner = asker.clone().unwrap_or_default();
             let mut shown = page_index::Shown {
                 project: crate::server::caller::project_of(core, &request),
-                agent: asker.clone().unwrap_or_default(),
+                agent: owner.clone(),
                 name: (asker.as_deref())
                     .and_then(|agent_id| core.names().get(agent_id))
                     .map(|named| named.name)
@@ -152,7 +159,7 @@ pub(super) async fn show_page(
                 ask,
                 ..Default::default()
             };
-            blocking(move || {
+            let page = blocking(move || {
                 let page = crate::pages::publish(&dir, &path, &title);
                 if let Ok(page) = &page {
                     shown.id = page.id.clone();
@@ -164,7 +171,8 @@ pub(super) async fn show_page(
                 Ok(page)
             })
             .await
-            .map_err(|error| error.to_string())??
+            .map_err(|error| error.to_string())??;
+            (page, owner)
         }
     };
     core.changed(What::Read(Topic::Pages));
@@ -177,11 +185,19 @@ pub(super) async fn show_page(
             .is_some_and(|chat| chat.feed.person_said().is_empty());
     let mut on_desk = false;
     let mut shut = false;
+    let mut guarded = false;
     if core.window().is_open() {
-        request.params = json!({ "id": page.id, "picture": in_chat, "quiet": quiet });
+        request.params = json!({
+            "id": page.id,
+            "title": page.title,
+            "agent": owner_agent,
+            "picture": in_chat,
+            "quiet": quiet,
+        });
         let shown = forward(core, request).await;
         on_desk = shown.is_ok();
         shut = (shown.as_ref().ok()).is_some_and(|shown| shown["shut"] == true);
+        guarded = (shown.as_ref().ok()).is_some_and(|shown| shown["guarded"] == true);
         if let Some(picture) = shown
             .as_ref()
             .ok()
@@ -194,6 +210,7 @@ pub(super) async fn show_page(
         shown_by(core, agent_id, &page);
     }
     let note = match (on_desk, in_chat) {
+        (true, true) if guarded => PAGE_GUARDED,
         (true, true) if shut => PAGE_ON_SHUT_DESK,
         (true, true) => PAGE_IN_TAB,
         (true, false) => PAGE_ON_DESK,
@@ -331,7 +348,8 @@ pub(super) async fn share_page_tool(
     }))
 }
 
-/// Every page agents showed in a project, or across all projects when `project` is empty.
+/// Every page agents showed in a project, across all projects when `project` is empty, or for one
+/// agent and its spawned workers when `agent` is set.
 pub(crate) async fn library(core: &Core, params: PagesParams) -> CoreResult<Vec<ListedPage>> {
     let _ = pages_dir(core)?;
     let index = core.harness().page_index.clone();
@@ -339,8 +357,17 @@ pub(crate) async fn library(core: &Core, params: PagesParams) -> CoreResult<Vec<
         .take(8)
         .map(str::to_owned)
         .collect();
-    let project = (!params.project.trim().is_empty()).then_some(params.project);
     let open_calls = core.harness().questions.open_ids();
+    if let Some(agent) = params.agent.as_deref().filter(|a| !a.trim().is_empty()) {
+        let team = session_agents(core, agent);
+        return blocking(move || {
+            index
+                .list_for_agents(&team, &words, &open_calls, page_index::LIBRARY_HOLDS)
+                .map_err(CoreError::from)
+        })
+        .await;
+    }
+    let project = (!params.project.trim().is_empty()).then_some(params.project);
     blocking(move || {
         index
             .list(
@@ -352,6 +379,23 @@ pub(crate) async fn library(core: &Core, params: PagesParams) -> CoreResult<Vec<
             .map_err(CoreError::from)
     })
     .await
+}
+
+fn session_agents(core: &Core, lead: &str) -> Vec<String> {
+    let mut team = core.names().session_team(lead);
+    let mut seen: std::collections::HashSet<String> = team.iter().cloned().collect();
+    let workspace_leads = core.workspaces().agent_leads();
+    let mut added = true;
+    while added {
+        added = false;
+        for (worker, parent) in &workspace_leads {
+            if seen.contains(parent) && seen.insert(worker.clone()) {
+                team.push(worker.clone());
+                added = true;
+            }
+        }
+    }
+    team
 }
 
 /// Keeps a page, or lets it go again.
@@ -1129,6 +1173,7 @@ mod tests {
             PagesParams {
                 project: "/proj".into(),
                 words: String::new(),
+                agent: None,
             },
         )
         .await

@@ -269,11 +269,36 @@ impl PageIndex {
         open_calls: &HashSet<String>,
         most: i64,
     ) -> Result<Vec<ListedPage>, String> {
+        self.list_filtered(words, project, None, open_calls, most)
+    }
+
+    /// The latest version of at most `most` pages shown by any agent in `agents`, newest first.
+    pub(crate) fn list_for_agents(
+        &self,
+        agents: &[String],
+        words: &[String],
+        open_calls: &HashSet<String>,
+        most: i64,
+    ) -> Result<Vec<ListedPage>, String> {
+        if agents.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.list_filtered(words, None, Some(agents), open_calls, most)
+    }
+
+    fn list_filtered(
+        &self,
+        words: &[String],
+        project: Option<&str>,
+        agents: Option<&[String]>,
+        open_calls: &HashSet<String>,
+        most: i64,
+    ) -> Result<Vec<ListedPage>, String> {
         self.with(|connection| {
             settle(connection, open_calls).map_err(|error| error.to_string())?;
             let mut sql = String::from(
                 "SELECT p.id, p.title, p.project, p.name, p.at, p.versions, p.kept, p.call, p.settled,
-                    p.seen, s.id, s.key, s.anyone, s.expires, s.problem FROM (
+                    p.seen, s.id, s.key, s.anyone, s.expires, s.problem, p.agent FROM (
                     SELECT *, COUNT(*) OVER version AS versions,
                         ROW_NUMBER() OVER (version ORDER BY at DESC, rowid DESC) AS newest
                     FROM pages WINDOW version AS (PARTITION BY agent, title)
@@ -285,6 +310,14 @@ impl PageIndex {
             if let Some(project) = project {
                 values.push(project.to_owned());
                 sql.push_str(&format!(" AND p.project = ?{}", values.len()));
+            }
+            if let Some(agents) = agents {
+                let start = values.len() + 1;
+                let placeholders: Vec<String> = (0..agents.len())
+                    .map(|offset| format!("?{}", start + offset))
+                    .collect();
+                values.extend(agents.iter().cloned());
+                sql.push_str(&format!(" AND p.agent IN ({})", placeholders.join(", ")));
             }
             for word in words {
                 let escaped = word
@@ -318,7 +351,7 @@ impl PageIndex {
                     "SELECT p.id, p.title, p.project, p.name, p.at,
                         (SELECT COUNT(*) FROM pages AS v WHERE v.agent = p.agent AND v.title = p.title),
                         p.kept, p.call, p.settled, p.seen,
-                        s.id, s.key, s.anyone, s.expires, s.problem
+                        s.id, s.key, s.anyone, s.expires, s.problem, p.agent
                      FROM pages AS p
                      LEFT JOIN page_shares AS s
                          ON (s.agent, s.title) = (p.agent, p.title) AND s.expires > ?2
@@ -785,6 +818,7 @@ fn listed_row(row: &rusqlite::Row) -> rusqlite::Result<ListedPage> {
         title: row.get(1)?,
         project: row.get(2)?,
         agent: row.get(3)?,
+        agent_id: row.get(15)?,
         shown_at: row.get::<_, i64>(4)? as u64,
         versions: row.get::<_, i64>(5)? as u64,
         life: life_of(row, 6)?,

@@ -127,6 +127,7 @@ pub struct Desks {
     pins_shown: pins::PinsShown,
     opening_artifacts: HashMap<String, OpeningArtifact>,
     opening_seq: u64,
+    pending_artifacts: HashMap<String, PendingArtifact>,
     strips_revision: u64,
     _theming: Subscription,
 }
@@ -136,6 +137,17 @@ pub(crate) struct OpeningArtifact {
     pub(crate) seq: u64,
     pub(crate) id: String,
     pub(crate) title: Option<String>,
+}
+
+/// A newly arrived artifact held back by the active read-guard so Phase 2 chrome can offer a
+/// non-intrusive switch pill without interrupting the person's current read.
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PendingArtifact {
+    pub(crate) id: String,
+    pub(crate) title: String,
+    pub(crate) group: Option<(String, String)>,
+    pub(crate) arrived_at: Instant,
 }
 
 /// How a strip of tabs is scrolled, with the tab it last brought into view and how wide it
@@ -380,6 +392,12 @@ pub(crate) enum Heard {
         label: String,
         upload: bool,
     },
+    ArtifactGuarded {
+        agent: String,
+        id: String,
+        title: String,
+        group: Option<(String, String)>,
+    },
 }
 
 impl Desks {
@@ -402,7 +420,6 @@ impl Desks {
                     .unwrap_or_default(),
             ),
             engine: OnceLock::new(),
-            quiet: Mutex::default(),
         });
         let engine = window_pointer(window).map(|view| {
             BrowserManager::new(Arc::new(DeskHost {
@@ -462,6 +479,7 @@ impl Desks {
             pins_shown: pins::PinsShown::default(),
             opening_artifacts: HashMap::new(),
             opening_seq: 0,
+            pending_artifacts: HashMap::new(),
             strips_revision: 0,
             _theming: theming,
         }
@@ -529,9 +547,30 @@ impl Desks {
         self.snips.remove(agent);
         self.placed_runs.retain(|_, owner| owner != agent);
         self.pins_shown.forget(agent);
-        self.page_files.forget(agent);
         self.opening_artifacts.remove(agent);
+        self.pending_artifacts.remove(agent);
         self.strips_revision = self.strips_revision.wrapping_add(1);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn pending_artifact(&self, agent: &str) -> Option<&PendingArtifact> {
+        self.pending_artifacts.get(agent)
+    }
+
+    pub(crate) fn set_pending_artifact(
+        &mut self,
+        agent: &str,
+        pending: PendingArtifact,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_artifacts.insert(agent.to_owned(), pending);
+        cx.notify();
+    }
+
+    pub(crate) fn clear_pending_artifact(&mut self, agent: &str, cx: &mut Context<Self>) {
+        if self.pending_artifacts.remove(agent).is_some() {
+            cx.notify();
+        }
     }
 
     pub(crate) fn begin_opening_artifact(
@@ -934,35 +973,9 @@ pub(crate) struct PageFiles {
     /// What a tab's page shows until it draws, on Linux.
     ground: Mutex<[u8; 3]>,
     engine: OnceLock<Weak<BrowserManager>>,
-    /// The page each agent showed in a turn the person did not start, whose tab opens without
-    /// bringing out the agent's shut desk.
-    quiet: Mutex<HashMap<String, String>>,
 }
 
 impl PageFiles {
-    /// Opens `url` on `agent`'s desk from now on without bringing a shut desk out, or as any
-    /// other tab when `quiet` is false.
-    pub(crate) fn hush(&self, agent: &str, url: &str, quiet: bool) {
-        let mut hushed = self.quiet.locked();
-        match quiet {
-            true => hushed.insert(agent.to_owned(), url.to_owned()),
-            false => hushed.remove(agent),
-        };
-    }
-
-    /// Whether the tab `agent` opened at `url` keeps a shut desk shut, which it does once.
-    fn hushed(&self, agent: &str, url: &str) -> bool {
-        let mut hushed = self.quiet.locked();
-        let matches = hushed.get(agent).is_some_and(|quiet| quiet == url);
-        if matches {
-            hushed.remove(agent);
-        }
-        matches
-    }
-
-    pub(crate) fn forget(&self, agent: &str) {
-        self.quiet.locked().remove(agent);
-    }
     /// An address for a page the core keeps, with the videos and sounds in `media` beside it.
     /// Local pages are served straight from the core's folder with the window's theme applied on
     /// serve; remote pages are staged into the tab folder and swept once closed.
@@ -1152,6 +1165,26 @@ impl Workbench {
                         let _ = engine.set_bounds(&agent, None);
                     }
                 }
+            }
+            Heard::ArtifactGuarded {
+                agent,
+                id,
+                title,
+                group,
+            } => {
+                self.desks.update(cx, |desks, cx| {
+                    desks.set_pending_artifact(
+                        &agent,
+                        PendingArtifact {
+                            id,
+                            title,
+                            group,
+                            arrived_at: Instant::now(),
+                        },
+                        cx,
+                    );
+                });
+                self.parts.redraw_stage(cx);
             }
             Heard::BlindFill {
                 agent,
@@ -1347,9 +1380,7 @@ impl Workbench {
             let opened = (before.as_ref()).is_some_and(|before| {
                 (strip.tabs.iter())
                     .filter(|tab| !before.contains(&tab.id))
-                    .any(|tab| {
-                        (!tab.background || !agent_in_front) && !files.hushed(&agent, &tab.url)
-                    })
+                    .any(|tab| !tab.background || !agent_in_front)
             });
             let emptied = now.is_empty() && before.is_some_and(|before| !before.is_empty());
             if closed {
@@ -1447,6 +1478,11 @@ impl Workbench {
 
     pub(crate) fn desk_open_anywhere(&self, agent: &str) -> bool {
         (self.home_of(agent)).is_some_and(|(_, view)| desk_place_in(view, agent).is_some())
+    }
+
+    pub(crate) fn agent_in_front(&self, agent: &str) -> bool {
+        self.tab()
+            .is_some_and(|tab| view_of(&tab.pane, PaneKind::Agent, agent).is_some())
     }
 
     pub(crate) fn ensure_desk_open(&self, agent: &str, cx: &mut Context<Self>) {
@@ -2385,6 +2421,83 @@ impl Workbench {
         .detach();
     }
 
+    pub(crate) fn bring_artifact_forward<Url>(
+        &mut self,
+        agent: &str,
+        title: String,
+        group: Option<(String, String)>,
+        pin: bool,
+        cx: &mut Context<Self>,
+        url: impl FnOnce(&BrowserManager) -> Url,
+    ) -> Task<Result<(), String>>
+    where
+        Url: std::future::Future<Output = Result<String, String>> + Send + 'static,
+    {
+        let Some(engine) = self.desks.read(cx).engine.clone() else {
+            return Task::ready(Err("this window has no browser".to_owned()));
+        };
+        self.desks.update(cx, |desks, cx| {
+            desks.clear_pending_artifact(agent, cx);
+        });
+        self.bring_pages_forward(agent, cx);
+        self.ensure_desk_open(agent, cx);
+        cx.notify();
+        let (agent, url) = (agent.to_owned(), url(&engine));
+        let shown = runtime().spawn(async move {
+            let url = url.await?;
+            let outcome = engine
+                .open_artifact(
+                    &agent,
+                    sikemux_browser::ArtifactOpen {
+                        url: &url,
+                        title: &title,
+                        group,
+                        front: true,
+                        pin,
+                        respect_read_guard: false,
+                        update_existing_only: false,
+                    },
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+            if let sikemux_browser::ArtifactOutcome::Shown { tab_id, .. } = outcome {
+                engine.note_tab_interacted(&tab_id);
+            }
+            Ok(())
+        });
+        cx.background_executor()
+            .spawn(async move { shown.await.unwrap_or_else(|error| Err(error.to_string())) })
+    }
+
+    pub(crate) fn set_tab_pinned(
+        &self,
+        agent: &str,
+        tab: &str,
+        pinned: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_engine(cx, |engine| engine.set_pinned(agent, tab, pinned));
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn close_other_desk_tabs(
+        &self,
+        agent: &str,
+        keep_tab: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_engine(cx, |engine| {
+            engine.close_other_tabs(agent, keep_tab).map(|_| ())
+        });
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn close_unpinned_desk_artifacts(&self, agent: &str, cx: &mut Context<Self>) {
+        self.with_engine(cx, |engine| {
+            engine.close_unpinned_artifacts(agent).map(|_| ())
+        });
+    }
+
     pub(crate) fn bring_page_forward<Url>(
         &mut self,
         agent: &str,
@@ -2948,6 +3061,7 @@ fn head(
             .as_ref()
             .filter(|_| page.acting)
             .map(|(tint, row)| (*tint, row.mark(16., cx)));
+        let can_promote = page.preview && !page.pinned;
         let tab = pill(
             SharedString::from(format!("desk-tab-{}", page.id)),
             mark,
@@ -2961,13 +3075,22 @@ fn head(
             cx,
         )
         .children(ui::spot(|| format!("desk-page-{agent}-{}", page.title)))
-        .clicks(cx.listener(move |bench, _, _, cx| {
-            bench.desks.update(cx, |desks, cx| {
-                desks.cancel_opening_artifact(&switch_agent, cx);
-                desks.turn_to_pages(&switch_agent, cx);
-            });
-            bench.with_engine(cx, |engine| engine.switch_tab(&switch_agent, &switch_tab));
-        }))
+        .clicks(
+            cx.listener(move |bench, event: &gpui_kit::ClickEvent, _, cx| {
+                bench.desks.update(cx, |desks, cx| {
+                    desks.cancel_opening_artifact(&switch_agent, cx);
+                    desks.clear_pending_artifact(&switch_agent, cx);
+                    desks.turn_to_pages(&switch_agent, cx);
+                });
+                if event.click_count() >= 2 && can_promote {
+                    bench.set_tab_pinned(&switch_agent, &switch_tab, true, cx);
+                }
+                bench.with_engine(cx, |engine| {
+                    engine.note_tab_interacted(&switch_tab);
+                    engine.switch_tab(&switch_agent, &switch_tab)
+                });
+            }),
+        )
         .context_menu(ui::menu(tab_menu(
             cx.weak_entity(),
             agent,
@@ -4443,6 +4566,9 @@ mod tests {
             profile_id: None,
             profile_override: false,
             profile_override_by: None,
+            preview: false,
+            pinned: false,
+            artifact_group: None,
         }
     }
 

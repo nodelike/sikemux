@@ -9,7 +9,7 @@ use std::sync::Arc;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     div, img, px, AnyElement, App, FontWeight, Global, Image, InteractiveElement, IntoElement,
-    ObjectFit, ParentElement, SharedString, Styled, StyledImage, Window,
+    MouseButton, ObjectFit, ParentElement, SharedString, Styled, StyledImage, Window,
 };
 use sikemux_view::chat::{PageRef, WorkerPage};
 
@@ -78,7 +78,8 @@ pub(super) fn tabs(
                 None => t!("In a tab on the desk").into(),
             };
             let open = opens_page(&page.id, looks);
-            tab_row(page, picture, place, at > 0, open, cx)
+            let open_pinned = opens_page_pinned(&page.id, looks);
+            tab_row_with_pin(page, picture, place, at > 0, open, Some(open_pinned), cx)
         })
         .collect();
     tab_frame(frame_id(first, looks), rows, cx)
@@ -102,7 +103,16 @@ pub(super) fn worker_pages(
             let picture = shown(&page_ref, looks, window, cx).picture.clone();
             let place = t!("@{name}'s artifact", name = page.name).into();
             let open = opens_page(&page_ref.id, looks);
-            tab_row(&page_ref, picture, place, at > 0, open, cx)
+            let open_pinned = opens_page_pinned(&page_ref.id, looks);
+            tab_row_with_pin(
+                &page_ref,
+                picture,
+                place,
+                at > 0,
+                open,
+                Some(open_pinned),
+                cx,
+            )
         })
         .collect();
     tab_frame(frame_id(first, looks), rows, cx)
@@ -144,6 +154,18 @@ pub(crate) fn tab_row(
     open: Opens,
     cx: &App,
 ) -> AnyElement {
+    tab_row_with_pin(page, picture, place, below_another, open, None, cx)
+}
+
+pub(crate) fn tab_row_with_pin(
+    page: &PageRef,
+    picture: Option<Arc<Image>>,
+    place: SharedString,
+    below_another: bool,
+    open: Opens,
+    open_pinned: Option<Opens>,
+    cx: &App,
+) -> AnyElement {
     let t = Tokens::get(cx);
     let thumb = div()
         .flex_none()
@@ -181,8 +203,22 @@ pub(crate) fn tab_row(
         })
         .hover(|row| row.bg(t.surface_hover))
         .clicks({
-            let open = open.clone();
-            move |_, window, cx| open(window, cx)
+            let (open, open_pinned) = (open.clone(), open_pinned.clone());
+            move |event: &gpui_kit::ClickEvent, window, cx| {
+                let pin = event.modifiers().platform || event.modifiers().control;
+                if pin {
+                    if let Some(pinned) = &open_pinned {
+                        return pinned(window, cx);
+                    }
+                }
+                open(window, cx)
+            }
+        })
+        .when_some(open_pinned.clone(), |row, pinned| {
+            row.on_mouse_down(MouseButton::Middle, move |_, window, cx| {
+                cx.stop_propagation();
+                pinned(window, cx);
+            })
         })
         .children(ui::spot(|| format!("page-card-{}", page.id)))
         .child(thumb)
@@ -209,8 +245,14 @@ pub(crate) fn tab_row(
             )
             .icon(Icon::Presentation)
             .sized(24., 10., 11.5)
-            .on_click(move |_, window, cx| {
+            .on_click(move |event, window, cx| {
                 cx.stop_propagation();
+                let pin = event.modifiers().platform || event.modifiers().control;
+                if pin {
+                    if let Some(pinned) = &open_pinned {
+                        return pinned(window, cx);
+                    }
+                }
                 open(window, cx)
             }),
         )
@@ -225,6 +267,17 @@ pub(super) fn opens_page(id: &str, looks: &Looks) -> Opens {
         let _ = bench.update(cx, |bench, cx| {
             let at = bench.chat_target(&agent);
             bench.open_page(&id, Some(&agent), at, cx)
+        });
+    })
+}
+
+fn opens_page_pinned(id: &str, looks: &Looks) -> Opens {
+    let id = id.to_owned();
+    let (bench, agent) = (looks.bench.clone(), looks.agent.clone());
+    Rc::new(move |_, cx| {
+        let _ = bench.update(cx, |bench, cx| {
+            let at = bench.chat_target(&agent);
+            bench.open_page_pinned(&id, Some(&agent), at, cx)
         });
     })
 }

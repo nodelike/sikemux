@@ -44,6 +44,10 @@ struct SavedTab {
     profile_override: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     profile_override_by: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pinned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    artifact_group: Option<(String, String)>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -80,16 +84,19 @@ impl BrowserManager {
         self.agents
             .locked()
             .iter()
-            .filter(|(_, agent)| !agent.strip.order.is_empty())
-            .map(|(agent_id, agent)| SavedStrip {
-                agent_id: agent_id.clone(),
-                host: host_of(agent_id),
-                tabs: agent
+            .filter_map(|(agent_id, agent)| {
+                let tabs: Vec<SavedTab> = agent
                     .strip
                     .order
                     .iter()
                     .filter_map(|id| {
                         let page = agent.strip.pages.get(id)?;
+                        let is_artifact = page.preview
+                            || page.artifact_group.is_some()
+                            || self.shows_page(&page.url);
+                        if is_artifact && !page.pinned {
+                            return None;
+                        }
                         Some(SavedTab {
                             id: id.clone(),
                             url: page.url.clone(),
@@ -107,10 +114,26 @@ impl BrowserManager {
                             profile_store_uuid: page.profile_store.uuid().map(|u| u.to_string()),
                             profile_override: page.profile_override,
                             profile_override_by: page.profile_override_by.clone(),
+                            pinned: page.pinned,
+                            artifact_group: page.artifact_group.clone(),
                         })
                     })
-                    .collect(),
-                active: agent.strip.active.clone(),
+                    .collect();
+                if tabs.is_empty() {
+                    return None;
+                }
+                let active = agent
+                    .strip
+                    .active
+                    .clone()
+                    .filter(|active| tabs.iter().any(|tab| tab.id == *active))
+                    .or_else(|| tabs.last().map(|tab| tab.id.clone()));
+                Some(SavedStrip {
+                    agent_id: agent_id.clone(),
+                    host: host_of(agent_id),
+                    tabs,
+                    active,
+                })
             })
             .collect()
     }
@@ -127,6 +150,14 @@ impl BrowserManager {
             let mut agent = AgentBrowser::default();
             for tab in saved.tabs {
                 if !plain_tab_id(&tab.id) || agent.strip.pages.contains_key(&tab.id) {
+                    continue;
+                }
+                let is_saved_artifact = tab.artifact_group.is_some()
+                    || tab
+                        .local_file
+                        .as_deref()
+                        .is_some_and(|path| sikemux_base::pages::page_id_of(path).is_some());
+                if is_saved_artifact && !tab.pinned {
                     continue;
                 }
                 let url = match &tab.local_file {
@@ -180,13 +211,16 @@ impl BrowserManager {
                         profile_store,
                         profile_override: tab.profile_override,
                         profile_override_by: tab.profile_override_by,
+                        preview: false,
+                        pinned: tab.pinned,
+                        artifact_group: tab.artifact_group,
                         ..TabPage::default()
                     },
                 );
                 if tab.all_widths {
                     agent.all_widths.insert(tab.id.clone());
                 }
-                if tab.yours {
+                if tab.yours || tab.pinned {
                     agent.strip.kept.insert(tab.id.clone());
                 }
                 agent.strip.unloaded.insert(tab.id);

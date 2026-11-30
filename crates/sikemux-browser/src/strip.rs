@@ -21,6 +21,9 @@ pub struct TabPage {
     pub profile_store: crate::ProfileStore,
     pub profile_override: bool,
     pub profile_override_by: Option<String>,
+    pub preview: bool,
+    pub pinned: bool,
+    pub artifact_group: Option<(String, String)>,
 }
 
 /// Which tab is shown and in what order the strip lists them. Kept apart from
@@ -151,8 +154,42 @@ impl TabStrip {
         true
     }
 
+    pub fn is_pinned(&self, id: &str) -> bool {
+        self.pages.get(id).is_some_and(|page| page.pinned)
+    }
+
+    pub fn is_preview(&self, id: &str) -> bool {
+        self.pages
+            .get(id)
+            .is_some_and(|page| page.preview && !page.pinned)
+    }
+
+    pub fn is_artifact(&self, id: &str) -> bool {
+        self.pages
+            .get(id)
+            .is_some_and(|page| page.preview || page.artifact_group.is_some())
+    }
+
+    pub fn preview_tab(&self) -> Option<String> {
+        self.order.iter().find(|id| self.is_preview(id)).cloned()
+    }
+
+    pub fn tab_for_artifact_group(&self, group: &(String, String)) -> Option<String> {
+        self.order
+            .iter()
+            .find(|id| {
+                self.pages
+                    .get(*id)
+                    .and_then(|page| page.artifact_group.as_ref())
+                    == Some(group)
+            })
+            .cloned()
+    }
+
     pub fn yours(&self, id: &str) -> bool {
-        self.kept.contains(id) || crate::person::has_touched(id)
+        self.kept.contains(id)
+            || self.is_pinned(id)
+            || (!self.is_preview(id) && crate::person::has_touched(id))
     }
 
     /// The tabs tidying up may close: the agent's own, other than the one in front or any
@@ -223,6 +260,9 @@ impl TabStrip {
                         profile_id: page.profile_id.clone(),
                         profile_override: page.profile_override,
                         profile_override_by: page.profile_override_by.clone(),
+                        preview: page.preview,
+                        pinned: page.pinned,
+                        artifact_group: page.artifact_group.clone(),
                     })
                 })
                 .collect(),

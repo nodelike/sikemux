@@ -190,10 +190,13 @@ fn row(
             .flex_none()
             .whitespace_nowrap(),
     )
-    .on_click(cx.listener(move |bench, _, _, cx| {
-        let (at, front) = (bench.target(), bench.front_agent());
-        let agent = open_on.clone().or(front.map(|(.., agent)| agent));
-        bench.open_page(&id, agent.as_deref(), at, cx)
-    }))
+    .on_click(
+        cx.listener(move |bench, event: &gpui_kit::ClickEvent, _, cx| {
+            let (at, front) = (bench.target(), bench.front_agent());
+            let agent = open_on.clone().or(front.map(|(.., agent)| agent));
+            let pin = event.modifiers().platform || event.modifiers().control;
+            bench.open_page_with(&id, agent.as_deref(), at, pin, cx)
+        }),
+    )
     .into_any_element()
 }

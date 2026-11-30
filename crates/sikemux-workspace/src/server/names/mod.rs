@@ -760,6 +760,35 @@ impl Names {
         team
     }
 
+    /// `lead` and every agent it started (open or closed since), including nested workers.
+    pub fn session_team(&self, lead: &str) -> Vec<String> {
+        let book = self.book.locked();
+        let mut seen = HashSet::new();
+        let mut team = Vec::new();
+        let mut add = |id: &str| {
+            if seen.insert(id.to_owned()) {
+                team.push(id.to_owned());
+            }
+        };
+        add(lead);
+        for entry in &book.agents {
+            if entry.agent_id != lead && book.leads_any(lead, &entry.agent_id) {
+                add(&entry.agent_id);
+            }
+        }
+        for id in book.closed_leads.keys() {
+            if id != lead && book.leads_any(lead, id) {
+                add(id);
+            }
+        }
+        for closed in &book.closed_sessions {
+            if closed.agent_id != lead && book.leads_any(lead, &closed.agent_id) {
+                add(&closed.agent_id);
+            }
+        }
+        team
+    }
+
     /// Lets go of the names of agents closed since. `open` holds the agents
     /// open here.
     pub fn settle(&self, open: HashSet<String>) {
@@ -1113,6 +1142,18 @@ impl Book {
         let mut current = agent_id;
         for _ in 0..=self.agents.len() + self.closed_leads.len() {
             match self.parent(current) {
+                Some(parent) if parent == lead => return true,
+                Some(parent) => current = parent,
+                None => break,
+            }
+        }
+        false
+    }
+
+    fn leads_any(&self, lead: &str, agent_id: &str) -> bool {
+        let mut current = agent_id;
+        for _ in 0..=self.agents.len() + self.closed_leads.len() + self.closed_sessions.len() {
+            match self.parent(current).or_else(|| self.closed_lead(current)) {
                 Some(parent) if parent == lead => return true,
                 Some(parent) => current = parent,
                 None => break,

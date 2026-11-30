@@ -27,6 +27,21 @@ where
     }
 }
 
+pub fn try_spawn<F>(work: F) -> bool
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    if let Some(runtime) = RUNTIME.get() {
+        runtime.spawn(work);
+        return true;
+    }
+    if let Ok(handle) = Handle::try_current() {
+        handle.spawn(work);
+        return true;
+    }
+    false
+}
+
 /// Waits on `work` from a thread that is not one of the runtime's own.
 pub fn block_on<F: Future>(work: F) -> F::Output {
     match RUNTIME.get() {

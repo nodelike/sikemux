@@ -2790,13 +2790,10 @@ pub(crate) async fn screenshot(
 }
 
 impl BrowserManager {
-    /// A picture of the agent's tab in front, once its page has loaded.
-    pub async fn front_picture(&self, agent_id: &str) -> Result<Vec<u8>, String> {
-        let (tab_id, view) = active(self, agent_id)?;
-        self.wait_until_loaded(agent_id, &tab_id, LOAD_TIMEOUT)
-            .await;
-        call_page_settle(&view).await;
-        screenshot(&view, None, None).await
+    /// Captures a card thumbnail of a local artifact offscreen without opening a desk tab.
+    pub async fn artifact_picture(&self, agent_id: &str, url: &str) -> Result<Vec<u8>, String> {
+        let fixed = crate::viewport::Viewport::sized(1024, 640)?;
+        self.private_picture_at(agent_id, url, fixed).await
     }
 
     /// A picture of `url` laid out at `fixed`, loaded again in a view of its own off screen, so

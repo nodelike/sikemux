@@ -91,6 +91,25 @@ pub(crate) struct AgentBrowser {
     pub(crate) foot: f64,
     /// The tab whose page last made room at its end, and how much.
     pub(crate) cleared: Option<(String, f64)>,
+    /// Last scroll offset captured before an idle artifact view was unloaded.
+    pub(crate) scroll_y: HashMap<String, f64>,
+}
+
+pub struct ArtifactOpen<'a> {
+    pub url: &'a str,
+    pub title: &'a str,
+    pub group: Option<(String, String)>,
+    pub front: bool,
+    pub pin: bool,
+    pub respect_read_guard: bool,
+    pub update_existing_only: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ArtifactOutcome {
+    Shown { tab_id: String, replaced: bool },
+    Guarded { active_tab_id: String },
+    Skipped,
 }
 
 impl AgentBrowser {
@@ -213,6 +232,7 @@ impl BrowserManager {
             private_picturer: tokio::sync::Mutex::new(None),
         });
         crate::discard::watch_pressure(Arc::downgrade(&manager));
+        crate::discard::watch_idle_artifacts(Arc::downgrade(&manager));
         manager
     }
 
@@ -1030,6 +1050,7 @@ impl BrowserManager {
             let view = agent.views.remove(tab_id);
             agent.viewports.remove(tab_id);
             agent.all_widths.remove(tab_id);
+            agent.scroll_y.remove(tab_id);
             self.tabs.locked().remove(tab_id);
             if agent.strip.order.is_empty() {
                 agents.remove(agent_id);
@@ -1085,9 +1106,7 @@ impl BrowserManager {
     }
 
     /// Tidies up after the agent's turn: its tabs other than the one in front close, except
-    /// those showing a file from this machine, such as a page it made for the person, or an
-    /// address in `called`, which the agent's open calls send the person to. The one in front
-    /// stays the agent's, so a later turn that moves on from it closes it too.
+    /// pinned or kept tabs and addresses in `called`, which open asks send the person to.
     pub fn end_turn(&self, agent_id: &str, called: &[String]) {
         if let Some(agent) = self.agents.locked().get_mut(agent_id) {
             agent.strip.driven.clear();
@@ -1098,15 +1117,11 @@ impl BrowserManager {
             let Some(agent) = agents.get(agent_id) else {
                 return;
             };
-            let shows_a_file = |tab_id: &String| {
-                (agent.strip.pages.get(tab_id))
-                    .is_some_and(|page| self.local_files.path_of(&page.url).is_some())
-            };
             let called = |tab_id: &String| {
                 (agent.strip.pages.get(tab_id)).is_some_and(|page| called.contains(&page.url))
             };
             (agent.strip.agents_spare())
-                .filter(|tab_id| !shows_a_file(tab_id) && !called(tab_id))
+                .filter(|tab_id| !called(tab_id))
                 .cloned()
                 .collect()
         };
@@ -1341,6 +1356,304 @@ impl BrowserManager {
         if let Some(agent) = self.agents.locked().get_mut(agent_id) {
             if agent.strip.pages.contains_key(tab_id) {
                 agent.strip.kept.insert(tab_id.to_owned());
+            }
+        }
+    }
+
+    pub fn set_pinned(&self, agent_id: &str, tab_id: &str, pinned: bool) -> BrowserResult<()> {
+        validate_agent_id(agent_id)?;
+        let changed = {
+            let mut agents = self.agents.locked();
+            let agent = agents
+                .get_mut(agent_id)
+                .ok_or(Error::BadArg("unknown browser tab"))?;
+            let page = agent
+                .strip
+                .pages
+                .get_mut(tab_id)
+                .ok_or(Error::BadArg("unknown browser tab"))?;
+            let was = (page.pinned, page.preview);
+            page.pinned = pinned;
+            if pinned {
+                page.preview = false;
+                agent.strip.kept.insert(tab_id.to_owned());
+            } else {
+                agent.strip.kept.remove(tab_id);
+                if page.artifact_group.is_some() || self.shows_page(&page.url) {
+                    page.preview = true;
+                }
+            }
+            was != (page.pinned, page.preview)
+        };
+        if changed {
+            self.announce();
+        }
+        Ok(())
+    }
+
+    pub fn is_pinned(&self, agent_id: &str, tab_id: &str) -> bool {
+        self.agents
+            .locked()
+            .get(agent_id)
+            .is_some_and(|agent| agent.strip.is_pinned(tab_id))
+    }
+
+    pub fn close_other_tabs(&self, agent_id: &str, keep_tab_id: &str) -> BrowserResult<usize> {
+        validate_agent_id(agent_id)?;
+        let to_close: Vec<String> = self
+            .agents
+            .locked()
+            .get(agent_id)
+            .map(|agent| {
+                agent
+                    .strip
+                    .order
+                    .iter()
+                    .filter(|id| id.as_str() != keep_tab_id && !agent.strip.is_pinned(id))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut closed = 0;
+        for id in to_close {
+            if self.close_tab(agent_id, &id).is_ok() {
+                closed += 1;
+            }
+        }
+        Ok(closed)
+    }
+
+    pub fn close_unpinned_artifacts(&self, agent_id: &str) -> BrowserResult<usize> {
+        validate_agent_id(agent_id)?;
+        let to_close: Vec<String> = self
+            .agents
+            .locked()
+            .get(agent_id)
+            .map(|agent| {
+                agent
+                    .strip
+                    .order
+                    .iter()
+                    .filter(|id| {
+                        agent.strip.pages.get(*id).is_some_and(|page| {
+                            !page.pinned
+                                && (page.preview
+                                    || page.artifact_group.is_some()
+                                    || self.shows_page(&page.url))
+                        })
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut closed = 0;
+        for id in to_close {
+            if self.close_tab(agent_id, &id).is_ok() {
+                closed += 1;
+            }
+        }
+        Ok(closed)
+    }
+
+    pub fn note_tab_interacted(&self, tab_id: &str) {
+        crate::person::interacted(tab_id);
+    }
+
+    pub fn is_reading(&self, agent_id: &str, tab_id: &str) -> bool {
+        self.shown(agent_id, tab_id) && crate::person::interacted_lately(tab_id).is_some()
+    }
+
+    pub async fn open_artifact(
+        &self,
+        agent_id: &str,
+        req: ArtifactOpen<'_>,
+    ) -> BrowserResult<ArtifactOutcome> {
+        validate_agent_id(agent_id)?;
+        validate_url(req.url)?;
+        let file = self.local_files.path_of(req.url);
+
+        enum Action {
+            UpdateInPlace {
+                tab_id: String,
+                view: Option<Tab>,
+                same_doc: bool,
+            },
+            CreateNew,
+            Guarded(String),
+            Skipped,
+        }
+
+        let action = {
+            let mut agents = self.agents.locked();
+            let agent = agents.get_mut(agent_id);
+            match agent {
+                None => {
+                    if req.update_existing_only {
+                        Action::Skipped
+                    } else {
+                        Action::CreateNew
+                    }
+                }
+                Some(agent) => {
+                    let visible = agent
+                        .bounds
+                        .as_ref()
+                        .is_some_and(|area| area.clip_left + area.clip_right < area.width);
+                    let reading_active = if req.respect_read_guard && visible {
+                        agent
+                            .strip
+                            .active
+                            .as_ref()
+                            .filter(|id| crate::person::interacted_lately(id).is_some())
+                            .cloned()
+                    } else {
+                        None
+                    };
+
+                    let exact_tab = agent.strip.order.iter().find(|id| {
+                        agent.strip.pages.get(*id).is_some_and(|page| {
+                            page.url == req.url
+                                || (file.is_some() && self.local_files.path_of(&page.url) == file)
+                        })
+                    });
+                    let group_tab = req
+                        .group
+                        .as_ref()
+                        .and_then(|group| agent.strip.tab_for_artifact_group(group));
+
+                    let target = if let Some(id) = exact_tab {
+                        Some((id.clone(), true))
+                    } else if let Some(id) = group_tab.filter(|_| !req.pin) {
+                        Some((id, false))
+                    } else if req.update_existing_only {
+                        None
+                    } else if !req.pin {
+                        if let Some(active) = reading_active.clone() {
+                            return Ok(ArtifactOutcome::Guarded {
+                                active_tab_id: active,
+                            });
+                        }
+                        agent.strip.preview_tab().map(|id| (id, false))
+                    } else {
+                        None
+                    };
+
+                    match target {
+                        None if req.update_existing_only => Action::Skipped,
+                        None => {
+                            if !req.pin {
+                                if let Some(active) = reading_active {
+                                    return Ok(ArtifactOutcome::Guarded {
+                                        active_tab_id: active,
+                                    });
+                                }
+                            }
+                            Action::CreateNew
+                        }
+                        Some((tab_id, same_doc)) => {
+                            if reading_active.as_deref() == Some(tab_id.as_str()) && !same_doc {
+                                Action::Guarded(tab_id)
+                            } else {
+                                if let Some(page) = agent.strip.pages.get_mut(&tab_id) {
+                                    page.url = req.url.to_owned();
+                                    if !req.title.is_empty() {
+                                        page.title = req.title.to_owned();
+                                    }
+                                    if req.group.is_some() {
+                                        page.artifact_group = req.group.clone();
+                                    }
+                                    if req.pin {
+                                        page.pinned = true;
+                                        page.preview = false;
+                                        agent.strip.kept.insert(tab_id.clone());
+                                    }
+                                    if !same_doc {
+                                        page.favicon = None;
+                                        page.can_go_back = false;
+                                        page.can_go_forward = false;
+                                        if agent.views.contains_key(&tab_id) {
+                                            page.loading = true;
+                                        }
+                                        agent.scroll_y.remove(&tab_id);
+                                        crate::person::clear_interacted(&tab_id);
+                                    }
+                                }
+                                let activate = req.front
+                                    && !req.update_existing_only
+                                    && reading_active.is_none();
+                                if activate {
+                                    agent.strip.activate(&tab_id);
+                                }
+                                let view = agent.views.get(&tab_id).cloned();
+                                Action::UpdateInPlace {
+                                    tab_id,
+                                    view,
+                                    same_doc,
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        match action {
+            Action::Skipped => Ok(ArtifactOutcome::Skipped),
+            Action::Guarded(active_tab_id) => Ok(ArtifactOutcome::Guarded { active_tab_id }),
+            Action::UpdateInPlace {
+                tab_id,
+                view,
+                same_doc,
+            } => {
+                if let Some(view) = view {
+                    if same_doc {
+                        view.reload();
+                    } else {
+                        view.navigate(req.url);
+                    }
+                }
+                self.release_unused_files();
+                self.relayout(agent_id);
+                self.announce();
+                Ok(ArtifactOutcome::Shown {
+                    tab_id,
+                    replaced: true,
+                })
+            }
+            Action::CreateNew => {
+                let (tab_id, _) = self.add_tab_in_profile(
+                    agent_id,
+                    req.url,
+                    None,
+                    None,
+                    req.front,
+                    false,
+                    TabProfile::default(),
+                )?;
+                {
+                    let mut agents = self.agents.locked();
+                    if let Some(agent) = agents.get_mut(agent_id) {
+                        if let Some(page) = agent.strip.pages.get_mut(&tab_id) {
+                            if !req.title.is_empty() {
+                                page.title = req.title.to_owned();
+                            }
+                            page.artifact_group = req.group;
+                            page.preview = !req.pin;
+                            page.pinned = req.pin;
+                        }
+                        if req.pin {
+                            agent.strip.kept.insert(tab_id.clone());
+                        }
+                    }
+                }
+                self.announce();
+                if req.front {
+                    self.until_desk_answers(agent_id).await;
+                }
+                Ok(ArtifactOutcome::Shown {
+                    tab_id,
+                    replaced: false,
+                })
             }
         }
     }

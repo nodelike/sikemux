@@ -120,10 +120,24 @@ impl TabEvents for TabListener {
             crate::manager::lend_page_focus(view, true);
         }
         if !started {
-            if let Some(agent) = manager.agents.locked().get_mut(&self.agent_id) {
-                agent.cleared.take_if(|(tab, _)| *tab == self.tab_id);
-            }
+            let saved_scroll = manager
+                .agents
+                .locked()
+                .get_mut(&self.agent_id)
+                .and_then(|agent| {
+                    agent.cleared.take_if(|(tab, _)| *tab == self.tab_id);
+                    agent.scroll_y.remove(&self.tab_id)
+                });
             manager.clear_foot(&self.agent_id);
+            if let Some((view, y)) = view.clone().zip(saved_scroll).filter(|(_, y)| *y > 0.0) {
+                let script = format!(
+                    "window.scrollTo({{ top: {}, behavior: 'instant' }});",
+                    y.round() as i64
+                );
+                crate::spawn(async move {
+                    let _ = view.eval(&script).await;
+                });
+            }
             if let Some(view) = view {
                 let (agent, tab) = (self.agent_id.clone(), self.tab_id.clone());
                 crate::spawn(async move { favicon::refresh(&manager, agent, tab, view).await });

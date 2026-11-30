@@ -48,13 +48,13 @@ pub use host::{BrowserResult, Error, Host};
 pub use linux::choose_page_rendering;
 #[cfg(target_os = "linux")]
 pub use linux::page::give_keyboard_back;
-pub use manager::BrowserManager;
+pub use manager::{ArtifactOpen, ArtifactOutcome, BrowserManager};
 pub use strip::TabPage;
 pub use tab::{Opener, ParentView, ProfileStore, Tab, TabProfile, TabSpec};
 #[cfg(windows)]
 pub use windows::{run_pages_on_this_thread, runtime_version};
 
-pub(crate) use sikemux_base::runtime::spawn;
+pub(crate) use sikemux_base::runtime::{spawn, try_spawn};
 
 pub const BLANK_URL: &str = "about:blank";
 /// The width of a chat's reply column, also the width `page_preview` lays a page out at by default.
@@ -160,6 +160,15 @@ pub struct BrowserTab {
     /// Who applied the tab override when an agent requested a different profile (e.g. `@Wren`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_override_by: Option<String>,
+    /// Reusable unpinned artifact preview slot.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub preview: bool,
+    /// Explicitly pinned tab that stays open on the desk and survives restarts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
+    /// Canonical `(agent_id, title)` artifact group for in-place version replacement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_group: Option<(String, String)>,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
