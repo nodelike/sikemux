@@ -125,59 +125,7 @@ pub fn pill(label: impl Into<SharedString>, color: Hsla, glyph: Option<Icon>, cx
         .child(label.into())
 }
 
-pub fn domain_chip(domain: &str, cx: &App) -> Div {
-    let t = Tokens::get(cx);
-    div()
-        .flex_none()
-        .h(px(20.))
-        .px(px(7.))
-        .flex()
-        .items_center()
-        .gap(px(5.))
-        .rounded(theme::radius_1())
-        .bg(t.surface)
-        .border(theme::border())
-        .border_color(t.border)
-        .font_family(theme::mono_font())
-        .text_size(theme::ui_text(10.5))
-        .text_color(t.text_secondary)
-        .whitespace_nowrap()
-        .child(ui::icon(Icon::Lock, 10.).text_color(t.live))
-        .child(domain.to_owned())
-}
-
-pub fn onepassword_badge(reference: Option<&str>, cx: &App) -> Div {
-    let t = Tokens::get(cx);
-    let text: SharedString = match reference {
-        Some(r) if !r.is_empty() => r.to_owned().into(),
-        _ => "1Password".into(),
-    };
-    div()
-        .flex_none()
-        .h(px(20.))
-        .px(px(7.))
-        .flex()
-        .items_center()
-        .gap(px(5.))
-        .rounded(theme::radius_1())
-        .bg(t.surface_chosen)
-        .border(theme::border())
-        .border_color(t.border)
-        .text_size(theme::ui_text(10.5))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(t.text_primary)
-        .whitespace_nowrap()
-        .child(ui::picture(Icon::OnePassword, 13., t.accent))
-        .child(
-            div()
-                .max_w(px(220.))
-                .truncate()
-                .when(reference.is_some(), |d| d.font_family(theme::mono_font()))
-                .child(text),
-        )
-}
-
-pub fn card_brand_mark(brand: CardBrand, cx: &App) -> AnyElement {
+fn card_brand_mark(brand: CardBrand, cx: &App) -> AnyElement {
     let t = Tokens::get(cx);
     match brand {
         CardBrand::Visa => div()
@@ -400,43 +348,6 @@ pub fn dark_glass_card(
         .when(!t.dark, |card| card.shadow(theme::shadow_medium()))
 }
 
-pub fn honest_privacy_badge(source: &VaultSource, cx: &App) -> Div {
-    let t = Tokens::get(cx);
-    let (mark, copy): (AnyElement, &'static str) = match source {
-        VaultSource::Sikemux => (
-            ui::icon(Icon::ShieldCheck, 13.)
-                .text_color(t.live)
-                .into_any_element(),
-            t!("Kept encrypted on this host. Agents in the browser never see it; a program in a terminal can."),
-        ),
-        VaultSource::OnePassword { .. } => (
-            ui::picture(Icon::OnePassword, 14., t.accent),
-            t!("Stays in 1Password and resolves on demand via op://. Browser blind-fill hides values from agents; shell commands and .env files remain readable to local processes."),
-        ),
-    };
-    div()
-        .w_full()
-        .px(SPACE_3)
-        .py(SPACE_2)
-        .rounded(theme::radius_2())
-        .bg(t.surface_sunken)
-        .border(theme::border())
-        .border_color(t.border)
-        .flex()
-        .items_start()
-        .gap(SPACE_2)
-        .child(div().pt(px(1.)).flex_none().child(mark))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .text_size(theme::ui_text(TEXT_2XS))
-                .line_height(theme::ui_text(16.))
-                .text_color(t.text_secondary)
-                .child(copy),
-        )
-}
-
 pub fn format_bytes(bytes: u64) -> String {
     if bytes < 1024 {
         format!("{bytes} B")
@@ -502,7 +413,12 @@ pub fn field_label(label: impl Into<SharedString>, hint: Option<&'static str>, c
         }))
 }
 
-pub fn empty_state(icon: Icon, title: &'static str, body: &'static str, cx: &App) -> Div {
+pub fn empty_state(
+    icon: Icon,
+    title: impl Into<SharedString>,
+    body: impl Into<SharedString>,
+    cx: &App,
+) -> Div {
     let t = Tokens::get(cx);
     div()
         .w_full()
@@ -529,7 +445,7 @@ pub fn empty_state(icon: Icon, title: &'static str, body: &'static str, cx: &App
                 .text_size(theme::ui_text(TEXT_SM))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(t.text_primary)
-                .child(title),
+                .child(title.into()),
         )
         .child(
             div()
@@ -537,6 +453,6 @@ pub fn empty_state(icon: Icon, title: &'static str, body: &'static str, cx: &App
                 .text_center()
                 .text_size(theme::ui_text(TEXT_XS))
                 .text_color(t.text_tertiary)
-                .child(body),
+                .child(body.into()),
         )
 }

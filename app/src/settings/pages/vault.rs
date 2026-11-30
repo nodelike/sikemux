@@ -147,6 +147,10 @@ impl Tab {
         }
     }
 
+    fn holding(section: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|tab| tab.section().0 == section)
+    }
+
     fn add_label(self) -> &'static str {
         match self {
             Tab::Details => t!("Add contact"),
@@ -158,15 +162,18 @@ impl Tab {
     }
 }
 
-/// Opens the tab that holds `section`, for a search that found it.
-pub(in crate::settings) fn show_section(pages: &mut super::State, section: &str) {
-    let Some(fields) = pages.vault.as_mut() else {
+/// Opens the tab that holds `section`, for a search that found it, or keeps it for when the page is made.
+pub(in crate::settings) fn show_section(pages: &mut super::State, section: &'static str) {
+    let Some(tab) = Tab::holding(section) else {
         return;
     };
-    if let Some(tab) = Tab::ALL.into_iter().find(|tab| tab.section().0 == section) {
-        fields.tab = tab;
-        fields.selected = None;
-        fields.revealed = None;
+    match pages.vault.as_mut() {
+        Some(fields) => {
+            fields.tab = tab;
+            fields.selected = None;
+            fields.revealed = None;
+        }
+        None => pages.vault_section = Some(section),
     }
 }
 
@@ -225,10 +232,15 @@ pub(super) fn make(bench: &mut Workbench, window: &mut Window, cx: &mut Context<
     let search = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Search vault…")));
     let typing = super::follow_typing(bench, &search, cx);
     super::change_pages(bench, cx, |pages, _| {
+        let tab = pages
+            .vault_section
+            .take()
+            .and_then(Tab::holding)
+            .unwrap_or_default();
         pages.vault = Some(Fields {
             stale: false,
             loading: true,
-            tab: Tab::Details,
+            tab,
             scope: VaultScope::Personal,
             search,
             _typing: typing,
@@ -1093,38 +1105,29 @@ pub(super) fn render(
         }
     };
 
+    let query = fields.search.read(cx).value().trim().to_lowercase();
+    let searching = !query.is_empty();
     let toolbar = div()
         .px(SPACE_4)
         .py(SPACE_3)
         .flex()
         .flex_col()
         .gap(SPACE_2)
-        .when(fields.tab != Tab::Activity, |bar| {
-            bar.child(ui::Field::new(&fields.search).small().icon(Icon::Search))
-        })
+        .child(ui::Field::new(&fields.search).small().icon(Icon::Search))
         .child(
             div()
                 .flex()
                 .flex_wrap()
                 .items_center()
                 .gap(SPACE_2)
-                .child(seg)
+                .when(!searching, |bar| bar.child(seg))
                 .children(scope_bar)
                 .child(div().flex_1())
-                .child(make_add_button()),
+                .when(!searching, |bar| bar.child(make_add_button())),
         );
 
-    let content = match fields.tab {
-        Tab::Activity => render_activity(fields, cx),
-        tab => {
-            let category = tab.category().unwrap_or(VaultCategory::Details);
-            render_entries(fields, category, this, cx)
-        }
-    };
-
-    let (name, sub) = fields.tab.section();
-    vec![
-        rows::card(false, toolbar, cx),
+    let draw = |tab: Tab, content: AnyElement| {
+        let (name, sub) = tab.section();
         rows::section(
             name,
             fields.loading.then(|| t!("Loading…").into()),
@@ -1132,32 +1135,105 @@ pub(super) fn render(
             lit(name),
             content,
             cx,
-        ),
-    ]
+        )
+    };
+    let mut shown = vec![rows::card(false, toolbar, cx)];
+    if !searching {
+        shown.push(draw(
+            fields.tab,
+            tab_content(fields, fields.tab, "", this, cx),
+        ));
+        return shown;
+    }
+    let found: Vec<AnyElement> = Tab::ALL
+        .into_iter()
+        .filter(|tab| tab_has(fields, *tab, &query))
+        .map(|tab| draw(tab, tab_content(fields, tab, &query, this, cx)))
+        .collect();
+    if found.is_empty() {
+        let typed = fields.search.read(cx).value().trim().to_owned();
+        shown.push(rows::card(
+            false,
+            vault_ui::empty_state(
+                Icon::Search,
+                t!("No matches"),
+                t!("Nothing in your vault matches “{typed}”.", typed = typed),
+                cx,
+            ),
+            cx,
+        ));
+    }
+    shown.extend(found);
+    shown
+}
+
+fn entry_matches(entry: &VaultEntrySummary, query: &str) -> bool {
+    query.is_empty()
+        || entry.title.to_lowercase().contains(query)
+        || entry
+            .subtitle
+            .as_deref()
+            .is_some_and(|sub| sub.to_lowercase().contains(query))
+        || entry
+            .domains
+            .iter()
+            .any(|d| d.to_lowercase().contains(query))
+        || entry
+            .fields
+            .iter()
+            .any(|f| f.label.to_lowercase().contains(query) || f.key.to_lowercase().contains(query))
+}
+
+fn audit_matches(row: &VaultAuditEntry, query: &str) -> bool {
+    query.is_empty()
+        || row.entry_title.to_lowercase().contains(query)
+        || vault_ui::format_actor(&row.actor)
+            .to_lowercase()
+            .contains(query)
+        || row
+            .domain
+            .as_deref()
+            .is_some_and(|d| d.to_lowercase().contains(query))
+}
+
+fn tab_entries<'a>(
+    fields: &'a Fields,
+    category: VaultCategory,
+    query: &'a str,
+) -> impl Iterator<Item = &'a VaultEntrySummary> {
+    fields.entries.iter().filter(move |e| {
+        e.scope.key() == fields.scope.key() && e.category == category && entry_matches(e, query)
+    })
+}
+
+fn tab_has(fields: &Fields, tab: Tab, query: &str) -> bool {
+    match tab.category() {
+        Some(category) => tab_entries(fields, category, query).next().is_some(),
+        None => fields.audit.iter().any(|row| audit_matches(row, query)),
+    }
+}
+
+fn tab_content(
+    fields: &Fields,
+    tab: Tab,
+    query: &str,
+    this: &Entity<Workbench>,
+    cx: &App,
+) -> AnyElement {
+    match tab.category() {
+        Some(category) => render_entries(fields, category, query, this, cx),
+        None => render_activity(fields, query, cx),
+    }
 }
 
 fn render_entries(
     fields: &Fields,
     category: VaultCategory,
+    query: &str,
     this: &Entity<Workbench>,
     cx: &App,
 ) -> AnyElement {
-    let query = fields.search.read(cx).value().trim().to_lowercase();
-    let shown: Vec<&VaultEntrySummary> = fields
-        .entries
-        .iter()
-        .filter(|e| e.scope.key() == fields.scope.key() && e.category == category)
-        .filter(|e| {
-            if query.is_empty() {
-                return true;
-            }
-            e.title.to_lowercase().contains(&query)
-                || e.domains.iter().any(|d| d.to_lowercase().contains(&query))
-                || e.fields.iter().any(|f| {
-                    f.label.to_lowercase().contains(&query) || f.key.to_lowercase().contains(&query)
-                })
-        })
-        .collect();
+    let shown: Vec<&VaultEntrySummary> = tab_entries(fields, category, query).collect();
 
     if shown.is_empty() {
         let (title, body) = match category {
@@ -1207,24 +1283,6 @@ fn render_entry_row(
         .clone()
         .unwrap_or_else(|| format!("{} fields", entry.fields.len()));
 
-    let brand_badge = (entry.category == VaultCategory::Payments).then(|| {
-        let hint = entry
-            .fields
-            .iter()
-            .find(|f| f.kind == VaultFieldKind::CardNumber)
-            .and_then(|f| f.masked_hint.as_deref())
-            .unwrap_or(&subtitle);
-        vault_ui::card_brand_mark(CardBrand::detect(hint, &entry.title), cx)
-    });
-
-    let source_badge = matches!(entry.source, VaultSource::OnePassword { .. })
-        .then(|| vault_ui::onepassword_badge(None, cx));
-
-    let domain_badge = entry
-        .domains
-        .first()
-        .map(|domain| vault_ui::domain_chip(domain, cx));
-
     let select_this = this.clone();
     let select_id = id.clone();
 
@@ -1260,19 +1318,11 @@ fn render_entry_row(
                 .gap(SPACE_0)
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .gap(SPACE_2)
-                        .child(
-                            div()
-                                .truncate()
-                                .text_size(theme::ui_text(TEXT_SM))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(t.text_primary)
-                                .child(entry.title.clone()),
-                        )
-                        .children(brand_badge)
-                        .children(source_badge),
+                        .truncate()
+                        .text_size(theme::ui_text(TEXT_SM))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.text_primary)
+                        .child(entry.title.clone()),
                 )
                 .child(
                     div()
@@ -1282,7 +1332,6 @@ fn render_entry_row(
                         .child(subtitle),
                 ),
         )
-        .children(domain_badge)
         .child(rows::chevron(format!("vault-chevron-{id}"), expanded, cx))
         .child(
             div()
@@ -1532,43 +1581,34 @@ fn render_entry_detail(
             let copy_val = revealed_val.filter(|_| entry.category != VaultCategory::Payments);
             let copy_this = this.clone();
             let copy_key = format!("vault-copy-{}-{}", entry.id, f.key);
-            div()
-                .py(px(6.))
-                .border_b(theme::border())
-                .border_color(t.line_soft)
-                .flex()
-                .items_center()
-                .gap(SPACE_3)
-                .child(
-                    div()
-                        .w(px(132.))
-                        .flex_none()
-                        .truncate()
-                        .text_size(theme::ui_text(TEXT_XS))
-                        .text_color(t.text_tertiary)
-                        .child(f.label.clone()),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(theme::ui_text(TEXT_XS))
-                        .when(is_mono, |v| v.font_family(theme::mono_font()))
-                        .text_color(t.text_primary)
-                        .child(display_val),
-                )
-                .children(copy_val.map(|val| {
-                    ui::IconButton::new(SharedString::from(copy_key), Icon::Copy, t!("Copy"))
-                        .small()
-                        .on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(val.clone()));
-                            copy_this.update(cx, |bench, cx| {
-                                bench.notify(toast::success(t!("Copied to clipboard")), cx)
-                            });
-                        })
-                }))
-                .into_any_element()
+            detail_row(
+                f.label.clone(),
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(SPACE_1H)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .when(is_mono, |v| v.font_family(theme::mono_font()))
+                            .child(display_val),
+                    )
+                    .children(copy_val.map(|val| {
+                        ui::IconButton::new(SharedString::from(copy_key), Icon::Copy, t!("Copy"))
+                            .small()
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(val.clone()));
+                                copy_this.update(cx, |bench, cx| {
+                                    bench.notify(toast::success(t!("Copied to clipboard")), cx)
+                                });
+                            })
+                    })),
+                cx,
+            )
         })
         .collect();
 
@@ -1589,37 +1629,101 @@ fn render_entry_detail(
         })
     });
 
-    let domains_row =
-        (!entry.domains.is_empty() || !entry.approved_domains.is_empty()).then(|| {
-            let mut all_domains: Vec<&str> = entry.domains.iter().map(String::as_str).collect();
-            for d in &entry.approved_domains {
-                if !all_domains.contains(&d.as_str()) {
-                    all_domains.push(d.as_str());
-                }
-            }
+    let mut sites: Vec<&str> = entry.domains.iter().map(String::as_str).collect();
+    for d in &entry.approved_domains {
+        if !sites.contains(&d.as_str()) {
+            sites.push(d.as_str());
+        }
+    }
+    let sites_row = detail_row(
+        t!("Only on these sites"),
+        if sites.is_empty() {
+            div().child(t!("Any site"))
+        } else {
+            div()
+                .truncate()
+                .font_family(theme::mono_font())
+                .child(sites.join(", "))
+        },
+        cx,
+    );
+
+    let ask_row = (entry.category != VaultCategory::Payments).then(|| {
+        let ask_this = this.clone();
+        let asked_entry = entry.clone();
+        detail_row(
+            t!("Ask before filling"),
+            div().flex_1().flex().justify_end().child(
+                Switch::new(SharedString::from(format!("vault-ask-{}", entry.id)))
+                    .checked(entry.require_approval)
+                    .on_change(move |on: &bool, _, cx| {
+                        let on = *on;
+                        let entry = asked_entry.clone();
+                        ask_this.update(cx, |bench, cx| set_ask_first(bench, entry, on, cx));
+                    }),
+            ),
+            cx,
+        )
+    });
+
+    let touch_row = (entry.category == VaultCategory::Payments).then(|| {
+        detail_row(
+            t!("Before paying"),
             div()
                 .flex()
-                .flex_wrap()
                 .items_center()
                 .gap(SPACE_1H)
-                .child(
-                    div()
-                        .text_size(theme::ui_text(TEXT_3XS))
-                        .text_color(t.text_tertiary)
-                        .child(t!("ONLY ON THESE SITES")),
-                )
-                .children(
-                    all_domains
-                        .into_iter()
-                        .map(|d| vault_ui::domain_chip(d, cx)),
-                )
-        });
+                .child(ui::icon(Icon::Fingerprint, 13.).text_color(t.text_tertiary))
+                .child(t!("Always asks for Touch ID")),
+            cx,
+        )
+    });
 
-    let last_used = entry.last_used_at.map(|ts| {
-        div()
-            .text_size(theme::ui_text(TEXT_3XS))
-            .text_color(t.text_tertiary)
-            .child(t!("Last filled {when}", when = ago(ts)))
+    let kept_row = (entry.category == VaultCategory::Secrets).then(|| {
+        let (mark, place): (AnyElement, &str) = match entry.source {
+            VaultSource::OnePassword { .. } => (
+                ui::picture(Icon::OnePassword, 13., t.accent),
+                t!("1Password · read when needed, never copied"),
+            ),
+            VaultSource::Sikemux => (
+                ui::icon(Icon::Logo, 13.)
+                    .text_color(t.text_secondary)
+                    .into_any_element(),
+                t!("Sikemux Vault"),
+            ),
+        };
+        detail_row(
+            t!("Kept in"),
+            div()
+                .flex()
+                .items_center()
+                .gap(SPACE_1H)
+                .child(mark)
+                .child(place),
+            cx,
+        )
+    });
+
+    let used_row = (entry.category != VaultCategory::Documents).then(|| {
+        let label = if entry.category == VaultCategory::Payments {
+            t!("Last used")
+        } else {
+            t!("Last filled")
+        };
+        let when = entry
+            .last_used_at
+            .map_or_else(|| t!("Never").to_owned(), ago);
+        detail_row(label, div().child(when), cx)
+    });
+
+    let readers_row = (entry.category == VaultCategory::Secrets).then(|| {
+        detail_row(
+            t!("Who can read it"),
+            div().child(t!(
+                "Never an agent in the browser. A program in a terminal can."
+            )),
+            cx,
+        )
     });
 
     div()
@@ -1630,37 +1734,106 @@ fn render_entry_detail(
         .flex()
         .flex_col()
         .gap(SPACE_2)
+        .children(reveal_btn.map(|btn| div().flex().justify_end().child(btn)))
+        .children(card_preview)
+        .children(doc_box)
         .child(
             div()
                 .flex()
-                .items_center()
-                .justify_between()
-                .gap(SPACE_2)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(SPACE_1H)
-                        .child(vault_ui::pill(
-                            entry.delivery_note.clone(),
-                            vault_ui::category_color(entry.category, &t),
-                            Some(Icon::Shield),
-                            cx,
-                        ))
-                        .children(last_used),
-                )
-                .children(reveal_btn),
+                .flex_col()
+                .children(field_rows)
+                .child(sites_row)
+                .children(ask_row)
+                .children(touch_row)
+                .children(kept_row)
+                .children(used_row)
+                .children(readers_row),
         )
-        .children(card_preview)
-        .children(doc_box)
-        .when(!field_rows.is_empty(), |col| {
-            col.child(div().flex().flex_col().children(field_rows))
-        })
-        .children(domains_row)
         .into_any_element()
 }
 
-fn render_activity(fields: &Fields, cx: &App) -> AnyElement {
+fn detail_row(label: impl Into<SharedString>, value: impl IntoElement, cx: &App) -> AnyElement {
+    let t = Tokens::get(cx);
+    div()
+        .min_h(px(30.))
+        .py(px(6.))
+        .border_b(theme::border())
+        .border_color(t.line_soft)
+        .flex()
+        .items_center()
+        .gap(SPACE_3)
+        .child(
+            div()
+                .w(px(132.))
+                .flex_none()
+                .truncate()
+                .text_size(theme::ui_text(TEXT_XS))
+                .text_color(t.text_tertiary)
+                .child(label.into()),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .text_size(theme::ui_text(TEXT_XS))
+                .text_color(t.text_primary)
+                .child(value),
+        )
+        .into_any_element()
+}
+
+fn set_ask_first(
+    bench: &mut Workbench,
+    entry: VaultEntrySummary,
+    on: bool,
+    cx: &mut Context<Workbench>,
+) {
+    let id = entry.id.clone();
+    change_fields(bench, cx, |fields, _| {
+        if let Some(kept) = fields.entries.iter_mut().find(|e| e.id == id) {
+            kept.require_approval = on;
+        }
+    });
+    let params = VaultUpsertParams {
+        id: Some(entry.id),
+        title: entry.title,
+        category: entry.category,
+        scope: entry.scope,
+        source: entry.source,
+        delivery_mode: Some(entry.delivery_mode),
+        domains: entry.domains,
+        require_approval: on,
+        fields: entry
+            .fields
+            .into_iter()
+            .map(|f| VaultFieldInput {
+                key: f.key,
+                label: f.label,
+                kind: f.kind,
+                sensitive: f.sensitive,
+                value: None,
+                op_ref: f.op_ref,
+            })
+            .collect(),
+        document: None,
+        subtitle: None,
+    };
+    let asked = Target::here(&bench.asks).request_typed::<call::VaultUpsert>(params);
+    cx.spawn(async move |bench, cx| {
+        let answer = asked.await;
+        let _ = bench.update(cx, |bench, cx| {
+            if let Err(error) = answer {
+                bench.notify(toast::error(error), cx);
+            }
+            change_fields(bench, cx, |fields, _| fields.stale = true);
+        });
+    })
+    .detach();
+}
+
+fn render_activity(fields: &Fields, query: &str, cx: &App) -> AnyElement {
     let t = Tokens::get(cx);
     if fields.audit.is_empty() {
         return vault_ui::empty_state(
@@ -1674,46 +1847,47 @@ fn render_activity(fields: &Fields, cx: &App) -> AnyElement {
     div()
         .flex()
         .flex_col()
-        .children(fields.audit.iter().map(|row| {
-            let (status_word, status_color, status_icon) =
-                vault_ui::audit_status_meta(row.status, t);
-            let actor = vault_ui::format_actor(&row.actor);
-            let fields_str = if row.field_keys.is_empty() {
-                String::new()
-            } else {
-                format!(" · {}", row.field_keys.join(", "))
-            };
-            div()
-                .px(SPACE_4)
-                .py(px(9.))
-                .border_b(theme::border())
-                .border_color(t.line_soft)
-                .flex()
-                .items_center()
-                .gap(SPACE_3)
-                .child(
+        .children(
+            fields
+                .audit
+                .iter()
+                .filter(|row| audit_matches(row, query))
+                .map(|row| {
+                    let (status_word, status_color, status_icon) =
+                        vault_ui::audit_status_meta(row.status, t);
+                    let actor = vault_ui::format_actor(&row.actor);
+                    let mut about = vec![actor];
+                    about.extend(row.domain.clone());
+                    if !row.field_keys.is_empty() {
+                        about.push(row.field_keys.join(", "));
+                    }
+                    about.push(ago(row.at));
                     div()
-                        .size(px(24.))
-                        .flex_none()
-                        .rounded(theme::radius_2())
-                        .bg(status_color.opacity(0.12))
+                        .px(SPACE_4)
+                        .py(px(9.))
+                        .border_b(theme::border())
+                        .border_color(t.line_soft)
                         .flex()
                         .items_center()
-                        .justify_center()
-                        .child(ui::icon(status_icon, 12.).text_color(status_color)),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(SPACE_0)
+                        .gap(SPACE_3)
                         .child(
                             div()
+                                .size(px(24.))
+                                .flex_none()
+                                .rounded(theme::radius_2())
+                                .bg(status_color.opacity(0.12))
                                 .flex()
                                 .items_center()
-                                .gap(SPACE_1H)
+                                .justify_center()
+                                .child(ui::icon(status_icon, 12.).text_color(status_color)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(SPACE_0)
                                 .child(
                                     div()
                                         .truncate()
@@ -1722,27 +1896,23 @@ fn render_activity(fields: &Fields, cx: &App) -> AnyElement {
                                         .text_color(t.text_primary)
                                         .child(row.entry_title.clone()),
                                 )
-                                .child(vault_ui::pill(status_word, status_color, None, cx))
-                                .children(
-                                    row.domain.as_deref().map(|d| vault_ui::domain_chip(d, cx)),
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(theme::ui_text(TEXT_2XS))
+                                        .text_color(t.text_tertiary)
+                                        .child(about.join(" · ")),
                                 ),
                         )
                         .child(
                             div()
-                                .truncate()
+                                .flex_none()
                                 .text_size(theme::ui_text(TEXT_2XS))
                                 .text_color(t.text_tertiary)
-                                .child(format!("{actor}{fields_str}")),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .text_size(theme::ui_text(TEXT_2XS))
-                        .text_color(t.text_tertiary)
-                        .child(ago(row.at)),
-                )
-        }))
+                                .child(status_word),
+                        )
+                }),
+        )
         .into_any_element()
 }
 
@@ -1795,41 +1965,27 @@ pub(super) fn dialog(
     let source_toggle = (editor.category == VaultCategory::Secrets).then(|| {
         let this = this.clone();
         let selected = usize::from(editor.source_onepassword);
-        let source_now = if editor.source_onepassword {
-            VaultSource::OnePassword {
-                reference: String::new(),
-            }
-        } else {
-            VaultSource::Sikemux
-        };
-        div()
-            .flex()
-            .flex_col()
-            .gap(SPACE_2)
-            .child(
-                ui::Segmented::words(
-                    "vault-editor-source",
-                    vec![
-                        (SharedString::from(t!("Sikemux Vault")), None),
-                        (SharedString::from("1Password (op://)"), None),
-                    ],
-                    selected,
-                )
-                .glyph(0, Icon::Lock)
-                .glyph(1, Icon::OnePassword)
-                .on_select(move |ix, _, cx| {
-                    let is_op = *ix == 1;
-                    this.update(cx, |bench, cx| {
-                        change_fields(bench, cx, |fields, _| {
-                            if let Some(editor) = fields.editor.as_mut() {
-                                editor.source_onepassword = is_op;
-                                editor.error = None;
-                            }
-                        });
-                    });
-                }),
-            )
-            .child(vault_ui::honest_privacy_badge(&source_now, cx))
+        ui::Segmented::words(
+            "vault-editor-source",
+            vec![
+                (SharedString::from(t!("Sikemux Vault")), None),
+                (SharedString::from("1Password (op://)"), None),
+            ],
+            selected,
+        )
+        .glyph(0, Icon::Lock)
+        .glyph(1, Icon::OnePassword)
+        .on_select(move |ix, _, cx| {
+            let is_op = *ix == 1;
+            this.update(cx, |bench, cx| {
+                change_fields(bench, cx, |fields, _| {
+                    if let Some(editor) = fields.editor.as_mut() {
+                        editor.source_onepassword = is_op;
+                        editor.error = None;
+                    }
+                });
+            });
+        })
     });
 
     let live_card = (editor.category == VaultCategory::Payments).then(|| {
@@ -1950,9 +2106,6 @@ pub(super) fn dialog(
                             .child(sub),
                     ),
             )
-            .when(ready, |box_| {
-                box_.child(vault_ui::pill(t!("Ready"), t.live, Some(Icon::Check), cx))
-            })
     });
 
     let op_field =
@@ -1961,12 +2114,14 @@ pub(super) fn dialog(
                 .flex()
                 .flex_col()
                 .gap(SPACE_1)
-                .child(vault_ui::field_label(
-                    t!("1Password reference"),
-                    Some(t!("Resolved on demand via op CLI")),
-                    cx,
-                ))
+                .child(vault_ui::field_label(t!("1Password reference"), None, cx))
                 .child(ui::Field::new(&editor.op_ref).mono().small())
+                .child(
+                    div()
+                        .text_size(theme::ui_text(TEXT_3XS))
+                        .text_color(t.text_tertiary)
+                        .child(t!("Read with the 1Password app each time it’s needed. Sikemux never keeps a copy.")),
+                )
         });
 
     let field_inputs: Vec<AnyElement> =
@@ -2080,12 +2235,8 @@ pub(super) fn dialog(
                 .collect()
         };
 
-    let add_field_btn = matches!(
-        editor.category,
-        VaultCategory::Details | VaultCategory::Secrets
-    ) && !(editor.category == VaultCategory::Secrets
-        && editor.source_onepassword);
-    let add_field_row = add_field_btn.then(|| {
+    let in_onepassword = editor.category == VaultCategory::Secrets && editor.source_onepassword;
+    let add_field_row = (!in_onepassword).then(|| {
         let add_this = this.clone();
         div().flex().child(
             ui::Button::new(

@@ -43,6 +43,8 @@ pub struct State {
     pub keybindings: Option<keybindings::Fields>,
     pub settled: Option<settled::Fields>,
     pub vault: Option<vault::Fields>,
+    /// The vault tab a search found before the vault page was first made.
+    pub vault_section: Option<&'static str>,
     /// The command a search found, which the shortcuts page opens filtered to.
     pub shortcut: Option<&'static str>,
     /// The command line's install, once the page has asked, and none until the core says.
@@ -151,7 +153,8 @@ pub fn prepare(bench: &Workbench, page: Page, window: &Window, cx: &mut Context<
         .into(),
         Page::Usage => [missing(pages.activity.is_some(), activity::make)].into(),
         Page::Skills | Page::Models => [agents].into(),
-        Page::Account | Page::About => Vec::new(),
+        Page::Account => [missing(pages.account.seen.is_some(), account::read_seen)].into(),
+        Page::About => Vec::new(),
     }
     .into_iter()
     .flatten()
