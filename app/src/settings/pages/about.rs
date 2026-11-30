@@ -2,8 +2,10 @@
 //! is shared.
 
 use crate::core::Target;
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, AnyElement, App, Context, Entity, IntoElement, ParentElement, SharedString, Styled,
+    div, px, AnyElement, App, Context, Entity, InteractiveElement, IntoElement, ParentElement,
+    SharedString, Styled,
 };
 use sikemux_calls::call;
 use sikemux_calls::params::NoParams;
@@ -18,9 +20,10 @@ use crate::screens::whats_new::RELEASES;
 use crate::settings::index::Page::About;
 use crate::settings::index::{row, section, Entry};
 use crate::settings::rows;
-use crate::theme::{SPACE_2, SPACE_3H, SPACE_4, TEXT_2XS_H};
+use crate::theme::{Tokens, SPACE_2, SPACE_3H, SPACE_4, TEXT_2XS_H, TEXT_XS};
 use crate::toast;
 use crate::ui;
+use crate::ui::Clicks;
 use crate::workbench::Workbench;
 
 /// What a search finds on this page.
@@ -45,7 +48,7 @@ pub(in crate::settings) const ENTRIES: &[Entry] = &[
         About,
         "Privacy",
         "Share usage and crash reports",
-        "analytics telemetry tracking opt out posthog crash reports sentry do_not_track",
+        "analytics telemetry tracking opt out posthog crash reports sentry do_not_track what's sent",
     ),
     section(
         About,
@@ -91,6 +94,7 @@ fn follow(bench: &mut Workbench, channel: UpdateChannel, cx: &mut Context<Workbe
 
 pub fn render(
     bench: &Workbench,
+    pages: &super::State,
     lit: &dyn Fn(&str) -> bool,
     this: &Entity<Workbench>,
     cx: &App,
@@ -245,19 +249,81 @@ pub fn render(
             .into_any_element()
         }
     };
-    let privacy = rows::row(
-        t!("Share usage and crash reports"),
-        Some(t!(
-            "Sends daily totals and first-run steps to PostHog EU, and crashes, sessions and some startup traces to Sentry EU (code addresses, image names and builds, recent warning and error logs with paths stripped, device and OS, never memory), with a random install ID and a hash of your account that we can match to it. Never your files, prompts, commands or projects. Turning this off or setting DO_NOT_TRACK stops both at once."
-        )),
-        rows::switch(
-            "share-usage",
-            PreferenceChange::ShareUsageData,
-            preferences.share_usage_data,
-            this,
-        ),
-        cx,
-    );
+    let privacy = {
+        let open = pages.whats_sent;
+        let t = Tokens::get(cx);
+        let toggling = this.clone();
+        let header = rows::row(
+            t!("Share usage and crash reports"),
+            Some(t!(
+                "Daily totals and crashes. Never your code, chats or file names."
+            )),
+            div()
+                .flex()
+                .items_center()
+                .gap(SPACE_3H)
+                .child(
+                    div()
+                        .id("share-usage-switch")
+                        .clicks_keep_cursor(|_, _, cx| cx.stop_propagation())
+                        .child(rows::switch(
+                            "share-usage",
+                            PreferenceChange::ShareUsageData,
+                            preferences.share_usage_data,
+                            this,
+                        )),
+                )
+                .child(rows::chevron("whats-sent-chevron", open, cx)),
+            cx,
+        );
+        let sent = [
+            (t!("Usage"), t!("Daily totals and first-run steps, kept in the EU with PostHog")),
+            (t!("Crashes"), t!("Where it crashed, the build, device and OS, and recent warnings with paths removed, kept in the EU with Sentry")),
+            (t!("Never"), t!("Code, chats, prompts, commands, file names or who you are")),
+            (t!("Off"), t!("Turning this off, or setting DO_NOT_TRACK, stops both")),
+        ];
+        div()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .id("whats-sent")
+                    .clicks(move |_, _, cx| {
+                        toggling.update(cx, |bench, cx| {
+                            super::change_pages(bench, cx, |pages, _| {
+                                pages.whats_sent = !pages.whats_sent
+                            });
+                        })
+                    })
+                    .child(header),
+            )
+            .when(open, |fold| {
+                fold.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(SPACE_2)
+                        .px(SPACE_4)
+                        .py(SPACE_3H)
+                        .border_b(crate::theme::border())
+                        .border_color(t.line_soft)
+                        .children(sent.into_iter().map(|(name, line)| {
+                            div()
+                                .flex()
+                                .gap(SPACE_4)
+                                .text_size(crate::theme::ui_text(TEXT_XS))
+                                .child(
+                                    div()
+                                        .w(px(72.))
+                                        .flex_none()
+                                        .text_color(t.text_tertiary)
+                                        .child(name),
+                                )
+                                .child(div().flex_1().text_color(t.text_secondary).child(line))
+                        })),
+                )
+            })
+    };
     let help =
         {
             let (news, welcome, diagnostics) = (this.clone(), this.clone(), this.clone());

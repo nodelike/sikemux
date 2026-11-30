@@ -98,8 +98,14 @@ pub fn read_instructions(data_dir: &Path, name: &str) -> Option<(Skill, String)>
     let skill = read_skill(&library(data_dir).join(name))
         .filter(|skill| skill.name == name)
         .or_else(|| list(data_dir).into_iter().find(|skill| skill.name == name))?;
-    let text = fs::read_to_string(skill.path.join(SKILL_FILE)).ok()?;
-    Some((skill, body(&text).trim().to_owned()))
+    let text = instructions_in(&skill.path)?;
+    Some((skill, text))
+}
+
+/// The instructions of the skill in `folder`: its `SKILL.md` past the lines naming it.
+pub fn instructions_in(folder: &Path) -> Option<String> {
+    let text = fs::read_to_string(folder.join(SKILL_FILE)).ok()?;
+    Some(body(&text).trim().to_owned())
 }
 
 fn body(text: &str) -> &str {

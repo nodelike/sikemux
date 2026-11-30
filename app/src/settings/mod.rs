@@ -203,12 +203,6 @@ pub fn close(bench: &mut Workbench, window: &mut Window, cx: &mut Context<Workbe
 
 /// Closes Settings, leaving the keyboard to whatever the stage gives it next.
 fn leave(bench: &mut Workbench, cx: &mut Context<Workbench>) {
-    let editing = (bench.settings.read(cx).open.as_ref())
-        .and_then(|settings| settings.pages.appearance.as_ref())
-        .is_some_and(|appearance| appearance.editor.is_some());
-    if editing {
-        pages::theme_editor::wear_picked(bench);
-    }
     bench
         .settings
         .update(cx, |settings, _| settings.open = None);
@@ -302,7 +296,6 @@ fn go_to(
             settings.pages.keybindings = None;
         }
         settings.flash = Some((entry.section, Instant::now()));
-        settings.pages.advanced |= pages::folded(entry.section);
         settings
             .search
             .update(cx, |search, cx| search.set_value("", window, cx));

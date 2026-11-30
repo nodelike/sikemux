@@ -1,14 +1,16 @@
 //! Skills every agent Sikemux starts can use, kept only in Sikemux, and the
 //! person's own skills in each agent's global folder, which can move in.
 
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gpui_kit::component::input::{InputState, Textarea, TextareaState};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, AnyElement, App, AppContext, Context, Entity, IntoElement, ParentElement,
-    PathPromptOptions, SharedString, Styled, Subscription, Window,
+    div, px, AnyElement, App, AppContext, Context, Entity, InteractiveElement, IntoElement,
+    ParentElement, PathPromptOptions, RenderOnce, SharedString, Styled, Subscription, Window,
 };
+use gpui_transcript::{Markdown, Pen};
 use sikemux_agents::skills::Skill;
 use sikemux_calls::call;
 use sikemux_calls::params::NoParams;
@@ -26,6 +28,7 @@ use crate::theme::{
     self, Tokens, SPACE_0, SPACE_2, SPACE_2H, SPACE_3, SPACE_4, TEXT_2XS_H, TEXT_SM, TEXT_XS,
 };
 use crate::ui;
+use crate::ui::Clicks;
 use crate::workbench::Workbench;
 
 /// What a search finds on this page.
@@ -49,6 +52,12 @@ pub(in crate::settings) const ENTRIES: &[crate::settings::index::Entry] = &[
     ),
 ];
 
+enum Instructions {
+    Loading,
+    Read(Rc<Markdown>),
+    Unreadable,
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Form {
     Create,
@@ -67,6 +76,8 @@ pub struct Fields {
     /// What failed, and on which row: the open form, or one skill's Remove or Move.
     failure: Option<(String, String)>,
     moving: Option<String>,
+    /// The skill whose instructions are open under its row.
+    reading: Option<(PathBuf, Instructions)>,
     _typing: Vec<Subscription>,
 }
 
@@ -104,6 +115,7 @@ impl Fields {
             busy: false,
             failure: None,
             moving: None,
+            reading: None,
             _typing: typing,
         }
     }
@@ -131,6 +143,101 @@ pub fn read(bench: &Workbench, cx: &mut Context<Workbench>) {
         });
     })
     .detach();
+}
+
+/// Opens the instructions of the skill in `folder` under its row, or closes them.
+fn toggle_reading(bench: &mut Workbench, folder: PathBuf, cx: &mut Context<Workbench>) {
+    let opened = change_fields(bench, cx, |fields, _| {
+        let open = fields
+            .reading
+            .as_ref()
+            .is_some_and(|(reading, _)| *reading == folder);
+        fields.reading = (!open).then(|| (folder.clone(), Instructions::Loading));
+        !open
+    });
+    if opened != Some(true) {
+        return;
+    }
+    cx.spawn(async move |bench, cx| {
+        let text = cx
+            .background_spawn({
+                let folder = folder.clone();
+                async move { sikemux_agents::skills::instructions_in(&folder) }
+            })
+            .await;
+        let _ = bench.update(cx, |bench, cx| {
+            change_fields(bench, cx, |fields, _| {
+                if let Some((reading, shown)) = &mut fields.reading {
+                    if *reading == folder {
+                        *shown = match &text {
+                            Some(text) => Instructions::Read(Rc::new(crate::reading::render(text))),
+                            None => Instructions::Unreadable,
+                        };
+                    }
+                }
+            })
+        });
+    })
+    .detach();
+}
+
+/// A skill's instructions, drawn as its markdown reads.
+#[derive(gpui_kit::IntoElement)]
+struct Read(SharedString, Rc<Markdown>);
+
+impl RenderOnce for Read {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let pen = Pen::new(Rc::new(crate::reading::reading_style(TEXT_SM, cx)));
+        pen.markdown(self.0, &self.1, window, cx)
+    }
+}
+
+/// A skill's row, which opens its instructions under it when clicked.
+fn readable(
+    id: String,
+    folder: &Path,
+    row: gpui_kit::Div,
+    fields: &Fields,
+    this: &Entity<Workbench>,
+    cx: &App,
+) -> AnyElement {
+    let t = Tokens::get(cx);
+    let shown = fields
+        .reading
+        .as_ref()
+        .filter(|(reading, _)| reading == folder)
+        .map(|(_, shown)| shown);
+    let toggling = this.clone();
+    let folder = folder.to_path_buf();
+    div()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .id(SharedString::from(format!("skill-row-{id}")))
+                .hover(|row| row.bg(t.surface_hover.opacity(0.35)))
+                .clicks(move |_, _, cx| {
+                    let folder = folder.clone();
+                    toggling.update(cx, |bench, cx| toggle_reading(bench, folder, cx))
+                })
+                .child(row),
+        )
+        .children(shown.map(|shown| {
+            let body = match shown {
+                Instructions::Loading => about(t!("Reading its SKILL.md…"), false, cx),
+                Instructions::Unreadable => about(t!("Its SKILL.md could not be read."), true, cx),
+                Instructions::Read(doc) => {
+                    Read(format!("skill-text-{id}").into(), doc.clone()).into_any_element()
+                }
+            };
+            div()
+                .px(SPACE_4)
+                .py(SPACE_3)
+                .border_b(crate::theme::border())
+                .border_color(t.line_soft)
+                .child(body)
+        }))
+        .into_any_element()
 }
 
 /// Opens a form, or closes it, with its fields empty.
@@ -266,6 +373,7 @@ fn button(
     ui::Button::new(SharedString::from(id), label, variant)
         .disabled(disabled)
         .on_click(move |_, window, cx| {
+            cx.stop_propagation();
             let run = run.clone();
             this.update(cx, |bench, cx| run(bench, window, cx))
         })
@@ -329,11 +437,18 @@ pub fn render(
         .map(|overview| overview.library.to_string_lossy().into_owned())
         .unwrap_or_default();
     let busy = fields.busy;
+    let is_open = |folder: &Path| {
+        fields
+            .reading
+            .as_ref()
+            .is_some_and(|(reading, _)| reading == folder)
+    };
 
     let listed = skills.iter().map(|skill| {
         let name = skill.name.clone();
         let description = &skill.description;
         let path = skill.path.clone();
+        let open = is_open(&skill.path);
         let line = match failed(&format!("remove:{name}")) {
             Some(message) => about(message, true, cx),
             None if clashes.contains(&name) => about(
@@ -374,8 +489,16 @@ pub fn render(
                         cx,
                     )
                 }),
-            ));
-        row(name, line, controls, &t).into_any_element()
+            ))
+            .child(rows::chevron(format!("skill-chevron-{name}"), open, cx));
+        readable(
+            name.clone(),
+            &skill.path,
+            row(name, line, controls, &t),
+            fields,
+            this,
+            cx,
+        )
     });
 
     let form: AnyElement = match fields.form {
@@ -575,7 +698,14 @@ pub fn render(
                     .into_any_element()
                 }
             };
-            row(name, line, controls, &t)
+            let open = is_open(&skill.path);
+            let controls = div()
+                .flex()
+                .items_center()
+                .gap(SPACE_2)
+                .child(controls)
+                .child(rows::chevron(format!("own-skill-chevron-{path}"), open, cx));
+            readable(format!("own-{path}"), &skill.path, row(name, line, controls, &t), fields, this, cx)
         });
         rows::section(
             n!("Your own skills"),

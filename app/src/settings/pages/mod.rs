@@ -4,7 +4,6 @@ use gpui_kit::component::input::InputEvent;
 use gpui_kit::{AnyElement, App, Context, Entity, EventEmitter, Subscription, Window};
 
 pub use activity::week_read;
-pub use appearance::folded;
 
 use super::{Open, Page, Settings};
 use crate::workbench::Workbench;
@@ -25,7 +24,7 @@ pub(crate) use general::sent as session_sent;
 pub(super) mod keybindings;
 pub(super) mod outside;
 pub(super) mod settled;
-pub mod theme_editor;
+mod theme_file;
 pub(super) mod vault;
 mod week_card;
 
@@ -37,8 +36,6 @@ pub struct State {
     pub actions: Option<actions::Fields>,
     pub activity: Option<activity::Fields>,
     pub appearance: Option<appearance::Fields>,
-    /// Whether Appearance shows its Advanced controls.
-    pub advanced: bool,
     pub browser_profiles: Option<browser_profiles::Fields>,
     pub connectors: Option<connectors::Fields>,
     pub general: Option<general::Fields>,
@@ -50,6 +47,8 @@ pub struct State {
     /// The command line's install, once the page has asked, and none until the core says.
     pub cli: Option<Option<sikemux_calls::cli_install::CliInstallStatus>>,
     pub cli_busy: bool,
+    /// Whether About shows what usage and crash reports send.
+    pub whats_sent: bool,
 }
 
 /// Changes what the pages keep while Settings are open, and draws them again.
@@ -132,7 +131,16 @@ pub fn prepare(bench: &Workbench, page: Page, window: &Window, cx: &mut Context<
             missing(pages.actions.is_some(), actions::make),
         ]
         .into(),
-        Page::Appearance => [missing(pages.appearance.is_some(), appearance::make)].into(),
+        Page::Appearance => {
+            let appearance: Option<Make> = match &pages.appearance {
+                None => Some(appearance::make),
+                Some(fields) if appearance::stale(fields, bench) => {
+                    Some(appearance::rebuild_choices)
+                }
+                Some(_) => None,
+            };
+            [appearance].into()
+        }
         Page::Agents => [missing(pages.settled.is_some(), settled::make), agents].into(),
         Page::Connectors => [connectors].into(),
         Page::Developer => [missing(pages.cli.is_some(), |bench, _, cx| {
@@ -193,7 +201,7 @@ pub fn render(
             sections
         }
         Page::Usage => activity::render(bench, pages, &lit, this, cx),
-        Page::About => about::render(bench, &lit, this, cx),
+        Page::About => about::render(bench, pages, &lit, this, cx),
     }
 }
 
