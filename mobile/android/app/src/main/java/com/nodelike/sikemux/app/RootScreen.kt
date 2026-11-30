@@ -83,51 +83,6 @@ internal fun RootScreen(
 }
 
 @Composable
-private fun AccountGate(
-    state: AccountState,
-    container: AppContainer,
-) {
-    when (state) {
-        AccountState.Loading, is AccountState.Confirming -> Checking()
-        is AccountState.Farewell ->
-            FarewellScreen(reason = state.reason, onContinue = container.accountStore::dismissFarewell)
-        is AccountState.SignedOut -> SignedOutFlow(container)
-        is AccountState.Folding -> FoldingFlow(state, container)
-        is AccountState.Deleted -> RestoreAccountScreen(container.accountStore, state.deletesAt)
-        is AccountState.SignedIn -> Unit
-    }
-}
-
-@Composable
-private fun SignedOutFlow(container: AppContainer) {
-    var emailSignIn by remember { mutableStateOf(false) }
-    BackHandler(enabled = emailSignIn) { emailSignIn = false }
-    if (emailSignIn) {
-        SignInScreen(store = container.accountStore, onLeave = { emailSignIn = false })
-    } else {
-        WelcomeScreen(
-            store = container.accountStore,
-            providers = container.providerSignIn,
-            onEmail = { emailSignIn = true },
-        )
-    }
-}
-
-@Composable
-private fun FoldingFlow(
-    state: AccountState.Folding,
-    container: AppContainer,
-) {
-    var deleting by remember { mutableStateOf(false) }
-    BackHandler(enabled = deleting) { deleting = false }
-    if (deleting) {
-        DeleteAccountScreen(store = container.accountStore, onBack = { deleting = false })
-    } else {
-        FoldScreen(store = container.accountStore, step = state.step, onDeleteAccount = { deleting = true })
-    }
-}
-
-@Composable
 internal fun ShareChatRoute(
     route: Route.ShareChat,
     container: AppContainer,

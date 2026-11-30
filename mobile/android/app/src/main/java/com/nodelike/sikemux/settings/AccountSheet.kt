@@ -221,27 +221,6 @@ private fun PhoneRow(
 }
 
 @Composable
-private fun UpdateRow(
-    update: UpdateState,
-    onUpdate: () -> Unit,
-) {
-    val words =
-        when (update) {
-            is UpdateState.Available -> "Update to ${update.version}"
-            is UpdateState.Downloading -> "Downloading ${update.version}"
-            is UpdateState.ReadyToInstall -> "Restart to update"
-            else -> return
-        }
-    CardRow {
-        ListRow(
-            title = words,
-            onClick = onUpdate.takeIf { update !is UpdateState.Downloading },
-            mark = { BrandMark(PhoneIcons.Refresh, tint = SikemuxTheme.palette.accent) },
-        )
-    }
-}
-
-@Composable
 private fun SignOut(
     leaving: Leaving,
     signOut: () -> Unit,

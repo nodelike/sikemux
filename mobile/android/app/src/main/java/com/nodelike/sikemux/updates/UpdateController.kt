@@ -208,7 +208,6 @@ class UpdateController(
             is UpdateState.NeedsInstallPermission,
             -> false
         }
-    }
 
     private fun launchDownload(
         available: UpdateState.Available,
