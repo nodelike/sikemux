@@ -620,7 +620,9 @@ function emitVectorBuilder(name, spec) {
     const ty = fixed(shape.translate[1] - box.y);
     const hasOffset = tx !== 0 || ty !== 0;
     const indent = hasOffset ? "                " : "            ";
-    const args = [`pathData = parsePath(${JSON.stringify(normalizeSvgPath(shape.d))})`];
+    const args = [
+      `pathData = parsePath(${JSON.stringify(normalizeSvgPath(shape.d))})`,
+    ];
     if (shape.evenOdd) args.push("pathFillType = PathFillType.EvenOdd");
     const fill = brushExpr(shape.fill, shape.gradient);
     if (fill) {
