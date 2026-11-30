@@ -44,6 +44,7 @@ optdepends=(
 )
 provides=('sikemux')
 conflicts=('sikemux')
+install=sikemux.install
 options=('!strip' '!debug')
 source=(
   "https://github.com/nodelike/sikemux/releases/download/v$_version/Sikemux_${_version}_amd64.tar.gz"

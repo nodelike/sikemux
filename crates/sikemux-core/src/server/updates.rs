@@ -31,7 +31,7 @@ use tokio::sync::Notify;
 use super::changed::Topic;
 use super::connection::blocking;
 use super::{update_reports, upgrade, Core, CoreError, CoreResult};
-use crate::host_update::{self, HostAction, HostRequest, HostUpdate, UpdateStep, INSTALLED_CORE};
+use crate::host_update::{self, HostAction, HostRequest, HostUpdate, UpdateStep};
 use crate::release_feed::{self, Asset, Newest};
 use crate::releases::bundled_credits;
 use sikemux_release::{Product, Update};
@@ -116,6 +116,14 @@ enum OwnApp {
 /// replace itself. A build made anywhere else, such as a local build, never
 /// updates, so a release can never take its place.
 fn own_app() -> Option<OwnApp> {
+    if cfg!(target_os = "linux")
+        && (super::usage::Install::Host.published() || super::usage::Install::App.published())
+        && installed_host()
+    {
+        if super::usage::Install::Host.published() || host_update::socket_available() {
+            return Some(OwnApp::Host);
+        }
+    }
     if pacman_package().is_some() {
         return None;
     }
@@ -141,14 +149,44 @@ fn own_app() -> Option<OwnApp> {
         .map(OwnApp::AppImage)
 }
 
-/// Whether this core runs from where the installer puts a host's core,
-/// settled as it starts, before an update replaces that file.
+/// Whether this core runs from an installed Linux system or overlay location,
+/// settled as it starts, before an update replaces or rotates that file.
 fn installed_host() -> bool {
     static INSTALLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *INSTALLED.get_or_init(|| {
-        cfg!(target_os = "linux")
-            && std::env::current_exe().is_ok_and(|exe| exe == Path::new(INSTALLED_CORE))
+        if !cfg!(target_os = "linux") {
+            return false;
+        }
+        std::env::current_exe().is_ok_and(|exe| {
+            let clean = exe
+                .to_str()
+                .and_then(|path| path.strip_suffix(" (deleted)"))
+                .map(PathBuf::from)
+                .unwrap_or(exe);
+            let real = sikemux_process::files::real_path(&clean).unwrap_or(clean);
+            host_update::is_installed_core(&real)
+        })
     })
+}
+
+/// Whether a native-library desktop package (deb/Arch) or native-tarball overlay is installed.
+fn native_desktop_installed() -> bool {
+    cfg!(target_os = "linux")
+        && (Path::new(host_update::SYSTEM_APP).is_file()
+            || Path::new(host_update::CURRENT_APP).is_file())
+}
+
+/// Whether any desktop app binary is installed beside this Linux core.
+fn desktop_app_installed() -> bool {
+    native_desktop_installed()
+        || (cfg!(target_os = "linux")
+            && (Path::new(host_update::INSTALLED_APP).is_dir()
+                || Path::new(host_update::CURRENT_APP_DIR).is_dir()))
+}
+
+/// True when a desktop GUI app is installed or currently connected to this core.
+fn has_desktop_app(core: &Core) -> bool {
+    desktop_app_installed() || core.window().is_open()
 }
 
 /// The pacman package whose files this app runs from, settled as the core
@@ -218,12 +256,12 @@ pub(super) fn channel(core: &Core) -> UpdateChannel {
     }
 }
 
-/// A nightly a host or a pacman package put in place was installed on purpose, so it stays
+/// A nightly a host or a Linux package put in place was installed on purpose, so it stays
 /// on nightly once it takes a stable build, such as a candidate on the staff feed.
 fn keep_installed_channel(core: &Core) {
     if core.preferences().get().update_channel == UpdateChannel::Stable
         && BuildChannel::of_release(&core.config().build.version) == BuildChannel::Nightly
-        && (is_host() || pacman_package().is_some())
+        && (is_host() || pacman_package().is_some() || desktop_app_installed())
     {
         core.preferences()
             .change(PreferenceChange::UpdateChannel(UpdateChannel::Nightly));
@@ -234,10 +272,33 @@ fn keep_installed_channel(core: &Core) {
 /// What this core's release is called in a feed's platforms.
 fn own_platform() -> String {
     if is_host() {
-        release_feed::host_platform()
+        if native_desktop_installed() {
+            release_feed::linux_tar_platform()
+        } else {
+            release_feed::host_platform()
+        }
     } else {
         release_feed::platform()
     }
+}
+
+fn select_feed_asset(
+    platforms: &std::collections::HashMap<String, Asset>,
+    host: bool,
+    native_desktop: bool,
+    arch: &str,
+) -> Option<Asset> {
+    if host {
+        if native_desktop {
+            return platforms
+                .get(&format!("linux-tar-{arch}"))
+                .or_else(|| platforms.get(&format!("linux-{arch}")))
+                .or_else(|| platforms.get(&format!("host-linux-{arch}")))
+                .cloned();
+        }
+        return platforms.get(&format!("host-linux-{arch}")).cloned();
+    }
+    platforms.get(&release_feed::platform()).cloned()
 }
 
 /// What updates a published Linux app that is a deb or a pacman package: a
@@ -325,6 +386,10 @@ pub(crate) async fn serve(core: Arc<Core>) {
     .ok()
     .flatten();
     let automatic = match own_app() {
+        Some(OwnApp::Host) if has_desktop_app(&core) => {
+            let switch = blocking(|| Ok(read_switch())).await.unwrap_or(true);
+            Some(when_idle(&core) && switch)
+        }
         Some(OwnApp::Host) => Some(blocking(|| Ok(read_switch())).await.unwrap_or(true)),
         Some(_) => Some(when_idle(&core)),
         None => None,
@@ -389,6 +454,9 @@ fn when_idle(core: &Core) -> bool {
 /// the status, which the first check fills in after the window has asked.
 pub(crate) fn updates_by_itself(core: &Core) -> bool {
     match own_app() {
+        Some(OwnApp::Host) if has_desktop_app(core) => {
+            when_idle(core) && core.updates().status().automatic != Some(false)
+        }
         Some(OwnApp::Host) => core.updates().status().automatic == Some(true),
         Some(_) => when_idle(core),
         None => false,
@@ -399,8 +467,9 @@ pub(crate) fn updates_by_itself(core: &Core) -> bool {
 /// by itself. Turning it off leaves an update that began by itself for the person to start.
 pub(crate) fn follow_when_idle(core: &Core) {
     let on = when_idle(core);
+    let desktop_over_socket = is_host() && has_desktop_app(core);
     core.updates().edit(core, |held| {
-        if is_host() || held.status.automatic.is_none() {
+        if (is_host() && !desktop_over_socket) || held.status.automatic.is_none() {
             return;
         }
         held.status.automatic = Some(on);
@@ -413,6 +482,11 @@ pub(crate) fn follow_when_idle(core: &Core) {
         }
     });
     core.updates().check_soon();
+}
+
+/// Whether an automatic update should wait for desktop idle before restarting windows.
+fn auto_update_waits_for_idle(force: bool, host: bool, desktop: bool) -> bool {
+    !force && (!host || desktop)
 }
 
 /// A host, or a desktop app the person lets update by itself, puts the release `check` found
@@ -434,7 +508,8 @@ async fn update_by_itself(core: &Arc<Core>) {
     if force {
         eprintln!("sikemux core: this version is too old for the account, so it updates now");
     }
-    let _ = begin_install(core, force, !force && !is_host());
+    let by_itself = auto_update_waits_for_idle(force, is_host(), has_desktop_app(core));
+    let _ = begin_install(core, force, by_itself);
 }
 
 /// Windows replaces the whole app and core, which stops terminals and cuts turns, so an update
@@ -488,11 +563,13 @@ pub(crate) async fn check(core: &Core) -> CoreResult<UpdateStatus> {
         .filter(|newest| newest.version > current)
         .filter(|newest| put_back.as_deref() != Some(newest.version.to_string().as_str()))
         .and_then(|Newest { version, feed, raw }| {
-            let found = feed
-                .platforms
-                .get(&own_platform())
-                .cloned()
-                .map(|asset| Found { asset, version });
+            let found = select_feed_asset(
+                &feed.platforms,
+                is_host(),
+                native_desktop_installed(),
+                std::env::consts::ARCH,
+            )
+            .map(|asset| Found { asset, version });
             if status.updates && found.is_none() {
                 return None;
             }
@@ -635,6 +712,9 @@ fn begin_install(core: &Arc<Core>, force: bool, by_itself: bool) -> CoreResult<U
         core.updates()
             .edit(&core, |held| held.status.state = UpdateState::Ready);
         if matches!(app, OwnApp::Host) {
+            if core.window().is_open() && !by_itself {
+                tokio::time::sleep(ANSWER_GRACE).await;
+            }
             restart_into_installed(&core).await;
         }
     });
@@ -689,7 +769,7 @@ fn refusal(steps: &[UpdateStep]) -> String {
 /// and chats. Returns only if that failed.
 async fn restart_into_installed(core: &Arc<Core>) {
     let force = core.updates().status().forced;
-    let error = upgrade::replace_with(core, PathBuf::from(INSTALLED_CORE), force).await;
+    let error = upgrade::replace_with(core, host_update::active_core_path(), force).await;
     core.updates().edit(core, |held| {
         held.status.state = UpdateState::Failed;
         held.status.error = Some(format!("could not restart into it: {error}"));
@@ -1167,5 +1247,53 @@ impl super::part::Part for Updates {
             tokio::spawn(serve(core.clone())),
             tokio::spawn(watch_stalls(core.clone())),
         ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    fn asset(name: &str) -> Asset {
+        Asset {
+            signature: "sig".into(),
+            url: format!("https://example.invalid/{name}"),
+        }
+    }
+
+    #[test]
+    fn desktop_over_socket_waits_for_idle_unless_forced() {
+        assert!(auto_update_waits_for_idle(false, true, true));
+        assert!(!auto_update_waits_for_idle(true, true, true));
+        assert!(!auto_update_waits_for_idle(false, true, false));
+        assert!(auto_update_waits_for_idle(false, false, true));
+    }
+
+    #[test]
+    fn native_desktop_prefers_linux_tar_with_appimage_and_host_fallback() {
+        let mut platforms = HashMap::from([
+            (
+                "linux-tar-x86_64".into(),
+                asset("Sikemux_0.6.4_amd64.tar.gz"),
+            ),
+            ("linux-x86_64".into(), asset("Sikemux_0.6.4_amd64.AppImage")),
+            (
+                "host-linux-x86_64".into(),
+                asset("sikemux-host-0.6.4-linux-x86_64.tar.gz"),
+            ),
+        ]);
+        let picked = select_feed_asset(&platforms, true, true, "x86_64").unwrap();
+        assert!(picked.url.ends_with("Sikemux_0.6.4_amd64.tar.gz"));
+
+        platforms.remove("linux-tar-x86_64");
+        let fallback = select_feed_asset(&platforms, true, true, "x86_64").unwrap();
+        assert!(fallback.url.ends_with("Sikemux_0.6.4_amd64.AppImage"));
+
+        let headless = select_feed_asset(&platforms, true, false, "x86_64").unwrap();
+        assert!(headless
+            .url
+            .ends_with("sikemux-host-0.6.4-linux-x86_64.tar.gz"));
     }
 }

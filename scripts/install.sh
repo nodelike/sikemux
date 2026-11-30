@@ -221,15 +221,23 @@ install_appimage() {
   # shellcheck disable=SC2016
   step "Installing the app" as_root sh -c '
     set -e
-    rm -rf /usr/local/lib/sikemux/.app.new /usr/local/lib/sikemux/.app.old
-    cp -R "$1" /usr/local/lib/sikemux/.app.new
-    chown -R root:root /usr/local/lib/sikemux/.app.new
-    chmod -R go-w /usr/local/lib/sikemux/.app.new
-    chmod 755 /usr/local/lib/sikemux/.app.new
-    if [ -e /usr/local/lib/sikemux/app ]; then mv /usr/local/lib/sikemux/app /usr/local/lib/sikemux/.app.old; fi
-    mv /usr/local/lib/sikemux/.app.new /usr/local/lib/sikemux/app
-    rm -rf /usr/local/lib/sikemux/.app.old
-  ' sh "$TMP/squashfs-root"
+    ver_dir="/usr/local/lib/sikemux/versions/$2"
+    install -d -o root -g root -m 755 "$ver_dir"
+    rm -rf "$ver_dir/.app.new" "$ver_dir/app"
+    cp -R "$1" "$ver_dir/.app.new"
+    chown -R root:root "$ver_dir/.app.new"
+    chmod -R go-w "$ver_dir/.app.new"
+    chmod 755 "$ver_dir/.app.new"
+    mv "$ver_dir/.app.new" "$ver_dir/app"
+    if [ -f "$ver_dir/app/usr/bin/sikemux_pi_tools.ts" ]; then
+      install -o root -g root -m 644 "$ver_dir/app/usr/bin/sikemux_pi_tools.ts" "$ver_dir/sikemux_pi_tools.ts"
+    fi
+    if [ -d /usr/local/lib/sikemux/app ] && [ ! -L /usr/local/lib/sikemux/app ]; then
+      rm -rf /usr/local/lib/sikemux/app
+    fi
+    ln -sfn current/app /usr/local/lib/sikemux/.app.link
+    mv -Tf /usr/local/lib/sikemux/.app.link /usr/local/lib/sikemux/app
+  ' sh "$TMP/squashfs-root" "$VERSION"
   done_step "Installed Sikemux" "/usr/local/lib/sikemux/app"
   add_to_launcher /usr/local/lib/sikemux/app
 }
@@ -250,6 +258,19 @@ add_to_launcher() {
   done_step "Added to the app launcher"
 }
 
+# Ensures a package-installed sikemux-update.socket is active and not shadowed by
+# older units written under /etc/systemd/system by an earlier host/AppImage install.
+enable_package_updates() {
+  [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1 || return 0
+  step "Setting up updates" as_root sh -c '
+    set -e
+    rm -f /etc/systemd/system/sikemux-update.socket /etc/systemd/system/sikemux-update@.service
+    systemctl daemon-reload
+    systemctl enable --now sikemux-update.socket >/dev/null 2>&1
+  '
+  done_step "Updates itself" "signed releases"
+}
+
 install_linux() {
   file=$(app_file)
   # sudo asks for a password here, if it needs one, before a spinner holds the line.
@@ -259,6 +280,7 @@ install_linux() {
       download "$file" "the app"
       step "Installing with apt" as_root apt-get install -y "$TMP/$file"
       done_step "Installed Sikemux" "with apt"
+      enable_package_updates
       ;;
     *.pkg.tar.zst)
       download "$file" "the app"
@@ -269,6 +291,7 @@ install_linux() {
       fi
       step "Installing with pacman" as_root pacman -U --noconfirm "$TMP/$file"
       done_step "Installed Sikemux" "with pacman"
+      enable_package_updates
       add_pacman_repository
       ;;
     *)
@@ -360,13 +383,20 @@ install_guarded_core() {
   step "Setting up the core's secret store" as_root sh -c '
     set -e
     getent group sikemux >/dev/null || groupadd --system sikemux
-    install -d -o root -g root -m 755 /usr/local/lib/sikemux
-    install -o root -g sikemux -m 2755 "$1" /usr/local/lib/sikemux/.sikemux-host.new
+    ver_dir="/usr/local/lib/sikemux/versions/$2"
+    install -d -o root -g root -m 755 /usr/local/lib/sikemux /usr/local/lib/sikemux/versions "$ver_dir"
+    install -o root -g sikemux -m 2755 "$1" "$ver_dir/.sikemux-host.new"
     # On Ubuntu 26.04, install drops the setgid bit when it sets the owner.
-    chmod 2755 /usr/local/lib/sikemux/.sikemux-host.new
-    mv -f /usr/local/lib/sikemux/.sikemux-host.new /usr/local/lib/sikemux/sikemux-host
+    chmod 2755 "$ver_dir/.sikemux-host.new"
+    mv -f "$ver_dir/.sikemux-host.new" "$ver_dir/sikemux-host"
+    printf "%s\n" "$2" >"$ver_dir/VERSION"
+    chmod 644 "$ver_dir/VERSION"
+    ln -sfn "versions/$2" /usr/local/lib/sikemux/.current.new
+    mv -Tf /usr/local/lib/sikemux/.current.new /usr/local/lib/sikemux/current
+    ln -sfn current/sikemux-host /usr/local/lib/sikemux/.sikemux-host.link
+    mv -Tf /usr/local/lib/sikemux/.sikemux-host.link /usr/local/lib/sikemux/sikemux-host
     install -d -o root -g sikemux -m 770 /var/lib/sikemux
-  ' sh "$TMP/sikemux-host"
+  ' sh "$TMP/sikemux-host" "$VERSION"
   if [ -d /run/systemd/system ]; then
     step "Setting up updates" as_root sh -c "$UPDATE_UNITS"
     done_step "Updates itself" "signed releases"

@@ -46,6 +46,12 @@ check() {
   [[ "$(stat -c '%a %U:%G' /var/lib/sikemux)" == "770 root:sikemux" ]] ||
     fail "$1: /var/lib/sikemux is $(stat -c '%a %U:%G' /var/lib/sikemux), not 770 root:sikemux"
   [[ -f /usr/share/applications/com.nodelike.sikemux.desktop ]] || fail "$1: no desktop entry"
+  [[ -f /usr/lib/sikemux/VERSION ]] || fail "$1: missing /usr/lib/sikemux/VERSION"
+  [[ -x /usr/lib/sikemux/launcher ]] || fail "$1: missing overlay launcher"
+  [[ -f /usr/lib/systemd/system/sikemux-update.socket ]] || fail "$1: missing sikemux-update.socket"
+  [[ -f /usr/lib/systemd/system/sikemux-update@.service ]] || fail "$1: missing sikemux-update@.service"
+  [[ "$(stat -c '%a %U:%G' /usr/local/lib/sikemux)" == "755 root:root" ]] ||
+    fail "$1: /usr/local/lib/sikemux is $(stat -c '%a %U:%G' /usr/local/lib/sikemux), not 755 root:root"
   [[ "$(sikemux-host --version)" == "sikemux $VERSION" ]] || fail "$1: sikemux-host --version says $(sikemux-host --version)"
   local missing
   missing="$(ldd /usr/lib/sikemux/sikemux | grep 'not found' || true)"

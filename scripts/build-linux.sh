@@ -141,14 +141,20 @@ lay_out_shared() {
 }
 
 # The core finds its Pi extension, and the app its core, in the folder their own
-# program is in, so all three sit in one.
+# program is in, so all three sit in one. The thin launcher picks whichever of
+# /usr/local/lib/sikemux/current and /usr/lib/sikemux is newer.
 PACKAGE="$WORK/package"
-mkdir -p "$PACKAGE/usr/lib/sikemux" "$PACKAGE/usr/bin"
+mkdir -p "$PACKAGE/usr/lib/sikemux" "$PACKAGE/usr/bin" "$PACKAGE/usr/lib/systemd/system"
 install -m 755 "$APP" "$PACKAGE/usr/lib/sikemux/sikemux"
 install -m 755 "$CORE" "$PACKAGE/usr/lib/sikemux/sikemux-host"
 install -m 644 "$PI_TOOLS" "$PACKAGE/usr/lib/sikemux/sikemux_pi_tools.ts"
-ln -s ../lib/sikemux/sikemux "$PACKAGE/usr/bin/sikemux"
-ln -s ../lib/sikemux/sikemux-host "$PACKAGE/usr/bin/sikemux-host"
+printf '%s\n' "$VERSION" >"$PACKAGE/usr/lib/sikemux/VERSION"
+chmod 644 "$PACKAGE/usr/lib/sikemux/VERSION"
+install -m 755 "$ROOT/packaging/linux/sikemux-launcher.sh" "$PACKAGE/usr/lib/sikemux/launcher"
+ln -s ../lib/sikemux/launcher "$PACKAGE/usr/bin/sikemux"
+ln -s ../lib/sikemux/launcher "$PACKAGE/usr/bin/sikemux-host"
+install -m 644 "$ROOT/packaging/linux/sikemux-update.socket" "$PACKAGE/usr/lib/systemd/system/sikemux-update.socket"
+install -m 644 "$ROOT/packaging/linux/sikemux-update@.service" "$PACKAGE/usr/lib/systemd/system/sikemux-update@.service"
 lay_out_shared "$PACKAGE"
 
 echo "→ Packing the tarball"

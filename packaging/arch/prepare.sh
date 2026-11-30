@@ -27,7 +27,7 @@ esac
 sum() { sha256sum "$1" | cut -d ' ' -f 1; }
 
 mkdir -p "$OUT"
-install -m 644 "$HERE/sikemux.sysusers" "$HERE/sikemux.tmpfiles" "$OUT/"
+install -m 644 "$HERE/sikemux.sysusers" "$HERE/sikemux.tmpfiles" "$HERE/sikemux.install" "$OUT/"
 cp "$TARBALL" "$OUT/"
 sed -e "s/^pkgname=.*/pkgname=$NAME/" \
   -e "s/^_version=.*/_version=$VERSION/" \
