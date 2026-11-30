@@ -1062,34 +1062,6 @@ fn start_sign_in_on(
     let place_owned = place.clone();
     let target = Target::new(&bench.asks, place_owned.clone());
     let params = signing_in(&profile);
-    if remote {
-        // Belt-and-suspenders poll in case the remote CLI prints its URL before a topic push arrives.
-        let poll_place = place_owned.clone();
-        let poll_id = profile.id.clone();
-        cx.spawn(async move |bench, cx| {
-            for delay in [1u64, 2, 4] {
-                cx.background_executor()
-                    .timer(Duration::from_secs(delay))
-                    .await;
-                let keep_going = bench
-                    .update(cx, |bench, cx| {
-                        let waiting = bench
-                            .accounts
-                            .signing_on(&poll_place, &poll_id)
-                            .is_some_and(|s| matches!(s, SignIn::Waiting { url: None, .. }));
-                        if waiting {
-                            pages_moved_on(bench, &poll_place, cx);
-                        }
-                        waiting
-                    })
-                    .unwrap_or(false);
-                if !keep_going {
-                    break;
-                }
-            }
-        })
-        .detach();
-    }
     cx.spawn(async move |bench, cx| {
         let answer = match params {
             Ok(account) => {
