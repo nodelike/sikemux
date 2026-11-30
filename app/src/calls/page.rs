@@ -223,17 +223,20 @@ impl Workbench {
         }
     }
 
-    /// Opens call `id` in the Asks of `agent`'s desk, or of the first that lists it when that one
-    /// does not.
+    /// Opens call `id` in the Asks of `agent`'s desk, or of its root desk when `agent` is a child
+    /// agent or its chat does not list it.
     pub(crate) fn open_in_asks(&mut self, id: &str, agent: &str, cx: &mut Context<Self>) {
         let elsewhere = (self.call_at(id))
-            .filter(|(_, call)| !listed_in(call, agent))
+            .filter(|(_, call)| self.is_child_agent(agent) || !listed_in(call, agent))
             .map(|(_, call)| call.desk().to_owned());
         self.calls.update(cx, |cards, cx| cards.open(id, cx));
         match elsewhere {
             Some(desk) => {
-                self.open_agent(&desk, cx);
-                self.show_calls(&desk, cx);
+                let target = self.root_desk_of(&desk).unwrap_or(desk);
+                if !self.is_child_agent(&target) {
+                    self.open_agent(&target, cx);
+                    self.show_calls(&target, cx);
+                }
             }
             None => self.show_calls(agent, cx),
         }
@@ -1286,12 +1289,7 @@ pub(super) fn chat_row(
     cx: &App,
 ) -> AnyElement {
     let t = Tokens::get(cx);
-    let (cards, id, bench_to, agent) = (
-        through.cards.clone(),
-        call.id.clone(),
-        through.bench.clone(),
-        agent.to_owned(),
-    );
+    let (id, bench_to, agent) = (call.id.clone(), through.bench.clone(), agent.to_owned());
     let hover = t.surface_hover;
     let open_in_label = || {
         div()
@@ -1356,12 +1354,8 @@ pub(super) fn chat_row(
         .text_color(t.text_primary)
         .hover(move |style| style.bg(hover))
         .on_click(move |_, _, cx| {
-            cards.update(cx, |cards, cx| {
-                cards.opened = Some(id.clone());
-                cx.notify();
-            });
             bench_to
-                .update(cx, |bench, cx| bench.show_calls(&agent, cx))
+                .update(cx, |bench, cx| bench.open_in_asks(&id, &agent, cx))
                 .ok();
         })
         .child(bell)

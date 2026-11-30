@@ -1620,6 +1620,53 @@ impl Workbench {
         .detach();
     }
 
+    /// Whether `agent` is a spawned child agent (has a lead/parent), rather than a root agent
+    /// the person started (such as @Chief or a top-level chat).
+    pub(crate) fn is_child_agent(&self, agent: &str) -> bool {
+        if let Some(saved) = self.saved_agent(agent) {
+            return saved.lead.is_some();
+        }
+        self.agent_by_id(agent)
+            .is_some_and(|row| !row.chief && row.lead.is_some())
+    }
+
+    /// The open root agent above `agent` (walking its lead chain, else its project's chief),
+    /// or `agent` itself when it is already a root agent.
+    pub(crate) fn root_desk_of(&self, agent: &str) -> Option<String> {
+        if !self.is_child_agent(agent) {
+            return Some(agent.to_owned());
+        }
+        let mut seen = HashSet::from([agent.to_owned()]);
+        let mut at = agent.to_owned();
+        let mut chain = Vec::new();
+        while let Some(lead) = self
+            .saved_agent(&at)
+            .and_then(|saved| saved.lead.clone())
+            .or_else(|| {
+                self.agent_by_id(&at)
+                    .filter(|row| !row.chief)
+                    .and_then(|row| row.lead)
+            })
+        {
+            if !seen.insert(lead.clone()) {
+                break;
+            }
+            chain.push(lead.clone());
+            at = lead;
+        }
+        let top = chain
+            .into_iter()
+            .rev()
+            .find(|id| !self.is_child_agent(id) && self.agent_by_id(id).is_some());
+        top.or_else(|| {
+            let project = self.agent_by_id(agent)?.project;
+            let chief = (self.projects().iter())
+                .find(|p| p.id == project)
+                .and_then(|p| p.chief.clone())?;
+            self.agent_by_id(&chief).map(|_| chief)
+        })
+    }
+
     /// Turns the agent's desk to the calls its chat lists, bringing the desk out if it is
     /// closed.
     pub(crate) fn show_calls(&mut self, agent: &str, cx: &mut Context<Self>) {
@@ -1632,15 +1679,42 @@ impl Workbench {
     }
 
     fn show_desk_kind(&mut self, agent: &str, kind: DeskKind, cx: &mut Context<Self>) {
+        if self.is_child_agent(agent) && matches!(kind, DeskKind::Calls | DeskKind::Tasks) {
+            return;
+        }
         self.desks
             .update(cx, |desks, cx| desks.show_kind(agent, kind, cx));
         self.ensure_desk_open(agent, cx);
     }
 
+    /// What mode the desk is switched to: its simulator, calls or tasks, else pages (its tabs).
+    /// Child agents never show calls or tasks on their own desk.
+    pub(crate) fn stored_desk_kind(&self, agent: &str, cx: &App) -> DeskKind {
+        let kind = self
+            .desks
+            .read(cx)
+            .kinds
+            .get(agent)
+            .copied()
+            .unwrap_or_default();
+        if self.is_child_agent(agent) && matches!(kind, DeskKind::Calls | DeskKind::Tasks) {
+            DeskKind::Pages
+        } else {
+            kind
+        }
+    }
+
     /// What the desk shows now: its simulator or its calls, else whatever is in front of its
     /// pages.
     pub(crate) fn desk_kind(&self, agent: &str, cx: &App) -> DeskKind {
-        self.desks.read(cx).kind_of(agent)
+        match self.stored_desk_kind(agent, cx) {
+            kind @ (DeskKind::Simulator | DeskKind::Calls | DeskKind::Tasks) => kind,
+            _ => self
+                .desks
+                .read(cx)
+                .front_item(agent)
+                .map_or(DeskKind::Pages, DeskItem::kind),
+        }
     }
 
     /// Opens `path` on the agent's desk in front of its pages, its cursor at `line` and `column`
@@ -2089,11 +2163,18 @@ impl Workbench {
         }
     }
 
-    /// The nearest agent's desk, turned to its project's tasks.
+    /// The nearest root agent's desk, turned to its project's tasks.
     pub fn front_tasks(&mut self, cx: &mut Context<Self>) {
-        if let Some((_, _, agent)) = self.nearest_agent(cx) {
-            self.show_tasks(&agent, cx);
+        let Some((_, _, agent)) = self.nearest_agent(cx) else {
+            return;
+        };
+        let Some(target) = self.root_desk_of(&agent) else {
+            return;
+        };
+        if target != agent {
+            self.open_agent(&target, cx);
         }
+        self.show_tasks(&target, cx);
     }
 
     /// A new page on the nearest agent's desk, which opens if it is closed.
@@ -2120,14 +2201,7 @@ impl Workbench {
     fn front_pages(&self, cx: &App) -> Option<String> {
         let (tab, _, agent) = self.front_agent()?;
         self.desk_of(&tab, &agent)?;
-        let kind = self
-            .desks
-            .read(cx)
-            .kinds
-            .get(&agent)
-            .copied()
-            .unwrap_or_default();
-        (kind == DeskKind::Pages).then_some(agent)
+        (self.stored_desk_kind(&agent, cx) == DeskKind::Pages).then_some(agent)
     }
 
     /// The file the front agent's desk shows, while it is open on its pages.
@@ -2156,14 +2230,7 @@ impl Workbench {
         let Some(agent) = self.focused_desk(window, cx) else {
             return false;
         };
-        match self
-            .desks
-            .read(cx)
-            .kinds
-            .get(&agent)
-            .copied()
-            .unwrap_or_default()
-        {
+        match self.stored_desk_kind(&agent, cx) {
             DeskKind::Simulator | DeskKind::Calls | DeskKind::Tasks => {
                 self.desks
                     .update(cx, |desks, cx| desks.show_kind(&agent, DeskKind::Pages, cx));
@@ -2214,15 +2281,10 @@ impl Workbench {
 
     /// Steps through the pages of the desk holding the keys, and says whether one does.
     pub fn step_desk_page(&self, by: i32, window: &Window, cx: &App) -> bool {
-        let Some(agent) = self.focused_desk(window, cx).filter(|agent| {
-            self.desks
-                .read(cx)
-                .kinds
-                .get(agent)
-                .copied()
-                .unwrap_or_default()
-                == DeskKind::Pages
-        }) else {
+        let Some(agent) = self
+            .focused_desk(window, cx)
+            .filter(|agent| self.stored_desk_kind(agent, cx) == DeskKind::Pages)
+        else {
             return false;
         };
         let Some(strip) = self
@@ -2430,8 +2492,7 @@ impl Workbench {
 
     /// The artifact in front of the agent's desk.
     pub(crate) fn page_on_desk(&self, agent: &str, cx: &App) -> Option<String> {
-        let desks = self.desks.read(cx);
-        if desks.kind_of(agent) != DeskKind::Pages {
+        if self.desk_kind(agent, cx) != DeskKind::Pages {
             return None;
         }
         let file = self.front_page(agent, cx)?.local_file.as_deref()?;
@@ -2764,10 +2825,14 @@ fn elsewhere(bench: &Workbench, host: &str, cx: &mut Context<Workbench>) -> AnyE
 
 /// Where the keys go in the agent's desk while it shows a page.
 pub(crate) fn page_focus(bench: &Workbench, agent: &str, cx: &App) -> Option<FocusHandle> {
-    let desks = bench.desks.read(cx);
-    (desks.kind_of(agent) == DeskKind::Pages)
-        .then(|| desks.pages.get(agent))
-        .flatten()
+    if bench.desk_kind(agent, cx) != DeskKind::Pages {
+        return None;
+    }
+    bench
+        .desks
+        .read(cx)
+        .pages
+        .get(agent)
         .map(|page| page.focus.clone())
 }
 
@@ -3020,6 +3085,7 @@ fn head(
     tabs.sort_by_key(|(arrived, ..)| *arrived);
     let front = tabs.iter().position(|(_, shown, _)| *shown);
     let row = (tabs.into_iter()).fold(tab_row(bench, agent, cx), |row, (.., tab)| row.child(tab));
+    let has_switch = !bench.is_child_agent(agent);
     div()
         .w_full()
         .min_w_0()
@@ -3027,7 +3093,7 @@ fn head(
         .flex_none()
         .flex()
         .items_center()
-        .pl(px(SWITCH_W + GAP - 1.))
+        .when(has_switch, |bar| bar.pl(px(SWITCH_W + GAP - 1.)))
         .pr(SPACE_1H)
         .child(tab_strip(bench, agent, row, front, cx))
         .child(div().flex_none().pl(SPACE_1).child(add_menu(agent, cx)))
@@ -3767,8 +3833,9 @@ fn on_this_desk(bench: &Workbench, agent: &str, cx: &Context<Workbench>) -> impl
         )
 }
 
-/// A desk's own frame, as the Mac draws it: a solid ground with no grain, the kind switch in
-/// its top corner, and an edge that steps round the switch a pane's gap clear of it.
+/// A desk's own frame, as the Mac draws it: a solid ground with no grain. On root agents, the
+/// kind switch sits in its top-left corner and the edge steps round it a pane's gap clear; on
+/// child agents, it draws a plain rounded frame with no corner switch.
 fn frame(
     bench: &Workbench,
     agent: &str,
@@ -3778,6 +3845,12 @@ fn frame(
 ) -> AnyElement {
     let t = Tokens::get(cx).clone();
     let (edge, ground) = (t.border, crate::see_through::ground(t.surface, cx));
+    if bench.is_child_agent(agent) {
+        return ui::pane_frame(cx)
+            .bg(ground)
+            .child(content)
+            .into_any_element();
+    }
     div()
         .relative()
         .size_full()

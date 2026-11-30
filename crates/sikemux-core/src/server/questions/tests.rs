@@ -456,3 +456,228 @@ fn a_question_about_what_was_just_said_shows_with_it() {
         vec![("We could cache it. Thoughts?".to_owned(), false)]
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn multi_hop_asks_route_to_root_lead_and_person_asks_roll_to_root_desk() {
+    use crate::server::access::Peer;
+    use crate::server::connection::ClientConn;
+    use crate::server::names::{Starting, Worker};
+    use crate::server::serving::ServeParts;
+    use crate::server::workspace::{AddProjectParams, AddProjectParamsExt};
+    use crate::server::workspace_state::WorkspaceParts;
+    use crate::server::{call_desks, person_calls, Core, ServerCore};
+    use std::collections::HashSet;
+
+    let core = Core::new(Default::default(), None).unwrap();
+    let (window, _frames) = ClientConn::inside(&core, Peer::App);
+    core.window().register(window);
+    let dir = tempfile::tempdir().unwrap();
+    let project =
+        crate::server::workspace::add_project(&core, AddProjectParams::at(dir.path().to_owned()))
+            .await
+            .expect("the project");
+    let path = project.path.to_string_lossy().into_owned();
+
+    let register = |id: &str, lead: Option<&str>| {
+        match lead {
+            Some(lead) => {
+                core.names()
+                    .hire(
+                        Worker {
+                            agent_id: id,
+                            lead,
+                            project: None,
+                            provider: "claude",
+                            session: None,
+                            reports: true,
+                            task: None,
+                        },
+                        HashSet::new(),
+                    )
+                    .expect("named");
+            }
+            None => {
+                core.names().give(
+                    Starting {
+                        agent_id: id,
+                        project: path.clone(),
+                        provider: None,
+                        resume_id: None,
+                    },
+                    HashSet::new(),
+                );
+            }
+        }
+        let draft: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_value(serde_json::json!({
+                "id": id,
+                "provider": "claude",
+                "project": project.id,
+                "cwd": dir.path(),
+                "title": id,
+                "lead": lead,
+                "asleep": true,
+                "permissionMode": "auto",
+            }))
+            .expect("a draft");
+        core.workspaces().put_agent_draft(draft).expect("the agent");
+    };
+
+    register("chief", None);
+    core.workspaces()
+        .set_chief(&project.id, "chief", 1)
+        .expect("chief");
+    core.names().name_chief("chief", &path);
+    register("mid", Some("chief"));
+    register("leaf", Some("mid"));
+
+    // Both @Chief and @mid are reachable: @leaf's ask goes straight to @Chief.
+    assert_eq!(
+        super::reachable_lead(&core, "leaf").as_deref(),
+        Some("chief")
+    );
+
+    // Even when @mid is unreachable/closed, @leaf's ask still routes to @Chief.
+    crate::server::workspace::close(&core, &["mid".to_owned()]).expect("closed");
+    assert_eq!(
+        super::reachable_lead(&core, "leaf").as_deref(),
+        Some("chief")
+    );
+
+    // Person-facing asks from @leaf (secret & dialog) go to Stage::Person and roll to @Chief's desk.
+    let secret_req = crate::cli::protocol::HarnessRequest {
+        id: "secret-1".to_owned(),
+        project: path.clone(),
+        agent_id: Some("leaf".to_owned()),
+        method: "agent.ask".to_owned(),
+        params: serde_json::json!({ "question": "API token?", "secret": true }),
+    };
+    let secret_res = super::ask(&core, &secret_req).await.expect("secret ask");
+    assert_eq!(secret_res["askedOf"], "the person");
+
+    super::ask_for_dialog(
+        &core,
+        "leaf",
+        "dlg-1".to_owned(),
+        "Browser prompt",
+        "Confirm dialog?",
+        Vec::new(),
+    )
+    .expect("dialog ask");
+
+    super::settle(&core);
+    let mut calls = person_calls::shown(&core);
+    call_desks::place(&core, &mut calls);
+    let leaf_calls: Vec<&sikemux_view::calls::PersonCall> = calls
+        .iter()
+        .filter(|call| call.asker.agent_id == "leaf")
+        .collect();
+    assert_eq!(leaf_calls.len(), 2);
+    for call in leaf_calls {
+        assert_eq!(call.shown_in, ["chief"]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reachable_lead_falls_back_to_highest_reachable_ancestor_and_guards_cycles() {
+    use crate::server::access::Peer;
+    use crate::server::connection::ClientConn;
+    use crate::server::names::{Starting, Worker};
+    use crate::server::serving::ServeParts;
+    use crate::server::workspace::{AddProjectParams, AddProjectParamsExt};
+    use crate::server::workspace_state::WorkspaceParts;
+    use crate::server::{Core, ServerCore};
+    use std::collections::HashSet;
+
+    let core = Core::new(Default::default(), None).unwrap();
+    let (window, _frames) = ClientConn::inside(&core, Peer::App);
+    core.window().register(window);
+    let dir = tempfile::tempdir().unwrap();
+    let project =
+        crate::server::workspace::add_project(&core, AddProjectParams::at(dir.path().to_owned()))
+            .await
+            .expect("the project");
+    let path = project.path.to_string_lossy().into_owned();
+
+    let register = |id: &str, lead: Option<&str>| {
+        match lead {
+            Some(lead) => {
+                core.names()
+                    .hire(
+                        Worker {
+                            agent_id: id,
+                            lead,
+                            project: None,
+                            provider: "claude",
+                            session: None,
+                            reports: true,
+                            task: None,
+                        },
+                        HashSet::new(),
+                    )
+                    .expect("named");
+            }
+            None => {
+                core.names().give(
+                    Starting {
+                        agent_id: id,
+                        project: path.clone(),
+                        provider: None,
+                        resume_id: None,
+                    },
+                    HashSet::new(),
+                );
+            }
+        }
+        let draft: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_value(serde_json::json!({
+                "id": id,
+                "provider": "claude",
+                "project": project.id,
+                "cwd": dir.path(),
+                "title": id,
+                "lead": lead,
+                "asleep": true,
+                "permissionMode": "auto",
+            }))
+            .expect("a draft");
+        core.workspaces().put_agent_draft(draft).expect("the agent");
+    };
+
+    register("root", None);
+    register("mid", Some("root"));
+    register("leaf", Some("mid"));
+
+    // Both @root and @mid reachable: routes to @root.
+    assert_eq!(
+        super::reachable_lead(&core, "leaf").as_deref(),
+        Some("root")
+    );
+
+    // When @root is closed/unreachable and @mid is reachable, falls back to @mid.
+    crate::server::workspace::close(&core, &["root".to_owned()]).expect("closed");
+    assert_eq!(super::reachable_lead(&core, "leaf").as_deref(), Some("mid"));
+
+    // Cycle in workspace leads terminates cleanly without hanging.
+    for (id, lead) in [("cyc-a", "cyc-b"), ("cyc-b", "cyc-a")] {
+        let draft: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_value(serde_json::json!({
+                "id": id,
+                "provider": "claude",
+                "project": project.id,
+                "cwd": dir.path(),
+                "title": id,
+                "lead": lead,
+                "asleep": true,
+                "permissionMode": "auto",
+            }))
+            .expect("a draft");
+        core.workspaces().put_agent_draft(draft).expect("the agent");
+    }
+    assert_eq!(
+        super::reachable_lead(&core, "cyc-a").as_deref(),
+        Some("cyc-b")
+    );
+    crate::server::workspace::close(&core, &["cyc-b".to_owned()]).expect("closed");
+    assert_eq!(super::reachable_lead(&core, "cyc-a"), None);
+}

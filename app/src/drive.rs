@@ -473,7 +473,7 @@ impl Workbench {
             });
             json!({
                 "open": self.desk_open_anywhere(agent),
-                "kind": match desks.kinds.get(agent).copied().unwrap_or_default() {
+                "kind": match self.stored_desk_kind(agent, cx) {
                     DeskKind::Simulator => "simulator",
                     DeskKind::Calls => "calls",
                     DeskKind::Tasks => "tasks",

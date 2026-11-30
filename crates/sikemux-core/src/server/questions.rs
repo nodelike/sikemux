@@ -1,9 +1,8 @@
 //! What `ask` answers, and the CLIs' own question tools with it. An agent's
-//! question goes first to the agent that started it, which answers it or asks
-//! the person itself; a lead that ends its turn without answering passes it on
-//! to the person. An agent with no lead asks the person directly. The person
-//! answers on the question's card, and the first answer reaches the asker as a
-//! message.
+//! question goes first to its root lead, which answers it or asks the person
+//! itself; a lead that ends its turn without answering passes it on to the
+//! person. An agent with no lead asks the person directly. The person answers
+//! on the question's card, and the first answer reaches the asker as a message.
 
 pub(crate) use super::person_calls::{attached, without_attached};
 use crate::server::activity::ActivityCore;
@@ -200,9 +199,28 @@ pub(crate) fn cli_of(core: &Core, agent_id: &str) -> String {
         .unwrap_or_else(|| "agent".to_owned())
 }
 
-/// The agent that started `agent_id`, while a message reaches it.
+/// The top-most reachable ancestor of `agent_id` in its chain of leads (the root agent the
+/// person prompted), or none when no ancestor is reachable.
 fn reachable_lead(core: &Core, agent_id: &str) -> Option<String> {
-    (core.names().get(agent_id)?.parent).filter(|lead| reachable(core, lead))
+    let workspace_leads = core.workspaces().agent_leads();
+    let mut seen = HashSet::from([agent_id.to_owned()]);
+    let mut at = agent_id.to_owned();
+    let mut chain = Vec::new();
+    while !super::chief::is_chief(core, &at) {
+        let next = core
+            .names()
+            .leads_of(&at)
+            .into_iter()
+            .next()
+            .or_else(|| workspace_leads.get(&at).cloned())
+            .or_else(|| core.hosts().team.get(&at)?.parent);
+        let Some(parent) = next.filter(|parent| seen.insert(parent.clone())) else {
+            break;
+        };
+        chain.push(parent.clone());
+        at = parent;
+    }
+    chain.into_iter().rev().find(|lead| reachable(core, lead))
 }
 
 /// Opens the questions `agent_id` asked together, put to its lead when it
@@ -343,7 +361,7 @@ fn for_lead(question: &Question) -> (String, String) {
     }
     let id = &question.agent_id;
     let note = format!(
-        "@{name} ({id}), an agent you started, asks you this. Answer with agent_send to {id}, setting answers to {}. If only the person can answer it, ask them yourself with ask, setting about to {}, and their answer reaches @{name} too. If your turn ends with neither, it goes to the person.",
+        "@{name} ({id}), an agent on your team, asks you this. Answer with agent_send to {id}, setting answers to {}. If only the person can answer it, ask them yourself with ask, setting about to {}, and their answer reaches @{name} too. If your turn ends with neither, it goes to the person.",
         question.id, question.id
     );
     (text, note)
