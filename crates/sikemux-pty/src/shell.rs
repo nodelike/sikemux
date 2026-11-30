@@ -208,7 +208,10 @@ fn task_shell_arguments(
     if matches!(detect_shell_kind(shell), Some(ShellKind::PowerShell)) {
         return Ok(vec![
             "-NoLogo".into(),
+            "-NoProfile".into(),
             "-NonInteractive".into(),
+            "-InputFormat".into(),
+            "None".into(),
             "-Command".into(),
             command.into(),
         ]);
@@ -533,5 +536,133 @@ mod tests {
             output.contains(&format!("{}|value with spaces", cwd.display())),
             "{output:?}"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn powershell_task_streams_output_without_cursor_query_handshake() {
+        use std::io::Read;
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        use portable_pty::PtySize;
+
+        let pair = crate::master::open_pty(PtySize {
+            rows: 24,
+            cols: 120,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .expect("open task pty");
+        let mut command = CommandBuilder::new("powershell.exe");
+        configure_task_command(&mut command, "powershell.exe", "echo sikemux smoke ok")
+            .expect("configure powershell task");
+        let mut reader = pair.master.try_clone_reader().expect("clone reader");
+        let mut child = pair
+            .slave
+            .spawn_command(command)
+            .expect("spawn powershell task");
+        drop(pair.slave);
+
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n @ 1..) = reader.read(&mut buf) {
+                if tx.send(buf[..n].to_vec()).is_err() {
+                    return;
+                }
+            }
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("poll powershell task") {
+                break status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "powershell task hung without exiting"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        drop(pair.master);
+
+        let mut output = Vec::new();
+        while let Ok(chunk) = rx.recv_timeout(Duration::from_secs(2)) {
+            output.extend_from_slice(&chunk);
+        }
+        let text = String::from_utf8_lossy(&output);
+        assert_eq!(status.exit_code(), 0, "output: {text:?}");
+        assert!(text.contains("sikemux smoke ok"), "output: {text:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ctrl_c_interrupts_running_command_in_pseudoconsole() {
+        use std::io::{Read, Write};
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        use portable_pty::PtySize;
+
+        let pair = crate::master::open_pty(PtySize {
+            rows: 24,
+            cols: 120,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .expect("open pty");
+        let mut command = CommandBuilder::new("cmd.exe");
+        command.args(["/D", "/C", "ping -n 30 127.0.0.1"]);
+        let mut reader = pair.master.try_clone_reader().expect("clone reader");
+        let mut writer = pair.master.take_writer().expect("take writer");
+        let mut child = pair.slave.spawn_command(command).expect("spawn ping");
+        drop(pair.slave);
+
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n @ 1..) = reader.read(&mut buf) {
+                if tx.send(buf[..n].to_vec()).is_err() {
+                    return;
+                }
+            }
+        });
+
+        let start_deadline = Instant::now() + Duration::from_secs(10);
+        let mut output = Vec::new();
+        loop {
+            let left = start_deadline.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "ping never started printing");
+            let chunk = rx
+                .recv_timeout(left)
+                .expect("ping exited or timed out before printing");
+            output.extend_from_slice(&chunk);
+            if String::from_utf8_lossy(&output).contains("127.0.0.1") {
+                break;
+            }
+        }
+
+        let interrupted = Instant::now();
+        writer.write_all(&[0x03]).expect("send Ctrl+C");
+        writer.flush().expect("flush Ctrl+C");
+
+        let exit_deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if child.try_wait().expect("poll ping").is_some() {
+                break;
+            }
+            if Instant::now() >= exit_deadline {
+                let _ = child.kill();
+                panic!("Ctrl+C did not interrupt ping within 10s");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            interrupted.elapsed() < Duration::from_secs(10),
+            "Ctrl+C took {:?} to stop ping",
+            interrupted.elapsed()
+        );
+        drop(pair.master);
     }
 }
