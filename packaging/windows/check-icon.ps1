@@ -30,8 +30,8 @@ if ($Magic -eq 0x20B) {
   throw "${FullPath}: unknown PE optional header magic 0x$($Magic.ToString('X'))"
 }
 
-$RsrcRva = [BitConverter]::ToUInt32($Data, $DataDirOff + 16)
-$RsrcSize = [BitConverter]::ToUInt32($Data, $DataDirOff + 20)
+$RsrcRva = [int64][BitConverter]::ToUInt32($Data, $DataDirOff + 16)
+$RsrcSize = [int64][BitConverter]::ToUInt32($Data, $DataDirOff + 20)
 if ($RsrcRva -eq 0 -or $RsrcSize -eq 0) {
   throw "${FullPath}: PE has no .rsrc resource section"
 }
@@ -41,18 +41,18 @@ $SecOff = $OptOff + $OptSize
 for ($i = 0; $i -lt $NumSections; $i++) {
   $Off = $SecOff + $i * 40
   $Sections += [PSCustomObject]@{
-    VSize = [BitConverter]::ToUInt32($Data, $Off + 8)
-    VA    = [BitConverter]::ToUInt32($Data, $Off + 12)
-    RSize = [BitConverter]::ToUInt32($Data, $Off + 16)
-    ROff  = [BitConverter]::ToUInt32($Data, $Off + 20)
+    VSize = [int64][BitConverter]::ToUInt32($Data, $Off + 8)
+    VA    = [int64][BitConverter]::ToUInt32($Data, $Off + 12)
+    RSize = [int64][BitConverter]::ToUInt32($Data, $Off + 16)
+    ROff  = [int64][BitConverter]::ToUInt32($Data, $Off + 20)
   }
 }
 
-function Rva-ToOff([uint32]$Rva) {
+function Rva-ToOff([int64]$Rva) {
   foreach ($s in $Sections) {
-    $Span = [uint32][Math]::Max([int64]$s.VSize, [int64]$s.RSize)
+    $Span = [Math]::Max($s.VSize, $s.RSize)
     if ($Rva -ge $s.VA -and $Rva -lt ($s.VA + $Span)) {
-      return [int]([int64]$s.ROff + ([int64]$Rva - [int64]$s.VA))
+      return [int]($s.ROff + ($Rva - $s.VA))
     }
   }
   throw "${FullPath}: could not map RVA 0x$($Rva.ToString('X'))"
@@ -65,11 +65,11 @@ function Read-ResDir([int]$Off) {
   $IdCount = [int][BitConverter]::ToUInt16($Data, $Off + 14)
   $Entries = @()
   $Pos = $Off + 16
-  $HighBit = [uint32]0x80000000
-  $LowMask = [uint32]0x7FFFFFFF
+  $HighBit = [int64]2147483648
+  $LowMask = [int64]2147483647
   for ($i = 0; $i -lt ($NamedCount + $IdCount); $i++) {
-    $NameOrId = [BitConverter]::ToUInt32($Data, $Pos)
-    $DataOrSub = [BitConverter]::ToUInt32($Data, $Pos + 4)
+    $NameOrId = [int64][BitConverter]::ToUInt32($Data, $Pos)
+    $DataOrSub = [int64][BitConverter]::ToUInt32($Data, $Pos + 4)
     $Pos += 8
     if (($NameOrId -band $HighBit) -ne 0) {
       $NOff = $RsrcBase + [int]($NameOrId -band $LowMask)
@@ -88,8 +88,8 @@ function Read-ResDir([int]$Off) {
       }
     } else {
       $DOff = $RsrcBase + [int]$DataOrSub
-      $DRva = [BitConverter]::ToUInt32($Data, $DOff)
-      $DSize = [BitConverter]::ToUInt32($Data, $DOff + 4)
+      $DRva = [int64][BitConverter]::ToUInt32($Data, $DOff)
+      $DSize = [int64][BitConverter]::ToUInt32($Data, $DOff + 4)
       $Entries += [PSCustomObject]@{
         Key  = $Key
         IsId = $IsId
@@ -98,10 +98,10 @@ function Read-ResDir([int]$Off) {
       }
     }
   }
-  return , $Entries
+  return $Entries
 }
 
-$Root = Read-ResDir $RsrcBase
+$Root = @(Read-ResDir $RsrcBase)
 $IconType = $Root | Where-Object { $_.IsId -and $_.Key -eq 3 } | Select-Object -First 1
 $GroupType = $Root | Where-Object { $_.IsId -and $_.Key -eq 14 } | Select-Object -First 1
 if (-not $IconType -or -not $GroupType) {
@@ -207,7 +207,7 @@ using System;
 using System.Runtime.InteropServices;
 public static class SikemuxIconCheck {
   [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
-  public static extern uint ExtractIconExW(string lpszFile, int nIconIndex, IntPtr[] phiconLarge, IntPtr[] phiconSmall, uint nIcons);
+  public static extern uint ExtractIconExW(string lpszFile, int nIconIndex, [Out] IntPtr[] phiconLarge, [Out] IntPtr[] phiconSmall, uint nIcons);
   [DllImport("user32.dll")]
   [return: MarshalAs(UnmanagedType.Bool)]
   public static extern bool DestroyIcon(IntPtr hIcon);
@@ -218,7 +218,7 @@ public static class SikemuxIconCheck {
   $Small = New-Object IntPtr[] 1
   $Extracted = [SikemuxIconCheck]::ExtractIconExW($FullPath, 0, $Large, $Small, 1)
   try {
-    if ($Extracted -lt 1 -or $Large[0] -eq [IntPtr]::Zero -or $Small[0] -eq [IntPtr]::Zero) {
+    if ($Extracted -eq 0 -or $Extracted -eq [uint32]::MaxValue -or $Large[0] -eq [IntPtr]::Zero -or $Small[0] -eq [IntPtr]::Zero) {
       throw "${FullPath}: ExtractIconExW failed to extract large and small icons (count=$Extracted)"
     }
   } finally {
