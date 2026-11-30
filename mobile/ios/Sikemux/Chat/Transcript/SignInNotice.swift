@@ -1,7 +1,7 @@
 import SwiftUI
 
-/// An agent's ask to sign in to connectors again, a row for each, which folds to one line once every one is back or it
-/// was dismissed. The sign-in itself runs on the Mac.
+/// An agent's ask to sign in to connectors or harnesses again, a row for each, which folds to one line once every one
+/// is back or it was dismissed. The sign-in itself runs on the Mac.
 struct SignInNotice: View {
     @Environment(\.palette) private var palette
     @Environment(TranscriptContext.self) private var context
@@ -9,14 +9,24 @@ struct SignInNotice: View {
     @State private var sending = false
     @State private var refused: String?
 
-    private var left: [SignInConnector] { card.connectors.filter { $0.state != .signedIn } }
+    private var connectors: [SignInConnector] { card.connectors ?? [] }
+    private var harnesses: [SignInHarness] { card.harnesses ?? [] }
+
+    private var leftNames: [String] {
+        connectors.filter { $0.state != .signedIn }.map(\.name)
+            + harnesses.filter { $0.state != .signedIn }.map(Self.harnessLabel)
+    }
+
+    private var allNames: [String] {
+        connectors.map(\.name) + harnesses.map(Self.harnessLabel)
+    }
 
     var body: some View {
-        if left.isEmpty {
+        if leftNames.isEmpty {
             NoticeLine {
                 HStack(spacing: 8) {
                     IconView(icon: Icons.check, size: 12).foregroundStyle(palette.live)
-                    Text("Signed in to \(Self.names(card.connectors))").foregroundStyle(palette.ink).lineLimit(1)
+                    Text("Signed in to \(allNames.joined(separator: ", "))").foregroundStyle(palette.ink).lineLimit(1)
                     Text("· @\(card.name) carried on").foregroundStyle(palette.inkDim).lineLimit(1).fixedSize()
                 }
                 .font(Theme.ui(12.5))
@@ -27,7 +37,7 @@ struct SignInNotice: View {
             NoticeLine {
                 HStack(spacing: 8) {
                     IconView(icon: Icons.lock, size: 12)
-                    Text("Did not sign in to \(Self.names(left))").font(Theme.ui(12.5)).lineLimit(1)
+                    Text("Did not sign in to \(leftNames.joined(separator: ", "))").font(Theme.ui(12.5)).lineLimit(1)
                 }
                 .foregroundStyle(palette.inkDim)
                 .frame(minHeight: 18)
@@ -64,9 +74,13 @@ struct SignInNotice: View {
             if let refused {
                 Text(refused).foregroundStyle(palette.danger).padding(.horizontal, 12).padding(.bottom, 8)
             }
-            ForEach(card.connectors, id: \.id) { connector in
+            ForEach(connectors, id: \.id) { connector in
                 Rectangle().fill(palette.border).frame(height: 1)
                 SignInRow(connector: connector)
+            }
+            ForEach(Array(harnesses.enumerated()), id: \.offset) { _, harness in
+                Rectangle().fill(palette.border).frame(height: 1)
+                SignInHarnessRow(harness: harness)
             }
         }
         .font(Theme.ui(12.5))
@@ -75,8 +89,11 @@ struct SignInNotice: View {
         .padding(.vertical, 6)
     }
 
-    private static func names(_ connectors: [SignInConnector]) -> String {
-        connectors.map(\.name).joined(separator: ", ")
+    fileprivate static func harnessLabel(_ harness: SignInHarness) -> String {
+        if let host = harness.hostName, !host.isEmpty {
+            return "\(harness.name) on \(host)"
+        }
+        return harness.name
     }
 
     private func dismiss() {
@@ -110,18 +127,46 @@ private struct SignInRow: View {
     }
 
     var body: some View {
+        SignInItemRow(title: connector.name, state: connector.state, missing: false) {
+            IconView(icon: mark, size: 16).foregroundStyle(palette.secondary)
+        }
+    }
+}
+
+private struct SignInHarnessRow: View {
+    let harness: SignInHarness
+
+    var body: some View {
+        SignInItemRow(
+            title: SignInNotice.harnessLabel(harness),
+            state: harness.state,
+            missing: harness.missing == true,
+        ) {
+            AgentMark(provider: harness.kind, size: 16)
+        }
+    }
+}
+
+private struct SignInItemRow<Mark: View>: View {
+    @Environment(\.palette) private var palette
+    let title: String
+    let state: SignInState
+    let missing: Bool
+    @ViewBuilder let mark: () -> Mark
+
+    var body: some View {
         let tile = RoundedRectangle(cornerRadius: 6)
         HStack(spacing: 12) {
-            IconView(icon: mark, size: 16).foregroundStyle(palette.secondary)
+            mark()
                 .frame(width: 28, height: 28)
                 .background(tile.fill(palette.active))
                 .overlay(tile.strokeBorder(palette.border, lineWidth: 1))
             VStack(alignment: .leading, spacing: 0) {
-                Text(connector.name).foregroundStyle(palette.ink).lineLimit(1)
+                Text(title).foregroundStyle(palette.ink).lineLimit(1)
                 line
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            if connector.state == .signedIn {
+            if state == .signedIn {
                 IconView(icon: Icons.check, size: 14).foregroundStyle(palette.live)
             }
         }
@@ -131,10 +176,11 @@ private struct SignInRow: View {
     }
 
     @ViewBuilder private var line: some View {
-        switch connector.state {
+        switch state {
         case .signedIn: Text("Signed in").foregroundStyle(palette.inkDim)
         case .failed(let failed): Text(failed.reason).foregroundStyle(palette.danger).lineLimit(1)
-        case .waiting, .unknown: Text("Not signed in").foregroundStyle(palette.inkDim)
+        case .waiting, .unknown:
+            Text(missing ? "Not installed" : "Not signed in").foregroundStyle(palette.inkDim)
         }
     }
 }
