@@ -53,12 +53,13 @@ macOS 11+ on Apple Silicon, Windows 10 22H2+ on x64 and arm64, or Linux on x86_6
 
 ## Why Sikemux
 
-- **Every agent, side by side.** Claude, Codex, OpenCode, Hermes, Pi and Muse, several at once, each with its own browser tabs.
+- **Every agent, side by side.** Claude, Codex, Antigravity, OpenCode, Hermes, Pi and Muse, several at once, each with its own browser tabs.
 - **Out of Claude?** The chat carries on in Codex.
 - **Agents that see your work.** `@` an agent, `#` an issue, `!` a PR, `+` a file, `&` something from the stash, hand over a terminal selection or a log. Give a chat its own worktree.
 - **Your tools, already wired.** GitHub, GitLab, Jira, Linear, Slack, Vercel, AWS, your databases. Sign in once; every agent can use them.
 - **Nothing stops when you quit.** Terminals, agents and processes keep running and come back where you left them.
 - **Any machine.** Run chats and terminals on any host on your account. Turn an SSH host into one in a click.
+- **Fill forms without sharing secrets.** The Vault keeps logins, API keys, 2FA codes, cards and documents encrypted on your host, and Sikemux fills them into web pages without the agent seeing them. In nightly builds for now.
 - **A real editor around it.** Code editor, terminals, Git and search, with 450+ themes.
 
 ## Is it free?

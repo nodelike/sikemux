@@ -53,12 +53,13 @@ Apple Silicon üzerinde macOS 11+, x64 ve arm64 üzerinde Windows 10 22H2+ veya 
 
 ## Neden Sikemux
 
-- **Her ajan yan yana.** Claude, Codex, OpenCode, Hermes, Pi ve Muse; birden fazlası aynı anda ve her biri kendi tarayıcı sekmeleriyle.
+- **Her ajan yan yana.** Claude, Codex, Antigravity, OpenCode, Hermes, Pi ve Muse; birden fazlası aynı anda ve her biri kendi tarayıcı sekmeleriyle.
 - **Claude kotanız mı bitti?** Sohbet Codex'te devam eder.
 - **Çalışmanızı gören ajanlar.** `@` ile bir ajan, `#` ile bir sorun (issue), `!` ile bir PR, `+` ile bir dosya, `&` ile stash'ten bir öğe ekleyin; bir terminal seçimini veya günlüğü aktarın. Sohbete kendi worktree'sini verin.
 - **Araçlarınız zaten bağlı.** GitHub, GitLab, Jira, Linear, Slack, Vercel, AWS ve veritabanlarınız. Bir kez oturum açın; her ajan bunları kullanabilir.
 - **Siz çıktığınızda hiçbir şey durmaz.** Terminaller, ajanlar ve işlemler çalışmaya devam eder ve kaldığınız yerden geri gelir.
 - **Herhangi bir makine.** Hesabınızdaki herhangi bir ana bilgisayarda sohbetler ve terminaller çalıştırın. Bir SSH ana bilgisayarını tek tıkla bunlardan birine dönüştürün.
+- **Sırları paylaşmadan form doldurun.** Vault; oturum bilgilerini, API anahtarlarını, iki adımlı doğrulama kodlarını, kartları ve belgeleri ana bilgisayarınızda şifreli saklar; Sikemux bunları ajan içeriği görmeden web sayfalarına doldurur. Şimdilik yalnızca nightly sürümlerinde.
 - **Etrafında gerçek bir düzenleyici.** 450'den fazla temayla kod düzenleyici, terminaller, Git ve arama.
 
 ## Ücretsiz mi?
