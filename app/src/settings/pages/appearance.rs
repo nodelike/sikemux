@@ -20,6 +20,7 @@ use sikemux_view::backdrop::BackdropKind;
 use sikemux_view::device::FaceStyle;
 use sikemux_view::prefs::{
     ChatWidth, Contrast, Motion, PaneBackdrop, PaneColours, PaneCoverage, PanePattern, Preferences,
+    RailDensity, ScreenReader,
 };
 use sikemux_view::theme::{ThemeSource, ThemeSummary};
 
@@ -28,9 +29,9 @@ use crate::core::Target;
 use crate::icons::Icon;
 use crate::reads::Read;
 use crate::settings::index::Page::Appearance;
-use crate::settings::index::{row, section, Entry};
+use crate::settings::index::{row, section, within, Entry, Sub};
 use crate::settings::rows;
-use crate::theme::{self, Tokens, SPACE_1, SPACE_1H, SPACE_2, TEXT_2XS};
+use crate::theme::{self, Tokens, SPACE_1, SPACE_1H, SPACE_2, SPACE_3, SPACE_4, TEXT_2XS};
 use crate::ui;
 use crate::workbench::Workbench;
 
@@ -39,13 +40,13 @@ pub(in crate::settings) const ENTRIES: &[Entry] = &[
     section(
         Appearance,
         "Theme",
-        "colours colors palette dark light custom ghostty omarchy search",
+        "colours colors palette dark light custom ghostty omarchy search list all themes delete theme remove imported",
     ),
     row(
         Appearance,
         "Theme",
         "Theme file",
-        "theme editor import export ghostty json file edit customize fork wallpaper",
+        "import export theme editor ghostty json file load save share add own make edit copy customize fork wallpaper",
     ),
     section(
         Appearance,
@@ -55,87 +56,144 @@ pub(in crate::settings) const ENTRIES: &[Entry] = &[
     row(
         Appearance,
         "Backdrop",
-        "Pane image",
-        "picture photo wallpaper background dither dithered custom omarchy follow",
-    ),
-    row(
-        Appearance,
-        "Backdrop",
-        "Make a theme from this picture",
-        "theme from picture wallpaper colours",
-    ),
-    row(
-        Appearance,
-        "Backdrop",
         "Backdrop strength",
-        "dither grain picture opacity intensity texture image pane",
+        "dither grain picture opacity intensity strength texture image pane",
     ),
     row(
         Appearance,
         "Backdrop",
         "See-through window",
-        "opacity transparency translucent",
+        "window see-through opacity transparency translucent",
     ),
     row(
         Appearance,
         "Backdrop",
         "Blur behind the window",
-        "background blur vibrancy frosted glass",
+        "blur behind background vibrancy frosted glass",
     ),
-    section(Appearance, "Picture tuning", "pane picture dither"),
-    row(
-        Appearance,
-        "Picture tuning",
-        "Colours",
-        "pane picture dither inks palette theme accent custom gradient map",
+    within(
+        Sub::Picture,
+        section(
+            Appearance,
+            "Picture",
+            "backdrop picture pane image wallpaper photo",
+        ),
     ),
-    row(
-        Appearance,
-        "Picture tuning",
-        "Inks",
-        "pane picture dither colours palette custom gradient map",
+    within(
+        Sub::Picture,
+        row(
+            Appearance,
+            "Picture",
+            "Backdrop picture",
+            "pane image wallpaper photo background dithered custom change remove choose",
+        ),
     ),
-    row(
-        Appearance,
-        "Picture tuning",
-        "Pattern",
-        "pane picture dither bayer ordered noise grid matrix",
+    within(
+        Sub::Picture,
+        row(
+            Appearance,
+            "Picture",
+            "Covers",
+            "top whole pane band full coverage",
+        ),
     ),
-    row(
-        Appearance,
-        "Picture tuning",
-        "Dot size",
-        "pane picture dither pixel scale cell",
+    within(
+        Sub::Picture,
+        row(
+            Appearance,
+            "Picture",
+            "Make a theme from this picture",
+            "pane image theme from picture colours",
+        ),
     ),
-    row(
-        Appearance,
-        "Picture tuning",
-        "Picture contrast",
-        "pane picture dither tone levels",
+    within(
+        Sub::Picture,
+        row(
+            Appearance,
+            "Picture",
+            "Follow Omarchy background",
+            "omarchy linux follow background",
+        ),
     ),
-    row(
-        Appearance,
-        "Picture tuning",
-        "Brightness",
-        "pane picture dither tone exposure midtones",
+    within(
+        Sub::Picture,
+        section(Appearance, "Dots", "picture tuning dither inks pattern dot"),
     ),
-    row(
-        Appearance,
-        "Picture tuning",
-        "Glow",
-        "pane picture dither bloom halation light",
+    within(
+        Sub::Picture,
+        row(
+            Appearance,
+            "Dots",
+            "Colours",
+            "picture tuning dither inks palette theme accent custom",
+        ),
     ),
-    row(
-        Appearance,
-        "Picture tuning",
-        "Glow size",
-        "pane picture dither bloom radius spread",
+    within(
+        Sub::Picture,
+        row(
+            Appearance,
+            "Dots",
+            "Custom colours",
+            "inks dither palette custom gradient map",
+        ),
     ),
-    row(
-        Appearance,
-        "Picture tuning",
-        "Covers",
-        "pane picture dither band top whole full coverage",
+    within(
+        Sub::Picture,
+        row(
+            Appearance,
+            "Dots",
+            "Pattern",
+            "picture tuning dither bayer ordered noise grid matrix",
+        ),
+    ),
+    within(
+        Sub::Picture,
+        row(
+            Appearance,
+            "Dots",
+            "Dot size",
+            "picture tuning dither dot pixel scale cell",
+        ),
+    ),
+    within(
+        Sub::Picture,
+        section(Appearance, "Light", "picture tuning contrast brightness glow"),
+    ),
+    within(
+        Sub::Picture,
+        row(
+            Appearance,
+            "Light",
+            "Contrast",
+            "picture contrast tuning dither tone levels",
+        ),
+    ),
+    within(
+        Sub::Picture,
+        row(
+            Appearance,
+            "Light",
+            "Brightness",
+            "picture tuning dither tone exposure midtones",
+        ),
+    ),
+    within(
+        Sub::Picture,
+        row(
+            Appearance,
+            "Light",
+            "Glow",
+            "picture tuning dither bloom halation light",
+        ),
+    ),
+    within(
+        Sub::Picture,
+        row(
+            Appearance,
+            "Light",
+            "Glow size",
+            "picture tuning dither bloom radius spread",
+        ),
     ),
     section(
         Appearance,
@@ -146,19 +204,19 @@ pub(in crate::settings) const ENTRIES: &[Entry] = &[
         Appearance,
         "Agent faces",
         "Show faces",
-        "buddies agent icon character avatar mascot harness logo",
+        "logo faces buddies agent icon character avatar mascot harness",
     ),
     row(
         Appearance,
         "Agent faces",
         "Face pack",
-        "buddies agent icon character avatar pack style glow",
+        "buddies glow googly soot peekers cyclops matrix screen pals japan chibi personas every pack default faces style",
     ),
     row(
         Appearance,
         "Agent faces",
         "Face shape",
-        "buddies agent icon character avatar mixed mix",
+        "mix shape mixed buddies agent icon character avatar",
     ),
     row(
         Appearance,
@@ -177,14 +235,20 @@ pub(in crate::settings) const ENTRIES: &[Entry] = &[
         Appearance,
         "Text and layout",
         "Chat width",
-        "column wide full screen messages reading measure line length",
+        "column comfortable wide full screen messages reading measure line length",
+    ),
+    row(
+        Appearance,
+        "Text and layout",
+        "Agent list",
+        "rail density compact comfortable regular sidebar",
     ),
     section(Appearance, "Accessibility", ""),
     row(
         Appearance,
         "Accessibility",
         "More contrast",
-        "increase contrast greys borders readable",
+        "contrast increase greys borders more readable",
     ),
     row(
         Appearance,
@@ -192,10 +256,16 @@ pub(in crate::settings) const ENTRIES: &[Entry] = &[
         "Motion",
         "reduce motion animation still",
     ),
+    row(
+        Appearance,
+        "Accessibility",
+        "VoiceOver reads",
+        "screen reader voiceover announce read aloud blind a11y",
+    ),
     section(
         Appearance,
         "Reset appearance",
-        "reset defaults restore",
+        "reset all defaults default restore",
     ),
 ];
 
@@ -218,16 +288,25 @@ fn backdrop_about(choice: PaneBackdrop, theme: &str, kind: BackdropKind) -> Shar
         BackdropKind::Grid => t!("grid"),
     };
     match choice {
-        PaneBackdrop::Theme => return t!("{theme}'s {kind}.", theme = theme, kind = kind).into(),
+        PaneBackdrop::Theme => {
+            return t!("{theme}'s own {kind}.", theme = theme, kind = kind).into()
+        }
         PaneBackdrop::Grain => t!("The grain, as every theme draws it unless it names another."),
-        PaneBackdrop::Gradient => t!("Soft washes of the theme's accent and command colours."),
-        PaneBackdrop::Stars => t!("A field of stars in the theme's ink and accent."),
-        PaneBackdrop::Grid => t!("Even dots in the theme's border colour."),
-        PaneBackdrop::Picture => t!("Your own picture, dithered."),
+        PaneBackdrop::Gradient => t!("Soft washes of the theme's colours."),
+        PaneBackdrop::Stars => t!("A field of stars."),
+        PaneBackdrop::Grid => t!("Even dots."),
+        PaneBackdrop::Picture => t!("Your own picture, drawn in dots."),
         PaneBackdrop::None => t!("Nothing behind the panes."),
     }
     .into()
 }
+
+/// What VoiceOver reads, in the dropdown's order.
+const READINGS: [ScreenReader; 3] = [
+    ScreenReader::Status,
+    ScreenReader::Messages,
+    ScreenReader::Everything,
+];
 
 /// The worn theme's ground with three of its colours on it.
 fn theme_chip(summary: &ThemeSummary) -> AnyElement {
@@ -495,6 +574,7 @@ struct Made {
     themes: Vec<(String, String)>,
     worn: String,
     backdrop: PaneBackdrop,
+    reading: ScreenReader,
     pack: String,
     shape: String,
 }
@@ -509,6 +589,7 @@ impl Made {
                 .collect(),
             worn: preferences.theme_id.clone(),
             backdrop: preferences.pane_backdrop,
+            reading: preferences.screen_reader,
             pack: style.pack,
             shape: style.shape,
         }
@@ -520,6 +601,7 @@ impl Made {
         let themes = &bench.reads.themes;
         self.worn == preferences.theme_id
             && self.backdrop == preferences.pane_backdrop
+            && self.reading == preferences.screen_reader
             && self.pack == style.pack
             && self.shape == style.shape
             && self.themes.len() == themes.len()
@@ -540,6 +622,7 @@ struct Choices {
     made: Made,
     theme: Entity<SelectState<ThemeList>>,
     backdrop: rows::Choice,
+    reading: rows::Choice,
     pack: Entity<SelectState<Vec<FaceItem>>>,
     shape: Entity<SelectState<Vec<FaceItem>>>,
     _picked: Vec<Subscription>,
@@ -571,6 +654,23 @@ impl Choices {
             window,
             cx,
         );
+        let reading = rows::Choice::new(
+            vec![
+                t!("Status only"),
+                t!("Status and messages"),
+                t!("Everything"),
+            ],
+            (READINGS.iter())
+                .position(|reading| *reading == made.reading)
+                .unwrap_or(0),
+            |bench, at, _| {
+                if let Some(&reading) = READINGS.get(at) {
+                    crate::settings::set(bench, PreferenceChange::ScreenReader(reading));
+                }
+            },
+            window,
+            cx,
+        );
         let (pack, pack_picked) = face_select(
             pack_items(cx),
             &made.pack,
@@ -596,6 +696,7 @@ impl Choices {
             made,
             theme,
             backdrop,
+            reading,
             pack,
             shape,
             _picked: vec![worn_picked, pack_picked, shape_picked],
@@ -798,125 +899,6 @@ pub(super) fn reading(bench: &Workbench, reading: bool, cx: &mut App) {
     });
 }
 
-/// How the pane picture is dithered, each control in a row.
-fn picture_rows(
-    preferences: &Preferences,
-    fields: &Fields,
-    this: &Entity<Workbench>,
-    knob: &dyn Fn(&Entity<SliderState>) -> gpui_kit::Div,
-    cx: &App,
-) -> impl IntoElement {
-    let words = |id: &'static str,
-                 labels: &[&'static str],
-                 changes: Vec<PreferenceChange>,
-                 chosen: usize| {
-        let this = this.clone();
-        ui::Segmented::words(
-            id,
-            labels
-                .iter()
-                .map(|label| (SharedString::from(*label), None))
-                .collect(),
-            chosen,
-        )
-        .on_select(move |at, _, cx| {
-            let Some(change) = changes.get(*at).cloned() else {
-                return;
-            };
-            this.update(cx, |bench, _| crate::settings::set(bench, change))
-        })
-    };
-    let colours = words(
-        "pane-colours",
-        &[t!("Theme"), t!("Picture"), t!("Custom")],
-        vec![
-            PreferenceChange::PaneColours(PaneColours::Theme),
-            PreferenceChange::PaneColours(PaneColours::Picture),
-            PreferenceChange::PaneColours(PaneColours::Custom),
-        ],
-        match preferences.pane_colours {
-            PaneColours::Theme => 0,
-            PaneColours::Picture => 1,
-            PaneColours::Custom => 2,
-        },
-    );
-    let pattern = words(
-        "pane-pattern",
-        &["2×2", "4×4", "8×8", t!("Noise")],
-        vec![
-            PreferenceChange::PanePattern(PanePattern::Bayer2),
-            PreferenceChange::PanePattern(PanePattern::Bayer4),
-            PreferenceChange::PanePattern(PanePattern::Bayer8),
-            PreferenceChange::PanePattern(PanePattern::Noise),
-        ],
-        match preferences.pane_pattern {
-            PanePattern::Bayer2 => 0,
-            PanePattern::Bayer4 => 1,
-            PanePattern::Bayer8 => 2,
-            PanePattern::Noise => 3,
-        },
-    );
-    let coverage = words(
-        "pane-coverage",
-        &[t!("Top"), t!("Whole pane")],
-        vec![
-            PreferenceChange::PaneCoverage(PaneCoverage::Band),
-            PreferenceChange::PaneCoverage(PaneCoverage::Full),
-        ],
-        match preferences.pane_coverage {
-            PaneCoverage::Band => 0,
-            PaneCoverage::Full => 1,
-        },
-    );
-    div()
-        .child(rows::row(
-            t!("Colours"),
-            Some(t!(
-                "Theme dithers in the accent and text colour, Picture keeps its own."
-            )),
-            colours,
-            cx,
-        ))
-        .when(preferences.pane_colours == PaneColours::Custom, |rows_of| {
-            rows_of.child(rows::row(
-                t!("Inks"),
-                Some(t!("Dark, middle and light, in that order.")),
-                div()
-                    .flex()
-                    .gap(SPACE_2)
-                    .children(fields.inks.iter().map(ColorPicker::new)),
-                cx,
-            ))
-        })
-        .child(rows::row(t!("Pattern"), None, pattern, cx))
-        .child(rows::row(t!("Dot size"), None, knob(&fields.dot_size), cx))
-        .child(rows::row(
-            t!("Picture contrast"),
-            None,
-            knob(&fields.contrast),
-            cx,
-        ))
-        .child(rows::row(
-            t!("Brightness"),
-            None,
-            knob(&fields.brightness),
-            cx,
-        ))
-        .child(rows::row(
-            t!("Glow"),
-            Some(t!("Light around the picture's bright parts.")),
-            knob(&fields.glow),
-            cx,
-        ))
-        .child(rows::row(
-            t!("Glow size"),
-            None,
-            knob(&fields.glow_size),
-            cx,
-        ))
-        .child(rows::row(t!("Covers"), None, coverage, cx))
-}
-
 /// Puts the theme, backdrop, faces, text and motion back to their defaults, moving the sliders
 /// and inks with them. Imported themes and the pane's picture are kept.
 fn reset(bench: &mut Workbench, window: &mut Window, cx: &mut Context<Workbench>) {
@@ -991,6 +973,55 @@ fn buttons(children: impl IntoIterator<Item = AnyElement>) -> gpui_kit::Div {
     div().flex().gap(SPACE_1H).children(children)
 }
 
+/// A row of choices in words, each setting its preference.
+fn words(
+    id: &'static str,
+    labels: &[&'static str],
+    chosen: usize,
+    changes: Vec<PreferenceChange>,
+    this: &Entity<Workbench>,
+) -> ui::Segmented {
+    let this = this.clone();
+    ui::Segmented::words(
+        id,
+        labels
+            .iter()
+            .map(|label| (SharedString::from(*label), None))
+            .collect(),
+        chosen,
+    )
+    .on_select(move |at, _, cx| {
+        let Some(change) = changes.get(*at).cloned() else {
+            return;
+        };
+        this.update(cx, |bench, _| crate::settings::set(bench, change))
+    })
+}
+
+fn knob(state: &Entity<SliderState>) -> gpui_kit::Div {
+    div().w(px(220.)).child(Slider::new(state))
+}
+
+/// Whether this desktop is Omarchy, and whether the panes show its background.
+fn omarchy(bench: &Workbench) -> (bool, bool) {
+    let on = (bench.reads.themes.iter()).any(|summary| summary.source == ThemeSource::Omarchy);
+    (on, on && bench.preferences().pane_image_follows_omarchy)
+}
+
+/// The pane picture's file name, or what stands in for it.
+fn picture_name(preferences: &Preferences, following_omarchy: bool) -> SharedString {
+    if following_omarchy {
+        return t!("Omarchy's background").into();
+    }
+    match &preferences.pane_image {
+        Some(path) => std::path::Path::new(path)
+            .file_name()
+            .map_or_else(|| path.clone(), |name| name.to_string_lossy().into_owned())
+            .into(),
+        None => t!("No picture yet").into(),
+    }
+}
+
 pub fn render(
     bench: &Workbench,
     pages: &super::State,
@@ -1008,12 +1039,7 @@ pub fn render(
     let worn = themes
         .iter()
         .find(|summary| summary.id == preferences.theme_id);
-    let has_pane_image = preferences.pane_image.is_some();
-    let on_omarchy = themes
-        .iter()
-        .any(|summary| summary.source == ThemeSource::Omarchy);
-    let following_omarchy = on_omarchy && preferences.pane_image_follows_omarchy;
-    let knob = |state: &Entity<SliderState>| div().w(px(220.)).child(Slider::new(state));
+    let (_, following_omarchy) = omarchy(bench);
 
     let theme_select = Select::new(&choices.theme)
         .w(px(240.))
@@ -1034,18 +1060,6 @@ pub fn render(
                 })
                 .into_any_element(),
             ),
-            theme_file::wallpaper_offered().then(|| {
-                act(
-                    "theme-wallpaper",
-                    t!("From wallpaper"),
-                    this,
-                    |bench, window, cx| {
-                        theme_file::from_picture(bench, Picture::Wallpaper, window, cx)
-                    },
-                )
-                .disabled(fields.reading)
-                .into_any_element()
-            }),
         ]
         .into_iter()
         .flatten(),
@@ -1062,51 +1076,7 @@ pub fn render(
         ));
 
     let backdrop = preferences.pane_backdrop;
-    let picture = backdrop == PaneBackdrop::Picture;
     let theme_name = worn.map_or_else(String::new, |worn| worn.name.clone());
-    let image = {
-        let mut shown = Vec::new();
-        if !following_omarchy && has_pane_image {
-            shown.push(
-                act("pane-image-remove", t!("Remove"), this, |bench, _, _| {
-                    crate::settings::set(bench, PreferenceChange::PaneImage(None))
-                })
-                .into_any_element(),
-            );
-        }
-        if !following_omarchy {
-            shown.push(
-                act(
-                    "pane-image-choose",
-                    if has_pane_image {
-                        t!("Change…")
-                    } else {
-                        t!("Choose…")
-                    },
-                    this,
-                    |_, window, cx| {
-                        theme_file::pick_file(window, cx, |bench, path, _, _| {
-                            let path = path.to_string_lossy().into_owned();
-                            crate::settings::set(bench, PreferenceChange::PaneImage(Some(path)))
-                        })
-                    },
-                )
-                .into_any_element(),
-            );
-        }
-        buttons(shown)
-    };
-    let make_theme = act(
-        "theme-from-picture",
-        if fields.reading {
-            t!("Reading…")
-        } else {
-            t!("Make theme")
-        },
-        this,
-        |bench, window, cx| theme_file::from_picture(bench, Picture::PaneImage, window, cx),
-    )
-    .disabled(fields.reading);
     let backdrop_rows = div()
         .child(rows::row_with(
             None,
@@ -1119,38 +1089,13 @@ pub fn render(
             choices.backdrop.view(),
             cx,
         ))
-        .when(picture, |rows_of| {
-            rows_of.child(rows::row(
-                t!("Pane image"),
-                Some(if following_omarchy {
-                    t!("Omarchy's background, dithered behind each pane.")
-                } else {
-                    t!("One picture behind every pane, drawn in dots.")
-                }),
-                image,
-                cx,
-            ))
-        })
-        .when(picture && on_omarchy, |rows_of| {
-            rows_of.child(rows::row(
-                t!("Follow Omarchy background"),
-                Some(t!(
-                    "Panes show the background Omarchy is showing, and change when it does."
-                )),
-                rows::switch(
-                    "pane-image-follows-omarchy",
-                    PreferenceChange::PaneImageFollowsOmarchy,
-                    preferences.pane_image_follows_omarchy,
-                    this,
-                ),
-                cx,
-            ))
-        })
-        .when(picture && has_pane_image, |rows_of| {
-            rows_of.child(rows::row(
-                t!("Make a theme from this picture"),
+        .when(backdrop == PaneBackdrop::Picture, |rows_of| {
+            rows_of.child(rows::nav(
+                t!("Picture"),
                 None,
-                make_theme,
+                Some(picture_name(preferences, following_omarchy)),
+                Sub::Picture,
+                this,
                 cx,
             ))
         })
@@ -1196,9 +1141,7 @@ pub fn render(
     let faces = div()
         .child(rows::row(
             t!("Show faces"),
-            Some(t!(
-                "A character in place of each agent's logo. Right-click an agent to give it its own."
-            )),
+            Some(t!("A character in place of each agent's logo.")),
             face_switch(
                 "buddies-on",
                 |on| FaceStyleChange {
@@ -1209,57 +1152,40 @@ pub fn render(
             ),
             cx,
         ))
-        .child(rows::row(
-            t!("Face pack"),
-            None,
-            Select::new(&choices.pack).w(px(220.)).menu_max_h(px(380.)),
-            cx,
-        ))
-        .child(rows::row(
-            t!("Face shape"),
-            every_pack.then_some(t!("Every pack mixes shapes too.")),
-            Select::new(&choices.shape)
-                .w(px(220.))
-                .menu_max_h(px(380.))
-                .disabled(every_pack),
-            cx,
-        ))
-        .child(rows::row(
-            t!("Animate faces"),
-            Some(t!("They move with what their agents are doing.")),
-            face_switch(
-                "buddies-motion",
-                |on| FaceStyleChange {
-                    motion: Some(on),
-                    ..FaceStyleChange::default()
-                },
-                style.motion,
-            ),
-            cx,
-        ));
+        .when(style.on, |rows_of| {
+            rows_of
+                .child(rows::row(
+                    t!("Face pack"),
+                    None,
+                    Select::new(&choices.pack).w(px(220.)).menu_max_h(px(380.)),
+                    cx,
+                ))
+                .child(rows::row(
+                    t!("Face shape"),
+                    every_pack.then_some(t!("Every pack mixes shapes too.")),
+                    Select::new(&choices.shape)
+                        .w(px(220.))
+                        .menu_max_h(px(380.))
+                        .disabled(every_pack),
+                    cx,
+                ))
+                .child(rows::row(
+                    t!("Animate faces"),
+                    Some(t!("They move with what their agents are doing.")),
+                    face_switch(
+                        "buddies-motion",
+                        |on| FaceStyleChange {
+                            motion: Some(on),
+                            ..FaceStyleChange::default()
+                        },
+                        style.motion,
+                    ),
+                    cx,
+                ))
+        });
 
-    let segments = |id: &'static str,
-                    labels: &[&'static str],
-                    chosen: usize,
-                    changes: Vec<PreferenceChange>| {
-        let this = this.clone();
-        ui::Segmented::words(
-            id,
-            labels
-                .iter()
-                .map(|label| (SharedString::from(*label), None))
-                .collect(),
-            chosen,
-        )
-        .on_select(move |at, _, cx| {
-            let Some(change) = changes.get(*at).cloned() else {
-                return;
-            };
-            this.update(cx, |bench, _| crate::settings::set(bench, change))
-        })
-    };
     let scales = [1., 1.1, 1.25];
-    let text_size = segments(
+    let text_size = words(
         "text-size",
         &["100%", "110%", "125%"],
         match preferences.ui_text_scale {
@@ -1268,33 +1194,52 @@ pub fn render(
             _ => 0,
         },
         scales.map(PreferenceChange::UiTextScale).into(),
+        this,
     );
     let widths = [ChatWidth::Comfortable, ChatWidth::Wide, ChatWidth::Full];
-    let chat_width = segments(
+    let chat_width = words(
         "chat-width",
         &[t!("Comfortable"), t!("Wide"), t!("Full")],
         (widths.iter())
             .position(|width| *width == preferences.chat_width)
             .unwrap_or(0),
         widths.map(PreferenceChange::ChatWidth).into(),
+        this,
+    );
+    let densities = [RailDensity::Comfortable, RailDensity::Compact];
+    let agent_list = words(
+        "rail-density",
+        &[t!("Regular"), t!("Compact")],
+        (densities.iter())
+            .position(|density| *density == preferences.rail_density)
+            .unwrap_or(0),
+        densities.map(PreferenceChange::RailDensity).into(),
+        this,
     );
     let text = div()
         .child(rows::row(t!("Text size"), None, text_size, cx))
-        .child(rows::row(t!("Chat width"), None, chat_width, cx));
+        .child(rows::row(t!("Chat width"), None, chat_width, cx))
+        .child(rows::row(
+            t!("Agent list"),
+            Some(t!("Compact fits more agents in the sidebar.")),
+            agent_list,
+            cx,
+        ));
 
     let motions = [Motion::System, Motion::Reduced, Motion::Off];
-    let motion = segments(
+    let motion = words(
         "motion",
         &[t!("As macOS"), t!("Reduced"), t!("Off")],
         (motions.iter())
             .position(|motion| *motion == preferences.motion)
             .unwrap_or(0),
         motions.map(PreferenceChange::Motion).into(),
+        this,
     );
     let access = div()
         .child(rows::row(
             t!("More contrast"),
-            Some(t!("Greys nearer the text and borders that stand out.")),
+            None,
             rows::switch(
                 "contrast",
                 |on| PreferenceChange::Contrast(if on { Contrast::More } else { Contrast::Normal }),
@@ -1303,7 +1248,13 @@ pub fn render(
             ),
             cx,
         ))
-        .child(rows::row(t!("Motion"), None, motion, cx));
+        .child(rows::row(t!("Motion"), None, motion, cx))
+        .child(rows::row(
+            t!("VoiceOver reads"),
+            Some(t!("What you hear of the front chat while its agent works.")),
+            choices.reading.view(),
+            cx,
+        ));
 
     let reset_row = rows::row(
         t!("Reset appearance"),
@@ -1327,7 +1278,7 @@ pub fn render(
         cx,
     );
 
-    let mut sections = vec![
+    vec![
         rows::section(n!("Theme"), None, None, lit("Theme"), theme_rows, cx),
         rows::section(
             n!("Backdrop"),
@@ -1337,18 +1288,6 @@ pub fn render(
             backdrop_rows,
             cx,
         ),
-    ];
-    if picture && has_pane_image {
-        sections.push(rows::section(
-            n!("Picture tuning"),
-            None,
-            None,
-            lit("Picture tuning"),
-            picture_rows(preferences, fields, this, &knob, cx),
-            cx,
-        ));
-    }
-    sections.extend([
         rows::section(n!("Agent faces"), None, None, lit("Agent faces"), faces, cx),
         rows::section(
             n!("Text and layout"),
@@ -1367,6 +1306,216 @@ pub fn render(
             cx,
         ),
         rows::card(lit("Reset appearance"), reset_row, cx),
+    ]
+}
+
+/// The backdrop picture's own view: the picture and how it covers the pane, then how its dots
+/// and light are drawn.
+pub fn picture(
+    bench: &Workbench,
+    pages: &super::State,
+    lit: &dyn Fn(&str) -> bool,
+    this: &Entity<Workbench>,
+    cx: &App,
+) -> Vec<AnyElement> {
+    let Some(fields) = &pages.appearance else {
+        return Vec::new();
+    };
+    let t = Tokens::get(cx);
+    let preferences = bench.preferences();
+    let has_pane_image = preferences.pane_image.is_some();
+    let (on_omarchy, following_omarchy) = omarchy(bench);
+
+    let preview = crate::ui::grain::picture_preview(cx).map(|canvas| {
+        div()
+            .mx(SPACE_4)
+            .mt(SPACE_3)
+            .mb(SPACE_1)
+            .h(px(190.))
+            .rounded(theme::radius_3())
+            .border(theme::border())
+            .border_color(t.border)
+            .bg(t.surface)
+            .overflow_hidden()
+            .child(canvas.size_full())
+    });
+    let choose = (!following_omarchy).then(|| {
+        buttons([
+            act(
+                "pane-image-choose",
+                if has_pane_image {
+                    t!("Change…")
+                } else {
+                    t!("Choose…")
+                },
+                this,
+                |_, window, cx| {
+                    theme_file::pick_file(window, cx, |bench, path, _, _| {
+                        let path = path.to_string_lossy().into_owned();
+                        crate::settings::set(bench, PreferenceChange::PaneImage(Some(path)))
+                    })
+                },
+            )
+            .into_any_element(),
+            ui::Button::new("pane-image-remove", t!("Remove"), ui::Variant::Ghost)
+                .disabled(!has_pane_image)
+                .on_click({
+                    let this = this.clone();
+                    move |_, _, cx| {
+                        this.update(cx, |bench, _| {
+                            crate::settings::set(bench, PreferenceChange::PaneImage(None))
+                        })
+                    }
+                })
+                .into_any_element(),
+        ])
+    });
+    let make_theme = act(
+        "theme-from-picture",
+        if fields.reading {
+            t!("Reading…")
+        } else {
+            t!("Make theme")
+        },
+        this,
+        |bench, window, cx| theme_file::from_picture(bench, Picture::PaneImage, window, cx),
+    )
+    .disabled(fields.reading);
+    let coverage = words(
+        "pane-coverage",
+        &[t!("Top"), t!("Whole pane")],
+        match preferences.pane_coverage {
+            PaneCoverage::Band => 0,
+            PaneCoverage::Full => 1,
+        },
+        vec![
+            PreferenceChange::PaneCoverage(PaneCoverage::Band),
+            PreferenceChange::PaneCoverage(PaneCoverage::Full),
+        ],
+        this,
+    );
+    let picture_rows = div()
+        .children(preview)
+        .child(rows::row_with(
+            Some(super::actions::tile(Icon::Image, cx)),
+            picture_name(preferences, following_omarchy),
+            Some(if following_omarchy {
+                t!("Omarchy's background, dithered behind each pane.").into()
+            } else {
+                t!("One picture behind every pane, drawn in dots.").into()
+            }),
+            div().children(choose),
+            cx,
+        ))
+        .when(on_omarchy, |rows_of| {
+            rows_of.child(rows::row(
+                t!("Follow Omarchy background"),
+                Some(t!(
+                    "Panes show the background Omarchy is showing, and change when it does."
+                )),
+                rows::switch(
+                    "pane-image-follows-omarchy",
+                    PreferenceChange::PaneImageFollowsOmarchy,
+                    preferences.pane_image_follows_omarchy,
+                    this,
+                ),
+                cx,
+            ))
+        })
+        .when(has_pane_image, |rows_of| {
+            rows_of
+                .child(rows::row(t!("Covers"), None, coverage, cx))
+                .child(rows::row(
+                    t!("Make a theme from this picture"),
+                    None,
+                    make_theme,
+                    cx,
+                ))
+        });
+    let mut sections = vec![rows::card(lit("Picture"), picture_rows, cx)];
+    if !has_pane_image {
+        return sections;
+    }
+
+    let colours = words(
+        "pane-colours",
+        &[t!("Theme"), t!("Picture"), t!("Custom")],
+        match preferences.pane_colours {
+            PaneColours::Theme => 0,
+            PaneColours::Picture => 1,
+            PaneColours::Custom => 2,
+        },
+        vec![
+            PreferenceChange::PaneColours(PaneColours::Theme),
+            PreferenceChange::PaneColours(PaneColours::Picture),
+            PreferenceChange::PaneColours(PaneColours::Custom),
+        ],
+        this,
+    );
+    let pattern = words(
+        "pane-pattern",
+        &["2×2", "4×4", "8×8", t!("Noise")],
+        match preferences.pane_pattern {
+            PanePattern::Bayer2 => 0,
+            PanePattern::Bayer4 => 1,
+            PanePattern::Bayer8 => 2,
+            PanePattern::Noise => 3,
+        },
+        vec![
+            PreferenceChange::PanePattern(PanePattern::Bayer2),
+            PreferenceChange::PanePattern(PanePattern::Bayer4),
+            PreferenceChange::PanePattern(PanePattern::Bayer8),
+            PreferenceChange::PanePattern(PanePattern::Noise),
+        ],
+        this,
+    );
+    let dots = div()
+        .child(rows::row(
+            t!("Colours"),
+            Some(match preferences.pane_colours {
+                PaneColours::Theme => t!("Theme draws it in the theme's accent and text colour."),
+                PaneColours::Picture => t!("Picture keeps its own colours."),
+                PaneColours::Custom => t!("Your own dark, middle and light colour."),
+            }),
+            colours,
+            cx,
+        ))
+        .when(preferences.pane_colours == PaneColours::Custom, |rows_of| {
+            rows_of.child(rows::row(
+                t!("Custom colours"),
+                Some(t!("Dark, middle and light, in that order.")),
+                div()
+                    .flex()
+                    .gap(SPACE_2)
+                    .children(fields.inks.iter().map(ColorPicker::new)),
+                cx,
+            ))
+        })
+        .child(rows::row(t!("Pattern"), None, pattern, cx))
+        .child(rows::row(t!("Dot size"), None, knob(&fields.dot_size), cx));
+    let light = div()
+        .child(rows::row(t!("Contrast"), None, knob(&fields.contrast), cx))
+        .child(rows::row(
+            t!("Brightness"),
+            None,
+            knob(&fields.brightness),
+            cx,
+        ))
+        .child(rows::row(
+            t!("Glow"),
+            Some(t!("Light around the picture's bright parts.")),
+            knob(&fields.glow),
+            cx,
+        ))
+        .child(rows::row(
+            t!("Glow size"),
+            None,
+            knob(&fields.glow_size),
+            cx,
+        ));
+    sections.extend([
+        rows::section(n!("Dots"), None, None, lit("Dots"), dots, cx),
+        rows::section(n!("Light"), None, None, lit("Light"), light, cx),
     ]);
     sections
 }

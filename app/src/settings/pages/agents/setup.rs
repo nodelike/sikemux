@@ -28,12 +28,50 @@ use crate::ui;
 use crate::workbench::Workbench;
 
 /// What a search finds on this page.
-pub(in crate::settings) const ENTRIES: &[crate::settings::index::Entry] =
-    &[crate::settings::index::section(
+pub(in crate::settings) const ENTRIES: &[crate::settings::index::Entry] = &[
+    crate::settings::index::section(
         crate::settings::index::Page::Agents,
-        "Agents",
-        "install reinstall update upgrade version latest missing hosts claude codex opencode hermes pi omp grok antigravity agy gemini google cli executable path program profile custom acp add remove",
-    )];
+        "Ready",
+        "agents install update upgrade reinstall uninstall version latest claude codex opencode hermes pi omp grok antigravity agy gemini google sign in",
+    ),
+    crate::settings::index::row(
+        crate::settings::index::Page::Agents,
+        "Ready",
+        "Installed on",
+        "hosts",
+    ),
+    crate::settings::index::row(
+        crate::settings::index::Page::Agents,
+        "Ready",
+        "Runs",
+        "path executable program change cli",
+    ),
+    crate::settings::index::row(
+        crate::settings::index::Page::Agents,
+        "Ready",
+        "Add custom agent",
+        "custom acp command arguments environment",
+    ),
+    crate::settings::index::section(
+        crate::settings::index::Page::Agents,
+        "Needs you",
+        "sign in reinstall broken missing doesn't start failed update",
+    ),
+    crate::settings::index::row(
+        crate::settings::index::Page::Agents,
+        "Needs you",
+        "A custom agent that isn't found",
+        "command not found remove custom",
+    ),
+    crate::settings::index::section(
+        crate::settings::index::Page::Agents,
+        MORE,
+        "install not installed missing new agent",
+    ),
+];
+
+/// The section that folds away the agents no host has.
+pub(super) const MORE: &str = n!("More agents");
 
 /// The row that is open, the program being written for the account it runs on, and the form
 /// that adds an agent of the person's own.
@@ -132,28 +170,43 @@ fn agents(bench: &Workbench) -> Vec<Agent<'_>> {
     agents
 }
 
+/// Where an agent's row goes: it is ready, it needs the person, or no host has it.
+#[derive(PartialEq)]
+enum Group {
+    Ready,
+    NeedsYou,
+    More,
+}
+
+fn group_of(bench: &Workbench, agent: &Agent) -> Group {
+    let custom = (bench.reads.catalog.kind(agent.kind)).is_some_and(|entry| entry.custom);
+    let installed = agent.installed().next().is_some();
+    let troubled = (agent.here.into_iter())
+        .chain(agent.hosts.iter().map(|(_, found)| *found))
+        .any(|found| {
+            matches!(found.updating, Some(Updating::Failed { .. }))
+                || matches!(found.status, AgentStatus::Broken { .. })
+        });
+    let signed_out = agent
+        .here
+        .is_some_and(|found| matches!(found.status, AgentStatus::SignedOut));
+    match (installed, custom) {
+        (false, true) => Group::NeedsYou,
+        (false, false) => Group::More,
+        _ if troubled || signed_out => Group::NeedsYou,
+        _ => Group::Ready,
+    }
+}
+
 pub fn render(
     bench: &Workbench,
     fields: &Fields,
+    more_open: bool,
     lit: &dyn Fn(&str) -> bool,
     this: &Entity<Workbench>,
     cx: &App,
-) -> AnyElement {
+) -> Vec<AnyElement> {
     let all = agents(bench);
-    let behind = all
-        .iter()
-        .filter(|agent| agent.installed().any(|found| found.update_to().is_some()))
-        .count();
-    let update_all = (behind > 0).then(|| {
-        let this = this.clone();
-        ui::Button::new(
-            "agent-update-all",
-            t!("Update {count}", count = behind),
-            ui::Variant::Outline,
-        )
-        .on_click(move |_, _, cx| this.update(cx, update_everywhere))
-        .into_any_element()
-    });
     let add_custom = {
         let this = this.clone();
         ui::Button::new(
@@ -165,36 +218,88 @@ pub fn render(
         .on_click(move |_, window, cx| this.update(cx, |bench, cx| toggle_form(bench, window, cx)))
         .into_any_element()
     };
-    let actions = div()
-        .flex()
-        .items_center()
-        .gap(SPACE_2)
-        .children(update_all)
-        .child(add_custom)
-        .into_any_element();
-    let body: AnyElement = match bench.agent_setup.found {
-        None => rows::note(t!("Looking for agents…"), cx),
-        Some(_) => div()
-            .children(fields.adding.then(|| form(fields, this, cx)))
-            .children(all.iter().map(|agent| {
+    if bench.agent_setup.found.is_none() {
+        return vec![rows::section_with(
+            n!("Ready"),
+            None,
+            Some(add_custom),
+            None,
+            lit("Ready"),
+            rows::note(t!("Looking for agents…"), cx),
+            cx,
+        )];
+    }
+    let listed = |group: Group| {
+        all.iter()
+            .filter(|agent| group_of(bench, agent) == group)
+            .map(|agent| {
                 let open = fields.open.as_deref() == Some(agent.kind);
                 div()
                     .child(row(bench, agent, open, this, cx))
                     .when(open, |shown| {
                         shown.child(detail(bench, agent, fields, this, cx))
                     })
-            }))
-            .into_any_element(),
+                    .into_any_element()
+            })
+            .collect::<Vec<_>>()
     };
-    rows::section_with(
-        n!("Agents"),
+    let ready = listed(Group::Ready);
+    let needs_you = listed(Group::NeedsYou);
+    let more = listed(Group::More);
+    let behind: Vec<&str> = all
+        .iter()
+        .filter(|agent| agent.installed().any(|found| found.update_to().is_some()))
+        .map(|agent| agent.label)
+        .collect();
+    let updates = (!behind.is_empty()).then(|| {
+        let this = this.clone();
+        rows::row_with(
+            None,
+            t!("{count} updates ready", count = behind.len()),
+            Some(behind.join(", ").into()),
+            ui::Button::new("agent-update-all", t!("Update all"), ui::Variant::Outline)
+                .on_click(move |_, _, cx| this.update(cx, update_everywhere)),
+            cx,
+        )
+    });
+    let mut sections = vec![rows::section_with(
+        n!("Ready"),
+        Some(ready.len().to_string().into()),
+        Some(add_custom),
         None,
-        Some(actions),
-        None,
-        lit("Agents"),
-        body,
+        lit("Ready"),
+        div()
+            .children(fields.adding.then(|| form(fields, this, cx)))
+            .children(updates)
+            .children(ready),
         cx,
-    )
+    )];
+    if !needs_you.is_empty() {
+        sections.push(rows::section(
+            n!("Needs you"),
+            Some(needs_you.len().to_string().into()),
+            None,
+            lit("Needs you"),
+            div().children(needs_you),
+            cx,
+        ));
+    }
+    if !more.is_empty() {
+        let names: Vec<&str> = (all.iter())
+            .filter(|agent| group_of(bench, agent) == Group::More)
+            .map(|agent| agent.label)
+            .collect();
+        sections.push(super::fold(
+            MORE,
+            names.join(", ").into(),
+            more_open,
+            div().children(more),
+            lit,
+            this,
+            cx,
+        ));
+    }
+    sections
 }
 
 /// The line under an agent's name, when there is more to say than its release.
@@ -523,7 +628,7 @@ fn detail(
         .pb(SPACE_2)
         .border_b(theme::border())
         .border_color(t.line_soft)
-        .child(part(t!("Hosts"), hosts.into_any_element()))
+        .child(part(t!("Installed on"), hosts.into_any_element()))
         .children(accounts.map(|accounts| part(t!("Accounts"), accounts)))
         .child(part(t!("Runs"), runs_row))
         .into_any_element()
@@ -594,7 +699,7 @@ fn runs(
         let this = this.clone();
         ui::Button::new(
             SharedString::from(format!("agent-program-{}", agent.kind)),
-            t!("Change"),
+            t!("Change…"),
             ui::Variant::Ghost,
         )
         .on_click(move |_, window, cx| {

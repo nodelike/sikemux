@@ -1,7 +1,12 @@
 //! The agents Sikemux runs: which are installed and where, the accounts they start on, the
-//! models they may use, their skills, and how sessions behave.
+//! models they may use, their skills, and how chats behave.
 
-use gpui_kit::{AnyElement, App, Context, Entity, Window};
+use crate::ui::Clicks;
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::{
+    div, AnyElement, App, Context, Entity, InteractiveElement, IntoElement, ParentElement,
+    SharedString, Styled, Window,
+};
 
 use crate::settings::{Page, Settings, Sub};
 use crate::workbench::Workbench;
@@ -20,6 +25,8 @@ pub struct Fields {
     setup: setup::Fields,
     providers: providers::Fields,
     skills: skills::Fields,
+    /// The folded sections that are open, by name.
+    unfolded: Vec<&'static str>,
 }
 
 pub(super) fn make(bench: &mut Workbench, window: &mut Window, cx: &mut Context<Workbench>) {
@@ -30,6 +37,7 @@ pub(super) fn make(bench: &mut Workbench, window: &mut Window, cx: &mut Context<
         setup: setup::Fields::new(window, cx),
         providers: providers::Fields::new(bench, window, cx),
         skills: skills::Fields::new(bench, window, cx),
+        unfolded: Vec::new(),
     };
     super::change_pages(bench, cx, |pages, _| pages.agents = Some(fields));
     crate::agents::setup::read(bench, cx);
@@ -61,6 +69,52 @@ fn fields<'a>(bench: &Workbench, cx: &'a App) -> Option<&'a Fields> {
     super::state(bench, cx)?.agents.as_ref()
 }
 
+/// A section that shows only its name and `hint` until opened. One a search led to opens.
+fn fold(
+    title: &'static str,
+    hint: SharedString,
+    open: bool,
+    body: impl IntoElement,
+    lit: &dyn Fn(&str) -> bool,
+    this: &Entity<Workbench>,
+    cx: &App,
+) -> AnyElement {
+    let flash = lit(title);
+    let open = open || flash;
+    let this = this.clone();
+    let toggle = div()
+        .id(SharedString::from(format!("fold-{title}")))
+        .cursor_pointer()
+        .p(crate::theme::SPACE_1)
+        .child(crate::settings::rows::chevron(
+            format!("fold-chevron-{title}"),
+            open,
+            cx,
+        ))
+        .clicks(move |_, _, cx| {
+            this.update(cx, |bench, cx| {
+                change_fields(bench, cx, |fields, _| {
+                    match fields.unfolded.iter().position(|name| *name == title) {
+                        Some(at) => {
+                            fields.unfolded.remove(at);
+                        }
+                        None => fields.unfolded.push(title),
+                    }
+                });
+            })
+        })
+        .into_any_element();
+    crate::settings::rows::section_with(
+        title,
+        (!open).then_some(hint),
+        Some(toggle),
+        None,
+        flash,
+        div().when(open, |shown| shown.child(body)),
+        cx,
+    )
+}
+
 pub fn render(
     bench: &Workbench,
     pages: &super::State,
@@ -73,17 +127,36 @@ pub fn render(
     let Some(fields) = &pages.agents else {
         return Vec::new();
     };
+    let unfolded = |title: &str| fields.unfolded.contains(&title);
     match (page, sub) {
         (_, Some(Sub::Notch)) => device::notch(bench, &fields.device, lit, this, cx),
-        (Page::Agents, _) => vec![
-            setup::render(bench, &fields.setup, lit, this, cx),
-            accounts::smart(bench, lit, this, cx),
-            sessions::boundary(bench, lit, this, cx),
-            sessions::render(&fields.sessions, lit, this, cx),
-            providers::helpers_section(bench, &fields.providers, lit, cx),
-        ],
+        (_, Some(Sub::AddModels)) => providers::add_models(bench, &fields.providers, lit, this, cx),
+        (Page::Agents, _) => {
+            let mut sections = vec![sessions::boundary(bench, lit, this, cx)];
+            sections.extend(setup::render(
+                bench,
+                &fields.setup,
+                unfolded(setup::MORE),
+                lit,
+                this,
+                cx,
+            ));
+            sections.push(sessions::render(bench, &fields.sessions, lit, this, cx));
+            sections.push(sessions::advanced(
+                &fields.sessions,
+                unfolded("Advanced"),
+                lit,
+                this,
+                cx,
+            ));
+            sections
+        }
         (Page::Skills, _) => vec![skills::render(&fields.skills, lit, this, cx)],
-        (Page::Models, _) => providers::render(bench, &fields.providers, lit, this, cx),
+        (Page::Models, _) => {
+            let mut sections = providers::render(bench, &fields.providers, lit, this, cx);
+            sections.push(providers::helpers_section(&fields.providers, lit, cx));
+            sections
+        }
         (Page::Developer, _)
             if crate::settings::index::section_here(page, "Phones and simulators") =>
         {
@@ -109,4 +182,4 @@ pub(super) fn dialogs(
 
 pub(crate) use accounts::dialog as account_dialog;
 pub(super) use device::{dictation, notch_nav, notch_sound};
-pub(super) use providers::rebuild_choices;
+pub(super) use providers::{add_models_action, rebuild_choices};

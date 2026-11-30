@@ -1,21 +1,22 @@
-//! The mode agents start in, and how chats behave while they run and after.
+//! What agents may do, and how chats behave while they run and after.
 
 use crate::core::Target;
 use crate::ui::Clicks;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, AnyElement, App, Context, Entity, InteractiveElement, ParentElement, SharedString, Styled,
-    Window,
+    div, px, AnyElement, App, Context, Entity, InteractiveElement, IntoElement, ParentElement,
+    SharedString, Styled, Window,
 };
 use sikemux_calls::names::NameTheme;
 use sikemux_calls::names::NameThemeParams;
 use sikemux_calls::params::NoParams;
+use sikemux_view::prefs::MidTurnSend;
 use sikemux_view::prefs::PreferenceChange;
-use sikemux_view::prefs::{MidTurnSend, RailDensity, ScreenReader};
 use sikemux_wire::protocol::PermissionMode;
 
 use crate::settings::rows::{self, Choice};
-use crate::theme::{self, Tokens, SPACE_1, SPACE_2H, SPACE_3, SPACE_4, TEXT_2XS_H, TEXT_SM};
+use crate::settings::Sub;
+use crate::theme::Tokens;
 use crate::ui;
 use crate::workbench::Workbench;
 use sikemux_calls::call;
@@ -25,27 +26,15 @@ use sikemux_calls::workspace::DefaultsParams;
 pub(in crate::settings) const ENTRIES: &[crate::settings::index::Entry] = &[
     crate::settings::index::section(
         crate::settings::index::Page::Agents,
-        "Launch boundary",
-        "permissions yolo auto sandbox safety bypass approval",
+        "Permissions",
+        "permission permissions launch boundary ask first auto full access normal yolo bypass sandbox safety approval",
     ),
     crate::settings::index::section(crate::settings::index::Page::Agents, "Chats", "sessions"),
     crate::settings::index::row(
         crate::settings::index::Page::Agents,
         "Chats",
-        "Sending while an agent works",
-        "steer queue interrupt enter",
-    ),
-    crate::settings::index::row(
-        crate::settings::index::Page::Agents,
-        "Chats",
-        "Rail density",
-        "compact comfortable sidebar",
-    ),
-    crate::settings::index::row(
-        crate::settings::index::Page::Agents,
-        "Chats",
-        "Screen reader",
-        "voiceover accessibility announce read aloud blind a11y",
+        "Pressing ↵ while an agent works",
+        "sending while an agent works steer queue send interrupt enter",
     ),
     crate::settings::index::row(
         crate::settings::index::Page::Agents,
@@ -56,32 +45,34 @@ pub(in crate::settings) const ENTRIES: &[crate::settings::index::Entry] = &[
     crate::settings::index::row(
         crate::settings::index::Page::Agents,
         "Chats",
-        "Idle chats",
-        "sleep memory process agents",
+        "Reopen chats at startup",
+        "restore agent tabs startup resume restore tabs",
+    ),
+    crate::settings::index::section(
+        crate::settings::index::Page::Agents,
+        "Advanced",
+        "heavy commands idle chats",
     ),
     crate::settings::index::row(
         crate::settings::index::Page::Agents,
-        "Chats",
+        "Advanced",
         "Heavy commands at once",
         "cargo build compile test queue line memory jobs parallel limit",
+    ),
+    crate::settings::index::row(
+        crate::settings::index::Page::Agents,
+        "Advanced",
+        "Idle chats",
+        "sleep now memory process agents",
     ),
 ];
 
 pub struct Fields {
     mid_turn: Choice,
-    density: Choice,
-    screen_reader: Choice,
     builds: Choice,
     /// What new agents are called, once the core has said.
     names: Option<Choice>,
 }
-
-/// How much of the chat in front a screen reader hears, in the order the menu offers it.
-const READINGS: [ScreenReader; 3] = [
-    ScreenReader::Status,
-    ScreenReader::Messages,
-    ScreenReader::Everything,
-];
 
 /// How many builds agents start may run at once; 0 lets the host size it.
 const BUILD_RUNS: [u32; 9] = [0, 1, 2, 3, 4, 6, 8, 12, 16];
@@ -132,10 +123,7 @@ impl Fields {
     pub fn new(bench: &Workbench, window: &mut Window, cx: &mut Context<Workbench>) -> Self {
         let preferences = bench.preferences();
         let mid_turn = Choice::new(
-            vec![
-                t!("Steer: the agent reads it in the running turn"),
-                t!("Queue: it waits until the turn ends"),
-            ],
+            vec![t!("Sends now"), t!("Waits for the turn")],
             match preferences.mid_turn_send {
                 MidTurnSend::Steer => 0,
                 MidTurnSend::Queue => 1,
@@ -143,38 +131,6 @@ impl Fields {
             |bench, at, _| {
                 if let Some(&send) = [MidTurnSend::Steer, MidTurnSend::Queue].get(at) {
                     crate::settings::set(bench, PreferenceChange::MidTurnSend(send))
-                }
-            },
-            window,
-            cx,
-        );
-        let density = Choice::new(
-            vec![t!("Comfortable"), t!("Compact")],
-            match preferences.rail_density {
-                RailDensity::Comfortable => 0,
-                RailDensity::Compact => 1,
-            },
-            |bench, at, _| {
-                if let Some(&density) = [RailDensity::Comfortable, RailDensity::Compact].get(at) {
-                    crate::settings::set(bench, PreferenceChange::RailDensity(density))
-                }
-            },
-            window,
-            cx,
-        );
-        let screen_reader = Choice::new(
-            vec![
-                t!("Status only"),
-                t!("Status and messages"),
-                t!("Everything"),
-            ],
-            READINGS
-                .iter()
-                .position(|reading| *reading == preferences.screen_reader)
-                .unwrap_or(0),
-            |bench, at, _| {
-                if let Some(&reading) = READINGS.get(at) {
-                    crate::settings::set(bench, PreferenceChange::ScreenReader(reading))
                 }
             },
             window,
@@ -202,8 +158,6 @@ impl Fields {
         );
         Self {
             mid_turn,
-            density,
-            screen_reader,
             builds,
             names: None,
         }
@@ -214,20 +168,37 @@ impl Fields {
 const MODES: [(PermissionMode, &str, &str); 3] = [
     (
         PermissionMode::WorkspaceWrite,
-        n!("Normal"),
-        n!("Use the agent's normal approval and sandbox behavior."),
+        n!("Ask first"),
+        n!("Agents ask before changing anything outside the project or running something risky."),
     ),
     (
         PermissionMode::Auto,
         n!("Auto"),
-        n!("The agent's own reviewer approves safe actions and asks you the risky ones. Agents without one run as Normal."),
+        n!("Agents do safe steps themselves and ask you about risky ones."),
     ),
     (
         PermissionMode::Bypass,
-        "YOLO",
-        n!("Bypass approvals and sandboxing."),
+        n!("Full access"),
+        n!("Agents never ask. Only for folders you can afford to lose."),
     ),
 ];
+
+/// The ring before a choice of one.
+fn radio(on: bool, t: &Tokens) -> AnyElement {
+    div()
+        .size(px(13.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .border(crate::theme::border())
+        .border_color(if on { t.text_primary } else { t.text_disabled })
+        .when(on, |ring| {
+            ring.child(div().size(px(7.)).rounded_full().bg(t.text_primary))
+        })
+        .into_any_element()
+}
 
 pub fn boundary(
     bench: &Workbench,
@@ -241,75 +212,47 @@ pub fn boundary(
         .map_or(PermissionMode::WorkspaceWrite, |view| {
             view.workspace.permission_mode
         });
-    let cards = div()
-        .flex()
-        .gap(SPACE_2H)
-        .p(SPACE_4)
-        .children(MODES.iter().map(|(mode, name, detail)| {
-            let chosen = *mode == current;
-            let danger = *mode == PermissionMode::Bypass;
-            let this = this.clone();
-            div()
-                .id(SharedString::from(format!("launch-mode-{}", mode.as_str())))
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(SPACE_1)
-                .p(SPACE_3)
-                .rounded(theme::radius_3())
-                .border(crate::theme::border())
-                .cursor_pointer()
-                .border_color(match (chosen, danger) {
-                    (true, true) => t.danger,
-                    (true, false) => t.border_selected,
-                    _ => t.border,
+    let options = div().children(MODES.iter().map(|(mode, name, detail)| {
+        let chosen = *mode == current;
+        let risky = *mode == PermissionMode::Bypass;
+        let this = this.clone();
+        let label = div()
+            .when(chosen && risky, |label| label.text_color(t.danger))
+            .child(crate::i18n::tr(name));
+        let about = rows::about_line(crate::i18n::tr(detail).into(), t.text_tertiary);
+        div()
+            .id(SharedString::from(format!("launch-mode-{}", mode.as_str())))
+            .cursor_pointer()
+            .when(!chosen, |row| row.hover(|style| style.bg(t.surface_hover)))
+            .child(rows::row_parts(
+                Some(radio(chosen, &t)),
+                label,
+                Some(about),
+                div(),
+                cx,
+            ))
+            .clicks(move |_, _, cx| {
+                this.update(cx, |bench, _| {
+                    Target::here(&bench.asks).call_typed::<call::SetAgentDefaults>(
+                        DefaultsParams {
+                            permission_mode: *mode,
+                        },
+                    );
                 })
-                .when(chosen, |card| card.bg(t.surface_chosen))
-                .when(!chosen, |card| {
-                    card.hover(|style| style.bg(t.surface_hover))
-                })
-                .child(
-                    div()
-                        .text_size(crate::theme::ui_text(TEXT_SM))
-                        .text_color(if chosen && danger {
-                            t.danger
-                        } else {
-                            t.text_primary
-                        })
-                        .child(crate::i18n::tr(name)),
-                )
-                .child(
-                    div()
-                        .text_size(crate::theme::ui_text(TEXT_2XS_H))
-                        .text_color(t.text_tertiary)
-                        .child(crate::i18n::tr(detail)),
-                )
-                .clicks(move |_, _, cx| {
-                    this.update(cx, |bench, _| {
-                        Target::here(&bench.asks).call_typed::<call::SetAgentDefaults>(
-                            DefaultsParams {
-                                permission_mode: *mode,
-                            },
-                        );
-                    })
-                })
-        }));
-    let name = MODES
-        .iter()
-        .find(|(mode, _, _)| *mode == current)
-        .map_or(n!("Normal"), |(_, name, _)| *name);
+            })
+    }));
     rows::section(
-        n!("Launch boundary"),
-        Some(crate::i18n::tr(name).into()),
-        Some(t!("Offered before every launch. Providers without a matching CLI control fall back to their own settings.").into()),
-        lit("Launch boundary"),
-        cards,
+        n!("Permissions"),
+        None,
+        None,
+        lit("Permissions"),
+        options,
         cx,
     )
 }
 
 pub fn render(
+    bench: &Workbench,
     fields: &Fields,
     lit: &dyn Fn(&str) -> bool,
     this: &Entity<Workbench>,
@@ -320,6 +263,56 @@ pub fn render(
     } else {
         "Ctrl+↵"
     };
+    let archived = crate::settings::pages::settled::count(bench);
+    let body = div()
+        .child(rows::row_with(
+            None,
+            t!("Pressing ↵ while an agent works"),
+            Some(t!("{keys} does the other.", keys = keys).into()),
+            fields.mid_turn.view(),
+            cx,
+        ))
+        .children(fields.names.as_ref().map(|names| {
+            rows::row(
+                t!("Agent names"),
+                Some(t!(
+                    "What new agents are called. Open agents keep their names."
+                )),
+                names.view(),
+                cx,
+            )
+        }))
+        .child(super::accounts::switching(bench, this, cx))
+        .child(rows::row(
+            t!("Reopen chats at startup"),
+            Some(t!("They come back asleep and wake when you select them.")),
+            rows::switch(
+                "restore-agent-tabs",
+                PreferenceChange::RestoreAgentTabs,
+                bench.preferences().restore_agent_tabs,
+                this,
+            ),
+            cx,
+        ))
+        .child(rows::nav(
+            t!("Archived chats"),
+            None,
+            (archived > 0).then(|| archived.to_string().into()),
+            Sub::Archived,
+            this,
+            cx,
+        ));
+    rows::section(n!("Chats"), None, None, lit("Chats"), body, cx)
+}
+
+/// The rows few people change, folded away under their names.
+pub fn advanced(
+    fields: &Fields,
+    open: bool,
+    lit: &dyn Fn(&str) -> bool,
+    this: &Entity<Workbench>,
+    cx: &App,
+) -> AnyElement {
     let sleep = {
         let this = this.clone();
         ui::Button::new("sleep-idle", t!("Sleep now"), ui::Variant::Outline).on_click(
@@ -331,48 +324,27 @@ pub fn render(
         )
     };
     let body = div()
-        .child(rows::row_with(
-            None,
-            t!("Sending while an agent works"),
-            Some(t!("What ↵ does mid-turn. {keys} does the other.", keys = keys).into()),
-            fields.mid_turn.view(),
-            cx,
-        ))
-        .child(rows::row(
-            t!("Rail density"),
-            Some(t!("Compact fits more sessions while keeping every state symbol visible.")),
-            fields.density.view(),
-            cx,
-        ))
-        .child(rows::row(
-            t!("Screen reader"),
-            Some(t!("What VoiceOver hears of the chat in front while its turn runs. Messages are read once the agent moves on from them; the closing reply is left for you.")),
-            fields.screen_reader.view(),
-            cx,
-        ))
-        .children(fields.names.as_ref().map(|names| {
-            rows::row(
-                t!("Agent names"),
-                Some(t!("What new agents are called. Open agents keep their names.")),
-                names.view(),
-                cx,
-            )
-        }))
         .child(rows::row(
             t!("Heavy commands at once"),
-            Some(t!("How many heavy commands agents start, such as builds and test suites, run side by side. The rest wait in line and say so. Automatic starts the next one when this host's free memory holds it.")),
+            Some(t!(
+                "Builds and test suites your agents run side by side. The rest wait in line."
+            )),
             fields.builds.view(),
             cx,
         ))
         .child(rows::row(
             t!("Idle chats"),
-            Some(t!("Put every idle chat to sleep now, freeing its process.")),
+            Some(t!("Put every idle chat to sleep now, freeing its memory.")),
             sleep,
             cx,
-        ))
-        .child(rows::note(
-            t!("Only confirmed native session IDs are written to disk. Startup commands and terminal output never are."),
-            cx,
         ));
-    rows::section(n!("Chats"), None, None, lit("Chats"), body, cx)
+    super::fold(
+        n!("Advanced"),
+        t!("Heavy commands, idle chats").into(),
+        open,
+        body,
+        lit,
+        this,
+        cx,
+    )
 }

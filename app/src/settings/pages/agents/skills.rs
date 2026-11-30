@@ -35,20 +35,31 @@ use crate::workbench::Workbench;
 pub(in crate::settings) const ENTRIES: &[crate::settings::index::Entry] = &[
     crate::settings::index::section(
         crate::settings::index::Page::Skills,
-        "Skills",
-        "skill SKILL.md library claude codex opencode pi omp hermes grok global own move",
+        "Every agent",
+        "skills skill SKILL.md library claude codex opencode pi omp hermes grok remove show in files",
     ),
     crate::settings::index::row(
         crate::settings::index::Page::Skills,
-        "Skills",
-        "Add a skill",
-        "new create install git folder",
+        "Every agent",
+        "Add skill",
+        "add a skill new skill install a skill create git folder install new write",
     ),
     crate::settings::index::row(
         crate::settings::index::Page::Skills,
-        "Skills",
-        "Your own skills",
-        "global folder move adopt",
+        "Every agent",
+        "Read a skill",
+        "read open view instructions skill.md body contents",
+    ),
+    crate::settings::index::section(
+        crate::settings::index::Page::Skills,
+        "One agent only",
+        "your own skills global own folder",
+    ),
+    crate::settings::index::row(
+        crate::settings::index::Page::Skills,
+        "One agent only",
+        "Give to every agent",
+        "move into sikemux adopt",
     ),
 ];
 
@@ -416,6 +427,30 @@ fn row(label: String, line: AnyElement, controls: impl IntoElement, t: &Tokens) 
         .child(div().flex().gap(SPACE_2).child(controls))
 }
 
+/// The two ways to add a skill, over the form: writing one, or installing one.
+fn tabs(open: Form, this: &Entity<Workbench>) -> AnyElement {
+    let tab = |form: Form, id: &str, label: &'static str| {
+        let variant = match form == open {
+            true => ui::Variant::Outline,
+            false => ui::Variant::Ghost,
+        };
+        button(
+            id.into(),
+            label,
+            variant,
+            false,
+            this,
+            Rc::new(move |bench, window, cx| show(bench, Some(form), window, cx)),
+        )
+    };
+    div()
+        .flex()
+        .gap(SPACE_2)
+        .child(tab(Form::Create, "skill-tab-write", t!("Write one")))
+        .child(tab(Form::Install, "skill-tab-install", t!("Install")))
+        .into_any_element()
+}
+
 pub fn render(
     fields: &Fields,
     lit: &dyn Fn(&str) -> bool,
@@ -454,7 +489,7 @@ pub fn render(
             None if clashes.contains(&name) => about(
                 format!(
                     "{description} {}",
-                    t!("One of your own skills has this name too.")
+                    t!("Same name twice: one agent has its own skill by this name.")
                 ),
                 false,
                 cx,
@@ -510,12 +545,7 @@ pub fn render(
                 .flex_col()
                 .gap(SPACE_2)
                 .p(SPACE_4)
-                .child(
-                    div()
-                        .text_size(crate::theme::ui_text(TEXT_SM))
-                        .text_color(t.text_primary)
-                        .child(t!("New skill")),
-                )
+                .child(tabs(Form::Create, this))
                 .children(failed("form").map(|message| about(message, true, cx)))
                 .child(ui::Field::new(&fields.name))
                 .child(ui::Field::new(&fields.description))
@@ -559,12 +589,7 @@ pub fn render(
                 .flex_col()
                 .gap(SPACE_2)
                 .p(SPACE_4)
-                .child(
-                    div()
-                        .text_size(crate::theme::ui_text(TEXT_SM))
-                        .text_color(t.text_primary)
-                        .child(t!("Install a skill")),
-                )
+                .child(tabs(Form::Install, this))
                 .children(failed("form").map(|message| about(message, true, cx)))
                 .child(
                     div()
@@ -611,46 +636,29 @@ pub fn render(
                 )
                 .into_any_element()
         }
-        None => {
-            let line = match (fields.overview.is_some(), skills.is_empty()) {
-                (false, _) => String::new(),
-                (true, true) => t!("None yet. They are kept in {library}", library = library),
-                (true, false) => t!("Kept in {library}", library = library),
-            };
-            row(
-                t!("Add a skill").into(),
-                about(line, false, cx),
-                div()
-                    .flex()
-                    .gap(SPACE_2)
-                    .child(button(
-                        "skill-install-open".into(),
-                        t!("Install…"),
-                        ui::Variant::Outline,
-                        false,
-                        this,
-                        Rc::new(|bench, window, cx| show(bench, Some(Form::Install), window, cx)),
-                    ))
-                    .child(button(
-                        "skill-new".into(),
-                        t!("New skill"),
-                        ui::Variant::Primary,
-                        false,
-                        this,
-                        Rc::new(|bench, window, cx| show(bench, Some(Form::Create), window, cx)),
-                    )),
-                &t,
-            )
-            .into_any_element()
-        }
+        None if fields.overview.is_some() && skills.is_empty() => rows::note(
+            t!("Write a skill, or install one from a folder or a Git link."),
+            cx,
+        ),
+        None => div().into_any_element(),
     };
+    let add = button(
+        "skill-new".into(),
+        t!("Add skill"),
+        ui::Variant::Outline,
+        false,
+        this,
+        Rc::new(|bench, window, cx| show(bench, Some(Form::Create), window, cx)),
+    )
+    .into_any_element();
 
-    let skills_section = rows::section(
-        n!("Skills"),
-        (!skills.is_empty()).then(|| t!("{count} in Sikemux", count = skills.len()).into()),
-        Some(t!("Skills every agent Sikemux starts can use, in a terminal or a chat. They live only in Sikemux: the same agents run elsewhere never see them. Agents can make them too, with the skills tool. A new skill loads in the next session.").into()),
-        lit("Skills"),
-        div().children(listed).child(form),
+    let skills_section = rows::section_with(
+        n!("Every agent"),
+        (!skills.is_empty()).then(|| skills.len().to_string().into()),
+        Some(add),
+        (!library.is_empty()).then(|| t!("Kept in {library}", library = library).into()),
+        lit("Every agent"),
+        div().child(form).children(listed),
         cx,
     );
 
@@ -672,8 +680,24 @@ pub fn render(
             let moving = fields.moving.as_deref() == Some(path.as_str());
             let line = match failed(&format!("move:{path}")) {
                 Some(message) => about(message, true, cx),
-                None if moving => about(t!("Moves it out of {folder}, so {agent} outside Sikemux no longer has it.", folder = folder, agent = agent), false, cx),
-                None => about(format!("{agent} · {}", skill.description), false, cx),
+                None if moving => about(
+                    t!(
+                        "Moves it out of {folder}, so {agent} outside Sikemux no longer has it.",
+                        folder = folder,
+                        agent = agent
+                    ),
+                    false,
+                    cx,
+                ),
+                None => about(
+                    format!(
+                        "{} · {}",
+                        t!("{agent} only", agent = agent),
+                        skill.description
+                    ),
+                    false,
+                    cx,
+                ),
             };
             let controls: AnyElement = match moving {
                 true => {
@@ -681,20 +705,49 @@ pub fn render(
                     div()
                         .flex()
                         .gap(SPACE_2)
-                        .child(button(format!("skill-move-cancel-{path}"), t!("Cancel"), ui::Variant::Outline, false, this, Rc::new(|bench, _, cx| {
-                            change_fields(bench, cx, |fields, _| fields.moving = None);
-                        })))
-                        .child(button(format!("skill-move-{path}"), t!("Move"), ui::Variant::Primary, busy, this, Rc::new(move |bench, _, cx| {
-                            let path = moved.clone();
-                            run::<call::AdoptSkill>(bench, format!("move:{path}"), Located { path: path.into() }, |fields| fields.moving = None, cx)
-                        })))
+                        .child(button(
+                            format!("skill-move-cancel-{path}"),
+                            t!("Cancel"),
+                            ui::Variant::Outline,
+                            false,
+                            this,
+                            Rc::new(|bench, _, cx| {
+                                change_fields(bench, cx, |fields, _| fields.moving = None);
+                            }),
+                        ))
+                        .child(button(
+                            format!("skill-move-{path}"),
+                            t!("Move"),
+                            ui::Variant::Primary,
+                            busy,
+                            this,
+                            Rc::new(move |bench, _, cx| {
+                                let path = moved.clone();
+                                run::<call::AdoptSkill>(
+                                    bench,
+                                    format!("move:{path}"),
+                                    Located { path: path.into() },
+                                    |fields| fields.moving = None,
+                                    cx,
+                                )
+                            }),
+                        ))
                         .into_any_element()
                 }
                 false => {
                     let asked = path.clone();
-                    button(format!("skill-move-ask-{path}"), t!("Move into Sikemux"), ui::Variant::Outline, false, this, Rc::new(move |bench, _, cx| {
-                        change_fields(bench, cx, |fields, _| fields.moving = Some(asked.clone()));
-                    }))
+                    button(
+                        format!("skill-move-ask-{path}"),
+                        t!("Give to every agent"),
+                        ui::Variant::Outline,
+                        false,
+                        this,
+                        Rc::new(move |bench, _, cx| {
+                            change_fields(bench, cx, |fields, _| {
+                                fields.moving = Some(asked.clone())
+                            });
+                        }),
+                    )
                     .into_any_element()
                 }
             };
@@ -705,13 +758,20 @@ pub fn render(
                 .gap(SPACE_2)
                 .child(controls)
                 .child(rows::chevron(format!("own-skill-chevron-{path}"), open, cx));
-            readable(format!("own-{path}"), &skill.path, row(name, line, controls, &t), fields, this, cx)
+            readable(
+                format!("own-{path}"),
+                &skill.path,
+                row(name, line, controls, &t),
+                fields,
+                this,
+                cx,
+            )
         });
         rows::section(
-            n!("Your own skills"),
+            n!("One agent only"),
+            Some(own.len().to_string().into()),
             None,
-            Some(t!("Skills in each agent's global folder. Agents load these inside and outside Sikemux, and Sikemux leaves them alone unless you move one in.").into()),
-            false,
+            lit("One agent only"),
             div().children(rows_of_own),
             cx,
         )

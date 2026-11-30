@@ -4,17 +4,24 @@
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::Disableable;
-use gpui_kit::{div, AnyElement, App, Context, Div, Entity, ParentElement, SharedString, Window};
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::{
+    div, px, AnyElement, App, Context, Div, Entity, InteractiveElement, ParentElement,
+    SharedString, Styled, Window,
+};
 use serde_json::Value;
 use sikemux_simulator::SimStatus;
 use sikemux_view::notch::NotchSettings;
 use sikemux_view::notch::{NotchDisplays, NotchFullScreen, NotchOpenWith, NotchPeeks};
 use sikemux_view::prefs::PreferenceChange;
+use std::cell::Cell;
 
 use crate::settings::index::Page::{Developer, General};
 use crate::settings::index::Sub::Notch;
 use crate::settings::index::{row, section, within, Entry};
 use crate::settings::rows::{self, Choice};
+use crate::theme::{Tokens, SPACE_2, SPACE_4, TEXT_2XS_H};
+use crate::ui::{self, Clicks};
 use crate::voice::Phase;
 use crate::workbench::Workbench;
 
@@ -36,6 +43,8 @@ pub(in crate::settings) const ENTRIES: &[Entry] = &[
     section(Developer, "Phones and simulators", "ios simulator android emulator iphone ipad xcode devicehub phone mobile avd pixel sdk adb"),
     row(Developer, "Phones and simulators", "Let agents drive simulators and Android devices", "iphone android tap swipe app test mobile simulator"),
     row(Developer, "Phones and simulators", "Show the device's frame", "bezel frame buttons"),
+    row(Developer, "Phones and simulators", "iPhone and iPad", "ios simulator xcode runtime idb helper"),
+    row(Developer, "Phones and simulators", "Android", "android emulator sdk avd adb"),
     row(Developer, "Phones and simulators", "Xcode", "iphone and ipad xcode-select developer tools"),
     row(Developer, "Phones and simulators", "iOS runtimes", "iphone and ipad ios version runtime"),
     row(Developer, "Phones and simulators", "Simulator helper", "iphone and ipad download idb"),
@@ -44,6 +53,11 @@ pub(in crate::settings) const ENTRIES: &[Entry] = &[
 ];
 
 pub struct Fields {
+    /// Whether the island's Advanced fold is open; a search that leads into it opens it.
+    advanced: Cell<bool>,
+    /// Whether Phones and simulators shows what iPhone and iPad, and Android, run with.
+    ios_open: Cell<bool>,
+    android_open: Cell<bool>,
     displays: Choice,
     open_with: Choice,
     full_screen: Choice,
@@ -122,6 +136,9 @@ impl Fields {
             )
         };
         Self {
+            advanced: Cell::new(false),
+            ios_open: Cell::new(false),
+            android_open: Cell::new(false),
             sim_status: None,
             sim_setup: None,
             android: None,
@@ -432,7 +449,7 @@ pub fn notch_sound(bench: &Workbench, this: &Entity<Workbench>, cx: &App) -> Div
     let notch = &bench.preferences().notch;
     rows::row(
         t!("Play a sound"),
-        Some(t!("When an agent needs you.")),
+        None,
         notch_switch(
             "notch-sound",
             |notch, on| notch.sound = on,
@@ -533,10 +550,70 @@ pub fn notch(
                 cx,
             )
         }));
+    if lit("Advanced") {
+        fields.advanced.set(true);
+    }
     vec![
         rows::section(n!("Island"), None, None, lit("Island"), island, cx),
-        rows::section(n!("Advanced"), None, None, lit("Advanced"), advanced, cx),
+        fold(
+            fields.advanced.get(),
+            t!("Display, opening, full screen, trackpad"),
+            lit("Advanced"),
+            advanced,
+            this,
+            cx,
+        ),
     ]
+}
+
+/// The island's Advanced section, folded to its name and what it holds until clicked.
+fn fold(
+    open: bool,
+    hint: &'static str,
+    flash: bool,
+    body: Div,
+    this: &Entity<Workbench>,
+    cx: &App,
+) -> AnyElement {
+    let t = Tokens::get(cx);
+    let this = this.clone();
+    let heading = div()
+        .id("notch-advanced")
+        .flex()
+        .items_center()
+        .gap(SPACE_2)
+        .min_h(px(22.))
+        .px(SPACE_4)
+        .pb(SPACE_2)
+        .border_b(crate::theme::border())
+        .border_color(t.border)
+        .cursor_pointer()
+        .clicks(move |_, _, cx| {
+            this.update(cx, |bench, cx| {
+                super::change_fields(bench, cx, |fields, _| {
+                    fields.device.advanced.set(!fields.device.advanced.get())
+                });
+            })
+        })
+        .child(rows::chevron("notch-advanced-chevron", open, cx))
+        .child(ui::caps(crate::i18n::tr(n!("Advanced")), cx))
+        .when(!open, |heading| {
+            heading.child(
+                div()
+                    .ml_auto()
+                    .text_size(crate::theme::ui_text(TEXT_2XS_H))
+                    .text_color(t.text_tertiary)
+                    .child(hint),
+            )
+        });
+    rows::section(
+        "",
+        None,
+        None,
+        flash,
+        div().child(heading).when(open, |shown| shown.child(body)),
+        cx,
+    )
 }
 
 /// Developer's Phones and simulators: whether agents may drive them, and what they run with.
@@ -555,14 +632,32 @@ pub fn simulators(
             rows::switch("ios-simulator", PreferenceChange::IosSimulator, preferences.ios_simulator, this),
             cx,
         ))
-        .child(rows::row(
-            t!("Show the device's frame"),
-            Some(t!("Draws the phone's bezel and side buttons around its screen, as Simulator does. Without it the screen gets a little more room.")),
-            rows::switch("simulator-frame", PreferenceChange::SimulatorFrame, preferences.simulator_frame, this),
-            cx,
-        ))
-        .children(simulator_rows(fields, cx))
-        .children(android_rows(bench, fields, this, cx));
+        .when(preferences.ios_simulator, |body| {
+            body.child(rows::row(
+                t!("Show the device's frame"),
+                Some(t!("Draw the phone's body around its screen.")),
+                rows::switch("simulator-frame", PreferenceChange::SimulatorFrame, preferences.simulator_frame, this),
+                cx,
+            ))
+            .child(platform(
+                "simulators-ios",
+                t!("iPhone and iPad"),
+                &fields.ios_open,
+                |fields| &fields.ios_open,
+                simulator_rows(fields, cx),
+                this,
+                cx,
+            ))
+            .child(platform(
+                "simulators-android",
+                t!("Android"),
+                &fields.android_open,
+                |fields| &fields.android_open,
+                android_rows(bench, fields, this, cx),
+                this,
+                cx,
+            ))
+        });
     rows::section(
         n!("Phones and simulators"),
         None,
@@ -571,4 +666,38 @@ pub fn simulators(
         body,
         cx,
     )
+}
+
+/// A phone platform's row, folded to its name until clicked open on what it runs with.
+fn platform(
+    id: &'static str,
+    label: &'static str,
+    open: &Cell<bool>,
+    cell: fn(&Fields) -> &Cell<bool>,
+    details: Vec<Div>,
+    this: &Entity<Workbench>,
+    cx: &App,
+) -> Div {
+    let shown = open.get();
+    let this = this.clone();
+    let toggle = div()
+        .id(id)
+        .cursor_pointer()
+        .clicks(move |_, _, cx| {
+            this.update(cx, |bench, cx| {
+                super::change_fields(bench, cx, |fields, _| {
+                    let open = cell(&fields.device);
+                    open.set(!open.get());
+                });
+            })
+        })
+        .child(rows::row(
+            label,
+            None,
+            rows::chevron(format!("{id}-chevron"), shown, cx),
+            cx,
+        ));
+    div().child(toggle).when(shown, |platform| {
+        platform.child(div().pl(SPACE_4).children(details))
+    })
 }

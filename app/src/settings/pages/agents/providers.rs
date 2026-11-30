@@ -42,23 +42,41 @@ use crate::workbench::Workbench;
 /// What a search finds on this page.
 pub(in crate::settings) const HELPERS: &[crate::settings::index::Entry] = &[
     crate::settings::index::section(
-        crate::settings::index::Page::Agents,
-        "Helpers",
-        "cheap model workers scouts reviewers subagents spawn paid by provider",
+        crate::settings::index::Page::Models,
+        "Helper agents",
+        "helpers subagents workers scouts reviewers spawn cheap model paid by provider",
     ),
     crate::settings::index::row(
-        crate::settings::index::Page::Agents,
-        "Helpers",
-        "Agent",
-        "helper worker scout reviewer subagent cheap model provider",
+        crate::settings::index::Page::Models,
+        "Helper agents",
+        "Helpers run on",
+        "helper agent worker scout reviewer subagent",
+    ),
+    crate::settings::index::row(
+        crate::settings::index::Page::Models,
+        "Helper agents",
+        "Paid by",
+        "helper provider account key",
+    ),
+    crate::settings::index::row(
+        crate::settings::index::Page::Models,
+        "Helper agents",
+        "Model",
+        "helper cheap model default",
     ),
 ];
 
 /// What a search finds on this page.
 pub(in crate::settings) const MODELS: &[crate::settings::index::Entry] = &[
-    crate::settings::index::section(crate::settings::index::Page::Models, "Coding plans", "zai glm zhipu minimax kimi code alibaba qwen volcengine ark xiaomi mimo stepfun tencent china opencode go synthetic ollama subscription plan key claude codex"),
-    crate::settings::index::section(crate::settings::index::Page::Models, "API providers", "openrouter baseten together fireworks groq cerebras deepseek moonshot kimi alibaba qwen dashscope volcengine ark doubao xiaomi mimo stepfun tencent hunyuan china mistral vercel api key hosted open models opencode pi omp claude codex"),
-    crate::settings::index::section(crate::settings::index::Page::Models, "Local models", "ollama lm studio lmstudio local offline runner claude codex"),
+    crate::settings::index::section(crate::settings::index::Page::Models, "Connected", "connected providers key replace disconnect remove starts on context price models"),
+    crate::settings::index::row(crate::settings::index::Page::Models, "Connected", "Check again", "check tool calls works with agents failed"),
+    crate::settings::index::section(crate::settings::index::Page::Models, "Org keys", "the org's keys org vault admin shared key"),
+    crate::settings::index::row(crate::settings::index::Page::Models, "Org keys", "Add a host", "let a host in code vault"),
+    crate::settings::index::row(crate::settings::index::Page::Models, "Org keys", "Reset org vault", "make the vault again reset vault recovery"),
+    crate::settings::index::within(crate::settings::Sub::AddModels, crate::settings::index::section(crate::settings::index::Page::Models, "Coding plans", "add models zai glm zhipu minimax kimi code alibaba qwen volcengine ark xiaomi mimo stepfun tencent china opencode go synthetic ollama subscription plan key claude codex")),
+    crate::settings::index::within(crate::settings::Sub::AddModels, crate::settings::index::row(crate::settings::index::Page::Models, "Coding plans", "Custom provider", "add provider custom openai anthropic compatible address")),
+    crate::settings::index::within(crate::settings::Sub::AddModels, crate::settings::index::section(crate::settings::index::Page::Models, "API keys", "api providers openrouter baseten together fireworks groq cerebras deepseek moonshot kimi alibaba qwen dashscope volcengine ark doubao xiaomi mimo stepfun tencent hunyuan china mistral vercel api key hosted open models opencode pi omp claude codex")),
+    crate::settings::index::within(crate::settings::Sub::AddModels, crate::settings::index::section(crate::settings::index::Page::Models, "On this host", "local models ollama lm studio lmstudio local offline runner download claude codex")),
 ];
 
 pub struct Fields {
@@ -77,6 +95,8 @@ pub struct Fields {
     failure: Option<(String, String)>,
     checking: bool,
     helper_model: Entity<InputState>,
+    /// What the add models view is narrowed to.
+    finding: Entity<InputState>,
     /// The helper's agent and who pays for it, made again whenever the helper changes.
     helper_choices: Option<(Option<Helper>, Choice, Option<Choice>)>,
     _entering: Vec<Subscription>,
@@ -100,6 +120,7 @@ impl Fields {
             InputState::new(window, cx).placeholder(t!("Paste the code the other host shows"))
         });
         let helper_model = cx.new(|cx| InputState::new(window, cx));
+        let finding = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Search providers")));
         let entering = vec![
             super::super::follow_typing(bench, &key, cx),
             cx.subscribe(&key, |bench, _, event: &InputEvent, cx| {
@@ -111,6 +132,7 @@ impl Fields {
                 }
             }),
             super::super::follow_typing(bench, &code, cx),
+            super::super::follow_typing(bench, &finding, cx),
             cx.subscribe(&code, |bench, _, event: &InputEvent, cx| {
                 if let InputEvent::PressEnter { .. } = event {
                     let_host_in(bench, cx);
@@ -136,6 +158,7 @@ impl Fields {
             failure: None,
             checking: false,
             helper_model,
+            finding,
             helper_choices: None,
             _entering: entering,
         }
@@ -374,7 +397,7 @@ fn check_button(
     let label = if busy {
         t!("Checking…")
     } else {
-        t!("Check tool calls")
+        t!("Check again")
     };
     Some(button(
         format!("provider-check-{id}"),
@@ -694,17 +717,9 @@ fn local_row(
     row(label, Some(about), controls, &t)
 }
 
-/// The kind of page a catalogue provider's keys live on.
-fn kind_of(fields: &Fields, provider: &str) -> Option<Kind> {
-    (fields.providers.iter())
-        .find(|own| own.id == provider && own.org.is_none())
-        .map(|own| own.kind)
-}
-
 fn start_org_add(
     bench: &mut Workbench,
     org: String,
-    kind: Kind,
     window: &mut Window,
     cx: &mut Context<Workbench>,
 ) {
@@ -716,7 +731,9 @@ fn start_org_add(
         .flat_map(|vault| vault.model_keys.iter().map(|key| key.provider.as_str()))
         .collect();
     let offered: Vec<(String, String)> = (fields.providers.iter())
-        .filter(|provider| provider.kind == kind && provider.org.is_none() && !provider.custom)
+        .filter(|provider| {
+            provider.kind != Kind::Local && provider.org.is_none() && !provider.custom
+        })
         .filter(|provider| !held.contains(&provider.id.as_str()))
         .map(|provider| (provider.id.clone(), provider.label.clone()))
         .collect();
@@ -826,7 +843,7 @@ fn org_key_row(
     row(label, Some(about), controls, &t)
 }
 
-fn org_add_row(vault: &ShownOrgVault, kind: Kind, this: &Entity<Workbench>) -> AnyElement {
+fn org_add_row(vault: &ShownOrgVault, this: &Entity<Workbench>) -> AnyElement {
     let this = this.clone();
     let org = vault.org.clone();
     div()
@@ -835,17 +852,14 @@ fn org_add_row(vault: &ShownOrgVault, kind: Kind, this: &Entity<Workbench>) -> A
         .py(SPACE_2H)
         .child(
             ui::Button::new(
-                (
-                    SharedString::from(format!("org-key-add-{org}")),
-                    kind as usize,
-                ),
-                t!("Add a key for {org}", org = vault.name),
+                SharedString::from(format!("org-key-add-{org}")),
+                t!("Add key"),
                 ui::Variant::Outline,
             )
             .icon(crate::icons::Icon::Plus)
             .on_click(move |_, window, cx| {
                 let org = org.clone();
-                this.update(cx, |bench, cx| start_org_add(bench, org, kind, window, cx))
+                this.update(cx, |bench, cx| start_org_add(bench, org, window, cx))
             }),
         )
         .into_any_element()
@@ -930,7 +944,7 @@ fn let_in_row(vault: &ShownOrgVault, this: &Entity<Workbench>, cx: &App) -> AnyE
         move |bench, window, cx| start_let_in(bench, org.clone(), window, cx),
     );
     row(
-        t!("Let a host in").to_owned(),
+        t!("Add a host").to_owned(),
         Some(lines(vec![about], false, cx)),
         controls,
         Tokens::get(cx),
@@ -1066,7 +1080,7 @@ fn let_in_screen(
     let screen = sign_in::Screen::new(
         "org-let-in",
         ui::org_mark(&vault.name, &vault.org, 26.).into_any_element(),
-        t!("Let a host in to {org}'s vault", org = vault.name),
+        t!("Add a host to {org}'s vault", org = vault.name),
     )
     .lede(lede)
     .child(sign_in::Field::new(t!("Code"), &fields.code).mono())
@@ -1193,28 +1207,24 @@ fn grouped(
         .into_any_element()
 }
 
-/// An org's keys of `kind`, while there are any to show or its admin may add one. Its API group
-/// also says when the vault is shut here or was just made again, and lets another host in.
+/// An org's keys, while there are any to show or its admin may add one. It also says when the
+/// vault is shut here or was just made again, and lets another host in.
 fn org_group(
     bench: &Workbench,
     fields: &Fields,
     vault: &ShownOrgVault,
-    kind: Kind,
+    flash: bool,
     this: &Entity<Workbench>,
     cx: &App,
 ) -> Option<AnyElement> {
-    let keys: Vec<&ShownOrgModelKey> = (vault.model_keys.iter())
-        .filter(|key| kind_of(fields, &key.provider) == Some(kind))
-        .collect();
-    let states = kind == Kind::Api;
-    let waiting = states && vault.status == OrgVaultStatus::Waiting;
-    let adds = vault.writes && vault.status != OrgVaultStatus::Waiting;
-    let remade =
-        (vault.remade_at).filter(|at| states && !waiting && now_ms().saturating_sub(*at) < WEEK_MS);
-    let full = vault.full.clone().filter(|_| states);
+    let keys: Vec<&ShownOrgModelKey> = vault.model_keys.iter().collect();
+    let waiting = vault.status == OrgVaultStatus::Waiting;
+    let adds = vault.writes && !waiting;
+    let remade = (vault.remade_at).filter(|at| !waiting && now_ms().saturating_sub(*at) < WEEK_MS);
+    let full = vault.full.clone();
     let failed = vault.failed.clone().filter(|_| full.is_none());
-    let lets_in = states && vault.active && vault.status == OrgVaultStatus::Open && full.is_none();
-    let unreadable = (vault.unreadable.iter()).filter(|_| states);
+    let lets_in = vault.active && vault.status == OrgVaultStatus::Open && full.is_none();
+    let unreadable = vault.unreadable.iter();
     let removes = unreadable.clone().next().is_some();
     if keys.is_empty() && !waiting && !adds && !lets_in && !removes && full.is_none() {
         return None;
@@ -1224,12 +1234,8 @@ fn org_group(
             "{org}'s plan has lapsed, so its keys are paused and no chat can pick them. Nothing was deleted: they come back when an owner renews.",
             org = vault.name
         ),
-        (true, true) => t!(
-            "Keys {org}'s admins added. A chat runs on one only when it's picked; it never stands in for your own. You're an admin.",
-            org = vault.name
-        ),
-        (true, false) => t!(
-            "Keys {org}'s admins added. A chat runs on one only when it's picked; it never stands in for your own. You're a member.",
+        (true, _) => t!(
+            "Everyone in {org} can run agents on these keys. Nobody sees them.",
             org = vault.name
         ),
     };
@@ -1241,12 +1247,12 @@ fn org_group(
     };
     let shut = match vault.writes {
         true if vault.openers.is_empty() => t!(
-            "Not open on this host. Paste this code once under Let a host in on one of your hosts that has it, or give it privately to another of {org}'s owners or admins to paste.",
+            "Not open on this host. Paste this code once under Add a host on one of your hosts that has it, or give it privately to another of {org}'s owners or admins to paste.",
             org = vault.name
         ),
-        true => t!("Not open on this host. Paste this code once under Let a host in on one of these hosts, and it opens with every key kept. If that's someone else's, give them the code privately.").to_owned(),
+        true => t!("Not open on this host. Paste this code once under Add a host on one of these hosts, and it opens with every key kept. If that's someone else's, give them the code privately.").to_owned(),
         false => t!(
-            "Not open on this host. Paste this code once under Let a host in on another of your hosts that has it, or give it privately to one of {org}'s owners or admins to paste.",
+            "Not open on this host. Paste this code once under Add a host on another of your hosts that has it, or give it privately to one of {org}'s owners or admins to paste.",
             org = vault.name
         ),
     };
@@ -1283,8 +1289,8 @@ fn org_group(
         )
         .children(unreadable.map(|id| unreadable_row(fields, vault, id, this, cx)))
         .when(lets_in, |body| body.child(let_in_row(vault, this, cx)))
-        .when(adds, |body| body.child(org_add_row(vault, kind, this)));
-    let card = rows::section("", None, Some(sub.into()), false, body, cx);
+        .when(adds, |body| body.child(org_add_row(vault, this)));
+    let card = rows::section("", None, Some(sub.into()), flash, body, cx);
     let mark = ui::org_mark(&vault.name, &vault.org, 14.).into_any_element();
     let lapsed = (!vault.active).then(|| {
         div()
@@ -1381,16 +1387,16 @@ fn remake_row(
         .collect();
     let controls = button(
         id.clone(),
-        t!("Make it again…"),
+        t!("Reset…"),
         ui::Variant::Outline,
         busy || !vault.remakes,
         this,
         move |bench, _, cx| {
             let (org, id) = (org.clone(), id.clone());
             bench.confirm(
-                t!("Make {org}'s vault again?", org = name),
+                t!("Reset {org}'s vault?", org = name),
                 remake_said(wake.as_ref(), &lost),
-                t!("Make it again"),
+                t!("Reset"),
                 true,
                 move |bench, yes, _, cx| {
                     if yes {
@@ -1413,12 +1419,7 @@ fn remake_row(
         .child(lines(about, false, cx))
         .children(failed)
         .into_any_element();
-    row(
-        t!("Make the vault again").to_owned(),
-        Some(about),
-        controls,
-        &t,
-    )
+    row(t!("Reset org vault").to_owned(), Some(about), controls, &t)
 }
 
 /// What making the vault again costs, naming the host that could spare it.
@@ -1501,7 +1502,7 @@ pub(in crate::settings::pages) fn rebuild_choices(
         .as_ref()
         .and_then(|agent| agents.iter().position(|(kind, _)| kind == agent))
         .map_or(0, |at| at + 1);
-    let labels: Vec<String> = std::iter::once(t!("As the agent that starts them").to_owned())
+    let labels: Vec<String> = std::iter::once(t!("The agent that starts them").to_owned())
         .chain(agents.iter().map(|(_, label)| label.clone()))
         .collect();
     let kinds: Vec<String> = agents.iter().map(|(kind, _)| kind.clone()).collect();
@@ -1572,7 +1573,7 @@ pub(in crate::settings::pages) fn rebuild_choices(
             .find(|each| Some(&each.id) == helper.provider.as_ref())?;
         route.choices.defaults.get(&helper.agent).cloned()
     });
-    let placeholder = route.unwrap_or_else(|| t!("The agent's own").into());
+    let placeholder = route.unwrap_or_else(|| t!("Its default").into());
     change_fields(bench, cx, |fields, cx| {
         fields.helper_model.update(cx, |input, cx| {
             input.set_placeholder(placeholder, window, cx);
@@ -1582,21 +1583,26 @@ pub(in crate::settings::pages) fn rebuild_choices(
     });
 }
 
-fn helpers(bench: &Workbench, fields: &Fields, cx: &App) -> AnyElement {
+fn helpers(fields: &Fields, connected: bool, cx: &App) -> AnyElement {
     let Some((_, agent, paid)) = &fields.helper_choices else {
         return div().into_any_element();
     };
-    let _ = bench;
+    let paid_about = (!connected).then_some(t!("Add models to pay another way."));
     div()
-        .child(rows::row(t!("Agent"), None, agent.view(), cx))
+        .child(rows::row(
+            t!("Helpers run on"),
+            Some(t!("The small agents a chat starts for side jobs.")),
+            agent.view(),
+            cx,
+        ))
         .children(
             paid.as_ref()
-                .map(|paid| rows::row(t!("Paid by"), None, paid.view(), cx)),
+                .map(|paid| rows::row(t!("Paid by"), paid_about, paid.view(), cx)),
         )
         .when(fields.helper.is_some(), |body| {
             body.child(rows::row(
                 t!("Model"),
-                None,
+                Some(t!("Leave empty for its default.")),
                 div()
                     .w(px(220.))
                     .child(ui::Field::new(&fields.helper_model)),
@@ -1606,6 +1612,20 @@ fn helpers(bench: &Workbench, fields: &Fields, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
+/// Opens the view that adds plans, keys and local models.
+fn add_models_button(id: &'static str, this: &Entity<Workbench>) -> AnyElement {
+    let this = this.clone();
+    ui::Button::new(id, t!("Add models"), ui::Variant::Outline)
+        .icon(crate::icons::Icon::Plus)
+        .on_click(move |_, _, cx| {
+            this.update(cx, |bench, cx| {
+                crate::settings::open_sub(bench, Some(crate::settings::Sub::AddModels), cx)
+            })
+        })
+        .into_any_element()
+}
+
+/// The person's own providers that are connected, then each org's keys.
 pub fn render(
     bench: &Workbench,
     fields: &Fields,
@@ -1613,102 +1633,130 @@ pub fn render(
     this: &Entity<Workbench>,
     cx: &App,
 ) -> Vec<AnyElement> {
+    let mut connected: Vec<&ModelProvider> = (fields.providers.iter())
+        .filter(|provider| provider.org.is_none() && provider.connected)
+        .collect();
+    connected.sort_by_key(|provider| provider.kind == Kind::Local);
+    let orgs: Vec<AnyElement> = (fields.orgs.iter())
+        .filter_map(|vault| org_group(bench, fields, vault, lit("Org keys"), this, cx))
+        .collect();
+    let body: AnyElement = match connected.is_empty() {
+        true => rows::note(
+            t!("Agents run on their own sign-ins until you add a key, a plan or a local model."),
+            cx,
+        ),
+        false => div()
+            .children(connected.iter().map(|provider| match provider.kind {
+                Kind::Local => local_row(bench, fields, provider, this, cx),
+                _ => keyed_row(bench, fields, provider, this, cx),
+            }))
+            .into_any_element(),
+    };
+    let title = match orgs.is_empty() {
+        true => n!("Connected"),
+        false => n!("Yours"),
+    };
+    std::iter::once(rows::section_with(
+        title,
+        (!connected.is_empty()).then(|| connected.len().to_string().into()),
+        Some(add_models_button("provider-add-models", this)),
+        None,
+        lit("Connected"),
+        body,
+        cx,
+    ))
+    .chain(orgs)
+    .collect()
+}
+
+/// The header button of the add models view, which adds a provider of the person's own.
+pub(in crate::settings::pages) fn add_models_action(this: &Entity<Workbench>) -> AnyElement {
+    let this = this.clone();
+    ui::Button::new(
+        "provider-add-own",
+        t!("Custom provider"),
+        ui::Variant::Outline,
+    )
+    .icon(crate::icons::Icon::Plus)
+    .on_click(move |_, window, cx| {
+        this.update(cx, |bench, cx| {
+            let here = core::Target::here(&bench.asks);
+            bench.add_provider_to(here, None, window, cx)
+        })
+    })
+    .into_any_element()
+}
+
+/// Every plan, keyed provider and local runner, to connect one.
+pub fn add_models(
+    bench: &Workbench,
+    fields: &Fields,
+    lit: &dyn Fn(&str) -> bool,
+    this: &Entity<Workbench>,
+    cx: &App,
+) -> Vec<AnyElement> {
+    let t = Tokens::get(cx).clone();
+    let query = fields.finding.read(cx).value().trim().to_lowercase();
     let of_kind = |kind: Kind| -> Vec<&ModelProvider> {
-        let mut providers: Vec<&ModelProvider> = fields
-            .providers
-            .iter()
+        let mut providers: Vec<&ModelProvider> = (fields.providers.iter())
             .filter(|provider| provider.kind == kind && provider.org.is_none())
+            .filter(|provider| query.is_empty() || provider.label.to_lowercase().contains(&query))
             .collect();
         providers.sort_by_key(|provider| !provider.custom);
         providers
     };
-    let connected = |providers: &[&ModelProvider]| {
-        providers
-            .iter()
-            .filter(|provider| provider.connected)
-            .count()
-    };
-    let keyed = |kind: Kind, title: &'static str, sub: &'static str, cx: &App| {
-        let providers = of_kind(kind);
-        let count = connected(&providers);
-        let adds = (kind == Kind::Api).then(|| {
-            let this = this.clone();
-            div().flex().px(SPACE_4).py(SPACE_2H).child(
-                ui::Button::new("provider-add-own", t!("Add provider"), ui::Variant::Outline)
-                    .icon(crate::icons::Icon::Plus)
-                    .on_click(move |_, window, cx| {
-                        this.update(cx, |bench, cx| {
-                            let here = core::Target::here(&bench.asks);
-                            bench.add_provider_to(here, None, window, cx)
-                        })
-                    }),
-            )
-        });
-        let body = div()
-            .children(
-                providers
-                    .iter()
-                    .map(|provider| keyed_row(bench, fields, provider, this, cx)),
-            )
-            .children(adds);
-        rows::section(
-            title,
-            (count > 0).then(|| t!("{count} connected", count = count).into()),
-            Some(sub.into()),
-            lit(title),
-            body,
-            cx,
+    let quiet = |provider: &ModelProvider| {
+        row(
+            provider.label.clone(),
+            None,
+            div()
+                .text_size(crate::theme::ui_text(TEXT_2XS_H))
+                .text_color(t.text_tertiary)
+                .child(t!("Connected")),
+            &t,
         )
     };
-    let with_orgs = |kind: Kind, own: AnyElement| -> Vec<AnyElement> {
-        let orgs: Vec<AnyElement> = (fields.orgs.iter())
-            .filter_map(|vault| org_group(bench, fields, vault, kind, this, cx))
-            .collect();
-        match orgs.is_empty() {
-            true => vec![own],
-            false => std::iter::once(grouped(None, t!("Yours"), None, own, cx))
-                .chain(orgs)
-                .collect(),
+    let field = div()
+        .px(SPACE_4)
+        .pb(SPACE_2)
+        .child(ui::Field::new(&fields.finding).icon(crate::icons::Icon::Search));
+    let mut sections = vec![field.into_any_element()];
+    for (kind, title) in [
+        (Kind::Plan, n!("Coding plans")),
+        (Kind::Api, n!("API keys")),
+        (Kind::Local, n!("On this host")),
+    ] {
+        let providers = of_kind(kind);
+        if providers.is_empty() {
+            continue;
         }
-    };
-    let local = of_kind(Kind::Local);
-    let running = connected(&local);
-    let mut sections = with_orgs(Kind::Plan, keyed(
-        Kind::Plan,
-        n!("Coding plans"),
-        t!("Monthly subscriptions made for coding agents. Once its key is saved here, a plan's models show in every chat's model picker, run by an agent that can use them. Keys stay in your Keychain."),
-        cx,
-    ));
-    sections.extend(with_orgs(Kind::Api, keyed(
-        Kind::Api,
-        n!("API providers"),
-        t!("Hosted models you pay the provider for by the token. Once its key is saved here, a provider's models show in every chat's model picker, run by an agent that can use them. Keys stay in your Keychain."),
-        cx,
-    )));
-    sections.push(rows::section(
-        n!("Local models"),
-        (running > 0).then(|| t!("{count} running", count = running).into()),
-        Some(t!("Models served on this host by Ollama or LM Studio. They need no key, and nothing leaves this host.").into()),
-        lit("Local models"),
-        div().children(local.iter().map(|provider| local_row(bench, fields, provider, this, cx))),
-        cx,
-    ));
+        let body =
+            div().children(
+                providers
+                    .iter()
+                    .map(|provider| match (kind, provider.connected) {
+                        (Kind::Local, _) => local_row(bench, fields, provider, this, cx),
+                        (_, true) => quiet(provider),
+                        (_, false) => keyed_row(bench, fields, provider, this, cx),
+                    }),
+            );
+        sections.push(rows::section(title, None, None, lit(title), body, cx));
+    }
+    if sections.len() == 1 {
+        sections.push(rows::note(t!("No provider matches."), cx));
+    }
     sections
 }
 
 /// The model agents start their helpers on.
-pub fn helpers_section(
-    bench: &Workbench,
-    fields: &Fields,
-    lit: &dyn Fn(&str) -> bool,
-    cx: &App,
-) -> AnyElement {
+pub fn helpers_section(fields: &Fields, lit: &dyn Fn(&str) -> bool, cx: &App) -> AnyElement {
+    let connected = fields.providers.iter().any(|provider| provider.connected);
     rows::section(
-        n!("Helpers"),
+        n!("Helper agents"),
         None,
-        Some(t!("Agents that other agents start without naming a model run as set here, and Claude Code's own subagents take this model when their chat runs where helpers do. The agent you build with keeps the model you pick.").into()),
-        lit("Helpers"),
-        helpers(bench, fields, cx),
+        None,
+        lit("Helper agents"),
+        helpers(fields, connected, cx),
         cx,
     )
 }

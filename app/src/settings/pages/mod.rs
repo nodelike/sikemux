@@ -19,8 +19,8 @@ pub(super) mod browser_profiles;
 pub(super) mod cli;
 pub(super) mod connectors;
 pub(super) mod general;
+pub(crate) use account::sent as session_sent;
 pub(crate) use agents::account_dialog;
-pub(crate) use general::sent as session_sent;
 pub(super) mod keybindings;
 pub(super) mod outside;
 pub(super) mod settled;
@@ -32,6 +32,7 @@ mod week_card;
 /// for them, and the fields being typed in.
 #[derive(Default)]
 pub struct State {
+    pub account: account::Fields,
     pub agents: Option<agents::Fields>,
     pub actions: Option<actions::Fields>,
     pub activity: Option<activity::Fields>,
@@ -175,25 +176,16 @@ pub fn render(
     let sub = settings.sub;
     match (page, sub) {
         (_, Some(Sub::Notch)) => agents::render(bench, pages, page, sub, &lit, this, cx),
-        (_, Some(Sub::Picture)) => appearance::render(bench, pages, &lit, this, window, cx),
+        (_, Some(Sub::Picture)) => appearance::picture(bench, pages, &lit, this, cx),
         (_, Some(Sub::Archived)) => settled::render(bench, pages, &lit, this, cx),
         (_, Some(Sub::AddModels)) => agents::render(bench, pages, page, sub, &lit, this, cx),
         (Page::Account, None) => account::render(bench, &lit, this, cx),
         (Page::Vault, None) => vault::render(bench, pages, &lit, this, cx),
         (Page::General, None) => general::render(bench, pages, &lit, this, cx),
         (Page::Browser, None) => browser_profiles::render(bench, pages, &lit, this, cx),
-        (Page::Keyboard, None) => {
-            let mut sections = keybindings::render(bench, pages, &lit, this, cx);
-            sections.extend(actions::render(bench, pages, &lit, this, cx));
-            sections
-        }
+        (Page::Keyboard, None) => keybindings::render(bench, pages, &lit, this, cx),
         (Page::Appearance, None) => appearance::render(bench, pages, &lit, this, window, cx),
-        (Page::Agents, None) => {
-            let mut sections = agents::render(bench, pages, page, sub, &lit, this, cx);
-            sections.extend(settled::render(bench, pages, &lit, this, cx));
-            sections
-        }
-        (Page::Skills | Page::Models, None) => {
+        (Page::Agents | Page::Skills | Page::Models, None) => {
             agents::render(bench, pages, page, sub, &lit, this, cx)
         }
         (Page::Connectors, None) => connectors::render(bench, pages, &lit, this, cx),
@@ -217,6 +209,7 @@ pub(super) fn header_action(
 ) -> Option<AnyElement> {
     match (page, sub) {
         (Page::Browser, None) => Some(browser_profiles::header_action(bench, this, cx)),
+        (Page::Models, Some(Sub::AddModels)) => Some(agents::add_models_action(this)),
         _ => None,
     }
 }
@@ -241,6 +234,7 @@ pub fn dialogs(
         .into_iter()
         .chain(bp_dialog)
         .chain(agents::dialogs(bench, this, cx))
+        .chain(actions::dialog(bench, this, cx))
         .collect()
 }
 

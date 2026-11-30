@@ -25,7 +25,24 @@ use sikemux_agents::agent_accounts::BUILT_IN;
 
 /// What a search finds on this page.
 pub(in crate::settings) const ENTRIES: &[crate::settings::index::Entry] = &[
-    crate::settings::index::section(crate::settings::index::Page::Agents, "Accounts", "move between accounts smart rotation rotate switch limit week sign in login logout subscription max pro plus chatgpt add second work personal claude codex antigravity"),
+    crate::settings::index::row(
+        crate::settings::index::Page::Agents,
+        "Ready",
+        "Accounts",
+        "sign in add account use login logout subscription max pro plus chatgpt second work personal claude codex antigravity",
+    ),
+    crate::settings::index::row(
+        crate::settings::index::Page::Agents,
+        "Ready",
+        "New chats here in",
+        "per project account",
+    ),
+    crate::settings::index::row(
+        crate::settings::index::Page::Agents,
+        "Chats",
+        "Switch accounts automatically",
+        "rotation rotate limit week move between accounts smart",
+    ),
 ];
 
 fn plan(plan: &str) -> String {
@@ -303,17 +320,13 @@ fn account_row(
 
 /// The one switch for every agent: each new chat starts on the account whose week ends soonest,
 /// and a chat at its limit carries on where the most is left.
-pub fn smart(
-    bench: &Workbench,
-    lit: &dyn Fn(&str) -> bool,
-    this: &Entity<Workbench>,
-    cx: &App,
-) -> AnyElement {
+/// The switch that starts chats on the account whose week ends soonest.
+pub fn switching(bench: &Workbench, this: &Entity<Workbench>, cx: &App) -> AnyElement {
     let this = this.clone();
-    let row = rows::row_with(
+    rows::row_with(
         None,
-        t!("Move between accounts"),
-        Some(t!("Starts each chat on the account whose week ends soonest and moves on at a limit. Antigravity's chats move only when you move them. Check each provider's terms first.").into()),
+        t!("Switch accounts automatically"),
+        Some(t!("Start on the account whose week ends soonest, and move on at a limit.").into()),
         Switch::new("smart-accounts")
             .checked(bench.accounts.smart())
             .on_change(move |on: &bool, _, cx| {
@@ -321,8 +334,8 @@ pub fn smart(
                 this.update(cx, |bench, cx| accounts::set_smart(bench, on, cx))
             }),
         cx,
-    );
-    rows::section(n!("Accounts"), None, None, lit("Accounts"), row, cx)
+    )
+    .into_any_element()
 }
 
 /// An agent's accounts, one line each, and the way to add another.
@@ -332,7 +345,7 @@ pub fn list(bench: &Workbench, provider: &str, this: &Entity<Workbench>, cx: &Ap
         let (this, provider) = (this.clone(), provider.to_owned());
         ui::Button::new(
             SharedString::from(format!("account-add-{provider}")),
-            t!("Add"),
+            t!("Add account"),
             ui::Variant::Ghost,
         )
         .icon(Icon::Plus)
