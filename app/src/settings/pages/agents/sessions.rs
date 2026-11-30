@@ -22,33 +22,6 @@ use sikemux_calls::call;
 use sikemux_calls::workspace::DefaultsParams;
 
 /// What a search finds on this page.
-pub(in crate::settings) const NOTIFICATIONS: &[crate::settings::index::Entry] = &[
-    crate::settings::index::section(
-        crate::settings::index::Page::General,
-        "Notifications",
-        "notification alert badge dock permission finished",
-    ),
-    crate::settings::index::row(
-        crate::settings::index::Page::General,
-        "Notifications",
-        "Notify when an agent needs you",
-        "notification alert badge dock permission finished",
-    ),
-    crate::settings::index::row(
-        crate::settings::index::Page::General,
-        "Notifications",
-        "Notify when a goal moves",
-        "notification goal slice landed finished eta slipped progress",
-    ),
-    crate::settings::index::row(
-        crate::settings::index::Page::General,
-        "Notifications",
-        "Test notification",
-        "notification sound permission send try",
-    ),
-];
-
-/// What a search finds on this page.
 pub(in crate::settings) const ENTRIES: &[crate::settings::index::Entry] = &[
     crate::settings::index::section(
         crate::settings::index::Page::Agents,
@@ -402,55 +375,4 @@ pub fn render(
             cx,
         ));
     rows::section(n!("Chats"), None, None, lit("Chats"), body, cx)
-}
-
-/// Whether Sikemux says when an agent needs the person, and a test of it.
-pub fn notifications(
-    bench: &Workbench,
-    lit: &dyn Fn(&str) -> bool,
-    this: &Entity<Workbench>,
-    cx: &App,
-) -> AnyElement {
-    let preferences = bench.preferences();
-    let body = div()
-        .child(rows::row(
-            t!("Notify when an agent needs you"),
-            Some(t!("While Sikemux is in the background, a notification says when an agent asks for input or finishes.")),
-            rows::switch(
-                "agent-notifications",
-                PreferenceChange::AgentNotifications,
-                preferences.agent_notifications,
-                this,
-            ),
-            cx,
-        ))
-        .child(rows::row(
-            t!("Notify when a goal moves"),
-            Some(t!("A short notification when slices land, a goal finishes or its ETA slips, and never for what you're looking at. What needs you always notifies.")),
-            rows::switch(
-                "goal-notifications",
-                PreferenceChange::GoalNotifications,
-                preferences.goal_notifications,
-                this,
-            ),
-            cx,
-        ))
-        .child(rows::row(
-            t!("Test notification"),
-            Some(t!("Sends one now, with its sound. The first one also has macOS ask whether Sikemux may notify you.")),
-            {
-                let this = this.clone();
-                ui::Button::new("notification-test", t!("Send test"), ui::Variant::Outline)
-                    .on_click(move |_, _, cx| this.update(cx, |_, cx| crate::notifications::test(cx)))
-            },
-            cx,
-        ));
-    rows::section(
-        n!("Notifications"),
-        None,
-        None,
-        lit("Notifications"),
-        body,
-        cx,
-    )
 }

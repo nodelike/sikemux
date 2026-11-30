@@ -1335,12 +1335,7 @@ pub fn profile_picker_menu(
             })
             .on_click(move |_, window, cx| {
                 let _ = bench_manage.update(cx, |bench, cx| {
-                    crate::settings::open(
-                        bench,
-                        crate::settings::Page::BrowserProfiles,
-                        window,
-                        cx,
-                    );
+                    crate::settings::open(bench, crate::settings::Page::Browser, window, cx);
                 });
             }),
         );

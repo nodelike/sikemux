@@ -3,8 +3,7 @@
 
 use gpui_kit::{AnyElement, App, Context, Entity, Window};
 
-use crate::settings::Page;
-use crate::settings::Settings;
+use crate::settings::{Page, Settings, Sub};
 use crate::workbench::Workbench;
 
 pub(in crate::settings) mod accounts;
@@ -66,6 +65,7 @@ pub fn render(
     bench: &Workbench,
     pages: &super::State,
     page: Page,
+    sub: Option<Sub>,
     lit: &dyn Fn(&str) -> bool,
     this: &Entity<Workbench>,
     cx: &App,
@@ -73,18 +73,22 @@ pub fn render(
     let Some(fields) = &pages.agents else {
         return Vec::new();
     };
-    match page {
-        Page::General => vec![sessions::notifications(bench, lit, this, cx)],
-        Page::Agents => vec![
+    match (page, sub) {
+        (_, Some(Sub::Notch)) => device::notch(bench, &fields.device, lit, this, cx),
+        (Page::Agents, _) => vec![
             setup::render(bench, &fields.setup, lit, this, cx),
             accounts::smart(bench, lit, this, cx),
             sessions::boundary(bench, lit, this, cx),
             sessions::render(&fields.sessions, lit, this, cx),
             providers::helpers_section(bench, &fields.providers, lit, cx),
         ],
-        Page::Skills => vec![skills::render(&fields.skills, lit, this, cx)],
-        Page::Models => providers::render(bench, &fields.providers, lit, this, cx),
-        Page::ThisMac => device::render(bench, &fields.device, lit, this, cx),
+        (Page::Skills, _) => vec![skills::render(&fields.skills, lit, this, cx)],
+        (Page::Models, _) => providers::render(bench, &fields.providers, lit, this, cx),
+        (Page::Developer, _)
+            if crate::settings::index::section_here(page, "Phones and simulators") =>
+        {
+            vec![device::simulators(bench, &fields.device, lit, this, cx)]
+        }
         _ => Vec::new(),
     }
 }
@@ -104,4 +108,5 @@ pub(super) fn dialogs(
 }
 
 pub(crate) use accounts::dialog as account_dialog;
+pub(super) use device::{dictation, notch_nav, notch_sound};
 pub(super) use providers::rebuild_choices;

@@ -1,5 +1,5 @@
 //! What the agents may use on this Mac: dictation, the island over the notch,
-//! and the iOS Simulator.
+//! and the phone simulators.
 
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::switch::Switch;
@@ -11,134 +11,36 @@ use sikemux_view::notch::NotchSettings;
 use sikemux_view::notch::{NotchDisplays, NotchFullScreen, NotchOpenWith, NotchPeeks};
 use sikemux_view::prefs::PreferenceChange;
 
+use crate::settings::index::Page::{Developer, General};
+use crate::settings::index::Sub::Notch;
+use crate::settings::index::{row, section, within, Entry};
 use crate::settings::rows::{self, Choice};
 use crate::voice::Phase;
 use crate::workbench::Workbench;
 
-/// What a search finds on this page.
-pub(in crate::settings) const ENTRIES: &[crate::settings::index::Entry] = &[
-    crate::settings::index::section(
-        crate::settings::index::Page::ThisMac,
-        "Notch",
-        "island dynamic menu bar notch overlay agents running",
-    ),
-    crate::settings::index::row(
-        crate::settings::index::Page::ThisMac,
-        "Notch",
-        "Show the island",
-        "notch dynamic island enable disable",
-    ),
-    crate::settings::index::row(
-        crate::settings::index::Page::ThisMac,
-        "Notch",
-        "Show on",
-        "display monitor external screen",
-    ),
-    crate::settings::index::row(
-        crate::settings::index::Page::ThisMac,
-        "Notch",
-        "Open with",
-        "hover click",
-    ),
-    crate::settings::index::row(
-        crate::settings::index::Page::ThisMac,
-        "Notch",
-        "In full-screen apps",
-        "fullscreen hide",
-    ),
-    crate::settings::index::row(
-        crate::settings::index::Page::ThisMac,
-        "Notch",
-        "Peek when",
-        "peek finished needs you",
-    ),
-    crate::settings::index::row(
-        crate::settings::index::Page::ThisMac,
-        "Notch",
-        "Answer permissions in the notch",
-        "allow deny permission",
-    ),
-    crate::settings::index::row(
-        crate::settings::index::Page::ThisMac,
-        "Notch",
-        "Sound when an agent needs you",
-        "sound alert",
-    ),
-    crate::settings::index::row(
-        crate::settings::index::Page::ThisMac,
-        "Notch",
-        "Haptic feedback",
-        "haptics trackpad force touch tick vibration swipe",
-    ),
-    crate::settings::index::row(
-        crate::settings::index::Page::ThisMac,
-        "Notch",
-        "Step aside for Sikemux Dev",
-        "dev build development",
-    ),
-    crate::settings::index::section(
-        crate::settings::index::Page::ThisMac,
-        "Voice",
-        "dictation microphone speech talk transcribe",
-    ),
-    crate::settings::index::row(
-        crate::settings::index::Page::ThisMac,
-        "Voice",
-        "Dictate with right Option",
-        "dictation microphone speech push to talk hold",
-    ),
-    crate::settings::index::row(
-        crate::settings::index::Page::ThisMac,
-        "Voice",
-        "Speech model",
-        "parakeet download neural engine",
-    ),
-    crate::settings::index::section(
-        crate::settings::index::Page::ThisMac,
-        "iOS Simulator",
-        "iphone ipad xcode devicehub simulator phone mobile bezel frame buttons",
-    ),
-    crate::settings::index::row(
-        crate::settings::index::Page::ThisMac,
-        "iOS Simulator",
-        "Let agents drive simulators and Android devices",
-        "iphone android tap swipe app test mobile",
-    ),
-    crate::settings::index::row(
-        crate::settings::index::Page::ThisMac,
-        "iOS Simulator",
-        "Xcode",
-        "xcode-select developer tools",
-    ),
-    crate::settings::index::row(
-        crate::settings::index::Page::ThisMac,
-        "iOS Simulator",
-        "iOS runtimes",
-        "ios version runtime",
-    ),
-    crate::settings::index::row(
-        crate::settings::index::Page::ThisMac,
-        "iOS Simulator",
-        "Simulator helper",
-        "download idb",
-    ),
-    crate::settings::index::section(
-        crate::settings::index::Page::ThisMac,
-        "Android Emulator",
-        "android emulator avd pixel phone sdk adb",
-    ),
-    crate::settings::index::row(
-        crate::settings::index::Page::ThisMac,
-        "Android Emulator",
-        "Android SDK",
-        "sdk android_home set up install download",
-    ),
-    crate::settings::index::row(
-        crate::settings::index::Page::ThisMac,
-        "Android Emulator",
-        "Virtual devices",
-        "avd pixel emulator",
-    ),
+/// What a search finds of the island, dictation and the simulators, wherever they now live.
+pub(in crate::settings) const ENTRIES: &[Entry] = &[
+    row(General, "Basics", "Hold right ⌥ to dictate", "dictate with right option voice dictation microphone speech push to talk hold speech model parakeet download neural engine"),
+    row(General, "Notifications", "Play a sound", "sound when an agent needs you notch sound alert"),
+    row(General, "Notifications", "Notch island", "notch dynamic island menu bar overlay agents running"),
+    within(Notch, section(General, "Island", "notch dynamic island")),
+    within(Notch, row(General, "Island", "Show the island", "notch dynamic island enable disable")),
+    within(Notch, row(General, "Island", "Peek open when", "peek when finished needs you notch")),
+    within(Notch, row(General, "Island", "Answer permissions there", "answer permissions in the notch allow deny permission")),
+    within(Notch, section(General, "Advanced", "notch display opening full screen trackpad")),
+    within(Notch, row(General, "Advanced", "Show on", "notch display monitor external screen")),
+    within(Notch, row(General, "Advanced", "Open by", "open with notch hover click")),
+    within(Notch, row(General, "Advanced", "In full-screen apps", "notch fullscreen hide")),
+    within(Notch, row(General, "Advanced", "Trackpad feedback", "haptic feedback haptics trackpad force touch tick vibration swipe")),
+    within(Notch, row(General, "Advanced", "Step aside for Sikemux Dev", "notch dev build development")),
+    section(Developer, "Phones and simulators", "ios simulator android emulator iphone ipad xcode devicehub phone mobile avd pixel sdk adb"),
+    row(Developer, "Phones and simulators", "Let agents drive simulators and Android devices", "iphone android tap swipe app test mobile simulator"),
+    row(Developer, "Phones and simulators", "Show the device's frame", "bezel frame buttons"),
+    row(Developer, "Phones and simulators", "Xcode", "iphone and ipad xcode-select developer tools"),
+    row(Developer, "Phones and simulators", "iOS runtimes", "iphone and ipad ios version runtime"),
+    row(Developer, "Phones and simulators", "Simulator helper", "iphone and ipad download idb"),
+    row(Developer, "Phones and simulators", "Android SDK", "android emulator sdk android_home set up install download"),
+    row(Developer, "Phones and simulators", "Virtual devices", "android emulator avd pixel"),
 ];
 
 pub struct Fields {
@@ -475,15 +377,9 @@ fn android_rows(
     found
 }
 
-pub fn render(
-    bench: &Workbench,
-    fields: &Fields,
-    lit: &dyn Fn(&str) -> bool,
-    this: &Entity<Workbench>,
-    cx: &App,
-) -> Vec<AnyElement> {
-    let preferences = bench.preferences();
-    let dictating = preferences.voice_dictation;
+/// The row that turns dictation on, saying how its speech model is coming along.
+pub fn dictation(bench: &Workbench, this: &Entity<Workbench>, cx: &App) -> Div {
+    let dictating = bench.preferences().voice_dictation;
     let (phase, downloading, reason) = {
         let voice = bench.voice.read(cx);
         (voice.phase(), voice.downloading(), voice.reason().cloned())
@@ -493,7 +389,7 @@ pub fn render(
             reason.unwrap_or_else(|| t!("Not available on this host.").into())
         }
         (_, _, _, Some(reason)) => reason,
-        (false, _, _, _) => t!("Parakeet by NVIDIA, run on the Neural Engine. About 600 MB, downloaded when you turn dictation on.").into(),
+        (false, _, _, _) => t!("Let go to type what you said. Speech never leaves this host. Parakeet by NVIDIA, about 600 MB, downloads when you turn it on.").into(),
         (true, Phase::Preparing, Some(fraction), _) => {
             t!("Downloading… {percent}%", percent = (fraction * 100.).round()).into()
         }
@@ -501,73 +397,158 @@ pub fn render(
             t!("Preparing for the Neural Engine. The first time takes about half a minute.").into()
         }
         (true, Phase::Off, _, _) => t!("Not loaded.").into(),
-        (true, _, _, _) => t!("Ready. Speech never leaves this host.").into(),
+        (true, _, _, _) => t!("Let go to type what you said. Speech never leaves this host.").into(),
     };
-    let voice = div()
-        .child(rows::row(
-            t!("Dictate with right Option"),
-            Some(t!("Hold right ⌥ and speak. Letting go types what you said into the focused agent or terminal.")),
-            rows::switch("voice-dictation", PreferenceChange::VoiceDictation, dictating, this)
-                .disabled(phase == Phase::Unsupported),
-            cx,
-        ))
-        .child(rows::row_with(None, t!("Speech model"), Some(model), div(), cx));
+    rows::row_with(
+        None,
+        t!("Hold right ⌥ to dictate"),
+        Some(model),
+        rows::switch(
+            "voice-dictation",
+            PreferenceChange::VoiceDictation,
+            dictating,
+            this,
+        )
+        .disabled(phase == Phase::Unsupported),
+        cx,
+    )
+}
 
-    let notch = &preferences.notch;
+/// The row that opens the notch island's own view, saying whether it shows.
+pub fn notch_nav(bench: &Workbench, this: &Entity<Workbench>, cx: &App) -> AnyElement {
+    let on = bench.preferences().notch.enabled;
+    rows::nav(
+        t!("Notch island"),
+        None,
+        Some(if on { t!("On") } else { t!("Off") }.into()),
+        crate::settings::Sub::Notch,
+        this,
+        cx,
+    )
+}
+
+/// The notch island's sound, a row of Notifications.
+pub fn notch_sound(bench: &Workbench, this: &Entity<Workbench>, cx: &App) -> Div {
+    let notch = &bench.preferences().notch;
+    rows::row(
+        t!("Play a sound"),
+        Some(t!("When an agent needs you.")),
+        notch_switch(
+            "notch-sound",
+            |notch, on| notch.sound = on,
+            notch.sound,
+            notch.enabled,
+            this,
+        ),
+        cx,
+    )
+}
+
+/// The notch island's own view: whether it shows and when it opens, then the rest folded.
+pub fn notch(
+    bench: &Workbench,
+    fields: &Fields,
+    lit: &dyn Fn(&str) -> bool,
+    this: &Entity<Workbench>,
+    cx: &App,
+) -> Vec<AnyElement> {
+    let notch = &bench.preferences().notch;
     let on = notch.enabled;
     let dimmed = |choice: &Choice| choice.view().disabled(!on);
     let island = div()
         .child(rows::row(
             t!("Show the island"),
-            Some(t!("It keeps running after Sikemux quits, as your agents do.")),
-            notch_switch("notch-enabled", |notch, on| notch.enabled = on, on, true, this),
+            Some(t!(
+                "Your agents in the MacBook notch. It stays after Sikemux quits, as they do."
+            )),
+            notch_switch(
+                "notch-enabled",
+                |notch, on| notch.enabled = on,
+                on,
+                true,
+                this,
+            ),
             cx,
         ))
         .child(rows::row(
-            t!("Show on"),
-            Some(t!("A display without a notch gets a pill at its menu bar's height.")),
-            dimmed(&fields.displays),
-            cx,
-        ))
-        .child(rows::row(
-            t!("Open with"),
-            Some(t!("Resting waits a moment, so passing the pointer across the menu bar does not open it.")),
-            dimmed(&fields.open_with),
-            cx,
-        ))
-        .child(rows::row(t!("In full-screen apps"), None, dimmed(&fields.full_screen), cx))
-        .child(rows::row(
-            t!("Peek when"),
-            Some(t!("The island grows for a moment without opening.")),
+            t!("Peek open when"),
+            None,
             dimmed(&fields.peeks),
             cx,
         ))
         .child(rows::row(
-            t!("Answer permissions in the notch"),
-            Some(t!("Otherwise a request offers Open in Sikemux instead of Deny and Allow.")),
-            notch_switch("notch-answer", |notch, on| notch.answer_in_notch = on, notch.answer_in_notch, on, this),
-            cx,
-        ))
-        .child(rows::row(
-            t!("Sound when an agent needs you"),
-            None,
-            notch_switch("notch-sound", |notch, on| notch.sound = on, notch.sound, on, this),
-            cx,
-        ))
-        .child(rows::row(
-            t!("Haptic feedback"),
-            Some(t!("A tick on a Force Touch trackpad as the pointer reaches the island, a swipe opens or closes it, or an agent needs you.")),
-            notch_switch("notch-haptics", |notch, on| notch.haptics = on, notch.haptics, on, this),
-            cx,
-        ))
-        .child(rows::row(
-            t!("Step aside for Sikemux Dev"),
-            Some(t!("While a dev build runs, its island takes the notch.")),
-            notch_switch("notch-yield", |notch, on| notch.yield_to_dev = on, notch.yield_to_dev, on, this),
+            t!("Answer permissions there"),
+            Some(t!("Allow and Deny on the island itself.")),
+            notch_switch(
+                "notch-answer",
+                |notch, on| notch.answer_in_notch = on,
+                notch.answer_in_notch,
+                on,
+                this,
+            ),
             cx,
         ));
+    let advanced = div()
+        .child(rows::row(
+            t!("Show on"),
+            Some(t!("A display without a notch gets a pill in its menu bar.")),
+            dimmed(&fields.displays),
+            cx,
+        ))
+        .child(rows::row(
+            t!("Open by"),
+            None,
+            dimmed(&fields.open_with),
+            cx,
+        ))
+        .child(rows::row(
+            t!("In full-screen apps"),
+            None,
+            dimmed(&fields.full_screen),
+            cx,
+        ))
+        .child(rows::row(
+            t!("Trackpad feedback"),
+            Some(t!("A tick as the pointer reaches the island.")),
+            notch_switch(
+                "notch-haptics",
+                |notch, on| notch.haptics = on,
+                notch.haptics,
+                on,
+                this,
+            ),
+            cx,
+        ))
+        .children((!cfg!(debug_assertions)).then(|| {
+            rows::row(
+                t!("Step aside for Sikemux Dev"),
+                Some(t!("While a dev build runs, its island takes the notch.")),
+                notch_switch(
+                    "notch-yield",
+                    |notch, on| notch.yield_to_dev = on,
+                    notch.yield_to_dev,
+                    on,
+                    this,
+                ),
+                cx,
+            )
+        }));
+    vec![
+        rows::section(n!("Island"), None, None, lit("Island"), island, cx),
+        rows::section(n!("Advanced"), None, None, lit("Advanced"), advanced, cx),
+    ]
+}
 
-    let simulator = div()
+/// Developer's Phones and simulators: whether agents may drive them, and what they run with.
+pub fn simulators(
+    bench: &Workbench,
+    fields: &Fields,
+    lit: &dyn Fn(&str) -> bool,
+    this: &Entity<Workbench>,
+    cx: &App,
+) -> AnyElement {
+    let preferences = bench.preferences();
+    let body = div()
         .child(rows::row(
             t!("Let agents drive simulators and Android devices"),
             Some(t!("Agents tap, type and read iOS simulators, Android emulators and phones plugged in with USB debugging without asking, as they do browser tabs, and their screenshots go to the agent's provider. Applies to agents started after a change.")),
@@ -580,28 +561,14 @@ pub fn render(
             rows::switch("simulator-frame", PreferenceChange::SimulatorFrame, preferences.simulator_frame, this),
             cx,
         ))
-        .children(simulator_rows(fields, cx));
-
-    let android = rows::section(
-        n!("Android Emulator"),
+        .children(simulator_rows(fields, cx))
+        .children(android_rows(bench, fields, this, cx));
+    rows::section(
+        n!("Phones and simulators"),
         None,
         None,
-        lit("Android Emulator"),
-        div().children(android_rows(bench, fields, this, cx)),
+        lit("Phones and simulators"),
+        body,
         cx,
-    );
-    let ios = rows::section(
-        n!("iOS Simulator"),
-        None,
-        None,
-        lit("iOS Simulator"),
-        simulator,
-        cx,
-    );
-    vec![
-        rows::section(n!("Notch"), None, None, lit("Notch"), island, cx),
-        rows::section(n!("Voice"), None, None, lit("Voice"), voice, cx),
-        ios,
-        android,
-    ]
+    )
 }

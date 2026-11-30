@@ -292,6 +292,42 @@ pub fn chevron(key: impl Into<SharedString>, open: bool, cx: &App) -> impl IntoE
     )
 }
 
+/// A row that opens `sub` in its page's place: its name, what it is set to, and a chevron.
+pub fn nav(
+    label: impl Into<SharedString>,
+    about: Option<SharedString>,
+    value: Option<SharedString>,
+    sub: crate::settings::Sub,
+    this: &Entity<Workbench>,
+    cx: &App,
+) -> AnyElement {
+    use crate::ui::Clicks;
+    use gpui_kit::InteractiveElement;
+    let t = Tokens::get(cx);
+    let this = this.clone();
+    let control = div()
+        .flex()
+        .items_center()
+        .gap(SPACE_2)
+        .children(value.map(|value| {
+            div()
+                .text_size(crate::theme::ui_text(TEXT_XS))
+                .text_color(t.text_tertiary)
+                .child(value)
+        }))
+        .child(ui::icon(crate::icons::Icon::Chevron, 13.).text_color(t.text_tertiary));
+    row_with(None, label, about, control, cx)
+        .id(SharedString::from(format!("settings-sub-{sub:?}")))
+        .cursor_pointer()
+        .hover(|style| style.bg(t.surface_hover))
+        .clicks(move |_, _, cx| {
+            this.update(cx, |bench, cx| {
+                crate::settings::open_sub(bench, Some(sub), cx)
+            })
+        })
+        .into_any_element()
+}
+
 /// A switch that sets a boolean preference, as `change` says.
 pub fn switch(
     id: &'static str,

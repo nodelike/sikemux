@@ -833,7 +833,7 @@ fn general(
                                 open_settings.update(cx, |bench, cx| {
                                     crate::settings::open(
                                         bench,
-                                        crate::settings::Page::BrowserProfiles,
+                                        crate::settings::Page::Browser,
                                         window,
                                         cx,
                                     );

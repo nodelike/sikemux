@@ -5,7 +5,7 @@ use gpui_kit::{AnyElement, App, Context, Entity, EventEmitter, Subscription, Win
 
 pub use activity::week_read;
 
-use super::{Open, Page, Settings};
+use super::{Open, Page, Settings, Sub};
 use crate::workbench::Workbench;
 
 pub(super) mod about;
@@ -116,7 +116,7 @@ pub fn prepare(bench: &Workbench, page: Page, window: &Window, cx: &mut Context<
     let wanted: Vec<Make> = match page {
         Page::Vault => [agent_vault].into(),
         Page::General => [missing(pages.general.is_some(), general::make), agents].into(),
-        Page::BrowserProfiles => {
+        Page::Browser => {
             let bp: Option<Make> = match &pages.browser_profiles {
                 None => Some(browser_profiles::make),
                 Some(fields) if browser_profiles::stale(fields, bench) => {
@@ -143,12 +143,13 @@ pub fn prepare(bench: &Workbench, page: Page, window: &Window, cx: &mut Context<
         }
         Page::Agents => [missing(pages.settled.is_some(), settled::make), agents].into(),
         Page::Connectors => [connectors].into(),
-        Page::Developer => [missing(pages.cli.is_some(), |bench, _, cx| {
-            cli::read(bench, cx)
-        })]
+        Page::Developer => [
+            missing(pages.cli.is_some(), |bench, _, cx| cli::read(bench, cx)),
+            agents,
+        ]
         .into(),
         Page::Usage => [missing(pages.activity.is_some(), activity::make)].into(),
-        Page::Skills | Page::Models | Page::ThisMac => [agents].into(),
+        Page::Skills | Page::Models => [agents].into(),
         Page::Account | Page::About => Vec::new(),
     }
     .into_iter()
@@ -171,48 +172,51 @@ pub fn render(
     let lit = |section: &str| flash == Some(section);
     let pages = &settings.pages;
     let page = settings.page;
-    match page {
-        Page::Account => account::render(bench, &lit, this, cx),
-        Page::Vault => vault::render(bench, pages, &lit, this, cx),
-        Page::General => {
-            let mut sections = general::render(bench, pages, &lit, this, cx);
-            sections.extend(agents::render(bench, pages, page, &lit, this, cx));
-            sections
-        }
-        Page::BrowserProfiles => browser_profiles::render(bench, pages, &lit, this, cx),
-        Page::Keyboard => {
+    let sub = settings.sub;
+    match (page, sub) {
+        (_, Some(Sub::Notch)) => agents::render(bench, pages, page, sub, &lit, this, cx),
+        (_, Some(Sub::Picture)) => appearance::render(bench, pages, &lit, this, window, cx),
+        (_, Some(Sub::Archived)) => settled::render(bench, pages, &lit, this, cx),
+        (_, Some(Sub::AddModels)) => agents::render(bench, pages, page, sub, &lit, this, cx),
+        (Page::Account, None) => account::render(bench, &lit, this, cx),
+        (Page::Vault, None) => vault::render(bench, pages, &lit, this, cx),
+        (Page::General, None) => general::render(bench, pages, &lit, this, cx),
+        (Page::Browser, None) => browser_profiles::render(bench, pages, &lit, this, cx),
+        (Page::Keyboard, None) => {
             let mut sections = keybindings::render(bench, pages, &lit, this, cx);
             sections.extend(actions::render(bench, pages, &lit, this, cx));
             sections
         }
-        Page::Appearance => appearance::render(bench, pages, &lit, this, window, cx),
-        Page::Agents => {
-            let mut sections = agents::render(bench, pages, page, &lit, this, cx);
+        (Page::Appearance, None) => appearance::render(bench, pages, &lit, this, window, cx),
+        (Page::Agents, None) => {
+            let mut sections = agents::render(bench, pages, page, sub, &lit, this, cx);
             sections.extend(settled::render(bench, pages, &lit, this, cx));
             sections
         }
-        Page::Skills | Page::Models | Page::ThisMac => {
-            agents::render(bench, pages, page, &lit, this, cx)
+        (Page::Skills | Page::Models, None) => {
+            agents::render(bench, pages, page, sub, &lit, this, cx)
         }
-        Page::Connectors => connectors::render(bench, pages, &lit, this, cx),
-        Page::Developer => {
+        (Page::Connectors, None) => connectors::render(bench, pages, &lit, this, cx),
+        (Page::Developer, None) => {
             let mut sections = cli::render(bench, pages, &lit, this, cx);
             sections.extend(outside::render(bench, &lit, this, cx));
+            sections.extend(agents::render(bench, pages, page, sub, &lit, this, cx));
             sections
         }
-        Page::Usage => activity::render(bench, pages, &lit, this, cx),
-        Page::About => about::render(bench, pages, &lit, this, cx),
+        (Page::Usage, None) => activity::render(bench, pages, &lit, this, cx),
+        (Page::About, None) => about::render(bench, pages, &lit, this, cx),
     }
 }
 
 pub(super) fn header_action(
     bench: &Workbench,
     page: Page,
+    sub: Option<Sub>,
     this: &Entity<Workbench>,
     cx: &App,
 ) -> Option<AnyElement> {
-    match page {
-        Page::BrowserProfiles => Some(browser_profiles::header_action(bench, this, cx)),
+    match (page, sub) {
+        (Page::Browser, None) => Some(browser_profiles::header_action(bench, this, cx)),
         _ => None,
     }
 }

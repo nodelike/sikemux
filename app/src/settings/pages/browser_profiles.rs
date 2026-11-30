@@ -19,7 +19,7 @@ use crate::browser_profiles::{
     profile_picker_trigger, NewProfileTarget, PickerMode,
 };
 use crate::icons::Icon;
-use crate::settings::index::Page::BrowserProfiles;
+use crate::settings::index::Page::Browser;
 use crate::settings::index::{row, section, Entry};
 use crate::settings::rows;
 use crate::settings::Settings;
@@ -33,18 +33,18 @@ use crate::workbench::Workbench;
 
 pub(in crate::settings) const ENTRIES: &[Entry] = &[
     section(
-        BrowserProfiles,
+        Browser,
         "Default",
         "browser profiles global default cookies sessions sign in",
     ),
     row(
-        BrowserProfiles,
+        Browser,
         "Default",
         "Global default",
         "browser profile default fallback",
     ),
     section(
-        BrowserProfiles,
+        Browser,
         "Profiles",
         "browser profiles create rename delete clear site data cookies spaces playbook",
     ),
@@ -1041,7 +1041,7 @@ mod tests {
         let (_, window) = cx.add_window_view(|window, cx| {
             let bench = cx.new(|cx| Workbench::new(link, window, cx));
             bench.update(cx, |bench, cx| {
-                crate::settings::open(bench, Page::BrowserProfiles, window, cx)
+                crate::settings::open(bench, Page::Browser, window, cx)
             });
             bench_handle = Some(bench.clone());
             let shown = cx.new(|_| Shown(bench));
