@@ -1,0 +1,307 @@
+package com.nodelike.sikemux.chat.transcript
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.nodelike.sikemux.core.ChatAccounts
+import com.nodelike.sikemux.design.ActionButton
+import com.nodelike.sikemux.design.AgentInlinePill
+import com.nodelike.sikemux.design.BrandMark
+import com.nodelike.sikemux.design.IconActionButton
+import com.nodelike.sikemux.design.PhoneIcons
+import com.nodelike.sikemux.design.SikemuxTheme
+
+@Composable
+internal fun ChatHeaderBar(
+    provider: String,
+    chief: Boolean,
+    heading: String?,
+    handle: String?,
+    crumbs: List<NamedAgentInfo>,
+    onBack: () -> Unit,
+    onOpenAgent: (String) -> Unit,
+    onOpenMenu: () -> Unit,
+) {
+    val palette = SikemuxTheme.palette
+    val typography = SikemuxTheme.typography
+    Row(
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 4.dp),
+    ) {
+        IconActionButton(onClick = onBack, contentDescription = "Back", tint = palette.ink) {
+            BrandMark(vector = PhoneIcons.Back, size = 18.dp)
+        }
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.weight(1f),
+        ) {
+            crumbs.takeLast(1).forEach { crumb ->
+                AgentInlinePill(
+                    agentName = crumb.written,
+                    onClick = { onOpenAgent(crumb.id) },
+                    mark = { AgentMarkIcon(provider = crumb.provider, chief = crumb.chief, sizeDp = 12f) },
+                )
+                BrandMark(vector = PhoneIcons.Chevron, size = 9.dp, tint = palette.inkFaint)
+            }
+            AgentMarkIcon(provider = provider, chief = chief, sizeDp = 17f)
+            Text(
+                text = heading ?: handle ?: provider,
+                style = typography.ui(16f, FontWeight.SemiBold),
+                color = palette.ink,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+            if (heading != null && handle != null) {
+                Text(text = handle, style = typography.ui(12f), color = palette.tertiary, maxLines = 1)
+            }
+        }
+        IconActionButton(onClick = onOpenMenu, contentDescription = "Chat actions", tint = palette.tertiary) {
+            BrandMark(vector = PhoneIcons.MoreVertical, size = 16.dp)
+        }
+    }
+}
+
+@Composable
+internal fun TranscriptFooterBody(
+    state: ChatSessionState,
+    provider: String,
+    chief: Boolean,
+    hostName: String,
+    canAct: Boolean,
+    loadAccounts: suspend () -> ChatAccounts?,
+    onRetryAttach: () -> Unit,
+    onFailedTurn: (FailedTurnAction) -> Unit,
+    onMoveAccount: (String) -> Unit,
+    onHandOff: (String) -> Unit,
+) {
+    val rows = state.rows
+    val activity =
+        when {
+            state.stoppingTurn -> DoingLine.of("Stopping")
+            state.permissions.isEmpty() -> ChatWords.doing(rows.head.activity)
+            else -> null
+        }
+    Column(modifier = Modifier.fillMaxWidth().padding(bottom = 28.dp)) {
+        if (rows.head.queued.isNotEmpty()) QueuedMessagesFooter(rows.head.queued)
+        if (activity != null) {
+            ActivityStatusLine(provider = provider, chief = chief, doing = activity, sinceMs = state.turnSinceMs)
+        }
+        TroubleSection(
+            rows = rows,
+            provider = provider,
+            hostName = hostName,
+            canAct = canAct,
+            loadAccounts = loadAccounts,
+            onRetryAttach = onRetryAttach,
+            onFailedTurn = onFailedTurn,
+            onMoveAccount = onMoveAccount,
+            onHandOff = onHandOff,
+        )
+    }
+}
+
+@Composable
+internal fun ChatEmptyStatus(
+    attached: ChatAttached,
+    restoringCache: Boolean,
+    isClosed: Boolean,
+    isConnecting: Boolean,
+    closedProblem: String,
+    problem: String?,
+    hostName: String,
+    onRetryHost: () -> Unit,
+    onRetryChat: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val palette = SikemuxTheme.palette
+    val typography = SikemuxTheme.typography
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+        modifier = modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 24.dp),
+    ) {
+        when {
+            attached != ChatAttached.Live && isClosed -> {
+                Text(
+                    text = "Can't reach $hostName. ${ChatWords.capitalised(closedProblem)}",
+                    style = typography.meta,
+                    color = palette.tertiary,
+                    textAlign = TextAlign.Center,
+                )
+                ActionButton(title = "Try again", onClick = onRetryHost)
+            }
+            attached == ChatAttached.Missing -> {
+                Text(
+                    text = problem?.let(ChatWords::capitalised) ?: "This chat is no longer running on the host.",
+                    style = typography.meta,
+                    color = palette.tertiary,
+                    textAlign = TextAlign.Center,
+                )
+                ActionButton(title = "Try again", onClick = onRetryChat)
+            }
+            attached == ChatAttached.Attaching && !restoringCache ->
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    CircularProgressIndicator(
+                        color = palette.accent,
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Text(
+                        text = if (isConnecting) "Reaching $hostName…" else "Opening the chat…",
+                        style = typography.meta,
+                        color = palette.tertiary,
+                    )
+                }
+        }
+    }
+}
+
+@Composable
+internal fun ChatBottomDock(
+    state: ChatSessionState,
+    showOffline: Boolean,
+    isClosed: Boolean,
+    closedProblem: String,
+    hostName: String,
+    provider: String,
+    liveWork: LiveWork,
+    findOpen: Boolean,
+    findState: FindUiState,
+    findController: ChatFindController,
+    onRetryHost: () -> Unit,
+    onDismissNotice: () -> Unit,
+    onCloseFind: () -> Unit,
+    onOpenLiveSheet: () -> Unit,
+    permissionDockSlot: @Composable (ChatSessionState) -> Unit,
+    composerSlot: @Composable (ChatSessionState, Boolean) -> Unit,
+) {
+    if (showOffline) {
+        OfflineBanner(
+            closed = isClosed,
+            problem = closedProblem,
+            hostName = hostName,
+            onTryNow = onRetryHost,
+        )
+    }
+    state.notice?.let { err -> NoticeBanner(text = err, onDismiss = onDismissNotice) }
+    if (findOpen) {
+        FindBar(
+            state = findState,
+            onQueryChange = findController::setQuery,
+            onFlipCase = findController::flipCase,
+            onFlipWord = findController::flipWord,
+            onStepOlder = { findController.step(older = true) },
+            onStepNewer = { findController.step(older = false) },
+            onClose = onCloseFind,
+        )
+    } else {
+        permissionDockSlot(state)
+        if (liveWork.any) {
+            LiveStripBar(work = liveWork, provider = provider, onOpen = onOpenLiveSheet)
+        }
+        composerSlot(state, showOffline)
+    }
+}
+
+@Composable
+internal fun OfflineBanner(
+    closed: Boolean,
+    problem: String,
+    hostName: String,
+    onTryNow: () -> Unit,
+) {
+    val palette = SikemuxTheme.palette
+    val typography = SikemuxTheme.typography
+    val shape = RoundedCornerShape(12.dp)
+    val offlineLabel =
+        if (closed) "Can't reach $hostName. ${ChatWords.capitalised(problem)}" else "Reconnecting to $hostName…"
+    Row(
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 4.dp)
+                .clip(shape)
+                .background(palette.overlay)
+                .border(1.dp, palette.border, shape)
+                .padding(horizontal = 12.dp, vertical = 9.dp),
+    ) {
+        if (!closed) {
+            CircularProgressIndicator(color = palette.accent, strokeWidth = 1.5.dp, modifier = Modifier.size(14.dp))
+        }
+        Text(
+            text = offlineLabel,
+            style = typography.ui(13f),
+            color = palette.secondary,
+            maxLines = 2,
+            modifier = Modifier.weight(1f),
+        )
+        Text(
+            text = "Try now",
+            style = typography.ui(13f, FontWeight.SemiBold),
+            color = palette.ink,
+            modifier = Modifier.clickable(onClick = onTryNow),
+        )
+    }
+}
+
+@Composable
+internal fun NoticeBanner(
+    text: String,
+    onDismiss: () -> Unit,
+) {
+    val palette = SikemuxTheme.palette
+    val typography = SikemuxTheme.typography
+    val shape = RoundedCornerShape(12.dp)
+    Row(
+        horizontalArrangement = Arrangement.spacedBy(9.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 4.dp)
+                .clip(shape)
+                .background(palette.overlay)
+                .border(1.dp, palette.border, shape)
+                .padding(horizontal = 12.dp, vertical = 9.dp),
+    ) {
+        BrandMark(vector = PhoneIcons.Warning, size = 13.dp, tint = palette.danger)
+        Text(
+            text = ChatWords.capitalised(text),
+            style = typography.ui(13f),
+            color = palette.secondary,
+            modifier = Modifier.weight(1f),
+        )
+        BrandMark(
+            vector = PhoneIcons.Close,
+            size = 13.dp,
+            tint = palette.inkDim,
+            contentDescription = "Dismiss",
+            modifier = Modifier.clickable(onClick = onDismiss).padding(4.dp),
+        )
+    }
+}
