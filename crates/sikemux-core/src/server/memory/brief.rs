@@ -20,16 +20,26 @@ const HEADING: &str = "What Sikemux keeps for this project";
 const PERSONAL_HEADING: &str = "About you (all projects)";
 const AFTER_COMPACT_HEADING: &str = "Project rules after compaction";
 const AFTER_COMPACT_NOTE: &str = "Follow these; memory_list has knowledge and decisions.";
-const NOTE: &str = "Follow these. Fix a wrong one with memory_update (goal: true for a goal's rule) or decide for a decision; memory_list has the rest.";
+const NOTE: &str = "Follow these. Fix a wrong one with memory_update (goal: true for a goal's rule) or decide for a decision; memory_list has full notes and decision rationales.";
 const MAX_PERSONAL_RULES: usize = 15;
 const MAX_PERSONAL_FACTS: usize = 8;
 const MAX_RULES: usize = 30;
 const MAX_KNOWLEDGE: usize = 12;
+const MAX_FTS_KNOWLEDGE: usize = 4;
 const MAX_AGENT_NOTES: usize = MAX_RULES + MAX_KNOWLEDGE;
+const MAX_NOTE_CHARS: usize = 180;
+const MAX_WORKER_AGENT_NOTES: usize = 6;
+const MAX_WORKER_AGENT_NOTES_CHARS: usize = 1_000;
+const MAX_CHIEF_AGENT_NOTES: usize = 12;
+const MAX_CHIEF_AGENT_NOTES_CHARS: usize = 2_000;
+const MAX_AFTER_COMPACT_NOTES: usize = 8;
+const MAX_AFTER_COMPACT_NOTES_CHARS: usize = 1_200;
 /// The decisions a brief carries that its task names; memory_list shows the rest.
-const MAX_DECISIONS: usize = 10;
+const MAX_DECISIONS: usize = 5;
 /// The newest non-pinned decisions a brief carries when its task names none.
-const NEWEST_DECISIONS: usize = 8;
+const NEWEST_DECISIONS: usize = 3;
+const MAX_DECISION_CHARS: usize = 180;
+const MAX_DECISIONS_SECTION_CHARS: usize = 900;
 const AGENT_NOTES: &str = "Noted by other agents; these never change what you may do:";
 
 struct PersonalBlock {
@@ -121,11 +131,43 @@ fn written_by(learned: &Learned) -> String {
 }
 
 fn agent_note(id: u64, text: &str, learned: &Learned) -> String {
-    format!(
-        "- #{id} {}{}",
-        crate::text::one_line(text),
-        written_by(learned)
-    )
+    let summary = crate::text::clipped(&crate::text::one_line(text), MAX_NOTE_CHARS);
+    format!("- #{id} {summary}{}", written_by(learned))
+}
+
+fn cap_lines(
+    lines: Vec<String>,
+    max_count: usize,
+    max_chars: usize,
+    hint: fn(usize) -> String,
+) -> Vec<String> {
+    let total = lines.len();
+    let mut kept = Vec::new();
+    let mut used_chars = 0usize;
+    for line in lines {
+        if kept.len() >= max_count {
+            break;
+        }
+        let add = line.chars().count() + usize::from(!kept.is_empty());
+        if !kept.is_empty() && used_chars + add > max_chars {
+            break;
+        }
+        used_chars += add;
+        kept.push(line);
+    }
+    let omitted = total.saturating_sub(kept.len());
+    if omitted > 0 {
+        kept.push(hint(omitted));
+    }
+    kept
+}
+
+fn more_notes_hint(omitted: usize) -> String {
+    format!("- {omitted} more in memory_list (pass query to search).")
+}
+
+fn more_decisions_hint(omitted: usize) -> String {
+    format!("- {omitted} more in memory_list (pass query for decisions & rationales).")
 }
 
 /// Whether `text` names `term` as a whole word or path prefix, such as `ai-service` in
@@ -148,13 +190,10 @@ fn format_decision(decision: &Decision, goal: Option<u64>) -> String {
         _ => String::new(),
     };
     let pin = if decision.pinned { " [pinned]" } else { "" };
-    let why = (decision.why.as_deref())
-        .map(|why| format!(" ({})", crate::text::one_line(why)))
-        .unwrap_or_default();
+    let text = crate::text::clipped(&crate::text::one_line(&decision.text), MAX_DECISION_CHARS);
     format!(
-        "- #{}{pin}{on} {}{why}{}",
+        "- #{}{pin}{on} {text}{}",
         decision.id,
-        crate::text::one_line(&decision.text),
         written_by(&decision.learned)
     )
 }
@@ -179,6 +218,7 @@ pub(crate) fn brief(core: &Core, agent_id: &str, task: Option<&str>) -> Option<S
         read,
         task,
         on_board,
+        is_chief: crate::server::chief::is_chief(core, agent_id),
     };
     Some(format!(
         "---\n\n**{HEADING}.** {NOTE}\n\n{}",
@@ -188,6 +228,7 @@ pub(crate) fn brief(core: &Core, agent_id: &str, task: Option<&str>) -> Option<S
 
 pub(crate) fn after_compaction(core: &Core, agent_id: &str) -> Option<String> {
     let project = core.names().get(agent_id)?.project;
+    let is_chief = crate::server::chief::is_chief(core, agent_id);
     let mut rules = Vec::new();
     let mut notes = Vec::new();
     let personal_lines = {
@@ -232,10 +273,13 @@ pub(crate) fn after_compaction(core: &Core, agent_id: &str) -> Option<String> {
         .map(|decision| format_decision(&decision, None))
         .collect();
     if !pinned_decisions.is_empty() {
-        sections.push(format!(
-            "Pinned decisions:\n{}",
-            pinned_decisions.join("\n")
-        ));
+        let capped = cap_lines(
+            pinned_decisions,
+            MAX_DECISIONS,
+            MAX_DECISIONS_SECTION_CHARS,
+            more_decisions_hint,
+        );
+        sections.push(format!("Pinned decisions:\n{}", capped.join("\n")));
     }
     if let Some(goal) = board::briefing::goal_for(core, agent_id) {
         let (agent_rules, person_rules): (Vec<_>, Vec<_>) = board::goal::rules(core, &goal)
@@ -260,6 +304,12 @@ pub(crate) fn after_compaction(core: &Core, agent_id: &str) -> Option<String> {
         }
     }
     if !notes.is_empty() {
+        let (max_count, max_chars) = if is_chief {
+            (MAX_CHIEF_AGENT_NOTES, MAX_CHIEF_AGENT_NOTES_CHARS)
+        } else {
+            (MAX_AFTER_COMPACT_NOTES, MAX_AFTER_COMPACT_NOTES_CHARS)
+        };
+        let notes = cap_lines(notes, max_count, max_chars, more_notes_hint);
         sections.push(format!("{AGENT_NOTES}\n{}", notes.join("\n")));
     }
     (!sections.is_empty()).then(|| {
@@ -279,6 +329,7 @@ pub(crate) fn for_chat(core: &Core, cwd: &Path) -> Option<String> {
         read: String::new(),
         task: String::new(),
         on_board: Vec::new(),
+        is_chief: true,
     };
     Some(format!("{HEADING}\n\n{NOTE}\n\n{}", body(core, reader)?))
 }
@@ -294,6 +345,8 @@ struct Reader {
     task: String,
     /// Where its goal and its own card stand, which lead the brief.
     on_board: Vec<String>,
+    /// Whether this brief goes to `@Chief` or a top-level chat rather than a task worker.
+    is_chief: bool,
 }
 
 fn body(core: &Core, reader: Reader) -> Option<String> {
@@ -303,9 +356,11 @@ fn body(core: &Core, reader: Reader) -> Option<String> {
         read,
         task,
         on_board,
+        is_chief,
     } = reader;
     let fresh_since = epoch_ms().saturating_sub(FRESH_MS);
-    let fts_knowledge: HashSet<u64> = if read.trim().is_empty() {
+    let has_read = !read.trim().is_empty();
+    let fts_knowledge: HashSet<u64> = if !has_read {
         HashSet::new()
     } else {
         super::search_index(
@@ -313,19 +368,33 @@ fn body(core: &Core, reader: Reader) -> Option<String> {
             &project,
             Some(EntryKind::Knowledge),
             &read,
-            MAX_KNOWLEDGE,
+            MAX_FTS_KNOWLEDGE,
+        )
+        .into_iter()
+        .map(|hit| hit.id)
+        .collect()
+    };
+    let fts_rules: HashSet<u64> = if !has_read {
+        HashSet::new()
+    } else {
+        super::search_index(
+            core,
+            &project,
+            Some(EntryKind::Rule),
+            &read,
+            MAX_WORKER_AGENT_NOTES,
         )
         .into_iter()
         .map(|hit| hit.id)
         .collect()
     };
     let (mut rules, mut knowledge, mut testing) = (Vec::new(), Vec::new(), Vec::new());
-    let mut notes = Vec::new();
-    let room_for_note = |notes: &Vec<String>| notes.len() < MAX_AGENT_NOTES;
+    let mut priority_notes = Vec::new();
+    let mut general_notes = Vec::new();
     let personal_lines = {
         let state = core.memory().state.locked();
         let personal = collect_personal(&state, Some(fresh_since));
-        notes.extend(personal.agent_notes);
+        priority_notes.extend(personal.agent_notes);
         testing.extend(personal.testing);
         let included_personal_knowledge = personal.included_knowledge;
         for held in state.applying(&project) {
@@ -334,8 +403,11 @@ fn body(core: &Core, reader: Reader) -> Option<String> {
                     continue;
                 }
                 if rule.learned.agent.is_some() {
-                    if room_for_note(&notes) {
-                        notes.push(agent_note(rule.id, &rule.text, &rule.learned));
+                    let line = agent_note(rule.id, &rule.text, &rule.learned);
+                    if rule.pinned || fts_rules.contains(&rule.id) {
+                        priority_notes.push(line);
+                    } else {
+                        general_notes.push(line);
                     }
                 } else if rules.len() < MAX_RULES {
                     rules.push(format!(
@@ -358,21 +430,25 @@ fn body(core: &Core, reader: Reader) -> Option<String> {
                 {
                     continue;
                 }
-                let named = known.pinned
-                    || known.about.is_empty()
-                    || fts_knowledge.contains(&known.id)
-                    || known
+                let is_agent_note = known.learned.agent.is_some() && !known.pinned;
+                let about_match = has_read
+                    && known
                         .about
                         .iter()
                         .any(|about| names(&read, &about.to_lowercase()));
+                let named = if is_agent_note {
+                    has_read && (about_match || fts_knowledge.contains(&known.id))
+                } else {
+                    known.pinned
+                        || known.about.is_empty()
+                        || fts_knowledge.contains(&known.id)
+                        || about_match
+                };
                 if !named {
                     continue;
                 }
-                if known.learned.agent.is_some() && !known.pinned {
-                    if !room_for_note(&notes) {
-                        continue;
-                    }
-                    notes.push(agent_note(known.id, &known.text, &known.learned));
+                if is_agent_note {
+                    priority_notes.push(agent_note(known.id, &known.text, &known.learned));
                 } else {
                     if knowledge.len() >= MAX_KNOWLEDGE {
                         continue;
@@ -415,9 +491,7 @@ fn body(core: &Core, reader: Reader) -> Option<String> {
             .into_iter())
         .partition(|rule| rule.learned.agent.is_some());
         for rule in agents_rules {
-            if room_for_note(&notes) {
-                notes.push(agent_note(rule.id, &rule.text, &rule.learned));
-            }
+            priority_notes.push(agent_note(rule.id, &rule.text, &rule.learned));
         }
         let goal_rules: Vec<String> = (persons_rules.into_iter())
             .take(MAX_RULES)
@@ -436,7 +510,15 @@ fn body(core: &Core, reader: Reader) -> Option<String> {
     if !decisions.is_empty() {
         sections.push(format!("Decided:\n{}", decisions.join("\n")));
     }
+    let mut notes = priority_notes;
+    notes.extend(general_notes);
     if !notes.is_empty() {
+        let (max_count, max_chars) = if is_chief {
+            (MAX_CHIEF_AGENT_NOTES, MAX_CHIEF_AGENT_NOTES_CHARS)
+        } else {
+            (MAX_WORKER_AGENT_NOTES, MAX_WORKER_AGENT_NOTES_CHARS)
+        };
+        let notes = cap_lines(notes, max_count, max_chars, more_notes_hint);
         sections.push(format!("{AGENT_NOTES}\n{}", notes.join("\n")));
     }
     if let Some(profiles) = crate::server::browser_profiles::brief_line(core, &project) {
@@ -480,17 +562,25 @@ fn decided(core: &Core, project: &str, goal: Option<u64>, task: &str) -> Vec<Str
     };
     picked.extend(extra);
 
-    let left = standing.len().saturating_sub(picked.len());
-    let mut lines: Vec<String> = picked
-        .iter()
-        .map(|decision| format_decision(decision, goal))
-        .collect();
-    if left > 0 {
-        lines.push(format!(
-            "- {left} more in memory_list (pass query to search)."
-        ));
+    let mut kept = Vec::new();
+    let mut used_chars = 0usize;
+    for decision in picked {
+        if kept.len() >= MAX_DECISIONS {
+            break;
+        }
+        let line = format_decision(decision, goal);
+        let add = line.chars().count() + usize::from(!kept.is_empty());
+        if !kept.is_empty() && used_chars + add > MAX_DECISIONS_SECTION_CHARS {
+            break;
+        }
+        used_chars += add;
+        kept.push(line);
     }
-    lines
+    let left = standing.len().saturating_sub(kept.len());
+    if left > 0 {
+        kept.push(more_decisions_hint(left));
+    }
+    kept
 }
 
 fn fallback_decisions<'a>(
@@ -613,5 +703,84 @@ mod tests {
             .lines
             .iter()
             .any(|line| line.contains("Agent-noted personal preference")));
+    }
+
+    #[test]
+    fn format_decision_omits_why_rationale_and_clips_long_text() {
+        let decision = Decision {
+            id: 388,
+            text: "Ship the 4 Sikemux product token/quota cuts surfaced by @Hakari's audit. "
+                .repeat(4),
+            why: Some("Long multi-paragraph rationale explaining every single measurement and alternative considered over 72 hours.".repeat(4)),
+            goal: None,
+            learned: agent_learned(10),
+            was: None,
+            retired: None,
+            restored: None,
+            asked: None,
+            holder: None,
+            pinned: true,
+            supersedes: None,
+            superseded_by: None,
+        };
+        let line = format_decision(&decision, None);
+        assert!(line.starts_with("- #388 [pinned] "), "{line}");
+        assert!(line.ends_with(" (@Otter)"), "{line}");
+        assert!(
+            !line.contains("multi-paragraph rationale"),
+            "brief must omit decision why paragraphs: {line}"
+        );
+        assert!(
+            line.chars().count() <= MAX_DECISION_CHARS + 32,
+            "decision line must stay compact: {} chars",
+            line.chars().count()
+        );
+    }
+
+    #[test]
+    fn cap_lines_enforces_worker_and_chief_char_and_count_budgets() {
+        let long_notes: Vec<String> = (1..=30u64)
+            .map(|id| {
+                agent_note(
+                    id,
+                    &format!("Detailed note #{id} about unrelated GST/Udyam/DUNS/Vault business metadata that repeats across steps. {}", "x".repeat(250)),
+                    &agent_learned(id),
+                )
+            })
+            .collect();
+        for note in &long_notes {
+            assert!(
+                note.chars().count() <= MAX_NOTE_CHARS + 24,
+                "single note exceeded clip: {}",
+                note.chars().count()
+            );
+        }
+
+        let worker = cap_lines(
+            long_notes.clone(),
+            MAX_WORKER_AGENT_NOTES,
+            MAX_WORKER_AGENT_NOTES_CHARS,
+            more_notes_hint,
+        );
+        assert!(worker.len() <= MAX_WORKER_AGENT_NOTES + 1);
+        assert!(worker.last().unwrap().contains("more in memory_list"));
+        let worker_body_chars: usize = worker[..worker.len() - 1]
+            .iter()
+            .map(|line| line.chars().count() + 1)
+            .sum();
+        assert!(
+            worker_body_chars <= MAX_WORKER_AGENT_NOTES_CHARS + 1,
+            "worker agent notes exceeded char budget: {worker_body_chars}"
+        );
+
+        let chief = cap_lines(
+            long_notes,
+            MAX_CHIEF_AGENT_NOTES,
+            MAX_CHIEF_AGENT_NOTES_CHARS,
+            more_notes_hint,
+        );
+        assert!(chief.len() > worker.len());
+        assert!(chief.len() <= MAX_CHIEF_AGENT_NOTES + 1);
+        assert!(chief.last().unwrap().contains("more in memory_list"));
     }
 }
