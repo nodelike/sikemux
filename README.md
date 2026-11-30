@@ -2,7 +2,7 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="brand/wordmark/lockup-white.svg">
-  <img alt="Sikemux" src="brand/wordmark/lockup-black.svg" width="300">
+  <img alt="Sikemux" src="brand/wordmark/lockup-black.svg" width="280">
 </picture>
 
 ### A 30 MB native Rust app for Claude Code, Codex, Antigravity and your whole agent team.
@@ -17,11 +17,11 @@ _Own your software factory._
 [![Native Rust, about 30 MB](https://img.shields.io/badge/native%20Rust-~30%20MB-d97757?logo=rust&logoColor=white)](#why-it-feels-fast)
 [![Discord](https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white)](https://discord.gg/UKfmHpF9kX)
 
-English · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Français](README.fr.md) · [Türkçe](README.tr.md) · [Русский](README.ru.md)
+<sub>English · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Français](README.fr.md) · [Türkçe](README.tr.md) · [Русский](README.ru.md)</sub>
 
-<img src="docs/assets/readme/hero.webp" alt="Sikemux with an Antigravity agent at work, its chief's team in the rail" width="100%">
+<h3><a href="#install"><ins>Download Sikemux</ins></a> &nbsp;·&nbsp; <a href="https://docs.sikemux.com"><ins>Docs →</ins></a> &nbsp;·&nbsp; <a href="https://sikemux.com/?utm_source=github&utm_medium=readme"><ins>sikemux.com</ins></a></h3>
 
-[sikemux.com](https://sikemux.com/?utm_source=github&utm_medium=readme) · [Docs](https://docs.sikemux.com) · [Download](https://github.com/nodelike/sikemux/releases/latest) · [Discord](https://discord.gg/UKfmHpF9kX)
+<img src="docs/assets/readme/hero.webp" alt="Sikemux with @Chief orchestrating parallel agents across worktrees on a native GPU-rendered Rust workbench" width="100%">
 
 </div>
 
@@ -41,33 +41,102 @@ English · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [한�
 </tr>
 </table>
 
-<p align="center">Each runs on its own native driver, signed in with your own plan. OpenCode brings the models of every provider it supports, free ones included, and any other ACP agent can be added by hand.</p>
+<p align="center">Each runs on its own native driver, signed in with your own plan. OpenCode brings every provider it supports, free models included, and any other ACP agent can be added by hand.</p>
 
-## See it work
+## Features
 
-### Hand a chat to another agent
-
-Out of Claude? The same chat carries on in Gemini, Codex or any other, with its context.
-
-<img src="docs/assets/readme/handoff.webp" alt="A Claude chat handed to Gemini 4 Neon, which carries on the fix" width="100%">
-
-### Limits across accounts
-
-Session and weekly use for every plan you've added, so work moves before a wall.
-
-<img src="docs/assets/readme/limits.webp" alt="Claude, Codex and Antigravity limits across three accounts" width="100%">
-
-### On the MacBook notch
-
-Agents at work, asks and permissions wait on the island, one click from an answer.
-
-<img src="docs/assets/readme/notch.webp" alt="The notch island: agents working, asks waiting, a permission, a finished run" width="100%">
-
-### Native phone apps
-
-Every host, chat and ask in your pocket, answered with a tap.
-
-<img src="docs/assets/readme/phones.webp" alt="Sikemux on iPhone: the team, a device, a chat and a page" width="100%">
+<table>
+<tr>
+<td width="44%" valign="middle">
+<h3>Chief &amp; Agent Fleet</h3>
+<p>Hand <code>@Chief</code> a goal and let it split the work across parallel workers in isolated git worktrees. Follow every branch, tool call, and status in one live rail tree, or jump straight into any worker's chat.</p>
+<p><a href="https://docs.sikemux.com/agents/chats/#chief">Docs →</a></p>
+</td>
+<td width="56%" valign="middle">
+<a href="https://docs.sikemux.com/agents/chats/#chief"><img src="docs/assets/readme/fleet.webp" alt="@Chief orchestrating parallel Claude, Codex, and Antigravity workers in the live rail tree beside an active chat" width="100%"></a>
+</td>
+</tr>
+<tr>
+<td width="44%" valign="middle">
+<h3>Hand Off Across Agents</h3>
+<p>Hit a rate limit mid-fix or want another model's take? Hand the live conversation from Claude to Gemini, Codex, or OpenCode with full context intact—right inside the same thread.</p>
+<p><a href="https://docs.sikemux.com/agents/chats/#handing-a-chat-to-another-agent">Docs →</a></p>
+</td>
+<td width="56%" valign="middle">
+<a href="https://docs.sikemux.com/agents/chats/#handing-a-chat-to-another-agent"><img src="docs/assets/readme/handoff.webp" alt="A live chat showing a Context handoff divider from claude-opus-5-5 to Gemini 4 Neon continuing the fix" width="100%"></a>
+</td>
+</tr>
+<tr>
+<td width="44%" valign="middle">
+<h3>Every Harness &amp; Live Limits</h3>
+<p>Watch live session and weekly quota bars across every Personal, Work, and Team account you've added—Claude, Codex, Antigravity, and more—so work shifts before hitting a wall.</p>
+<p><a href="https://docs.sikemux.com/agents/accounts/#limits">Limits</a> · <a href="https://docs.sikemux.com/agents/supported/">Supported Agents →</a></p>
+</td>
+<td width="56%" valign="middle">
+<a href="https://docs.sikemux.com/agents/accounts/#limits"><img src="docs/assets/readme/limits.webp" alt="Live session and weekly quota bars across Personal, Work, Team Claude accounts, Codex, and Antigravity" width="100%"></a>
+</td>
+</tr>
+<tr>
+<td width="44%" valign="middle">
+<h3>Desk Browser &amp; Profiles</h3>
+<p>Every agent gets a native WebKit desk browser with separate signed-in profiles for Work, Personal, and QA. Agents drive tabs in parallel, read console and network logs, and never ask you to re-login.</p>
+<p><a href="https://docs.sikemux.com/browser/desk-tabs/">Desk Tabs</a> · <a href="https://docs.sikemux.com/browser/agents-and-pages/">Docs →</a></p>
+</td>
+<td width="56%" valign="middle">
+<a href="https://docs.sikemux.com/browser/desk-tabs/"><img src="docs/assets/readme/browser.webp" alt="Browser profiles settings with isolated Default, Work, Personal, and Staging QA profiles and per-profile agent access rules" width="100%"></a>
+</td>
+</tr>
+<tr>
+<td width="44%" valign="middle">
+<h3>Encrypted Vault (Blind-Fill)</h3>
+<p>Store logins, 2FA codes, API keys, cards, and 1Password <code>op://</code> references encrypted on your host. Agents blind-fill forms through your approval gate without ever seeing the raw secret. <em>(Nightly builds)</em></p>
+<p><a href="https://docs.sikemux.com/browser/agents-and-pages/#the-vault">The Vault</a> · <a href="https://docs.sikemux.com/agents/secrets/">1Password →</a></p>
+</td>
+<td width="56%" valign="middle">
+<a href="https://docs.sikemux.com/browser/agents-and-pages/#the-vault"><img src="docs/assets/readme/vault.webp" alt="Encrypted Vault storing 1Password references, sealed deploy keys, and masked logins that agents blind-fill without reading" width="100%"></a>
+</td>
+</tr>
+<tr>
+<td width="44%" valign="middle">
+<h3>Connectors &amp; Production Gates</h3>
+<p>Native tools for AWS, GitHub, GitLab, Bitbucket, Cloudflare, Jira, Linear, Slack, Vercel, SigNoz, Rundeck, and your databases—using your own sign-in, with Playbook approval gates on production writes.</p>
+<p><a href="https://docs.sikemux.com/agents/connectors/">Connectors</a> · <a href="https://docs.sikemux.com/agents/playbook/#places">Production Gates →</a></p>
+</td>
+<td width="56%" valign="middle">
+<a href="https://docs.sikemux.com/agents/connectors/"><img src="docs/assets/readme/connectors.webp" alt="Connectors panel with AWS, Bitbucket, Cloudflare, Database, Forgejo, and 14 native service integrations" width="100%"></a>
+</td>
+</tr>
+<tr>
+<td width="44%" valign="middle">
+<h3>Interactive Artifacts</h3>
+<p>Agents build live HTML dashboards, architecture diagrams, latency charts, and visual UI mockups right in a desk tab—compare options side by side, pin what matters, or share with a link.</p>
+<p><a href="https://docs.sikemux.com/browser/agents-and-pages/#artifacts">Docs →</a></p>
+</td>
+<td width="56%" valign="middle">
+<a href="https://docs.sikemux.com/browser/agents-and-pages/#artifacts"><img src="docs/assets/readme/artifacts.webp" alt="An interactive three-option UI mockup artifact opened in a Sikemux tab with Keep and Share controls" width="100%"></a>
+</td>
+</tr>
+<tr>
+<td width="44%" valign="middle">
+<h3>MacBook Notch Island</h3>
+<p>Live agent activity, waiting asks, and one-click permission approvals sit right in your MacBook notch—allow a command or answer a question from any app without breaking flow.</p>
+<p><a href="https://docs.sikemux.com/agents/chats/#when-the-agent-asks-you-something">Docs →</a></p>
+</td>
+<td width="56%" valign="middle">
+<a href="https://docs.sikemux.com/agents/chats/#when-the-agent-asks-you-something"><img src="docs/assets/readme/notch.webp" alt="The MacBook notch island showing an agent permission prompt with Deny, Always allow, and Allow buttons over the desktop" width="100%"></a>
+</td>
+</tr>
+<tr>
+<td width="44%" valign="middle">
+<h3>Native Phone Apps &amp; Multi-Host</h3>
+<p>Link your Mac, Linux servers, and SSH hosts into one workspace. Get pinged on native iPhone and Android apps when an agent needs a call, inspect artifacts, and keep shipping from your pocket.</p>
+<p><a href="https://apps.apple.com/app/sikemux/id6819588876">iOS App Store</a> · <a href="https://docs.sikemux.com/getting-started/phone/">Phone</a> · <a href="https://docs.sikemux.com/getting-started/hosts/">Hosts →</a></p>
+</td>
+<td width="56%" valign="middle">
+<a href="https://docs.sikemux.com/getting-started/phone/"><img src="docs/assets/readme/phones.webp" alt="Native iPhone app showing live @Chief production approval calls centered over the multi-host desktop workspace" width="100%"></a>
+</td>
+</tr>
+</table>
 
 ## Install
 
@@ -98,23 +167,15 @@ The same line installs on a Mac. On a headless server, install just the core wit
 
 ## Why it feels fast
 
-- **Native, not a browser in a box.** Rust drawn on the GPU, about 30 MB to download, no Electron and no bundled Chromium.
-- **Nothing stops when you quit.** Terminals, agents and processes keep running in the core and come back where you left them.
-- **Any machine.** Run chats and terminals on any host on your account. Turn an SSH host into one in a click.
-
-## What else is in the box
-
-- **Agents that see your work.** `@` an agent, `#` an issue, `!` a PR, `+` a file, `&` something from the stash, hand over a terminal selection or a log. Give a chat its own worktree.
-- **Your tools, already wired.** GitHub, GitLab, Jira, Linear, Slack, Vercel, AWS, your databases. Sign in once; every agent can use them.
-- **A browser on every desk.** Each agent opens, tests and shows pages in its own tabs.
-- **Fill forms without sharing secrets.** The Vault keeps logins, API keys, 2FA codes, cards and documents encrypted on your host and fills them into pages without the agent seeing them. In nightly builds for now.
-- **A real editor around it.** Code editor, terminals, Git and search, with 450+ themes.
+- **Native Rust, not a browser in a box.** GPU-rendered with GPUI, about 30 MB to download—no Electron, no bundled Chromium, and stays snappy with dozens of agents streaming at once.
+- **Nothing stops when you quit.** Terminals, agents, and dev processes keep running in the background core and come right back where you left them.
+- **A real workbench around it.** Native code editor, terminals, Git diffing, project search, `@` agent / `#` issue / `!` PR / `+` file mentions, and 450+ themes—all without leaving the window.
 
 ## Is it free?
 
-Yes. Sikemux is free and MIT-licensed, and it needs no account on your own computer. It runs the Claude Code, Codex and other subscriptions you already pay for, or free models if you have none. We don't resell models or take a cut.
+Yes. Sikemux is free and MIT-licensed, and needs no account on your own computer. It runs the Claude Code, Codex, Antigravity, and other subscriptions you already pay for—or free models if you have none. We don't resell models or take a cut.
 
-**How does it stay alive?** Nothing is for sale today. Sikemux is built by people who use it all day. If we charge later, it will be for things that cost us money to run, such as a machine we host for your agents, sync between your computers, and team features. The app you download stays free and MIT, and the licence means nobody can take that back, us included.
+**How does it stay alive?** Nothing is for sale today. Sikemux is built by people who use it all day. If we charge later, it will be for things that cost us money to run, such as hosted agent machines, sync between your computers, and team features. The app you download stays free and MIT, and the license means nobody can take that back, us included.
 
 ## Build from source
 
