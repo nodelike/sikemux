@@ -22,6 +22,7 @@ const OTHERS = [`^/private/tmp/u${'[A-Za-z0-9]'.repeat(6)}(/|$)`, '^/private/tmp
 const SIKEMUX_SOCKETS = ['.config/sikemux', 'Library/Application Support/com.nodelike.sikemux'].map((path) => join(HOME, path));
 const MAC = platform() === 'darwin';
 export const CLAUDE = claudeBinary();
+export const AGY = agyBinary();
 export const DEFAULT_SHELL = existsSync('/bin/zsh') ? '/bin/zsh' : '/bin/bash';
 export const AUTHOR = { GIT_AUTHOR_NAME: 'nodelike', GIT_AUTHOR_EMAIL: 'dev@example.com', GIT_COMMITTER_NAME: 'nodelike', GIT_COMMITTER_EMAIL: 'dev@example.com' };
 
@@ -46,6 +47,16 @@ function claudeBinary() {
     return execFileSync('mise', ['which', 'claude'], { encoding: 'utf8' }).trim();
   } catch {
     return realpathSync(execFileSync('which', ['claude'], { encoding: 'utf8' }).trim());
+  }
+}
+
+function agyBinary() {
+  const local = join(HOME, '.local/bin/agy');
+  if (existsSync(local)) return realpathSync(local);
+  try {
+    return realpathSync(execFileSync('which', ['agy'], { encoding: 'utf8' }).trim());
+  } catch {
+    return null;
   }
 }
 
@@ -195,7 +206,7 @@ function profile(writable, host, own) {
     '(allow default)',
     `(deny file-write* (subpath ${quote(HOME)}))`,
     `(allow file-write* ${writable.map((path) => `(subpath ${quote(path)})`).join(' ')})`,
-    `(deny file-read* ${PRIVATE.map((path) => `(subpath ${quote(join(HOME, path))})`).join(' ')})`,
+    `(deny file-read* ${PRIVATE.map((path) => `(subpath ${quote(join(HOME, path))})`).join(' ')} (regex #"^${HOME.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/\\.gemini"))`,
     '(allow file-read-metadata)',
     `(allow file-read* (subpath ${quote(join(EVAL, 'lib'))}) (subpath ${quote(join(EVAL, 'rivals'))}))`,
     `(deny process-exec ${[...new Set(NEVER_RUN.flatMap((path) => (existsSync(path) ? [path, realpathSync(path)] : [])))].map((path) => `(literal ${quote(path)})`).join(' ')})`,

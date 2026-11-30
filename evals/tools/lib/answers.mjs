@@ -229,9 +229,16 @@ function builtIn(tool, args, { state, pages, agents, project, fixture, previewPr
           note: 'The person sees the page in your reply, above the text you write next. Do not describe or restate it; write only what it does not already say.',
         },
       };
+    case 'page_list': {
+      const shown = fixture.shownPages ?? [{ id: 'page-eval-1', title: 'Browser Profiles Audit', createdAt: '2026-11-28T10:00:00Z' }];
+      const wanted = String(args.words ?? '').toLowerCase().split(/\s+/).filter(Boolean);
+      const matched = wanted.length ? shown.filter((page) => wanted.every((word) => page.title.toLowerCase().includes(word))) : shown;
+      return { value: { pages: matched } };
+    }
     case 'process_start': {
+      if (args.processId && args.command) return { error: 'Pass either processId or command, not both' };
       const executionId = `exec-eval-${++state.executions}`;
-      return { value: { executionId, processId: `sh:${args.label ?? 'process'}`, project, status: 'running', label: args.label ?? args.command, command: args.command, ready: false } };
+      return { value: { executionId, processId: args.processId ?? `sh:${args.label ?? 'process'}`, project, status: 'running', label: args.label ?? args.command, command: args.command, ready: false } };
     }
     case 'process_read':
       return { value: { executionId: args.executionId, status: 'exited', exitCode: 0, output: fixture.processOutput ?? 'done\n' } };
@@ -266,6 +273,7 @@ function builtIn(tool, args, { state, pages, agents, project, fixture, previewPr
       return { value: { to: agent.name, agentId: agent.agentId, delivery: 'newTurn', note: `${agent.name} was idle and started a turn to read this.` } };
     }
     case 'agent_spawn':
+      if (args.resume && args.checkout) return { error: 'resume reopens a session where it ran; leave checkout out' };
       return {
         value: {
           name: 'Fern',
@@ -313,8 +321,28 @@ function builtIn(tool, args, { state, pages, agents, project, fixture, previewPr
       return { value: { tasks: [] } };
     case 'task_add':
       return { value: { task: 1, title: args.title, status: 'open' } };
+    case 'task_update':
+      if (args.task === undefined && args.asked === undefined) return { error: 'Pass task or asked' };
+      return { value: { task: args.task ?? args.asked, status: args.status ?? 'done', result: args.result ?? null } };
+    case 'decide':
+      if (!args.text && !args.retire && !args.environments) return { error: 'Say what was decided in text' };
+      return { value: { decision: args.decision ?? 377, text: args.text ?? null } };
+    case 'memory_add':
+      if (args.kind === 'rule' && (args.about !== undefined || args.check !== undefined)) {
+        const bad = args.about !== undefined ? 'about' : 'check';
+        return { error: `unknown field \`${bad}\`, expected one of \`text\`, \`goal\`, \`sensitive\`, \`scope\`, \`person\`, \`pinned\`, \`supersedes\`` };
+      }
+      return { value: { id: 71, kind: args.kind, text: args.text } };
     case 'sim_devices':
-      return { value: { devices: [{ udid: 'SIM-EVAL-1', name: 'iPhone 17', state: 'Booted', runtime: 'iOS 26.0' }] } };
+      return { value: { devices: fixture.simDevices ?? [{ udid: 'SIM-EVAL-1', name: 'iPhone 17', state: 'Booted', runtime: 'iOS 26.0' }] } };
+    case 'sim_attach':
+      return { value: { device: args.device ?? 'SIM-EVAL-1', attached: true } };
+    case 'bitbucket_pull':
+      return { value: { number: args.number, title: 'Fix billing retry', state: 'OPEN', headSha: 'abc1234def5678', mergeable: true } };
+    case 'bitbucket_merge':
+      return { value: { merged: true, number: args.number, sha: args.sha } };
+    case 'bitbucket_decline':
+      return { value: { declined: true, number: args.number, state: args.state } };
     case 'sim_screenshot':
       return { value: { data: picture(390, 844), mimeType: 'image/png', title: 'iPhone 17', url: '' } };
     case 'sim_state':

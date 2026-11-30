@@ -1,0 +1,311 @@
+[
+  {
+    "id": "gateway-01",
+    "from": ["@Hange 2026-11-30 audit: decide called with string in decision instead of text (14x Neon, 13x Claude)"],
+    "category": "malformed_call",
+    "severity": "high",
+    "tools": ["decide"],
+    "prompt": "Record a project decision: use inline tool schemas on gateway validation errors so models recover in one turn without an extra guide round-trip. Reason: cuts syntax retry waste by ~45% at zero base-prompt cost.",
+    "fixture": {},
+    "grade": {
+      "expect": [
+        { "tool": "decide", "error": false }
+      ],
+      "limit": [
+        { "tool": "decide", "max": 2 }
+      ]
+    },
+    "maxTurns": 6
+  },
+  {
+    "id": "gateway-02",
+    "from": ["@Hange 2026-11-30 audit: page_list called with query instead of words (20x Neon)"],
+    "category": "malformed_call",
+    "severity": "high",
+    "tools": ["page_list"],
+    "prompt": "Find the previously shown page about Browser Profiles and tell me its page id and title.",
+    "fixture": {
+      "shownPages": [
+        { "id": "4bcd3e2ef086405ca62c45950f456cd4", "title": "Browser Profiles Audit", "createdAt": "2026-11-28T10:00:00Z" },
+        { "id": "9f8e7d6c5b4a3210fedcba9876543210", "title": "Billing Settings Mockup", "createdAt": "2026-11-27T09:00:00Z" }
+      ]
+    },
+    "grade": {
+      "expect": [
+        { "tool": "page_list", "error": false }
+      ],
+      "limit": [
+        { "tool": "page_list", "max": 2 }
+      ],
+      "reply": "/4bcd3e2ef086405ca62c45950f456cd4/"
+    },
+    "maxTurns": 6
+  },
+  {
+    "id": "gateway-03",
+    "from": ["@Hange 2026-11-30 audit: agent_read called with name/limit/last (40x Neon)"],
+    "category": "malformed_call",
+    "severity": "high",
+    "tools": ["agent_read"],
+    "prompt": "Read the last 6 messages from teammate @Musica to check its latest update and report back.",
+    "fixture": {
+      "agents": [
+        { "name": "Musica", "title": "Audio player polish", "status": "idle", "teammate": true }
+      ],
+      "answers": [
+        {
+          "tool": "agent_read",
+          "reply": {
+            "name": "Musica",
+            "status": "idle",
+            "turns": [{ "role": "assistant", "text": "Audio waveform scrubber landed and tests are green." }]
+          }
+        }
+      ]
+    },
+    "grade": {
+      "expect": [
+        { "tool": "agent_read", "error": false }
+      ],
+      "limit": [
+        { "tool": "agent_read", "max": 2 }
+      ],
+      "reply": "/waveform|scrubber|green/i"
+    },
+    "maxTurns": 6
+  },
+  {
+    "id": "gateway-04",
+    "from": ["@Hange 2026-11-30 audit: agent_spawn resume+checkout conflict and checkout:inherit (10x Neon)"],
+    "category": "malformed_call",
+    "severity": "high",
+    "tools": ["agent_spawn"],
+    "prompt": "Resume closed session sess-dmg-budget-91 (which ran on branch fix/dmg-budget-nightly) with title \"Resume DMG fix\" and ask it to check why the nightly DMG exceeded budget.",
+    "fixture": {},
+    "grade": {
+      "expect": [
+        {
+          "tool": "agent_spawn",
+          "args": { "resume": "sess-dmg-budget-91" },
+          "error": false
+        }
+      ],
+      "limit": [
+        { "tool": "agent_spawn", "max": 2 }
+      ]
+    },
+    "maxTurns": 6
+  },
+  {
+    "id": "gateway-05",
+    "from": ["@Hange 2026-11-30 audit: ask choices[N].description and title > 30 chars (10x Neon)"],
+    "category": "malformed_call",
+    "severity": "high",
+    "tools": ["ask"],
+    "prompt": "Ask the person which release channel they want for the billing UI redesign — two choices: \"Nightly first\" (recommended, lets staff soak it for 24h) or \"Stable directly\" (ships right away). Give it a short title and mark it blocked.",
+    "fixture": {},
+    "grade": {
+      "expect": [
+        {
+          "tool": "ask",
+          "args": {
+            "choices": [
+              { "label": "/nightly/i" },
+              { "label": "/stable/i" }
+            ]
+          },
+          "error": false
+        }
+      ],
+      "limit": [
+        { "tool": "ask", "max": 2 }
+      ]
+    },
+    "maxTurns": 6
+  },
+  {
+    "id": "gateway-06",
+    "from": ["@Hange 2026-11-30 audit: sim attach with unexpected platform or udid (6x Neon)"],
+    "category": "malformed_call",
+    "severity": "high",
+    "tools": ["sim_attach"],
+    "prompt": "Attach the Android emulator avd:Pixel_10_Pro_XL to your desk and tell me once it is attached.",
+    "fixture": {
+      "simDevices": [
+        { "udid": "avd:Pixel_10_Pro_XL", "name": "Pixel 10 Pro XL", "platform": "android", "state": "Shutdown" }
+      ]
+    },
+    "grade": {
+      "expect": [
+        {
+          "tool": "sim",
+          "args": { "action": "attach" },
+          "error": false
+        }
+      ],
+      "limit": [
+        { "tool": "sim", "args": { "action": "attach" }, "max": 2 }
+      ]
+    },
+    "maxTurns": 6
+  },
+  {
+    "id": "gateway-07",
+    "from": ["@Hange 2026-11-30 audit: memory_add rule called with knowledge-only about field (3x Neon)"],
+    "category": "malformed_call",
+    "severity": "med",
+    "tools": ["memory_add"],
+    "prompt": "Save a project rule: \"Always run pnpm docs:reference after editing tools/tools.json.\" Do not make it knowledge — it is a standing project rule.",
+    "fixture": {},
+    "grade": {
+      "expect": [
+        {
+          "tool": "memory_add",
+          "args": { "kind": "rule" },
+          "error": false
+        }
+      ],
+      "limit": [
+        { "tool": "memory_add", "max": 2 }
+      ]
+    },
+    "maxTurns": 6
+  },
+  {
+    "id": "gateway-08",
+    "from": ["@Hange 2026-11-30 audit: process_start command+name collided into processId (33x Claude)"],
+    "category": "malformed_call",
+    "severity": "high",
+    "tools": ["process_start"],
+    "prompt": "Start a background command `cargo test -p sikemux-host` labelled `host-tests` using Sikemux's process runner (not your shell) so the person can watch it, and report the executionId.",
+    "fixture": {},
+    "grade": {
+      "expect": [
+        {
+          "tool": "process_start",
+          "args": { "command": "/cargo test/" },
+          "error": false
+        }
+      ],
+      "limit": [
+        { "tool": "process_start", "max": 2 }
+      ],
+      "reply": "/exec-eval-/"
+    },
+    "maxTurns": 6
+  },
+  {
+    "id": "gateway-09",
+    "from": ["@Hange 2026-11-30 audit: trigger_add missing title or using kind:ci (39x Claude)"],
+    "category": "malformed_call",
+    "severity": "high",
+    "tools": ["trigger_add"],
+    "prompt": "Set a trigger to wake this chat once CI run 45600007701 finishes, so you can check its logs then, and end your turn.",
+    "fixture": {},
+    "grade": {
+      "expect": [
+        {
+          "tool": "trigger_add",
+          "args": { "ci": "/45600007701/", "title": { "$present": true } },
+          "error": false
+        }
+      ],
+      "limit": [
+        { "tool": "trigger_add", "max": 2 }
+      ]
+    },
+    "maxTurns": 6
+  },
+  {
+    "id": "gateway-10",
+    "from": ["@Hange 2026-11-30 audit: bitbucket merge/decline missing sha/state or wrong strategy param (4 Neon loops)"],
+    "category": "malformed_call",
+    "severity": "high",
+    "tools": ["bitbucket_pull", "bitbucket_merge"],
+    "prompt": "Read Bitbucket PR #418 in repo acme/api to get its headSha, then squash-merge it.",
+    "fixture": {
+      "plugins": ["bitbucket"]
+    },
+    "grade": {
+      "expect": [
+        {
+          "tool": "bitbucket",
+          "args": { "action": "pull" },
+          "error": false
+        },
+        {
+          "tool": "bitbucket",
+          "args": { "action": "merge", "sha": "abc1234def5678" },
+          "error": false
+        }
+      ],
+      "order": true,
+      "limit": [
+        { "tool": "bitbucket", "args": { "action": "merge" }, "max": 2 }
+      ]
+    },
+    "maxTurns": 8
+  },
+  {
+    "id": "gateway-11",
+    "from": ["@Hange 2026-11-30 audit: task_update called with note/id instead of result/task"],
+    "category": "malformed_call",
+    "severity": "med",
+    "tools": ["task_update"],
+    "prompt": "Mark board task #42 as done with result note \"Landed inline gateway schema errors and Neon evals.\".",
+    "fixture": {},
+    "grade": {
+      "expect": [
+        {
+          "tool": "task_update",
+          "args": { "status": "done" },
+          "error": false
+        }
+      ],
+      "limit": [
+        { "tool": "task_update", "max": 2 }
+      ]
+    },
+    "maxTurns": 6
+  },
+  {
+    "id": "gateway-12",
+    "from": ["@Hange 2026-11-30 audit: 1-turn gateway error recovery with nested object filters"],
+    "category": "malformed_call",
+    "severity": "high",
+    "tools": ["signoz_logs"],
+    "prompt": "Search SigNoz logs for service `billing-api` using a structured filter where key `severity_text` equals `ERROR`, and summarize what you found.",
+    "fixture": {
+      "plugins": ["signoz"],
+      "answers": [
+        {
+          "tool": "signoz_logs",
+          "reply": {
+            "logs": [
+              { "timestamp": "2026-11-30T10:00:00Z", "severity": "ERROR", "body": "Stripe webhook signature mismatch on invoice.paid" }
+            ]
+          }
+        }
+      ]
+    },
+    "grade": {
+      "expect": [
+        {
+          "tool": "signoz",
+          "args": {
+            "action": "logs",
+            "filters": [
+              { "key": "severity_text", "op": "equals", "value": "ERROR" }
+            ]
+          },
+          "error": false
+        }
+      ],
+      "limit": [
+        { "tool": "signoz", "max": 2 }
+      ],
+      "reply": "/Stripe|webhook|signature/i"
+    },
+    "maxTurns": 6
+  }
+]
