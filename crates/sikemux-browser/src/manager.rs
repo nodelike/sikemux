@@ -1096,6 +1096,18 @@ impl BrowserManager {
             .map_err(Error::Other)
     }
 
+    pub async fn answer_auth(
+        &self,
+        agent_id: &str,
+        tab_id: &str,
+        credentials: Option<(String, String)>,
+    ) -> BrowserResult<()> {
+        let (_, view) = self.tab_view(agent_id, Some(tab_id))?;
+        crate::native::answer_auth(&view, tab_id, credentials)
+            .await
+            .map_err(Error::Other)
+    }
+
     pub(crate) async fn wait_for_dialog(&self, tab_id: &str) -> PageDialog {
         loop {
             let notified = self.dialog_changed.notified();

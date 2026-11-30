@@ -300,6 +300,129 @@ fn hold_dialog(
     tab.events.dialog(Some(described));
 }
 
+/// WebKit wraps `NSURLAuthenticationChallenge` in `WKNSURLAuthenticationChallenge` (`WKObject`,
+/// an `NSProxy` subclass) which forwards selectors via `forwardingTargetForSelector:`. In debug
+/// builds `objc2` checks `class_getInstanceMethod` before sending, so unwrap the proxy target first.
+fn unwrap_auth_challenge(
+    challenge: &NSURLAuthenticationChallenge,
+) -> &NSURLAuthenticationChallenge {
+    let obj: &AnyObject = challenge;
+    if obj.class().instance_method(sel!(protectionSpace)).is_none()
+        && obj
+            .class()
+            .instance_method(sel!(forwardingTargetForSelector:))
+            .is_some()
+    {
+        // SAFETY: `WKObject` implements `forwardingTargetForSelector:` returning the live
+        // underlying `NSURLAuthenticationChallenge` for the duration of the callback.
+        let target: *const NSURLAuthenticationChallenge =
+            unsafe { msg_send![obj, forwardingTargetForSelector: sel!(protectionSpace)] };
+        // SAFETY: `target` is either null or points to the live Obj-C object returned above.
+        if let Some(real) = unsafe { target.as_ref() } {
+            return real;
+        }
+    }
+    challenge
+}
+
+pub(super) fn handle_auth_challenge(
+    tab_id: &str,
+    events: &Arc<dyn TabEvents>,
+    challenge: &NSURLAuthenticationChallenge,
+    handler: &block2::DynBlock<dyn Fn(NSURLSessionAuthChallengeDisposition, *mut NSURLCredential)>,
+) {
+    let challenge = unwrap_auth_challenge(challenge);
+    let space = challenge.protectionSpace();
+    let method = space.authenticationMethod();
+    // SAFETY: Apple's Foundation authentication method constants are immutable static NSStrings.
+    let scheme = unsafe {
+        if *method == *NSURLAuthenticationMethodHTTPBasic {
+            "basic"
+        } else if *method == *NSURLAuthenticationMethodHTTPDigest {
+            "digest"
+        } else {
+            handler.call((
+                NSURLSessionAuthChallengeDisposition::PerformDefaultHandling,
+                std::ptr::null_mut(),
+            ));
+            return;
+        }
+    };
+    if !events.accepts_auth_challenges() {
+        handler.call((
+            NSURLSessionAuthChallengeDisposition::PerformDefaultHandling,
+            std::ptr::null_mut(),
+        ));
+        return;
+    }
+
+    let host = space.host().to_string();
+    let port = u16::try_from(space.port()).ok().filter(|&p| p > 0);
+    let realm = space
+        .realm()
+        .map(|r| r.to_string())
+        .filter(|r| !r.is_empty());
+    let is_proxy = space.isProxy();
+    let previous_failures = u32::try_from(challenge.previousFailureCount()).unwrap_or(0);
+    let proposed_username = challenge
+        .proposedCredential()
+        .and_then(|cred| cred.user())
+        .map(|user| user.to_string())
+        .filter(|user| !user.is_empty());
+
+    let described = AuthChallenge {
+        scheme,
+        host,
+        port,
+        realm,
+        is_proxy,
+        previous_failures,
+    };
+    let done = handler.copy();
+    let pending = PendingAuth {
+        challenge: described,
+        proposed_username,
+        answer: Some(Box::new(move |reply| match reply {
+            AuthReply::Use(username, password) => {
+                let cred = NSURLCredential::credentialWithUser_password_persistence(
+                    &NSString::from_str(username),
+                    &NSString::from_str(password),
+                    NSURLCredentialPersistence::ForSession,
+                );
+                done.call((
+                    NSURLSessionAuthChallengeDisposition::UseCredential,
+                    Retained::as_ptr(&cred) as *mut NSURLCredential,
+                ));
+            }
+            AuthReply::Cancel => {
+                done.call((
+                    NSURLSessionAuthChallengeDisposition::PerformDefaultHandling,
+                    std::ptr::null_mut(),
+                ));
+            }
+            AuthReply::Abort => {
+                done.call((
+                    NSURLSessionAuthChallengeDisposition::CancelAuthenticationChallenge,
+                    std::ptr::null_mut(),
+                ));
+            }
+        })),
+        events: events.clone(),
+    };
+    let shown = pending.page_dialog();
+    let has_js_dialog = OPEN_DIALOGS.with(|open| open.borrow().contains_key(tab_id));
+    let became_front = OPEN_AUTH.with(|open| {
+        let mut open = open.borrow_mut();
+        let queue = open.entry(tab_id.to_owned()).or_default();
+        let was_empty = queue.is_empty();
+        queue.push_back(pending);
+        was_empty
+    });
+    if became_front && !has_js_dialog {
+        events.dialog(Some(shown));
+    }
+}
+
 /// Resolves the tab's pending dialog with `accept` and optional prompt `text`.
 pub fn answer_dialog(tab_id: &str, accept: bool, text: Option<&str>) -> Result<(), String> {
     let pending = OPEN_DIALOGS

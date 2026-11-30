@@ -643,6 +643,14 @@ pub enum VaultResolvedBrowser {
         delivery_mode: VaultDeliveryMode,
     },
     #[serde(rename_all = "camelCase")]
+    Credentials {
+        username: String,
+        password: String,
+        masked_label: String,
+        redaction_tokens: Vec<String>,
+        delivery_mode: VaultDeliveryMode,
+    },
+    #[serde(rename_all = "camelCase")]
     File {
         staged_path: String,
         display_name: String,

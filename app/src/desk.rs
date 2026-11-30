@@ -115,6 +115,7 @@ pub struct Desks {
     page_wanted: Option<(String, Instant)>,
     pub(crate) floating: Option<address::Floating>,
     pub(crate) dialog_prompts: HashMap<String, dialog::PromptField>,
+    pub(crate) dialog_auth: HashMap<String, dialog::AuthFields>,
     /// How each desk's tab strip is scrolled.
     tab_scrolls: std::cell::RefCell<HashMap<String, TabScroll>>,
     /// What the engine tells the window, until the window listens.
@@ -510,6 +511,7 @@ impl Desks {
             page_wanted: None,
             floating: None,
             dialog_prompts: HashMap::new(),
+            dialog_auth: HashMap::new(),
             tab_scrolls: Default::default(),
             hearing,
             told: heard,

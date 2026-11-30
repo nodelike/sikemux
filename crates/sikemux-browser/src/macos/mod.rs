@@ -4,7 +4,7 @@
 //! owns the keyboard. Everything here runs on the main thread.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -27,7 +27,9 @@ use objc2_foundation::{
     NSActivityOptions, NSData, NSDictionary, NSError, NSKeyValueChangeKey,
     NSKeyValueObservingOptions, NSNumber, NSObject, NSObjectNSKeyValueCoding,
     NSObjectNSKeyValueObserverRegistration, NSObjectProtocol, NSPoint, NSProcessInfo, NSRect,
-    NSSize, NSString, NSURLRequest, NSURLResponse, NSURL,
+    NSSize, NSString, NSURLAuthenticationChallenge, NSURLAuthenticationMethodHTTPBasic,
+    NSURLAuthenticationMethodHTTPDigest, NSURLCredential, NSURLCredentialPersistence, NSURLRequest,
+    NSURLResponse, NSURLSessionAuthChallengeDisposition, NSURL,
 };
 use objc2_quartz_core::{kCAFillRuleEvenOdd, CACornerMask, CALayer, CAShapeLayer, CATransaction};
 use objc2_web_kit::{
@@ -63,7 +65,7 @@ pub use store::{clear_data, remove_data_store, save_cookies};
 
 use crate::burst::Burst;
 use crate::documents::DocumentEvent;
-use crate::{BrowserShortcut, Opener, PageDialog, PageLoad, TabEvents, TabStall};
+use crate::{AuthChallenge, BrowserShortcut, Opener, PageDialog, PageLoad, TabEvents, TabStall};
 
 /// The property the tab watches to hear about a page that moved on its own.
 const URL_KEY_PATH: &str = "URL";
@@ -320,7 +322,7 @@ pub fn open(
     }
     let delegate = TabUiDelegate::new(mtm, tab_id.clone(), events.clone());
     let download = TabDownloadDelegate::new(mtm, events.clone());
-    let navigation = TabNavigationDelegate::new(mtm, events.clone(), download);
+    let navigation = TabNavigationDelegate::new(mtm, tab_id.clone(), events.clone(), download);
     let address_observer = AddressObserver::new(mtm, events.clone());
     let watches_responsiveness = webview.respondsToSelector(sel!(_webProcessIsResponsive));
     // SAFETY: main thread. WebKit holds delegates and observers weakly, so the tab keeps
@@ -482,7 +484,7 @@ pub fn swipe_through_history(webview: &WKWebView, allowed: bool) {
 }
 
 pub fn forget(tab_id: &str) {
-    let _ = answer_dialog(tab_id, false, None);
+    dialogs::forget(tab_id);
     TABS.with(|tabs| {
         if let Some(tab) = tabs.borrow_mut().remove(tab_id) {
             scripts::forget(view_key(&tab.webview));

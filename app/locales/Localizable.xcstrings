@@ -2861,6 +2861,7 @@
         }
       }
     },
+    "1 snoozed ask": {},
     "1 step": {
       "localizations": {
         "fr": {
@@ -24597,6 +24598,7 @@
         }
       }
     },
+    "Close other tabs": {},
     "Close session": {
       "localizations": {
         "fr": {
@@ -25065,6 +25067,7 @@
         }
       }
     },
+    "Close unpinned artifacts": {},
     "Close {count} agents?": {
       "localizations": {
         "fr": {
@@ -25585,6 +25588,8 @@
         }
       }
     },
+    "Closed 1 other tab": {},
+    "Closed 1 unpinned artifact": {},
     "Closed as not planned": {
       "localizations": {
         "fr": {
@@ -25845,6 +25850,8 @@
         }
       }
     },
+    "Closed {count} other tabs": {},
+    "Closed {count} unpinned artifacts": {},
     "Cloud": {
       "localizations": {
         "fr": {
@@ -51949,6 +51956,10 @@
         }
       }
     },
+    "Handed back to @{who} · carrying on": {},
+    "Handed over by": {},
+    "Handed over by @{who}": {},
+    "Handed to @{target}": {},
     "Handoff note from the old session": {
       "localizations": {
         "fr": {
@@ -56785,6 +56796,7 @@
         }
       }
     },
+    "Invalid credentials — try again": {},
     "Island": {
       "localizations": {
         "fr": {
@@ -60789,6 +60801,9 @@
         }
       }
     },
+    "Keep in Artifacts": {},
+    "Keep in Artifacts · goes a day after you answer": {},
+    "Keep in Artifacts · goes in {left}": {},
     "Keep in Downloads": {
       "localizations": {
         "fr": {
@@ -61149,110 +61164,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Continuar usando {name}"
-          }
-        }
-      }
-    },
-    "Keep · goes a day after you answer": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Conserver · disparaît un jour après votre réponse"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Conservar · se va un día después de que respondas"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Behalten · verschwindet einen Tag nach deiner Antwort"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "保留 · 你回答一天后移除"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "保持 · 回答の 1 日後に消えます"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "보관 · 답한 하루 뒤에 삭제됩니다"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Сохранить · удалится через день после вашего ответа"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Manter · sai um dia depois que você responder"
-          }
-        }
-      }
-    },
-    "Keep · goes in {left}": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Conserver · disparaît dans {left}"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Conservar · se va en {left}"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Behalten · verschwindet in {left}"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "保留 · {left} 后移除"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "保持 · {left} 後に消えます"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "보관 · {left} 뒤 삭제됩니다"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Сохранить · удалится через {left}"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Manter · sai em {left}"
           }
         }
       }
@@ -61777,6 +61688,9 @@
         }
       }
     },
+    "Kept in Artifacts": {},
+    "Kept in Artifacts while shared": {},
+    "Kept in Artifacts · press to let it go": {},
     "Kept in Sikemux, not in the repository.": {
       "localizations": {
         "fr": {
@@ -62189,110 +62103,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Mantido onde está"
-          }
-        }
-      }
-    },
-    "Kept while it is shared": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Conservé tant qu'il est partagé"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Se conserva mientras esté compartido"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Bleibt erhalten, solange es geteilt ist"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "分享期间持续保留"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "共有中は保持されます"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "공유하는 동안 보관됩니다"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Хранится, пока открыт доступ"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Mantido enquanto estiver compartilhado"
-          }
-        }
-      }
-    },
-    "Kept · press to let it go": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Conservé · appuyez pour le libérer"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Conservado · pulsa para soltarlo"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Behalten · zum Freigeben drücken"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已保留 · 按下取消保留"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "保持済み · 押すと解除します"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "보관됨 · 누르면 해제합니다"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Сохранено · нажмите, чтобы освободить"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Mantido · pressione para liberar"
           }
         }
       }
@@ -64793,6 +64603,8 @@
         }
       }
     },
+    "Live on @{target}'s desk": {},
+    "Live on @{target}'s desk · {profile}": {},
     "Load": {
       "localizations": {
         "fr": {
@@ -72905,6 +72717,7 @@
         }
       }
     },
+    "New · {title}": {},
     "Newest: {question}": {
       "localizations": {
         "fr": {
@@ -73061,6 +72874,7 @@
         }
       }
     },
+    "Next artifact": {},
     "Next ask": {
       "localizations": {
         "fr": {
@@ -74257,6 +74071,7 @@
         }
       }
     },
+    "No artifacts in this chat yet": {},
     "No artifacts yet": {
       "localizations": {
         "fr": {
@@ -75973,6 +75788,7 @@
         }
       }
     },
+    "No other tabs to close": {},
     "No output": {
       "localizations": {
         "fr": {
@@ -77585,6 +77401,7 @@
         }
       }
     },
+    "No unpinned artifacts": {},
     "No virtual devices yet": {
       "localizations": {
         "fr": {
@@ -78729,6 +78546,7 @@
         }
       }
     },
+    "Not kept · goes after 7 days": {},
     "Not linked": {
       "localizations": {
         "fr": {
@@ -82057,6 +81875,7 @@
         }
       }
     },
+    "On desk": {},
     "On the phone: Wireless debugging › Pair device with pairing code.": {
       "localizations": {
         "fr": {
@@ -82213,6 +82032,7 @@
         }
       }
     },
+    "On your desk now": {},
     "On {day} at {time}": {
       "localizations": {
         "fr": {
@@ -87621,6 +87441,7 @@
         }
       }
     },
+    "Opened in a new tab — original tab had closed": {},
     "Opened on its desk": {
       "localizations": {
         "fr": {
@@ -87673,6 +87494,8 @@
         }
       }
     },
+    "Opened pinned": {},
+    "Opened pinned · {title}": {},
     "Opened {name} from Vault": {
       "localizations": {
         "fr": {
@@ -90377,6 +90200,7 @@
         }
       }
     },
+    "Password": {},
     "Passwords & keys": {
       "localizations": {
         "fr": {
@@ -92041,6 +91865,7 @@
         }
       }
     },
+    "Pin tab": {},
     "Pin {title}": {
       "localizations": {
         "fr": {
@@ -92145,6 +91970,8 @@
         }
       }
     },
+    "Pinned tab": {},
+    "Pinned · {title}": {},
     "Places": {
       "localizations": {
         "fr": {
@@ -93081,6 +92908,8 @@
         }
       }
     },
+    "Previous artifact": {},
+    "Previous ask": {},
     "Previous match": {
       "localizations": {
         "fr": {
@@ -97969,6 +97798,7 @@
         }
       }
     },
+    "Realm: {realm}": {},
     "Reasoning effort": {
       "localizations": {
         "fr": {
@@ -104573,6 +104403,7 @@
         }
       }
     },
+    "Return here": {},
     "Return runs: {command}": {
       "localizations": {
         "fr": {
@@ -104677,6 +104508,11 @@
         }
       }
     },
+    "Return to @{who}": {},
+    "Return unfinished": {},
+    "Return without finishing": {},
+    "Returned to @{who}": {},
+    "Returned to @{who} unfinished": {},
     "Reveal": {
       "localizations": {
         "fr": {
@@ -116013,6 +115849,7 @@
         }
       }
     },
+    "Sign in required": {},
     "Sign in to Sikemux": {
       "localizations": {
         "fr": {
@@ -120121,6 +119958,7 @@
         }
       }
     },
+    "Snooze until": {},
     "Snooze until, such as fri 2pm or in 90m": {
       "localizations": {
         "fr": {
@@ -120225,6 +120063,7 @@
         }
       }
     },
+    "Snoozed ({count})": {},
     "Snoozed until {time}": {
       "localizations": {
         "fr": {
@@ -127505,6 +127344,7 @@
         }
       }
     },
+    "Take over tab": {},
     "Take the window you work in, in another app, to the chat as a picture with its app, title and text. Works from any app": {
       "localizations": {
         "fr": {
@@ -134161,6 +134001,7 @@
         }
       }
     },
+    "This chat · {count}": {},
     "This computer is not signed in": {
       "localizations": {
         "fr": {
@@ -138841,6 +138682,7 @@
         }
       }
     },
+    "Unpin tab": {},
     "Unpin {title}": {
       "localizations": {
         "fr": {
@@ -138893,6 +138735,9 @@
         }
       }
     },
+    "Unpinned · now the preview tab": {},
+    "Unsnooze": {},
+    "Unsnoozed": {},
     "Unstage 1 file from the index? (worktree preserved)": {
       "localizations": {
         "fr": {
@@ -139465,6 +139310,7 @@
         }
       }
     },
+    "Until {time}": {},
     "Update": {
       "localizations": {
         "fr": {
@@ -140505,6 +140351,7 @@
         }
       }
     },
+    "Updated · {title}": {},
     "Updated “{title}” in Vault": {
       "localizations": {
         "fr": {
@@ -141701,6 +141548,7 @@
         }
       }
     },
+    "Username": {},
     "Uses your AWS CLI profiles: logs, ECS, S3, Lambda.": {
       "localizations": {
         "fr": {
@@ -141961,58 +141809,7 @@
         }
       }
     },
-    "Version unknown": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Version inconnue"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Versión desconocida"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Version unbekannt"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "版本未知"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "バージョン不明"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "버전 알 수 없음"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Версия неизвестна"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Versão desconhecida"
-          }
-        }
-      }
-    },
+    "Version {own} (core {core})": {},
     "Version {version}": {
       "localizations": {
         "fr": {
@@ -142065,6 +141862,7 @@
         }
       }
     },
+    "View": {},
     "Virtual devices": {
       "localizations": {
         "fr": {
@@ -142481,6 +142279,7 @@
         }
       }
     },
+    "Waiting for you": {},
     "Waiting for your phone…": {
       "localizations": {
         "fr": {
@@ -155117,6 +154916,7 @@
         }
       }
     },
+    "dbl-click": {},
     "decided": {
       "localizations": {
         "fr": {
@@ -177633,6 +177433,7 @@
         }
       }
     },
+    "v{version} is installed; this window is running v{own}.": {},
     "v{version} is out; you have v{current}.": {
       "localizations": {
         "fr": {
@@ -184653,6 +184454,7 @@
         }
       }
     },
+    "{count} snoozed asks": {},
     "{count} steps": {
       "localizations": {
         "fr": {
@@ -185485,6 +185287,7 @@
         }
       }
     },
+    "{count} waiting on you": {},
     "{count} watches stopped": {
       "localizations": {
         "fr": {
@@ -187045,6 +186848,7 @@
         }
       }
     },
+    "{host} requires sign-in": {},
     "{host}, out of reach since {at}": {
       "localizations": {
         "fr": {
@@ -194169,6 +193973,7 @@
         }
       }
     },
+    "{pos} of {total}": {},
     "{program} from PATH": {
       "localizations": {
         "fr": {
@@ -195209,6 +195014,8 @@
         }
       }
     },
+    "{title} · preview, double-click to pin": {},
+    "{title} · with @{target}": {},
     "{title}: {body}": {
       "localizations": {
         "fr": {

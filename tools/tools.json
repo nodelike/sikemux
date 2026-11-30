@@ -422,7 +422,7 @@
       "name": "browser_dialog",
       "row": {"verb": "answer", "kind": "edit", "icon": "message", "target": ["“{text}”", "the dialog"]},
       "method": "browser.dialog",
-      "description": "Answer an alert, confirm or prompt.",
+      "description": "Answer a dialog or HTTP auth.",
       "properties": {
         "tabId": {
           "type": "string",
@@ -434,6 +434,14 @@
         "text": {
           "type": "string",
           "maxLength": 2000
+        },
+        "username": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "password": {
+          "type": "string",
+          "maxLength": 500
         },
         "report": {
           "enum": [

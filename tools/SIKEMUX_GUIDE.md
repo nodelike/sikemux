@@ -465,9 +465,14 @@ topic for full details):
   returning plaintext; payments and first-time domain secrets prompt the person
   for approval first.
 
-An open alert, confirm or prompt shows under `dialog` and freezes the page:
-non-dialog browser tools fail immediately with `blocked by <type> dialog` until
-`browser_dialog` or `tab.dialog` answers it. The person may answer it first.
+An open alert, confirm, prompt or HTTP Basic/Digest auth challenge shows under
+`dialog` and pauses the page: non-dialog browser tools fail immediately with
+`blocked by <type> dialog` or `blocked by HTTP basic auth challenge` until
+`browser_dialog` or `tab.dialog` answers it. For HTTP auth (`dialog.kind === "auth"`),
+answer with `vault_fill` (`ref: "vault:<id>"`), `browser_dialog` (`text: "vault:<id>"`
+or `username`/`password`, which may be `vault:<id>.username` / `vault:<id>.password`),
+or `accept: false` to cancel. Credentials resolve strictly inside the host against
+the challenge's host. The person may also sign in natively via the tab's inline banner.
 
 A page that hangs or crashes is reported on the next call: close the tab with
 `browser_close_tab` and open a new one.
@@ -609,12 +614,15 @@ encrypted documents instead of asking for raw secrets in chat.
     `~/...` path to an existing regular file within the 25 MB limit) to
     pre-attach a local file for 1-click encrypted save. The person sees the
     resolved path, filename, and size and can swap the file before saving.
-- `vault_fill` blind-fills a `vault:<id>.<field>` text reference or uploads a
-  `vault:<id>` document into the target browser tab (`tabId`, `index`, `field`,
-  or `selector`) strictly inside the host without exposing plaintext. You can
-  also pass `vault:<id>.<field>` directly to `browser_type` / `tab.fill` /
-  `tab.type`, or `vault:<id>` to `browser_upload` / `tab.upload`. Payments and
-  first-time domain secrets prompt the person for approval first.
+- `vault_fill` blind-fills a `vault:<id>.<field>` text reference, answers a
+  pending HTTP Basic/Digest auth challenge with a `vault:<id>` Secrets entry,
+  or uploads a `vault:<id>` document into the target browser tab (`tabId`,
+  `index`, `field`, or `selector`) strictly inside the host without exposing
+  plaintext. You can also pass `vault:<id>.<field>` directly to `browser_type` /
+  `tab.fill` / `tab.type`, `vault:<id>` (or `vault:<id>.username` +
+  `vault:<id>.password`) to `browser_dialog` / `tab.dialog`, or `vault:<id>` to
+  `browser_upload` / `tab.upload`. Payments and first-time domain secrets prompt
+  the person for approval first.
 
 ## simulator: Driving the iOS Simulator and Android devices
 

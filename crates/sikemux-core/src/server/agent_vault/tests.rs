@@ -705,7 +705,9 @@ async fn blind_fill_resolution_payment_and_first_time_secret_approval_gating() {
             assert!(redaction_tokens.contains(&"hunter2-secret".to_owned()));
             assert!(sensitive);
         }
-        VaultResolvedBrowser::File { .. } => panic!("expected text payload"),
+        VaultResolvedBrowser::File { .. } | VaultResolvedBrowser::Credentials { .. } => {
+            panic!("expected text payload")
+        }
     }
 
     // Second fill on the SAME approved domain resolves immediately without prompting (including live TOTP)!
@@ -729,7 +731,9 @@ async fn blind_fill_resolution_payment_and_first_time_secret_approval_gating() {
             assert!(value.chars().all(|c| c.is_ascii_digit()));
             assert!(sensitive);
         }
-        VaultResolvedBrowser::File { .. } => panic!("expected text payload"),
+        VaultResolvedBrowser::File { .. } | VaultResolvedBrowser::Credentials { .. } => {
+            panic!("expected text payload")
+        }
     }
 
     // 2. Payment card ALWAYS triggers approval (and requires biometric) on EVERY fill!
@@ -810,7 +814,9 @@ async fn blind_fill_resolution_payment_and_first_time_secret_approval_gating() {
     let pay1 = pay_task1.await.expect("join").expect("pay1");
     match pay1 {
         VaultResolvedBrowser::Text { value, .. } => assert_eq!(value, "739"),
-        VaultResolvedBrowser::File { .. } => panic!("expected text"),
+        VaultResolvedBrowser::File { .. } | VaultResolvedBrowser::Credentials { .. } => {
+            panic!("expected text")
+        }
     }
 
     // Payment fill #2 on the EXACT same domain MUST STILL require approval (and declining blocks it)!
@@ -1305,4 +1311,157 @@ async fn non_blocking_vault_request_surfaces_in_lead_and_chief_chats() {
         .call
         .as_ref()
         .is_some_and(|c| c.question.contains("NoVNC Auth")));
+}
+
+#[tokio::test]
+async fn whole_entry_secrets_credentials_enforce_domain_gate_and_include_basic_redaction() {
+    let core = test_core(None);
+    let secret = upsert(
+        &core,
+        VaultUpsertParams {
+            id: None,
+            title: "NoVNC Nexus".into(),
+            category: VaultCategory::Secrets,
+            scope: VaultScope::Personal,
+            source: VaultSource::Sikemux,
+            delivery_mode: None,
+            domains: vec!["127.0.0.1".into()],
+            require_approval: false,
+            fields: vec![
+                VaultFieldInput {
+                    key: "username".into(),
+                    label: "Username".into(),
+                    kind: VaultFieldKind::Text,
+                    sensitive: false,
+                    value: Some("operator".into()),
+                    op_ref: None,
+                },
+                VaultFieldInput {
+                    key: "password".into(),
+                    label: "Password".into(),
+                    kind: VaultFieldKind::Password,
+                    sensitive: true,
+                    value: Some("novnc-s3cr3t!".into()),
+                    op_ref: None,
+                },
+            ],
+            document: None,
+            subtitle: None,
+        },
+    )
+    .expect("upsert secret");
+
+    // 1. First-time fill on 127.0.0.1 triggers ONE approval gate for the whole entry.
+    let core_fill = Arc::clone(&core);
+    let entry_ref = format!("vault:{}", secret.id);
+    let fill_task = tokio::spawn(async move {
+        resolve_for_browser(
+            &core_fill,
+            VaultResolveBrowserParams {
+                agent_id: "agent-1".into(),
+                reference: entry_ref,
+                domain: "127.0.0.1".into(),
+                tool: "browser.dialog".into(),
+                for_upload: false,
+            },
+        )
+        .await
+    });
+
+    let pending = loop {
+        let open = approvals(&core, VaultApprovalsParams::default());
+        if let Some(first) = open.into_iter().next() {
+            break first;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    };
+    assert_eq!(pending.domain, "127.0.0.1");
+    assert_eq!(pending.field_keys, vec!["username", "password"]);
+
+    answer_approval(
+        &core,
+        &Peer::App,
+        VaultApprovalAnswerParams {
+            id: pending.id,
+            approved: true,
+            remember_domain: true,
+            ephemeral_values: BTreeMap::new(),
+        },
+    )
+    .await
+    .expect("approve whole-entry credentials");
+
+    let resolved = fill_task.await.expect("join").expect("resolved creds");
+    let expected_basic = BASE64_STANDARD.encode("operator:novnc-s3cr3t!");
+    match resolved {
+        VaultResolvedBrowser::Credentials {
+            username,
+            password,
+            masked_label,
+            redaction_tokens,
+            ..
+        } => {
+            assert_eq!(username, "operator");
+            assert_eq!(password, "novnc-s3cr3t!");
+            assert!(!masked_label.contains("novnc-s3cr3t!"));
+            assert!(masked_label.contains('•'));
+            assert!(redaction_tokens.contains(&"novnc-s3cr3t!".to_owned()));
+            assert!(redaction_tokens.contains(&expected_basic));
+        }
+        other => panic!("expected Credentials payload, got {other:?}"),
+    }
+
+    // 2. Subsequent resolve on approved domain 127.0.0.1 succeeds without re-prompting.
+    let cached = resolve_for_browser(
+        &core,
+        VaultResolveBrowserParams {
+            agent_id: "agent-1".into(),
+            reference: format!("vault:{}", secret.id),
+            domain: "127.0.0.1".into(),
+            tool: "browser.dialog".into(),
+            for_upload: false,
+        },
+    )
+    .await
+    .expect("second resolve on approved domain");
+    assert!(matches!(cached, VaultResolvedBrowser::Credentials { .. }));
+
+    // 3. Different unapproved domain MUST trigger approval gate and declining blocks it.
+    let core_other = Arc::clone(&core);
+    let entry_ref2 = format!("vault:{}", secret.id);
+    let other_task = tokio::spawn(async move {
+        resolve_for_browser(
+            &core_other,
+            VaultResolveBrowserParams {
+                agent_id: "agent-1".into(),
+                reference: entry_ref2,
+                domain: "evil.example".into(),
+                tool: "browser.dialog".into(),
+                for_upload: false,
+            },
+        )
+        .await
+    });
+    let pending_other = loop {
+        let open = approvals(&core, VaultApprovalsParams::default());
+        if let Some(first) = open.into_iter().next() {
+            break first;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    };
+    assert_eq!(pending_other.domain, "evil.example");
+    assert!(pending_other.reason.contains("127.0.0.1"));
+    answer_approval(
+        &core,
+        &Peer::App,
+        VaultApprovalAnswerParams {
+            id: pending_other.id,
+            approved: false,
+            remember_domain: false,
+            ephemeral_values: BTreeMap::new(),
+        },
+    )
+    .await
+    .expect("decline unapproved domain");
+    assert!(other_task.await.expect("join").is_err());
 }

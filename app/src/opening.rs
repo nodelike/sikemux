@@ -521,6 +521,10 @@ impl Workbench {
                                     sensitive,
                                 })
                             }
+                            sikemux_calls::vault::VaultResolvedBrowser::Credentials { .. } => Err(
+                                "Vault credential bundles are only for browser HTTP auth challenges; pass vault:<id>.<field> for desktop text fields"
+                                    .into(),
+                            ),
                             sikemux_calls::vault::VaultResolvedBrowser::File { .. } => Err(
                                 "Vault document entries cannot be typed into desktop text fields"
                                     .into(),
@@ -712,6 +716,26 @@ impl Workbench {
                                     masked_label,
                                     redaction_tokens,
                                     sensitive,
+                                }
+                            }
+                            sikemux_calls::vault::VaultResolvedBrowser::Credentials {
+                                username,
+                                password,
+                                masked_label,
+                                redaction_tokens,
+                                ..
+                            } => {
+                                let _ = told.send(crate::desk::Heard::BlindFill {
+                                    agent: agent_id,
+                                    domain: notify_domain,
+                                    label: masked_label.clone(),
+                                    upload: false,
+                                });
+                                sikemux_browser::tools::VaultResolved::Credentials {
+                                    username,
+                                    password,
+                                    masked_label,
+                                    redaction_tokens,
                                 }
                             }
                             sikemux_calls::vault::VaultResolvedBrowser::File {

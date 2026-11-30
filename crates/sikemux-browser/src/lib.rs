@@ -289,6 +289,124 @@ pub struct PageDialog {
     pub kind: &'static str,
     pub message: String,
     pub default_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<AuthChallenge>,
+}
+
+/// Details of a pending HTTP Basic or Digest authentication challenge.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthChallenge {
+    pub scheme: &'static str,
+    pub host: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub realm: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_proxy: bool,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub previous_failures: u32,
+}
+
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
+}
+
+impl AuthChallenge {
+    pub fn display_host(&self) -> String {
+        match self.port {
+            Some(port) if port != 80 && port != 443 => format!("{}:{port}", self.host),
+            _ => self.host.clone(),
+        }
+    }
+
+    pub fn space_key(&self) -> (String, Option<u16>, Option<String>) {
+        (
+            self.host.to_ascii_lowercase(),
+            self.port,
+            self.realm.clone(),
+        )
+    }
+
+    pub fn page_dialog(&self, proposed_username: Option<String>) -> PageDialog {
+        let host = self.display_host();
+        let target = if host.is_empty() {
+            "this site".to_owned()
+        } else {
+            host
+        };
+        let realm = self
+            .realm
+            .as_deref()
+            .filter(|r| !r.is_empty())
+            .map(|r| format!(" ({r})"))
+            .unwrap_or_default();
+        let suffix = if self.previous_failures > 0 {
+            " — invalid credentials"
+        } else {
+            ""
+        };
+        PageDialog {
+            kind: "auth",
+            message: format!("Sign in to {target}{realm}{suffix}"),
+            default_text: proposed_username.filter(|u| !u.is_empty()),
+            auth: Some(self.clone()),
+        }
+    }
+}
+
+fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
+    let hay = haystack.as_bytes();
+    let pat = needle.as_bytes();
+    if pat.is_empty() || pat.len() > hay.len() {
+        return None;
+    }
+    hay.windows(pat.len())
+        .position(|window| window.eq_ignore_ascii_case(pat))
+}
+
+/// Parses a `WWW-Authenticate` header (such as `Basic realm="NoVNC"`) into `(scheme, realm)`.
+pub fn parse_www_authenticate(header: &str) -> (&'static str, Option<String>) {
+    let trimmed = header.trim();
+    let scheme = if trimmed
+        .split_whitespace()
+        .next()
+        .is_some_and(|s| s.eq_ignore_ascii_case("digest"))
+    {
+        "digest"
+    } else {
+        "basic"
+    };
+    let realm = find_ascii_case_insensitive(trimmed, "realm=")
+        .and_then(|start| trimmed.get(start + 6..))
+        .map(str::trim_start)
+        .and_then(|rest| {
+            if let Some(quoted) = rest.strip_prefix('"') {
+                let mut out = String::new();
+                let mut escaped = false;
+                for ch in quoted.chars() {
+                    if escaped {
+                        out.push(ch);
+                        escaped = false;
+                    } else if ch == '\\' {
+                        escaped = true;
+                    } else if ch == '"' {
+                        break;
+                    } else {
+                        out.push(ch);
+                    }
+                }
+                (!out.is_empty()).then_some(out)
+            } else {
+                let token = rest
+                    .split(|c: char| c == ',' || c.is_whitespace())
+                    .next()
+                    .unwrap_or_default();
+                (!token.is_empty()).then(|| token.to_owned())
+            }
+        });
+    (scheme, realm)
 }
 
 /// A page finished starting or loading, and where its history can go.

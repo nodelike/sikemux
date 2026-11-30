@@ -4,21 +4,23 @@
 use std::time::Duration;
 
 #[cfg(target_os = "linux")]
-use crate::linux::dialogs::answer as answer_on_page;
+use crate::linux::dialogs::{answer as answer_on_page, answer_auth as answer_auth_on_page};
 #[cfg(target_os = "linux")]
 use crate::linux::input;
 #[cfg(target_os = "linux")]
 use crate::linux::page::{call_async, World};
 #[cfg(target_os = "macos")]
-use crate::macos::{answer_dialog as answer_on_page, call_async, World};
+use crate::macos::{
+    answer_auth as answer_auth_on_page, answer_dialog as answer_on_page, call_async, World,
+};
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 use crate::no_engine::{
-    answer as answer_on_page, input,
+    answer as answer_on_page, answer_auth as answer_auth_on_page, input,
     page::{call_async, World},
 };
 #[cfg(windows)]
 use crate::windows::{
-    dialogs::answer as answer_on_page,
+    dialogs::{answer as answer_on_page, answer_auth as answer_auth_on_page},
     input,
     page::{call_async, World},
 };
@@ -42,6 +44,20 @@ pub(crate) fn is_navigated_error(error: &str) -> bool {
 }
 
 pub(crate) fn dialog_blocked_error(dialog: &crate::PageDialog) -> String {
+    if let Some(auth) = &dialog.auth {
+        let realm = auth
+            .realm
+            .as_deref()
+            .filter(|r| !r.is_empty())
+            .map(|r| format!(" (realm \"{r}\")"))
+            .unwrap_or_default();
+        return format!(
+            "blocked by HTTP {} auth challenge on {}{} — answer with vault_fill (ref: \"vault:<id>\") or browser_dialog (text: \"vault:<id>\" or username/password), or cancel with accept: false",
+            auth.scheme,
+            auth.display_host(),
+            realm
+        );
+    }
     format!(
         "blocked by {} dialog: \"{}\" — handle with browser_dialog or tab.dialog",
         dialog.kind, dialog.message
@@ -143,6 +159,21 @@ pub async fn answer_dialog(
     let tab_id = tab_id.to_owned();
     on_tab(view, move |_| {
         answer_on_page(&tab_id, accept, text.as_deref())
+    })
+    .await
+}
+
+pub async fn answer_auth(
+    view: &Tab,
+    tab_id: &str,
+    credentials: Option<(String, String)>,
+) -> Result<(), String> {
+    let tab_id = tab_id.to_owned();
+    on_tab(view, move |_| {
+        let creds = credentials
+            .as_ref()
+            .map(|(user, pass)| (user.as_str(), pass.as_str()));
+        answer_auth_on_page(&tab_id, creds)
     })
     .await
 }

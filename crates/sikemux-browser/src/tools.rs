@@ -75,6 +75,12 @@ pub enum VaultResolved {
         redaction_tokens: Vec<String>,
         sensitive: bool,
     },
+    Credentials {
+        username: String,
+        password: String,
+        masked_label: String,
+        redaction_tokens: Vec<String>,
+    },
     File {
         staged_path: PathBuf,
         display_name: String,
@@ -1079,8 +1085,148 @@ async fn run(
                 .and_then(Value::as_bool)
                 .ok_or("accept is required")?;
             let (tab_id, view) = resolve_tab(manager, agent_id, req_tab)?;
-            if manager.dialog(&tab_id).is_none() {
+            let Some(dialog) = manager.dialog(&tab_id) else {
+                if params.get("vaultRef").is_some()
+                    || params.get("username").is_some()
+                    || params.get("password").is_some()
+                {
+                    return Err("no HTTP auth challenge is open in this tab; pass vault:<id>.<field> to vault_fill or browser_type to fill a page input".into());
+                }
                 return Err("no dialog is open in this tab".into());
+            };
+            if let Some(auth) = dialog.auth {
+                let mut blind_refs: Vec<String> = Vec::new();
+                let creds = if !accept {
+                    None
+                } else {
+                    let vault_ref = text("vaultRef")
+                        .or_else(|| text("text"))
+                        .filter(|s| !s.trim().is_empty());
+                    let raw_user = text("username");
+                    let raw_pass = text("password");
+                    if vault_ref.is_some() && (raw_user.is_some() || raw_pass.is_some()) {
+                        return Err("pass text (vault:<id>) or username/password, not both".into());
+                    }
+                    let auth_domain = auth.host.clone();
+                    if let Some(vref) = vault_ref {
+                        if !is_vault_ref(&vref) {
+                            return Err(format!(
+                                "for HTTP auth, text must be a vault:<id> reference (got '{vref}'); pass username and password instead"
+                            ));
+                        }
+                        let resolver =
+                            vault.ok_or("Vault blind-fill is unavailable on this host")?;
+                        let resolved = resolver(
+                            vref.trim().to_owned(),
+                            auth_domain,
+                            "browser.dialog".to_owned(),
+                            false,
+                        )
+                        .await?;
+                        let VaultResolved::Credentials {
+                            username,
+                            password,
+                            redaction_tokens,
+                            ..
+                        } = resolved
+                        else {
+                            return Err(format!(
+                                "{vref} is not a Vault secrets entry; pass vault:<id> for a Secrets entry or username/password with vault:<id>.<field>"
+                            ));
+                        };
+                        manager.record_blind_secrets(&tab_id, &redaction_tokens);
+                        blind_refs.push(vref.trim().to_owned());
+                        Some((username, password))
+                    } else if raw_user.is_some() || raw_pass.is_some() {
+                        let username = match raw_user {
+                            Some(raw) if is_vault_ref(&raw) => {
+                                let resolver =
+                                    vault.ok_or("Vault blind-fill is unavailable on this host")?;
+                                let resolved = resolver(
+                                    raw.trim().to_owned(),
+                                    auth_domain.clone(),
+                                    "browser.dialog".to_owned(),
+                                    false,
+                                )
+                                .await?;
+                                let VaultResolved::Text {
+                                    value,
+                                    redaction_tokens,
+                                    sensitive,
+                                    ..
+                                } = resolved
+                                else {
+                                    return Err(format!(
+                                        "{raw} must resolve to a single Vault field (vault:<id>.username), or pass text: \"vault:<id>\""
+                                    ));
+                                };
+                                if sensitive {
+                                    manager.record_blind_secrets(&tab_id, &redaction_tokens);
+                                }
+                                blind_refs.push(raw.trim().to_owned());
+                                value
+                            }
+                            Some(raw) => raw,
+                            None => String::new(),
+                        };
+                        let password = match raw_pass {
+                            Some(raw) if is_vault_ref(&raw) => {
+                                let resolver =
+                                    vault.ok_or("Vault blind-fill is unavailable on this host")?;
+                                let resolved = resolver(
+                                    raw.trim().to_owned(),
+                                    auth_domain,
+                                    "browser.dialog".to_owned(),
+                                    false,
+                                )
+                                .await?;
+                                let VaultResolved::Text {
+                                    value,
+                                    redaction_tokens,
+                                    ..
+                                } = resolved
+                                else {
+                                    return Err(format!(
+                                        "{raw} must resolve to a single Vault field (vault:<id>.password), or pass text: \"vault:<id>\""
+                                    ));
+                                };
+                                manager.record_blind_secrets(&tab_id, &redaction_tokens);
+                                blind_refs.push(raw.trim().to_owned());
+                                value
+                            }
+                            Some(raw) => raw,
+                            None => String::new(),
+                        };
+                        if !password.is_empty() {
+                            let encoded = base64::engine::general_purpose::STANDARD
+                                .encode(format!("{username}:{password}"));
+                            manager.record_blind_secrets(&tab_id, &[password.clone(), encoded]);
+                        }
+                        Some((username, password))
+                    } else {
+                        return Err(format!(
+                            "HTTP auth challenge on {} requires text: \"vault:<id>\" or username/password (which may be vault:<id>.<field> refs), or accept: false to cancel",
+                            auth.display_host()
+                        ));
+                    }
+                };
+                native::answer_auth(&view, &tab_id, creds).await?;
+                let _ = manager
+                    .wait_until_loaded(agent_id, &tab_id, LOAD_TIMEOUT)
+                    .await;
+                if manager.dialog(&tab_id).is_none() {
+                    call_page_settle_tab(manager, &tab_id, &view).await;
+                }
+                let mut res = report(manager, agent_id, &tab_id, params, false).await?;
+                if !blind_refs.is_empty() {
+                    put(&mut res, "blindFilled", json!(true));
+                    if let [only] = blind_refs.as_slice() {
+                        put(&mut res, "vaultRef", json!(only));
+                    } else {
+                        put(&mut res, "vaultRefs", json!(blind_refs));
+                    }
+                }
+                return Ok(res);
             }
             let sent = manager.take_form_write(&tab_id);
             native::answer_dialog(&view, &tab_id, accept, text("text")).await?;
@@ -3147,10 +3293,36 @@ mod tests {
             kind: "confirm",
             message: "Submit GST form?".into(),
             default_text: None,
+            auth: None,
         };
         assert_eq!(
             native::dialog_blocked_error(&dialog),
             "blocked by confirm dialog: \"Submit GST form?\" — handle with browser_dialog or tab.dialog"
         );
+
+        let auth = crate::AuthChallenge {
+            scheme: "basic",
+            host: "127.0.0.1".into(),
+            port: Some(18006),
+            realm: Some("NoVNC".into()),
+            is_proxy: false,
+            previous_failures: 0,
+        };
+        assert_eq!(auth.display_host(), "127.0.0.1:18006");
+        let auth_dialog = auth.page_dialog(Some("operator".into()));
+        assert_eq!(auth_dialog.kind, "auth");
+        assert_eq!(auth_dialog.default_text.as_deref(), Some("operator"));
+        assert!(native::dialog_blocked_error(&auth_dialog)
+            .contains("blocked by HTTP basic auth challenge on 127.0.0.1:18006 (realm \"NoVNC\")"));
+
+        assert_eq!(
+            crate::parse_www_authenticate(r#"Basic realm="NoVNC Desk""#),
+            ("basic", Some("NoVNC Desk".into()))
+        );
+        assert_eq!(
+            crate::parse_www_authenticate(r#"Digest realm="Admin \"Zone\"", nonce="abc""#),
+            ("digest", Some("Admin \"Zone\"".into()))
+        );
+        assert_eq!(crate::parse_www_authenticate("Basic"), ("basic", None));
     }
 }

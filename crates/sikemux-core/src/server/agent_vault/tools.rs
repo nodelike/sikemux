@@ -109,7 +109,7 @@ pub(crate) fn tool_list(core: &Core, request: &HarnessRequest) -> Result<Value, 
     Ok(json!({
         "entries": entries,
         "count": entries.len(),
-        "usage": "Use vault:<id>.<field> in vault_fill, browser_type, or browser_drive (tab.fill / tab.type), and vault:<id> in browser_upload / tab.upload for Documents. Raw values are never returned to agents."
+        "usage": "Use vault:<id>.<field> in vault_fill, browser_type, browser_dialog (username/password), or browser_drive (tab.fill / tab.type); vault:<id> in vault_fill or browser_dialog (text) for HTTP Basic/Digest auth; and vault:<id> in browser_upload / tab.upload for Documents. Raw values are never returned to agents."
     }))
 }
 
@@ -312,7 +312,9 @@ pub(crate) async fn tool_fill(core: &Arc<Core>, request: HarnessRequest) -> Resu
         .entry(&parsed.entry_id)?
         .ok_or_else(|| format!("vault entry '{}' was not found", parsed.entry_id))?;
 
-    let is_upload = parsed.field_key.is_none() || entry.category == VaultCategory::Documents;
+    let is_auth_entry = parsed.field_key.is_none() && entry.category == VaultCategory::Secrets;
+    let is_upload = !is_auth_entry
+        && (parsed.field_key.is_none() || entry.category == VaultCategory::Documents);
     let mut forwarded_params = serde_json::Map::new();
     for passthrough in [
         "tabId", "index", "selector", "field", "replace", "submit", "report",
@@ -322,7 +324,11 @@ pub(crate) async fn tool_fill(core: &Arc<Core>, request: HarnessRequest) -> Resu
         }
     }
 
-    let browser_method = if is_upload {
+    let browser_method = if is_auth_entry {
+        forwarded_params.insert("accept".to_owned(), json!(true));
+        forwarded_params.insert("text".to_owned(), json!(reference));
+        "browser.dialog"
+    } else if is_upload {
         forwarded_params.insert("paths".to_owned(), json!([reference]));
         "browser.upload"
     } else {

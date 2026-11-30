@@ -3,6 +3,7 @@
 use super::*;
 
 pub(super) struct TabNavigationDelegateIvars {
+    tab_id: String,
     events: Arc<dyn TabEvents>,
     download: Retained<TabDownloadDelegate>,
 }
@@ -180,18 +181,40 @@ define_class!(
                 provisional: false,
             });
         }
+
+        #[unsafe(method(webView:didReceiveAuthenticationChallenge:completionHandler:))]
+        unsafe fn authentication_challenge(
+            &self,
+            _webview: &WKWebView,
+            challenge: &NSURLAuthenticationChallenge,
+            handler: &block2::DynBlock<
+                dyn Fn(NSURLSessionAuthChallengeDisposition, *mut NSURLCredential),
+            >,
+        ) {
+            dialogs::handle_auth_challenge(
+                &self.ivars().tab_id,
+                &self.ivars().events,
+                challenge,
+                handler,
+            );
+        }
     }
 );
 
 impl TabNavigationDelegate {
     pub(super) fn new(
         mtm: MainThreadMarker,
+        tab_id: String,
         events: Arc<dyn TabEvents>,
         download: Retained<TabDownloadDelegate>,
     ) -> Retained<Self> {
         let delegate = mtm
             .alloc::<TabNavigationDelegate>()
-            .set_ivars(TabNavigationDelegateIvars { events, download });
+            .set_ivars(TabNavigationDelegateIvars {
+                tab_id,
+                events,
+                download,
+            });
         // SAFETY: `delegate` is freshly allocated with its ivars set, and NSObject's `init`
         // takes nothing and returns that same object.
         unsafe { msg_send![super(delegate), init] }

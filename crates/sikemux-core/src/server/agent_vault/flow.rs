@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use base64::Engine as _;
 use sikemux_calls::vault::{
     VaultApprovalAnswerParams, VaultApprovalsParams, VaultAuditStatus, VaultCategory,
     VaultDeliveryMode, VaultDocumentInput, VaultEntrySummary, VaultFieldKind, VaultPendingApproval,
@@ -587,12 +588,23 @@ pub(crate) async fn resolve_for_browser(
         });
     }
 
-    let field_key = parsed.field_key.ok_or_else(|| {
-        CoreError::from(format!(
+    let Some(field_key) = parsed.field_key else {
+        if entry.category == VaultCategory::Secrets {
+            return resolve_credentials_for_browser(
+                core,
+                &entry,
+                &params.agent_id,
+                &actor,
+                &norm_domain,
+                &params.tool,
+            )
+            .await;
+        }
+        return Err(CoreError::from(format!(
             "vault reference '{}' must specify a field (vault:<id>.<field>)",
             params.reference
-        ))
-    })?;
+        )));
+    };
     let field = entry
         .fields
         .iter()
@@ -619,27 +631,7 @@ pub(crate) async fn resolve_for_browser(
     )
     .await?;
 
-    let resolved_raw = if let Some(val) = ephemeral.get(&field.key) {
-        val.clone()
-    } else if let Some(op_ref) = field.op_ref.clone().or_else(|| match &entry.source {
-        VaultSource::OnePassword { reference } => Some(reference.clone()),
-        VaultSource::Sikemux => None,
-    }) {
-        parse_op_ref(&op_ref).map_err(CoreError::from)?;
-        let resolved =
-            tokio::task::spawn_blocking(move || sikemux_keychain::reference::resolve(&op_ref))
-                .await
-                .map_err(|error| CoreError::from(error.to_string()))?
-                .map_err(CoreError::from)?;
-        resolved
-    } else if let Some(val) = field.value.clone() {
-        val
-    } else {
-        return Err(CoreError::from(format!(
-            "field '{}' in '{}' has no saved value",
-            field.key, entry.title
-        )));
-    };
+    let resolved_raw = resolve_field_raw(&entry, &field, &ephemeral).await?;
 
     let final_value = if field.kind == VaultFieldKind::Totp {
         let now_secs = SystemTime::now()
@@ -684,6 +676,190 @@ pub(crate) async fn resolve_for_browser(
         masked_label,
         redaction_tokens: tokens,
         sensitive: field.sensitive || field.kind.is_inherently_sensitive(),
+        delivery_mode: entry.delivery_mode,
+    })
+}
+
+async fn resolve_field_raw(
+    entry: &StoredEntry,
+    field: &super::store::StoredField,
+    ephemeral: &BTreeMap<String, String>,
+) -> CoreResult<String> {
+    if let Some(val) = ephemeral.get(&field.key) {
+        return Ok(val.clone());
+    }
+    if let Some(op_ref) = field.op_ref.clone().or_else(|| match &entry.source {
+        VaultSource::OnePassword { reference } => Some(reference.clone()),
+        VaultSource::Sikemux => None,
+    }) {
+        parse_op_ref(&op_ref).map_err(CoreError::from)?;
+        let resolved =
+            tokio::task::spawn_blocking(move || sikemux_keychain::reference::resolve(&op_ref))
+                .await
+                .map_err(|error| CoreError::from(error.to_string()))?
+                .map_err(CoreError::from)?;
+        return Ok(resolved);
+    }
+    field.value.clone().ok_or_else(|| {
+        CoreError::from(format!(
+            "field '{}' in '{}' has no saved value",
+            field.key, entry.title
+        ))
+    })
+}
+
+async fn resolve_credentials_for_browser(
+    core: &Arc<Core>,
+    entry: &StoredEntry,
+    agent_id: &str,
+    actor: &str,
+    norm_domain: &str,
+    tool: &str,
+) -> CoreResult<VaultResolvedBrowser> {
+    let has_source = |f: &&super::store::StoredField| {
+        f.value.as_ref().is_some_and(|v| !v.is_empty())
+            || f.op_ref.as_ref().is_some_and(|v| !v.trim().is_empty())
+    };
+    let username_field = entry
+        .fields
+        .iter()
+        .find(|f| {
+            has_source(f)
+                && matches!(
+                    f.key.to_ascii_lowercase().as_str(),
+                    "username" | "user" | "login" | "email"
+                )
+        })
+        .or_else(|| {
+            entry
+                .fields
+                .iter()
+                .find(|f| has_source(f) && f.kind == VaultFieldKind::Email)
+        })
+        .cloned();
+    let password_field = entry
+        .fields
+        .iter()
+        .find(|f| {
+            has_source(f)
+                && matches!(
+                    f.key.to_ascii_lowercase().as_str(),
+                    "password"
+                        | "pass"
+                        | "passcode"
+                        | "passphrase"
+                        | "pwd"
+                        | "secret"
+                        | "token"
+                        | "api_key"
+                )
+        })
+        .or_else(|| {
+            entry.fields.iter().find(|f| {
+                has_source(f) && matches!(f.kind, VaultFieldKind::Password | VaultFieldKind::Secret)
+            })
+        })
+        .cloned();
+
+    let has_entry_op = matches!(entry.source, VaultSource::OnePassword { .. });
+    if password_field.is_none() && !has_entry_op {
+        let keys: Vec<&str> = entry.fields.iter().map(|f| f.key.as_str()).collect();
+        return Err(CoreError::from(format!(
+            "vault entry '{}' has no password or secret field; available fields: [{}]",
+            entry.title,
+            keys.join(", ")
+        )));
+    }
+
+    let mut field_keys = Vec::new();
+    if let Some(ref user) = username_field {
+        field_keys.push(user.key.clone());
+    }
+    if let Some(ref pass) = password_field {
+        field_keys.push(pass.key.clone());
+    } else {
+        field_keys.push("password".to_owned());
+    }
+
+    let ephemeral = gate_fill(
+        core,
+        entry,
+        agent_id,
+        actor,
+        norm_domain,
+        field_keys.clone(),
+        true,
+    )
+    .await?;
+
+    let username = match username_field.as_ref() {
+        Some(field) => resolve_field_raw(entry, field, &ephemeral).await?,
+        None => ephemeral.get("username").cloned().unwrap_or_default(),
+    };
+    let password = match password_field.as_ref() {
+        Some(field) => resolve_field_raw(entry, field, &ephemeral).await?,
+        None => {
+            if let Some(val) = ephemeral.get("password") {
+                val.clone()
+            } else if let VaultSource::OnePassword { reference } = &entry.source {
+                parse_op_ref(reference).map_err(CoreError::from)?;
+                let op_ref = reference.clone();
+                tokio::task::spawn_blocking(move || sikemux_keychain::reference::resolve(&op_ref))
+                    .await
+                    .map_err(|error| CoreError::from(error.to_string()))?
+                    .map_err(CoreError::from)?
+            } else {
+                String::new()
+            }
+        }
+    };
+
+    let mut tokens = redaction_tokens(&password, VaultFieldKind::Password);
+    if let Some(ref user_field) = username_field {
+        if user_field.sensitive || user_field.kind.is_inherently_sensitive() {
+            tokens.extend(redaction_tokens(&username, user_field.kind));
+        }
+    }
+    if !password.is_empty() {
+        let basic_token =
+            base64::engine::general_purpose::STANDARD.encode(format!("{username}:{password}"));
+        if basic_token.len() >= 4 {
+            tokens.push(basic_token);
+        }
+    }
+    tokens.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    tokens.dedup();
+
+    let masked_label = match username_field.as_ref() {
+        Some(user_field) if !username.is_empty() => format!(
+            "{} · ••••••••",
+            mask_value(user_field.kind, user_field.sensitive, &username)
+        ),
+        _ => "•••••••• (HTTP auth)".to_owned(),
+    };
+
+    {
+        let mut store = core.agent_vault().store.locked();
+        store.mark_used(&entry.id);
+        store.record_audit(
+            &entry.id,
+            &entry.title,
+            entry.category,
+            field_keys,
+            actor,
+            Some(norm_domain.to_owned()),
+            tool,
+            entry.delivery_mode,
+            VaultAuditStatus::Filled,
+        );
+    }
+    core.changed(What::Read(Topic::Vault));
+
+    Ok(VaultResolvedBrowser::Credentials {
+        username,
+        password,
+        masked_label,
+        redaction_tokens: tokens,
         delivery_mode: entry.delivery_mode,
     })
 }
