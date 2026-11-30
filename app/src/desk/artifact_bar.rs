@@ -50,10 +50,11 @@ pub(super) fn populate(
     }
     if bench.pages.page(&input.id).is_none() {
         if let Some(folder) = crate::calls::project_of(bench, agent) {
-            let this = cx.weak_entity();
+            let (this, agent_id, page_id) = (cx.weak_entity(), agent.to_owned(), input.id.clone());
             cx.defer(move |cx| {
                 let _ = this.update(cx, |bench, cx| {
-                    bench.want_pages(&folder, bench.target(), cx)
+                    let target = bench.chat_target(&agent_id);
+                    bench.refresh_pages_if_missing(&folder, &page_id, target, cx)
                 });
             });
         }

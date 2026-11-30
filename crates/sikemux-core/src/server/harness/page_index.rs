@@ -325,7 +325,16 @@ impl PageIndex {
                     .replace('%', "\\%")
                     .replace('_', "\\_");
                 values.push(format!("%{escaped}%"));
-                sql.push_str(&format!(" AND p.title LIKE ?{} ESCAPE '\\'", values.len()));
+                let like_param = values.len();
+                if crate::pages::is_page_id(word) {
+                    values.push(word.to_owned());
+                    let id_param = values.len();
+                    sql.push_str(&format!(
+                        " AND (p.id = ?{id_param} OR p.title LIKE ?{like_param} ESCAPE '\\' OR EXISTS (SELECT 1 FROM pages AS v WHERE v.id = ?{id_param} AND v.agent = p.agent AND v.title = p.title))"
+                    ));
+                } else {
+                    sql.push_str(&format!(" AND p.title LIKE ?{like_param} ESCAPE '\\'"));
+                }
             }
             sql.push_str(&format!(" ORDER BY p.at DESC LIMIT {most}"));
             let mut statement = connection
@@ -1009,5 +1018,73 @@ mod tests {
             .list(&[], None, &HashSet::new(), 10)
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn page_list_finds_kept_page_by_id_and_preserves_latest_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = PageIndex::new(Some(dir.path()));
+        let v1_id = "11111111111111111111111111111111".to_owned();
+        let v2_id = "3626a1c01bc04badb3b02e69eb3af812".to_owned();
+        let other_id = "22222222222222222222222222222222".to_owned();
+
+        index
+            .add(
+                &Shown {
+                    id: v1_id.clone(),
+                    title: "Multiplayer Multi-Agent Scale Benchmark".into(),
+                    project: "/proj/sikemux".into(),
+                    agent: "agent-higuchi".into(),
+                    name: "Higuchi".into(),
+                    ask: None,
+                },
+                true,
+            )
+            .unwrap();
+        index
+            .add(
+                &Shown {
+                    id: v2_id.clone(),
+                    title: "Multiplayer Multi-Agent Scale Benchmark".into(),
+                    project: "/proj/sikemux".into(),
+                    agent: "agent-higuchi".into(),
+                    name: "Higuchi".into(),
+                    ask: None,
+                },
+                true,
+            )
+            .unwrap();
+        index
+            .add(
+                &Shown {
+                    id: other_id,
+                    title: "Digest 30 Nov".into(),
+                    project: "/proj/sikemux".into(),
+                    agent: "agent-mami".into(),
+                    name: "Mami".into(),
+                    ask: None,
+                },
+                false,
+            )
+            .unwrap();
+
+        let by_latest_id = index
+            .list(
+                std::slice::from_ref(&v2_id),
+                Some("/proj/sikemux"),
+                &HashSet::new(),
+                10,
+            )
+            .unwrap();
+        assert_eq!(by_latest_id.len(), 1);
+        assert_eq!(by_latest_id[0].id, v2_id);
+        assert_eq!(by_latest_id[0].life, PageLife::Kept);
+        assert_eq!(by_latest_id[0].versions, 2);
+
+        let by_older_id = index
+            .list(&[v1_id], Some("/proj/sikemux"), &HashSet::new(), 10)
+            .unwrap();
+        assert_eq!(by_older_id.len(), 1);
+        assert_eq!(by_older_id[0].id, v2_id);
     }
 }

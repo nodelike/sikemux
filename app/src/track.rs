@@ -302,6 +302,9 @@ impl Workbench {
                 if let Some(target) = target {
                     self.rails.page = target;
                     self.pages.leave();
+                    if target == TabRailPage::Pages {
+                        self.refresh_front_pages(cx);
+                    }
                 }
                 let moved = self.rails.slide.travel(shown, from, Some(speed));
                 settle_part(
@@ -322,6 +325,9 @@ impl Workbench {
         let was = std::mem::replace(&mut self.rails.page, page);
         if was != page {
             self.pages.leave();
+            if page == TabRailPage::Pages {
+                self.refresh_front_pages(cx);
+            }
             self.keep_rails(cx);
         }
         if let Some(moved) = self.rails.slide.turn(was, page, &crate::pane_kind::PAGES) {

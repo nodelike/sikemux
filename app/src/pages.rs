@@ -4,7 +4,7 @@
 pub(crate) mod list;
 
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use gpui_kit::{App, Context, Window};
 use sikemux_calls::call;
@@ -15,15 +15,20 @@ use sikemux_view::workspace::ProjectInfo;
 
 use crate::agents::searched::Search;
 use crate::core::Target;
+use crate::hosts::Place;
 use crate::rail::Rail;
 use crate::toast;
 use crate::ui;
 use crate::workbench::Workbench;
 
-/// The pages of each project held, by folder, plus per-agent session lists (agent + workers).
+/// The pages of each project held, by host and folder, plus per-agent session lists (agent + workers).
 pub(crate) struct Pages {
-    listed: HashMap<String, Option<Vec<ListedPage>>>,
+    listed: HashMap<(Place, String), Option<Vec<ListedPage>>>,
+    listed_gen: HashMap<(Place, String), u64>,
     session_listed: HashMap<String, Option<Vec<ListedPage>>>,
+    session_gen: HashMap<String, u64>,
+    next_gen: u64,
+    missing_refresh: HashSet<(Place, String, String)>,
     search: Search,
     /// Each artifact in a desk's tab: its agent, its id and whether its tab is in front.
     on_desks: BTreeSet<(String, String, bool)>,
@@ -53,7 +58,11 @@ impl Pages {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Workbench>) -> Self {
         Self {
             listed: HashMap::new(),
+            listed_gen: HashMap::new(),
             session_listed: HashMap::new(),
+            session_gen: HashMap::new(),
+            next_gen: 0,
+            missing_refresh: HashSet::new(),
             search: Search::new(t!("Find an artifact"), window, cx),
             on_desks: BTreeSet::new(),
             pointed: false,
@@ -66,8 +75,42 @@ impl Pages {
         self.pointed = false;
     }
 
-    fn listed_in(&self, folder: &str) -> Option<&Vec<ListedPage>> {
-        self.listed.get(folder)?.as_ref()
+    fn listed_in(&self, place: &Place, folder: &str) -> Option<&Vec<ListedPage>> {
+        self.listed
+            .get(&(place.clone(), folder.to_owned()))?
+            .as_ref()
+    }
+
+    fn has_listed(&self, place: &Place, folder: &str) -> bool {
+        self.listed
+            .contains_key(&(place.clone(), folder.to_owned()))
+    }
+
+    fn next_generation(&mut self) -> u64 {
+        self.next_gen = self.next_gen.wrapping_add(1);
+        self.next_gen
+    }
+
+    /// Upserts a freshly read page into cached project and session lists, keeping newest-first
+    /// order and deduplicating versions of the same `(agent_id, title)`. Answers whether the
+    /// project list and session list already knew this exact page id.
+    fn upsert_page(&mut self, place: &Place, agent: &str, page: ListedPage) -> (bool, bool) {
+        let had_project = if !page.project.is_empty() {
+            let key = (place.clone(), page.project.clone());
+            if let Some(Some(pages)) = self.listed.get_mut(&key) {
+                upsert_listed_vec(pages, page.clone())
+            } else {
+                false
+            }
+        } else {
+            true
+        };
+        let had_session = if let Some(Some(pages)) = self.session_listed.get_mut(agent) {
+            upsert_listed_vec(pages, page)
+        } else {
+            false
+        };
+        (had_project, had_session)
     }
 
     pub(crate) fn session_listed_for(&self, agent: &str) -> Option<&Vec<ListedPage>> {
@@ -164,6 +207,7 @@ impl Workbench {
                 (agent.to_owned(), seq)
             });
         let id = id.to_owned();
+        let read_target = at.clone();
         cx.spawn(async move |bench, cx| {
             let mut active = pending;
             let opened = match asked.await {
@@ -214,6 +258,20 @@ impl Workbench {
                             .filter(|listed| !listed.title.is_empty())
                             .map(|listed| (listed.agent_id.clone(), listed.title.clone()));
                         let session_target = bench.chat_target(&agent);
+                        if let Some(listed) = page.page.clone() {
+                            let project = listed.project.clone();
+                            let (had_project, had_session) =
+                                bench.pages.upsert_page(read_target.place(), &agent, listed);
+                            if !had_project && !project.is_empty() {
+                                let key = (read_target.place().clone(), project.clone());
+                                bench.pages.listed.entry(key).or_insert(None);
+                                bench.reload_pages(&project, read_target.clone(), cx);
+                            }
+                            if !had_session && bench.pages.has_requested_session(&agent) {
+                                bench.reload_session_pages(&agent, session_target.clone(), cx);
+                            }
+                            bench.redraw_pages(cx);
+                        }
                         bench.want_session_pages(&agent, session_target, cx);
                         let files = bench.desks.read(cx).page_files.clone();
                         Some((
@@ -303,23 +361,84 @@ impl Workbench {
         }
     }
 
-    /// Reads every project's and session's pages held again, as after the core says one moved.
-    pub(crate) fn pages_moved(&self, cx: &mut Context<Self>) {
-        for folder in self.pages.listed.keys() {
-            self.reload_pages(folder, self.target(), cx);
+    /// Reads every project's and session's pages held on `place` again, as after that core says
+    /// one moved or reconnected.
+    pub(crate) fn pages_moved(&mut self, place: &Place, cx: &mut Context<Self>) {
+        self.pages
+            .missing_refresh
+            .retain(|(stored_place, _, _)| stored_place != place);
+        let folders: Vec<String> = self
+            .pages
+            .listed
+            .keys()
+            .filter(|(stored_place, _)| stored_place == place)
+            .map(|(_, folder)| folder.clone())
+            .collect();
+        let target = Target::new(&self.asks, place.clone());
+        for folder in folders {
+            self.reload_pages(&folder, target.clone(), cx);
         }
-        for agent in self.pages.session_listed.keys() {
-            self.reload_session_pages(agent, self.chat_target(agent), cx);
+        let agents: Vec<(String, Target)> = self
+            .pages
+            .session_listed
+            .keys()
+            .filter_map(|agent| {
+                let target = self.chat_target(agent);
+                (target.place() == place).then(|| (agent.clone(), target))
+            })
+            .collect();
+        for (agent, target) in agents {
+            self.reload_session_pages(&agent, target, cx);
         }
     }
 
     /// Reads the pages of the project in `folder` once, to keep them from then on.
     pub(crate) fn want_pages(&mut self, folder: &str, target: Target, cx: &mut Context<Self>) {
-        if self.pages.listed.contains_key(folder) {
+        let key = (target.place().clone(), folder.to_owned());
+        if self.pages.listed.contains_key(&key) {
             return;
         }
-        self.pages.listed.insert(folder.to_owned(), None);
+        self.pages.listed.insert(key, None);
         self.reload_pages(folder, target, cx);
+    }
+
+    /// Refreshes the project's pages when an open artifact `id` is missing from a stale cache.
+    pub(crate) fn refresh_pages_if_missing(
+        &mut self,
+        folder: &str,
+        id: &str,
+        target: Target,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pages.page(id).is_some() {
+            return;
+        }
+        let place = target.place().clone();
+        if !self
+            .pages
+            .missing_refresh
+            .insert((place.clone(), folder.to_owned(), id.to_owned()))
+        {
+            return;
+        }
+        self.pages
+            .listed
+            .entry((place, folder.to_owned()))
+            .or_insert(None);
+        self.reload_pages(folder, target, cx);
+    }
+
+    /// Refreshes the front project's pages without clearing cached rows.
+    pub(crate) fn refresh_front_pages(&mut self, cx: &mut Context<Self>) {
+        let Some(folder) = self.project().map(folder_of) else {
+            return;
+        };
+        let target = self.target();
+        self.pages
+            .listed
+            .entry((target.place().clone(), folder.clone()))
+            .or_insert(None);
+        self.reload_pages(&folder, target, cx);
     }
 
     /// Reads all artifacts shown by `agent` and its spawned workers once, kept fresh via Topic::Pages.
@@ -422,39 +541,72 @@ impl Workbench {
             .collect()
     }
 
-    fn reload_pages(&self, folder: &str, target: Target, cx: &mut Context<Self>) {
+    fn reload_pages(&mut self, folder: &str, target: Target, cx: &mut Context<Self>) {
+        let key = (target.place().clone(), folder.to_owned());
+        let rev = self.pages.next_generation();
+        self.pages.listed_gen.insert(key.clone(), rev);
         let asked = target.request_typed::<call::ListPages>(PagesParams {
             project: folder.to_owned(),
             words: String::new(),
             agent: None,
         });
-        let folder = folder.to_owned();
         cx.spawn(async move |bench, cx| {
-            let Ok(pages) = asked.await else {
-                return;
-            };
+            let reply = asked.await;
             let _ = bench.update(cx, |bench, cx| {
-                bench.pages.listed.insert(folder, Some(pages));
-                bench.redraw_pages(cx);
+                if bench.pages.listed_gen.get(&key).copied() != Some(rev) {
+                    return;
+                }
+                match reply {
+                    Ok(pages) => {
+                        bench
+                            .pages
+                            .missing_refresh
+                            .retain(|(place, f, _)| *place != key.0 || *f != key.1);
+                        bench.pages.listed.insert(key, Some(pages));
+                        bench.redraw_pages(cx);
+                    }
+                    Err(_) => {
+                        if bench.pages.listed.get(&key).is_some_and(Option::is_none) {
+                            bench.pages.listed.remove(&key);
+                        }
+                    }
+                }
             });
         })
         .detach();
     }
 
-    fn reload_session_pages(&self, agent: &str, target: Target, cx: &mut Context<Self>) {
+    fn reload_session_pages(&mut self, agent: &str, target: Target, cx: &mut Context<Self>) {
+        let agent = agent.to_owned();
+        let rev = self.pages.next_generation();
+        self.pages.session_gen.insert(agent.clone(), rev);
         let asked = target.request_typed::<call::ListPages>(PagesParams {
             project: String::new(),
             words: String::new(),
-            agent: Some(agent.to_owned()),
+            agent: Some(agent.clone()),
         });
-        let agent = agent.to_owned();
         cx.spawn(async move |bench, cx| {
-            let Ok(pages) = asked.await else {
-                return;
-            };
+            let reply = asked.await;
             let _ = bench.update(cx, |bench, cx| {
-                bench.pages.session_listed.insert(agent, Some(pages));
-                bench.parts.redraw_stage(cx);
+                if bench.pages.session_gen.get(&agent).copied() != Some(rev) {
+                    return;
+                }
+                match reply {
+                    Ok(pages) => {
+                        bench.pages.session_listed.insert(agent, Some(pages));
+                        bench.parts.redraw_stage(cx);
+                    }
+                    Err(_) => {
+                        if bench
+                            .pages
+                            .session_listed
+                            .get(&agent)
+                            .is_some_and(Option::is_none)
+                        {
+                            bench.pages.session_listed.remove(&agent);
+                        }
+                    }
+                }
             });
         })
         .detach();
@@ -495,6 +647,28 @@ fn folder_of(project: &ProjectInfo) -> String {
     project.path.to_string_lossy().into_owned()
 }
 
+fn same_page_group(a: &ListedPage, b: &ListedPage) -> bool {
+    if a.id == b.id {
+        return true;
+    }
+    if !a.agent_id.is_empty() && !b.agent_id.is_empty() {
+        a.agent_id == b.agent_id && a.title == b.title
+    } else {
+        !a.agent.is_empty() && a.agent == b.agent && a.title == b.title
+    }
+}
+
+fn upsert_listed_vec(pages: &mut Vec<ListedPage>, page: ListedPage) -> bool {
+    let had_exact = pages.iter().any(|existing| existing.id == page.id);
+    pages.retain(|existing| !same_page_group(existing, &page));
+    let pos = pages
+        .iter()
+        .position(|existing| existing.shown_at < page.shown_at)
+        .unwrap_or(pages.len());
+    pages.insert(pos, page);
+    had_exact
+}
+
 /// How long Sikemux keeps a page, in a list's tight column: the time left, or when it was shown.
 pub(crate) fn life_words(life: PageLife, shown_at: u64) -> String {
     match life {
@@ -515,5 +689,61 @@ pub(crate) fn keep_label(life: PageLife) -> String {
                 left = ui::time::left_short(at)
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn page(id: &str, agent_id: &str, title: &str, shown_at: u64, life: PageLife) -> ListedPage {
+        ListedPage {
+            id: id.to_owned(),
+            title: title.to_owned(),
+            project: "/proj/sikemux".to_owned(),
+            agent: "@Hayasaka".to_owned(),
+            agent_id: agent_id.to_owned(),
+            shown_at,
+            versions: 1,
+            life,
+            shared: None,
+        }
+    }
+
+    #[test]
+    fn upsert_listed_inserts_missing_kept_page_newest_first_and_replaces_same_group() {
+        let mut pages = vec![
+            page(
+                "old-digest",
+                "agent-mami",
+                "Digest 30 Nov",
+                100,
+                PageLife::Goes { at: 999 },
+            ),
+            page(
+                "v1-dreaming",
+                "agent-hayasaka",
+                "Dreaming in the Playbook",
+                50,
+                PageLife::Kept,
+            ),
+        ];
+
+        let fresh = page(
+            "ad6ecfe630924d5a876c16a107d6e051",
+            "agent-hayasaka",
+            "Dreaming in the Playbook",
+            200,
+            PageLife::Kept,
+        );
+        let had = upsert_listed_vec(&mut pages, fresh.clone());
+        assert!(!had);
+        assert_eq!(pages.len(), 2);
+        assert_eq!(pages[0].id, fresh.id);
+        assert_eq!(pages[1].id, "old-digest");
+
+        let had_again = upsert_listed_vec(&mut pages, fresh.clone());
+        assert!(had_again);
+        assert_eq!(pages.len(), 2);
     }
 }

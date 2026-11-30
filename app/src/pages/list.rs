@@ -12,6 +12,7 @@ use sikemux_calls::harness::{ListedPage, PageLife};
 use super::{folder_of, life_words};
 use crate::agents::searched;
 use crate::agents::{page_body, page_header, rail_empty};
+use crate::hosts::Place;
 use crate::icons::Icon;
 use crate::rail::Rail;
 use crate::theme::{Tokens, TEXT_2XS};
@@ -23,7 +24,7 @@ const SECTIONS: usize = 4;
 /// The rows each section was last drawn with, in order, and what they were found by.
 #[derive(Default)]
 pub(crate) struct Arranged {
-    by: (String, String),
+    by: (Place, String, String),
     sections: [Vec<u64>; SECTIONS],
 }
 
@@ -39,9 +40,10 @@ pub(crate) fn page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement
             ))
             .into_any_element();
     };
+    let place = bench.place();
     let folder = folder_of(project);
-    let listed = bench.pages.listed_in(&folder);
-    if !bench.pages.listed.contains_key(&folder) {
+    let listed = bench.pages.listed_in(&place, &folder);
+    if !bench.pages.has_listed(&place, &folder) {
         let (this, folder) = (cx.weak_entity(), folder.clone());
         cx.defer(move |cx| {
             let _ = this.update(cx, |bench, cx| {
@@ -52,7 +54,12 @@ pub(crate) fn page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement
     }
     let words = bench.pages.search.words(cx);
     let found: Vec<&ListedPage> = (listed.into_iter().flatten())
-        .filter(|page| searched::holds(&format!("{} {}", page.title, page.agent), &words))
+        .filter(|page| {
+            searched::holds(
+                &format!("{} {} {}", page.title, page.agent, page.id),
+                &words,
+            )
+        })
         .collect();
     let empty = (listed.is_some() && found.is_empty()).then(|| match words.is_empty() {
         true => rail_empty(Icon::Presentation, t!("No artifacts yet"), None, cx),
@@ -60,14 +67,8 @@ pub(crate) fn page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement
     });
     let in_front = bench.front_page_id(cx);
     let open = bench.open_pages(&project.id, cx);
-    let (working, found): (Vec<&ListedPage>, Vec<&ListedPage>) =
-        (found.into_iter()).partition(|page| open.contains_key(&page.id));
-    let (shared, rest): (Vec<&ListedPage>, Vec<&ListedPage>) =
-        (found.into_iter()).partition(|page| page.shared.is_some());
-    let (kept, going): (Vec<&ListedPage>, Vec<&ListedPage>) =
-        (rest.into_iter()).partition(|page| page.life == PageLife::Kept);
-    let [working, shared, going, kept] =
-        arranged(bench, (folder, words), [working, shared, going, kept]);
+    let sections = partition_sections(found, &open);
+    let [working, shared, kept, going] = arranged(bench, (place, folder, words), sections);
     let mut rows = |pages: Vec<&ListedPage>| {
         (pages.into_iter())
             .map(|page| {
@@ -80,8 +81,8 @@ pub(crate) fn page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement
     let sections = [
         (t!("Working").into(), rows(working)),
         (t!("Shared").into(), rows(shared)),
-        (t!("Expiring").into(), rows(going)),
         (t!("Kept").into(), rows(kept)),
+        (t!("Expiring").into(), rows(going)),
     ];
     let listed = searched::list(
         body,
@@ -126,11 +127,24 @@ impl Workbench {
     }
 }
 
+fn partition_sections<'a>(
+    found: Vec<&'a ListedPage>,
+    open: &HashMap<String, String>,
+) -> [Vec<&'a ListedPage>; SECTIONS] {
+    let (working, found): (Vec<&ListedPage>, Vec<&ListedPage>) =
+        (found.into_iter()).partition(|page| open.contains_key(&page.id));
+    let (shared, rest): (Vec<&ListedPage>, Vec<&ListedPage>) =
+        (found.into_iter()).partition(|page| page.shared.is_some());
+    let (kept, going): (Vec<&ListedPage>, Vec<&ListedPage>) =
+        (rest.into_iter()).partition(|page| page.life == PageLife::Kept);
+    [working, shared, kept, going]
+}
+
 /// `sections` as they are drawn: as they were while the pointer is over them, so no row moves
 /// from under it. A page that came since waits until the pointer leaves.
 fn arranged<'a>(
     bench: &Workbench,
-    by: (String, String),
+    by: (Place, String, String),
     sections: [Vec<&'a ListedPage>; SECTIONS],
 ) -> [Vec<&'a ListedPage>; SECTIONS] {
     let mut drawn = bench.pages.arranged.borrow_mut();
@@ -157,7 +171,12 @@ fn arranged<'a>(
 /// The same for every version of a page.
 fn key(page: &ListedPage) -> u64 {
     let mut hasher = DefaultHasher::new();
-    (&page.agent, &page.title).hash(&mut hasher);
+    let owner = if page.agent_id.is_empty() {
+        page.agent.as_str()
+    } else {
+        page.agent_id.as_str()
+    };
+    (owner, &page.title).hash(&mut hasher);
     hasher.finish()
 }
 
@@ -199,4 +218,97 @@ fn row(
         }),
     )
     .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sikemux_calls::harness::PageShare;
+
+    fn sample(id: &str, title: &str, life: PageLife, shared: bool, shown_at: u64) -> ListedPage {
+        ListedPage {
+            id: id.to_owned(),
+            title: title.to_owned(),
+            project: "/proj/sikemux".to_owned(),
+            agent: "@Hayasaka".to_owned(),
+            agent_id: "agent-hayasaka".to_owned(),
+            shown_at,
+            versions: 1,
+            life,
+            shared: shared.then(|| PageShare {
+                url: "https://sikemux.com/p/test".to_owned(),
+                expires_at: shown_at + 1000,
+                anyone: true,
+                problem: None,
+            }),
+        }
+    }
+
+    #[test]
+    fn kept_artifacts_appear_before_expiring_and_open_kept_goes_to_working() {
+        let open_kept = sample(
+            "ad6ecfe630924d5a876c16a107d6e051",
+            "Dreaming in the Playbook: three directions",
+            PageLife::Kept,
+            false,
+            500,
+        );
+        let shared_kept = sample(
+            "78f0690063d44ce4b989c33f8dd45378",
+            "Anthropic Antique",
+            PageLife::Kept,
+            true,
+            400,
+        );
+        let kept = sample(
+            "3626a1c01bc04badb3b02e69eb3af812",
+            "Multiplayer Multi-Agent Scale Benchmark",
+            PageLife::Kept,
+            false,
+            300,
+        );
+        let expiring = sample(
+            "2a0105f4c5724cdeb7df1eb8c300fb2e",
+            "Digest 30 Nov",
+            PageLife::Goes { at: 9999 },
+            false,
+            200,
+        );
+        let with_call = sample(
+            "981f1e56dc57458da467ffb8f9dad21f",
+            "Composer model + effort picker",
+            PageLife::WithCall,
+            false,
+            100,
+        );
+
+        let all = vec![&open_kept, &shared_kept, &kept, &expiring, &with_call];
+        let mut open = HashMap::new();
+        open.insert(open_kept.id.clone(), "agent-chief".to_owned());
+
+        let [working, shared, kept_section, expiring_section] = partition_sections(all, &open);
+
+        assert_eq!(
+            working.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            vec![open_kept.id.as_str()]
+        );
+        assert_eq!(
+            shared.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            vec![shared_kept.id.as_str()]
+        );
+        assert_eq!(
+            kept_section
+                .iter()
+                .map(|p| p.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![kept.id.as_str()]
+        );
+        assert_eq!(
+            expiring_section
+                .iter()
+                .map(|p| p.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![expiring.id.as_str(), with_call.id.as_str()]
+        );
+    }
 }

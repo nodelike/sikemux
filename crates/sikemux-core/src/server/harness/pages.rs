@@ -367,7 +367,8 @@ pub(crate) async fn library(core: &Core, params: PagesParams) -> CoreResult<Vec<
         })
         .await;
     }
-    let project = (!params.project.trim().is_empty()).then_some(params.project);
+    let project = (!params.project.trim().is_empty())
+        .then(|| core.workspaces().project_of(Path::new(&params.project)));
     blocking(move || {
         index
             .list(
@@ -1255,5 +1256,49 @@ mod tests {
         );
         assert!(!state.locked().stored.contains_key(&link_id));
         uploader.abort();
+    }
+
+    #[tokio::test]
+    async fn library_returns_kept_worker_pages_through_canonicalized_project_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_project = dir.path().join("real-proj");
+        std::fs::create_dir_all(&real_project).unwrap();
+        #[cfg(unix)]
+        let query_project = {
+            let link = dir.path().join("link-proj");
+            std::os::unix::fs::symlink(&real_project, &link).unwrap();
+            link
+        };
+        #[cfg(not(unix))]
+        let query_project = real_project.clone();
+
+        let core = Core::new(Default::default(), Some(dir.path())).unwrap();
+        let src = dir.path().join("dreaming.html");
+        std::fs::write(&src, "<p>Dreaming in the Playbook</p>").unwrap();
+
+        let mut req = show_request(
+            &real_project.to_string_lossy(),
+            "agent-hayasaka",
+            &src,
+            "Dreaming in the Playbook: three directions",
+        );
+        req.params["keep"] = json!(true);
+        let shown = show_page(&core, req).await.unwrap();
+        let page_id = shown["page"]["id"].as_str().unwrap().to_owned();
+
+        let listed = library(
+            &core,
+            PagesParams {
+                project: query_project.to_string_lossy().into_owned(),
+                words: String::new(),
+                agent: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, page_id);
+        assert_eq!(listed[0].life, sikemux_calls::harness::PageLife::Kept);
     }
 }

@@ -86,6 +86,7 @@ impl Workbench {
                 }
                 self.terminals.reattach(&self.asks);
                 self.files.relist_shown(&self.target());
+                self.pages_moved(&Place::This, cx);
                 crate::editor::reconnected(self, cx);
                 self.redraw_all(cx);
             }
@@ -95,7 +96,9 @@ impl Workbench {
                     let feed = self.feeds.host_mut(&host);
                     feed.reached = true;
                     feed.away_since = None;
-                    crate::editor::host_reached(self, &Place::Account(host.clone()), cx);
+                    let place = Place::Account(host.clone());
+                    self.pages_moved(&place, cx);
+                    crate::editor::host_reached(self, &place, cx);
                     self.read_approval(Some(host.clone()), cx);
                 } else {
                     let feed = self.feeds.host_mut(&host);
@@ -481,14 +484,14 @@ impl Workbench {
         if topic == Topic::Git {
             crate::editor::git_changed(self, &place, project.as_deref(), paths.as_deref(), cx);
         }
+        if topic == Topic::Pages {
+            self.pages_moved(&place, cx);
+        }
         if place != Place::This {
             return;
         }
         if topic == Topic::Playbook {
             self.playbooks_moved(cx);
-        }
-        if topic == Topic::Pages {
-            self.pages_moved(cx);
         }
         if topic == Topic::Lsp {
             crate::editor::diagnostics_changed(self, paths.as_deref().unwrap_or_default(), cx);
