@@ -230,7 +230,6 @@ private fun GrainBitmapLayer(
                 }
             renderedSpec = spec
         }
-        shaderTime = elapsedShaderTime()
         while (moving) {
             delay(BackdropClock.TICK_MS)
             val t = elapsedShaderTime()
@@ -302,8 +301,6 @@ private fun PictureShaderLayer(
         if (recordedKey != null) {
             bakedBitmap = runCatching { layer.toImageBitmap() }.getOrNull()
         }
-    Canvas(modifier = modifier) {
-        drawRect(brush = brush)
     }
 
     Box(

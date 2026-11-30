@@ -142,13 +142,6 @@ fun StashPicker(
                     }
                 },
             )
-            if (news.isNotEmpty()) {
-                SikemuxChip(
-                    title = "Add ${news.size} new",
-                    onClick = { onAddNew(news) },
-                    primary = true,
-                )
-            }
         }
         onStashPrompt?.let {
             ActionButton(
