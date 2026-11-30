@@ -28,7 +28,8 @@ object CallWords {
     const val NOT_DOING_ID = "notDoing"
     const val SEEN_ID = "seen"
 
-    fun headline(call: PersonCall): String = call.headline?.takeIf { it.isNotEmpty() } ?: call.question
+    fun headline(call: PersonCall): String =
+        call.headline?.takeIf { it.isNotEmpty() } ?: stripCallMarkdown(call.question)
 
     fun pageTitle(call: PersonCall): String = call.title?.trim()?.takeIf { it.isNotEmpty() } ?: "@${call.asker.name}"
 

@@ -132,6 +132,8 @@ class CallStore(
         callId: String,
     ): PersonCall? = hub.snapshots.value[core]?.view?.calls?.firstOrNull { it.id == callId }
 
+    fun hostView(core: String): DeviceView? = hub.snapshots.value[core]?.view
+
     fun edit(
         callId: String,
         change: (CallDraft) -> CallDraft,

@@ -89,6 +89,7 @@ struct TranscriptMessage: View {
     var body: some View {
         if let letters = message.letters, !letters.isEmpty {
             Letters(message: message, letters: letters, strip: look.strip)
+                .environment(\.crew, crew?.naming(message.named ?? []))
                 .contentShape(Rectangle())
                 .onTapGesture { tap() }
         } else if message.role == .user {
@@ -320,10 +321,12 @@ private struct Letters: View {
                     AnsweredQuestions(
                         agentId: first.agentId ?? "", cli: first.cli,
                         asker: first.agentId == context.agentId ? nil : first.name,
-                        answers: answers.map {
+                        answers: answers.enumerated().map { offset, letter in
                             Answered(
-                                question: $0.question ?? "", answer: $0.text, secret: $0.secret ?? false,
-                                files: $0.attachments ?? [])
+                                id: "\(message.id)/letter/\(group.at + offset)/question",
+                                question: letter.question ?? "", questionTree: letter.questionTree,
+                                answer: letter.text, secret: letter.secret ?? false,
+                                files: letter.attachments ?? [])
                         })
                 case .letter(let letter):
                     if let trigger = letter.trigger {

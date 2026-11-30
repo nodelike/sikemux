@@ -86,7 +86,7 @@ mod pills;
 mod rotation;
 pub(crate) use attach::{
     agent_pill, agent_pill_of, context_chip, file_chip, named, named_agents, pill, site_icon,
-    unknown_agent_pill, Made, Mention, SNIP_NAME,
+    unknown_agent_pill, with_agent_chips, Made, Mention, SNIP_NAME,
 };
 pub use mention::Tray;
 mod meta;
@@ -193,6 +193,14 @@ impl Doc {
             units,
         }
     }
+
+    fn from_markdown(part: &str, text: &str) -> Doc {
+        Doc {
+            part: part.to_owned(),
+            markdown: crate::reading::render(text),
+            units: text.encode_utf16().count(),
+        }
+    }
 }
 
 fn units_of(n: u64) -> usize {
@@ -270,6 +278,16 @@ impl ChatRow {
             .iter()
             .enumerate()
             .filter(|(_, letter)| letter.kind != LetterKind::Answer);
+        let questions = self
+            .message
+            .letters
+            .iter()
+            .enumerate()
+            .filter(|(_, letter)| letter.kind == LetterKind::Answer && !letter.question.is_empty())
+            .map(|(ix, letter)| match &letter.question_tree {
+                Some(tree) => Doc::of_tree(&question_doc(ix), tree),
+                None => Doc::from_markdown(&question_doc(ix), &letter.question),
+            });
         let bodies = self
             .message
             .letters
@@ -288,6 +306,7 @@ impl ChatRow {
                 .chain(letters.map(|(ix, letter)| {
                     Doc::new(&letter_doc(ix), &letter.text, letter.tree.as_ref())
                 }))
+                .chain(questions)
                 .chain(bodies)
                 .collect();
     }
@@ -460,7 +479,10 @@ impl Row for ChatRow {
     fn docs(&self) -> Vec<&Markdown> {
         if !self.message.letters.is_empty() {
             return (0..self.message.letters.len())
-                .filter_map(|ix| self.doc(&letter_doc(ix)))
+                .filter_map(|ix| {
+                    self.doc(&letter_doc(ix))
+                        .or_else(|| self.doc(&question_doc(ix)))
+                })
                 .map(|doc| &doc.markdown)
                 .collect();
         }
@@ -545,6 +567,10 @@ impl ChatRow {
 
 fn letter_doc(ix: usize) -> String {
     format!("letter-{ix}")
+}
+
+fn question_doc(ix: usize) -> String {
+    format!("letter-{ix}-question")
 }
 
 /// The doc of the body of the webhook request that fired letter `ix`'s trigger.

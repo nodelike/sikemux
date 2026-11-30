@@ -146,7 +146,7 @@ impl Render for Page {
         if changed {
             self.select.clear();
         }
-        let styles = ProseStyles::page(&open, through, cx);
+        let styles = ProseStyles::page(&open, through, window, cx);
         let prose = Prose::new(&rendered, styles, self.select.clone(), self.focus.clone());
         let question = question(&open, through, &prose, window, cx);
         let answering = Answering::new(&open, next, through, &prose, window, cx);

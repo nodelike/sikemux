@@ -739,7 +739,7 @@ pub(super) fn letters(
                     })
                     .count();
                 let answers = rest.get(..run).unwrap_or_default();
-                drawn.push(answer_thread(row, answers, ix, looks, cx));
+                drawn.push(answer_thread(row, answers, ix, pen, looks, window, cx));
                 ix += run;
                 continue;
             }
@@ -751,7 +751,15 @@ pub(super) fn letters(
                 }
                 let id = SharedString::from(format!("{}:{}", row.message.id, letter_doc(ix)));
                 let text = row.doc(&letter_doc(ix)).map(|doc| {
-                    let look = looks.styles.borrow().user.clone();
+                    let look = attach::with_agent_chips(
+                        looks.styles.borrow().user.clone(),
+                        &[letter.text.as_str()],
+                        &row.message.named,
+                        &looks.agent,
+                        &looks.bench,
+                        window,
+                        cx,
+                    );
                     pen.markdown_with(&look, id.clone(), &doc.markdown, window, cx)
                 });
                 let who = match looks.bench.upgrade() {
@@ -786,39 +794,75 @@ fn answer_thread(
     row: &ChatRow,
     answers: &[AgentLetter],
     first: usize,
+    pen: &Pen,
     looks: &Drawn,
-    cx: &App,
+    window: &mut Window,
+    cx: &mut App,
 ) -> AnyElement {
-    let t = Tokens::get(cx);
+    let t = Tokens::get(cx).clone();
     let Some(asker) = answers.first() else {
         return div().into_any_element();
     };
-    let answered = answers.iter().enumerate().map(|(at, letter)| {
-        let files = letter.attachments.iter().enumerate().map(|(index, path)| {
-            let id = format!("{}:{}:{index}", row.message.id, letter_doc(first + at));
-            let path = PathBuf::from(path);
-            let bench = looks.bench.clone();
-            let open = move |path, window: &mut Window, cx: &mut App| {
-                bench
-                    .update(cx, |bench, cx| bench.show_picture(path, window, cx))
-                    .ok();
-            };
-            match attach::is_image(&path) {
-                true => attach::thumbnail(id, path, open, t),
-                false => attach::file_pill(id, path, looks.file_pressed(), t, cx),
-            }
-        });
-        Answered {
-            question: &letter.question,
-            answer: &letter.text,
-            secret: letter.secret,
-            files: files.collect(),
-        }
+    let texts: Vec<&str> = answers
+        .iter()
+        .map(|letter| letter.question.as_str())
+        .collect();
+    let base = looks.styles.borrow().user.clone();
+    let look = Rc::new(Style {
+        line_height: 1.6,
+        gap: px(8.),
+        ..(*base).clone()
     });
+    let look = attach::with_agent_chips(
+        look,
+        &texts,
+        &row.message.named,
+        &looks.agent,
+        &looks.bench,
+        window,
+        cx,
+    );
+    let answered: Vec<Answered> = answers
+        .iter()
+        .enumerate()
+        .map(|(at, letter)| {
+            let files: Vec<AnyElement> = letter
+                .attachments
+                .iter()
+                .enumerate()
+                .map(|(index, path)| {
+                    let id = format!("{}:{}:{index}", row.message.id, letter_doc(first + at));
+                    let path = PathBuf::from(path);
+                    let bench = looks.bench.clone();
+                    let open = move |path, window: &mut Window, cx: &mut App| {
+                        bench
+                            .update(cx, |bench, cx| bench.show_picture(path, window, cx))
+                            .ok();
+                    };
+                    match attach::is_image(&path) {
+                        true => attach::thumbnail(id, path, open, &t),
+                        false => attach::file_pill(id, path, looks.file_pressed(), &t, cx),
+                    }
+                })
+                .collect();
+            let doc_key = question_doc(first + at);
+            let id = SharedString::from(format!("{}:{doc_key}", row.message.id));
+            let question = match row.doc(&doc_key) {
+                Some(doc) => pen.markdown_with(&look, id, &doc.markdown, window, cx),
+                None => div().child(letter.question.clone()).into_any_element(),
+            };
+            Answered {
+                question,
+                answer: &letter.text,
+                secret: letter.secret,
+                files,
+            }
+        })
+        .collect();
     answered_questions(
         looks.mark_of(&asker.agent_id, &asker.cli, questions::ASKER_MARK, cx),
         (asker.agent_id != looks.agent).then_some(asker.name.as_str()),
-        answered.collect(),
+        answered,
         looks,
     )
     .into_any_element()

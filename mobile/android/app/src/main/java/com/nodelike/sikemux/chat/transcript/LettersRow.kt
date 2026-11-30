@@ -58,6 +58,7 @@ internal fun LettersMessageRow(
         remember(callbacks) {
             MarkdownCallbacks(callbacks.onOpenUrl, callbacks.onOpenAgent, callbacks.onOpenHostImage)
         }
+    val crew = remember(ctx.crew, message.named) { ctx.crew.naming(message.named.orEmpty()) }
 
     Column(
         verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -92,7 +93,12 @@ internal fun LettersMessageRow(
                                         .border(1.dp, palette.border.copy(alpha = 0.8f), theirShape)
                                         .padding(horizontal = 14.dp, vertical = 10.dp),
                             ) {
-                                Text(text = ans.question.orEmpty(), style = typography.ui(14f), color = palette.ink)
+                                MarkdownRenderer(
+                                    blocks = ans.questionTree?.blocks ?: plainBlocks(ans.question.orEmpty()),
+                                    style = ProseStyle(sizeSp = 14f, lineHeightSp = 22f, color = palette.ink),
+                                    crew = crew,
+                                    callbacks = mdCallbacks,
+                                )
                             }
                             Row(horizontalArrangement = Arrangement.End, modifier = Modifier.fillMaxWidth()) {
                                 Box(
@@ -160,7 +166,7 @@ internal fun LettersMessageRow(
                                 MarkdownRenderer(
                                     blocks = letter.tree?.blocks ?: plainBlocks(letter.text),
                                     style = ProseStyle(sizeSp = 14f, lineHeightSp = 22f, color = palette.ink),
-                                    crew = ctx.crew,
+                                    crew = crew,
                                     callbacks = mdCallbacks,
                                 )
                             }

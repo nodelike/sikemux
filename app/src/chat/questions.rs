@@ -167,7 +167,7 @@ pub(super) fn waiting_answers(
                     .min_w_0()
                     .truncate()
                     .text_color(t.text_tertiary)
-                    .child(question.text.clone()),
+                    .child(crate::calls::plain_line(&question.text)),
             )
             .child(
                 div()
@@ -637,7 +637,7 @@ pub(crate) fn radio(on: bool, t: &Tokens) -> AnyElement {
 /// One answer in a thread of answered questions: what was typed, or that it was kept private,
 /// and the files sent with it.
 pub(super) struct Answered<'a> {
-    pub question: &'a str,
+    pub question: AnyElement,
     pub answer: &'a str,
     pub secret: bool,
     pub files: Vec<AnyElement>,
@@ -675,7 +675,7 @@ pub(super) fn answered_questions(
             .border_color(looks.line)
             .bg(looks.asked)
             .text_color(looks.ink)
-            .child(answered.question.to_owned());
+            .child(answered.question);
         let said = if answered.secret {
             Some(div().text_color(looks.quiet).child(t!("Kept private")))
         } else {

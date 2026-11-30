@@ -19,6 +19,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.nodelike.sikemux.asks.CallWords
 import com.nodelike.sikemux.chat.composer.Composer
 import com.nodelike.sikemux.chat.composer.ComposerChat
 import com.nodelike.sikemux.chat.composer.ComposerDraft
@@ -183,7 +184,7 @@ private fun OpenCallsDock(
     ) {
         BrandMark(PhoneIcons.Message, size = 15.dp, tint = palette.warn)
         Text(
-            text = first.headline ?: first.question,
+            text = CallWords.headline(first),
             style = SikemuxTheme.typography.ui(13.5f),
             color = palette.ink,
             maxLines = 1,

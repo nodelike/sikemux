@@ -106,6 +106,7 @@ fun CallScreen(
         val canAnswer = store.canAnswer(core)
         val seen = call.kind != CallKind.PRODUCTION || call.id in seenIds
         val next = ask?.let(pending::after)
+        val crew = remember(pending, core) { AskCrew.fromView(store.hostView(core)) }
         val go = {
             draft.answer(call)?.let { params ->
                 store.answer(core, call, params)
@@ -120,6 +121,7 @@ fun CallScreen(
             canAnswer = canAnswer,
             hasNext = next != null,
             nowMs = nowMs,
+            crew = crew,
             hostFiles = hostFiles,
             onDraft = { change -> store.edit(call.id, change) },
             onGo = { if (draft.ready(call, canAnswer, seen)) go() },
@@ -128,6 +130,7 @@ fun CallScreen(
                 next?.let { onOpenCall(it.core, it.call.id) }
             },
             onOpenChat = { onOpenChat(core, CallWords.desk(call)) },
+            onOpenAgent = { agentId -> onOpenChat(core, agentId) },
             onOpenLink = { url -> runCatching { uriHandler.openUri(url) } },
             modifier =
                 Modifier

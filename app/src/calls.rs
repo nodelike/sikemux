@@ -38,7 +38,7 @@ mod page;
 mod prose;
 pub(crate) mod reply;
 pub(crate) use page::{on_desk, project_of, waiting_on_desk, Foot, Page};
-pub(crate) use prose::{install, plain_name};
+pub(crate) use prose::{install, plain_line, plain_name};
 
 /// Whether agent `agent`'s chat lists `call`, as the core places it.
 pub(crate) fn listed_in(call: &PersonCall, agent: &str) -> bool {
@@ -1811,7 +1811,7 @@ fn popover(
     };
     let (rendered, select, focus, scroll) =
         cards.update(cx, |cards, cx| cards.popover_prose(&open, cx));
-    let styles = prose::ProseStyles::popover(&open, through, dismiss.clone(), cx);
+    let styles = prose::ProseStyles::popover(&open, through, dismiss.clone(), window, cx);
     let prose = prose::Prose::new(&rendered, styles, select, focus.clone());
     let shown = card(&open, dismiss, through, &prose, window, cx);
     let rest: Vec<AnyElement> = (calls.iter())

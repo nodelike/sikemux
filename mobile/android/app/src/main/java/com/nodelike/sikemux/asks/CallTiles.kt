@@ -29,12 +29,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import com.nodelike.sikemux.core.CallLink
 import com.nodelike.sikemux.core.CallOption
@@ -54,6 +50,9 @@ fun CallOptionTile(
     multi: Boolean,
     enabled: Boolean,
     onChoose: () -> Unit,
+    crew: AskCrew = AskCrew.Empty,
+    onOpenLink: (String) -> Unit = {},
+    onOpenAgent: (String) -> Unit = {},
     hostFiles: HostFiles? = null,
 ) {
     val palette = SikemuxTheme.palette
@@ -86,7 +85,15 @@ fun CallOptionTile(
                 if (picked) PickTag()
             }
             option.detail?.takeIf { it.isNotBlank() }?.let {
-                Text(text = markdownLine(it, palette.secondary), style = typography.ui(13.5f), color = palette.tertiary)
+                CallMarkdownText(
+                    raw = it,
+                    strong = palette.secondary,
+                    style = typography.ui(13.5f),
+                    color = palette.tertiary,
+                    crew = crew,
+                    onOpenUrl = onOpenLink,
+                    onOpenAgent = onOpenAgent,
+                )
             }
             option.picture?.takeIf { it.isNotBlank() }?.let { path ->
                 CallHostPicture(core = core, path = path, description = option.label, hostFiles = hostFiles)
@@ -196,23 +203,3 @@ fun CallLinkTile(
         }
     }
 }
-
-fun markdownLine(
-    raw: String,
-    strong: Color,
-): AnnotatedString {
-    val listed = LIST_MARK.find(raw)
-    val text = if (listed != null) "• " + raw.substring(listed.range.last + 1) else raw
-    return buildAnnotatedString {
-        var at = 0
-        for (match in BOLD.findAll(text)) {
-            append(text.substring(at, match.range.first))
-            withStyle(SpanStyle(fontWeight = FontWeight.SemiBold, color = strong)) { append(match.groupValues[1]) }
-            at = match.range.last + 1
-        }
-        append(text.substring(at))
-    }
-}
-
-private val LIST_MARK = Regex("^\\s*[-*]\\s+")
-private val BOLD = Regex("\\*\\*(.+?)\\*\\*")

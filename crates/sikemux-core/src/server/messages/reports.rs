@@ -77,6 +77,7 @@ pub(super) fn calm_letter(core: &Core, queued: &Queued) -> Option<AgentLetter> {
         secret: false,
         attachments: Vec::new(),
         tree: None,
+        question_tree: None,
         trigger: None,
     })
 }

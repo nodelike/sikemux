@@ -100,7 +100,7 @@ pub(super) struct ProseStyles {
 }
 
 impl ProseStyles {
-    pub(super) fn page(call: &PersonCall, through: Through, cx: &App) -> Self {
+    pub(super) fn page(call: &PersonCall, through: Through, window: &mut Window, cx: &App) -> Self {
         Self::build(
             call,
             through,
@@ -108,6 +108,7 @@ impl ProseStyles {
             (21., 1.3, 8.),
             (13.5, 1.6, 10.),
             (12.5, 1.5, 8.),
+            window,
             cx,
         )
     }
@@ -116,6 +117,7 @@ impl ProseStyles {
         call: &PersonCall,
         through: Through,
         dismiss: crate::ui::list_picker::Dismiss,
+        window: &mut Window,
         cx: &App,
     ) -> Self {
         Self::build(
@@ -125,10 +127,12 @@ impl ProseStyles {
             (15., 1.35, 6.),
             (12.5, 1.5, 8.),
             (12.5, 1.5, 8.),
+            window,
             cx,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build(
         call: &PersonCall,
         through: Through,
@@ -136,6 +140,7 @@ impl ProseStyles {
         (headline_size, headline_lh, headline_gap): (f32, f32, f32),
         (body_size, body_lh, body_gap): (f32, f32, f32),
         (against_size, against_lh, against_gap): (f32, f32, f32),
+        window: &mut Window,
         cx: &App,
     ) -> Self {
         let t = Tokens::get(cx);
@@ -190,11 +195,39 @@ impl ProseStyles {
             link_icon: Some(link_icon),
             ..crate::reading::reading_style(against_size, cx)
         };
+        let context = context_words(call);
+        let mut texts: Vec<&str> = vec![call.question.as_str()];
+        if let Some(title) = call.title.as_deref() {
+            texts.push(title);
+        }
+        if let Some(context) = context.as_deref() {
+            texts.push(context);
+        }
+        if let Some(against) = call.against.as_deref() {
+            texts.push(against);
+        }
+        for item in &call.evidence {
+            if item.picture.is_none() {
+                texts.push(item.what.as_str());
+            }
+        }
+        let writer = call.desk();
+        let with_chips = |style: Style, window: &mut Window| {
+            crate::chat::with_agent_chips(
+                Rc::new(style),
+                &texts,
+                &[],
+                writer,
+                through.bench,
+                window,
+                cx,
+            )
+        };
         Self {
-            headline: Rc::new(headline),
-            body: Rc::new(body),
-            evidence: Rc::new(evidence),
-            against: Rc::new(against),
+            headline: with_chips(headline, window),
+            body: with_chips(body, window),
+            evidence: with_chips(evidence, window),
+            against: with_chips(against, window),
         }
     }
 }
@@ -392,7 +425,7 @@ pub(super) fn question_parts(call: &PersonCall) -> (String, Option<String>) {
 }
 
 /// The first line of `text` with markdown syntax stripped, for single-line ask previews.
-pub(super) fn plain_line(text: &str) -> String {
+pub(crate) fn plain_line(text: &str) -> String {
     let words = sikemux_markdown::words(text);
     (words.lines().map(str::trim))
         .chain(text.lines().map(str::trim))

@@ -3017,7 +3017,11 @@ impl Fold {
     }
 
     fn push_letter(&mut self, index: u64, at: Option<u64>, mut letter: AgentLetter) {
-        letter.tree = Some(send::read(&letter.text));
+        if letter.kind == LetterKind::Answer && !letter.question.is_empty() {
+            letter.question_tree = Some(send::read(&letter.question));
+        } else {
+            letter.tree = Some(send::read(&letter.text));
+        }
         let mut row = Row::new(self.row_id(index, &None), ChatRole::User, index);
         row.local = true;
         row.msg.sent_at = at;
@@ -3490,6 +3494,37 @@ impl Fold {
             let Some(row) = self.main.rows.get_mut(pos) else {
                 continue;
             };
+            if !row.msg.letters.is_empty() {
+                let mut changed = false;
+                for letter in &row.msg.letters {
+                    for text in [letter.question.as_str(), letter.text.as_str()] {
+                        if !text.contains('@') {
+                            continue;
+                        }
+                        for word in at_words(text) {
+                            if row
+                                .msg
+                                .named
+                                .iter()
+                                .any(|agent| agent.name.eq_ignore_ascii_case(word))
+                            {
+                                continue;
+                            }
+                            if let Some(agent) = agents.mention(word) {
+                                if !row.msg.named.contains(&agent) {
+                                    row.msg.named.push(agent);
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if changed {
+                    row.set("named");
+                    self.main.touch(pos);
+                }
+                continue;
+            }
             if row.msg.role != ChatRole::Assistant || row.local {
                 continue;
             }
@@ -3575,6 +3610,37 @@ impl Fold {
             let Some(row) = self.main.rows.get_mut(pos) else {
                 continue;
             };
+            if !row.msg.letters.is_empty() {
+                let mut changed = false;
+                for letter in &row.msg.letters {
+                    for text in [letter.question.as_str(), letter.text.as_str()] {
+                        if !text.contains('@') {
+                            continue;
+                        }
+                        for word in at_words(text) {
+                            if row
+                                .msg
+                                .named
+                                .iter()
+                                .any(|agent| agent.name.eq_ignore_ascii_case(word))
+                            {
+                                continue;
+                            }
+                            if let Some(agent) = agents.mention(word) {
+                                if !row.msg.named.contains(&agent) {
+                                    row.msg.named.push(agent);
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if changed {
+                    row.set("named");
+                    self.main.touch(pos);
+                }
+                continue;
+            }
             if row.msg.role != ChatRole::Assistant || row.local {
                 continue;
             }

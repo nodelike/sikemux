@@ -192,16 +192,19 @@ pub(super) fn agent_letters(text: &str) -> Option<Vec<AgentLetter>> {
         };
         letters.push(if tag == "question-answer" {
             let (text, attachments) = split_attached(&body);
+            let question = attribute("question");
+            let question_tree = (!question.is_empty()).then(|| super::send::read(&question));
             AgentLetter {
                 kind: LetterKind::Answer,
                 name: attribute("asker").trim_start_matches('@').to_owned(),
                 agent_id: attribute("asker-id"),
                 cli: attribute("cli"),
-                question: attribute("question"),
+                question,
                 text,
                 secret: attribute("secret") == "true",
                 attachments,
                 tree: None,
+                question_tree,
                 trigger: None,
             }
         } else {
@@ -220,6 +223,7 @@ pub(super) fn agent_letters(text: &str) -> Option<Vec<AgentLetter>> {
                 cli: attribute("cli"),
                 question: String::new(),
                 tree: Some(super::send::read(&text)),
+                question_tree: None,
                 text,
                 secret: false,
                 attachments: Vec::new(),
@@ -457,5 +461,25 @@ mod tests {
         let letters = agent_letters(&lettered).expect("an answer");
         assert_eq!(letters[0].text, "Keep the App line");
         assert_eq!(linked, ["/Users/me/shot.png"]);
+    }
+
+    #[test]
+    fn parses_markdown_tree_for_answered_question() {
+        let saved = "<question-answer asker=\"Chief\" asker-id=\"chief\" cli=\"claude\" question=\"Which UI from `@Mahado`'s mockups?\n\n**Pick:** **A · Quiet Inline Ribbon** (`Handed over by @Gabi · Done`)\n**Against:** Uses 36px.\" note=\"\">\nA · Quiet Inline Ribbon\n</question-answer>";
+        let letters = agent_letters(saved).expect("an answer");
+        let tree = letters[0]
+            .question_tree
+            .as_ref()
+            .expect("question markdown tree");
+        let json = tree.blocks.to_string();
+        assert!(
+            json.contains("\"t\":\"strong\""),
+            "expected strong node: {json}"
+        );
+        assert!(
+            json.contains("\"t\":\"code\""),
+            "expected code node: {json}"
+        );
+        assert!(json.contains("@Mahado"), "expected @Mahado mention: {json}");
     }
 }

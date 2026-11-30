@@ -1053,6 +1053,24 @@ fn with_named_agents(
             sikemux_view::chat::ChatPart::Text { text, .. } => Some(text.as_str()),
             _ => None,
         })
+        .collect();
+    with_agent_chips(look, &texts, &message.named, writer, bench, window, cx)
+}
+
+/// `look` with each `@name` in `texts` that matches an open agent (or a closed one in `named`)
+/// drawn as its clickable chip.
+pub(crate) fn with_agent_chips(
+    look: Rc<gpui_transcript::Style>,
+    texts: &[&str],
+    named: &[sikemux_view::chat::NamedAgent],
+    writer: &str,
+    bench: &WeakEntity<Workbench>,
+    window: &mut Window,
+    cx: &App,
+) -> Rc<gpui_transcript::Style> {
+    let texts: Vec<&str> = texts
+        .iter()
+        .copied()
         .filter(|text| text.contains('@'))
         .collect();
     let Some(strong) = bench.upgrade().filter(|_| !texts.is_empty()) else {
@@ -1060,14 +1078,12 @@ fn with_named_agents(
     };
     let read = strong.read(cx);
     let mut seen: HashSet<String> = HashSet::new();
-    let mut chips: Vec<gpui_transcript::Chip> = named_agents(read, writer)
-        .into_iter()
-        .map(|(name, id)| (format!("@{name}"), id))
-        .filter(|(written, _)| {
-            texts.iter().any(|text| text.contains(written.as_str())) && seen.insert(written.clone())
-        })
-        .map(|(written, id)| {
-            mention_chip(
+    let mut chips: Vec<gpui_transcript::Chip> = look.chips.iter().cloned().collect();
+    for (name, id) in named_agents(read, writer) {
+        let written = format!("@{name}");
+        if texts.iter().any(|text| text.contains(written.as_str())) && seen.insert(written.clone())
+        {
+            chips.push(mention_chip(
                 written.clone(),
                 format!("{AGENT}{id}"),
                 written,
@@ -1075,11 +1091,11 @@ fn with_named_agents(
                 &look,
                 bench,
                 window,
-            )
-        })
-        .collect();
+            ));
+        }
+    }
     let from = read.chat_target(writer);
-    for agent in &message.named {
+    for agent in named {
         let written = format!("@{}", agent.name);
         if !texts.iter().any(|text| text.contains(written.as_str()))
             || !seen.insert(written.clone())
@@ -1095,7 +1111,7 @@ fn with_named_agents(
             window,
         ));
     }
-    if chips.is_empty() {
+    if chips.len() == look.chips.len() {
         return look;
     }
     Rc::new(gpui_transcript::Style {

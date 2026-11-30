@@ -1247,6 +1247,9 @@ pub struct AgentLetter {
     /// The tree of a message's `text`, for a client that cannot read markdown itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tree: Option<PartTree>,
+    /// The tree of an answer's `question`, for a client that cannot read markdown itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question_tree: Option<PartTree>,
     /// For a trigger's prompt, what the trigger is called and the request that fired it;
     /// `text` then holds the prompt alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]

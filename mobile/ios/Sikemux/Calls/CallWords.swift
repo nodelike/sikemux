@@ -290,8 +290,17 @@ enum CallWords {
 
     /// The question where one line shows.
     static func headline(_ call: PersonCall) -> String {
-        guard let headline = call.headline, !headline.isEmpty else { return call.question }
-        return headline
+        if let headline = call.headline, !headline.isEmpty { return headline }
+        let first =
+            call.question.split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .first { !$0.isEmpty && !$0.hasPrefix("```") } ?? ""
+        let stripped = first.replacingOccurrences(of: "^#{1,6}\\s+", with: "", options: .regularExpression)
+        let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        if let parsed = try? AttributedString(markdown: stripped, options: options) {
+            return String(parsed.characters)
+        }
+        return stripped
     }
     /// The line that says what a call asks, and the lines under it; a do or look call's title stands over all of them.
     static func questionLines(_ call: PersonCall) -> (first: String, rest: [String]) {

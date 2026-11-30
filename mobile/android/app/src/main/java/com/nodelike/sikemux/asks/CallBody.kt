@@ -59,20 +59,22 @@ fun CallBody(
     onOpenChat: () -> Unit,
     onOpenLink: (String) -> Unit,
     modifier: Modifier = Modifier,
+    crew: AskCrew = AskCrew.Empty,
+    onOpenAgent: (String) -> Unit = {},
     hostFiles: HostFiles? = null,
 ) {
     val palette = SikemuxTheme.palette
     val chosen = draft.chosen(call)
     Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(SikemuxSpace.s4)) {
         CallWho(call, nowMs, onOpenChat)
-        QuestionLines(call)
+        QuestionLines(call, crew, onOpenLink, onOpenAgent)
         call.link?.let { link ->
             CallLinkTile(link) {
                 onOpenLink(link.url)
                 if (call.kind == CallKind.LOOK && canAnswer && !draft.sending) onGo()
             }
         }
-        WhyItCameUp(core, call, hostFiles)
+        WhyItCameUp(core, call, crew, onOpenLink, onOpenAgent, hostFiles)
         if (call.kind != CallKind.LOOK) {
             Column(verticalArrangement = Arrangement.spacedBy(SikemuxSpace.s2)) {
                 call.options.forEach { option ->
@@ -83,6 +85,9 @@ fun CallBody(
                         picked = option.id == call.pick,
                         multi = call.multi == true,
                         enabled = !draft.sending,
+                        crew = crew,
+                        onOpenLink = onOpenLink,
+                        onOpenAgent = onOpenAgent,
                         hostFiles = hostFiles,
                         onChoose = {
                             Haptics.select()
@@ -93,10 +98,14 @@ fun CallBody(
             }
         }
         call.against?.takeIf { it.isNotBlank() }?.let {
-            Text(
-                text = markdownLine("**${CallWords.AGAINST_IT}** $it", palette.secondary),
+            CallMarkdownText(
+                raw = "**${CallWords.AGAINST_IT}** $it",
+                strong = palette.secondary,
                 style = SikemuxTheme.typography.ui(14f),
                 color = palette.tertiary,
+                crew = crew,
+                onOpenUrl = onOpenLink,
+                onOpenAgent = onOpenAgent,
             )
         }
         call.action?.takeIf { call.kind == CallKind.PRODUCTION && it.isNotBlank() }?.let { action ->
@@ -135,19 +144,36 @@ private fun CallWho(
 }
 
 @Composable
-private fun QuestionLines(call: PersonCall) {
+private fun QuestionLines(
+    call: PersonCall,
+    crew: AskCrew,
+    onOpenLink: (String) -> Unit,
+    onOpenAgent: (String) -> Unit,
+) {
     val palette = SikemuxTheme.palette
     val typography = SikemuxTheme.typography
     val (first, rest) = CallWords.questionLines(call)
     SelectionContainer {
         Column(verticalArrangement = Arrangement.spacedBy(SikemuxSpace.s1h)) {
-            Text(
-                text = markdownLine(first, palette.ink),
+            CallMarkdownText(
+                raw = first,
+                strong = palette.ink,
                 style = typography.ui(21f, FontWeight.SemiBold),
                 color = palette.ink,
+                crew = crew,
+                onOpenUrl = onOpenLink,
+                onOpenAgent = onOpenAgent,
             )
             rest.forEach { line ->
-                Text(text = markdownLine(line, palette.ink), style = typography.body, color = palette.secondary)
+                CallMarkdownText(
+                    raw = line,
+                    strong = palette.ink,
+                    style = typography.body,
+                    color = palette.secondary,
+                    crew = crew,
+                    onOpenUrl = onOpenLink,
+                    onOpenAgent = onOpenAgent,
+                )
             }
         }
     }
@@ -157,6 +183,9 @@ private fun QuestionLines(call: PersonCall) {
 private fun WhyItCameUp(
     core: String,
     call: PersonCall,
+    crew: AskCrew,
+    onOpenLink: (String) -> Unit,
+    onOpenAgent: (String) -> Unit,
     hostFiles: HostFiles?,
 ) {
     val palette = SikemuxTheme.palette
@@ -178,10 +207,14 @@ private fun WhyItCameUp(
             SelectionContainer {
                 Column(verticalArrangement = Arrangement.spacedBy(SikemuxSpace.s1h)) {
                     lines.forEach {
-                        Text(
-                            text = markdownLine(it, palette.secondary),
+                        CallMarkdownText(
+                            raw = it,
+                            strong = palette.secondary,
                             style = style,
                             color = palette.tertiary,
+                            crew = crew,
+                            onOpenUrl = onOpenLink,
+                            onOpenAgent = onOpenAgent,
                         )
                     }
                 }

@@ -5,6 +5,7 @@ import UIKit
 /// the choices as rows with Go under them. What the person writes goes in the page's composer.
 struct CallBody: View {
     @Environment(\.palette) private var palette
+    @Environment(\.crew) private var crew
     let core: String
     let call: PersonCall
     @Bindable var draft: CallDraft
@@ -16,6 +17,7 @@ struct CallBody: View {
     private var calls: HostCalls { HostCalls.of(core) }
     private var chosen: [String] { draft.chosen(in: call) }
     private var pictured: Bool { call.secret != true && call.options.contains { $0.picture != nil } }
+    private var callCrew: Crew? { crew?.writtenBy(CallWords.desk(call)) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -32,14 +34,14 @@ struct CallBody: View {
                 .buttonStyle(PressFade())
             }
             let asked = CallWords.questionLines(call)
-            Text(CallMarks.line(asked.first, strong: palette.ink))
-                .font(Theme.ui(21, .semibold))
-                .tracking(-0.3)
-                .foregroundStyle(palette.ink)
-                .textSelection(.enabled)
-                .padding(.top, 10)
+            CallMarksText(
+                line: asked.first, strong: palette.ink, size: 21, weight: .semibold, tracking: -0.3,
+                color: palette.ink, crew: callCrew
+            )
+            .textSelection(.enabled)
+            .padding(.top, 10)
             ForEach(Array(asked.rest.enumerated()), id: \.offset) { _, line in
-                Text(CallMarks.line(line, strong: palette.ink)).font(Theme.ui(15)).foregroundStyle(palette.secondary)
+                CallMarksText(line: line, strong: palette.ink, size: 15, color: palette.secondary, crew: callCrew)
                     .textSelection(.enabled)
                     .padding(.top, 10)
             }
@@ -55,11 +57,12 @@ struct CallBody: View {
             why
             if call.kind != .look { tiles }
             if let against = call.against {
-                (Text("\(CallWords.againstIt) ").foregroundStyle(palette.secondary)
-                    + Text(CallMarks.line(against, strong: palette.secondary)).foregroundStyle(palette.tertiary))
-                    .font(Theme.ui(13.5))
-                    .textSelection(.enabled)
-                    .padding(.top, 12)
+                CallMarksText(
+                    line: "**\(CallWords.againstIt)** \(against)", strong: palette.secondary, size: 13.5,
+                    color: palette.tertiary, crew: callCrew
+                )
+                .textSelection(.enabled)
+                .padding(.top, 12)
             }
             extras
             if let failed = calls.failed[call.id] {
@@ -68,8 +71,17 @@ struct CallBody: View {
             }
             goRow.padding(.top, 14)
         }
+        .environment(\.openURL, OpenURLAction { url in opened(url) })
         .failureAlert($failure)
         .task(id: "\(call.id)|\(Hub.shared.live(core).isOpen)") { await calls.see(call) }
+    }
+
+    private func opened(_ url: URL) -> OpenURLAction.Result {
+        if let agent = AgentChip.agent(url) {
+            AgentChat.open(core: core, agent: agent) { failure = $0 }
+            return .handled
+        }
+        return .systemAction
     }
 
     @ViewBuilder
@@ -133,7 +145,9 @@ struct CallBody: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(option.label).font(Theme.ui(15.5)).foregroundStyle(palette.ink)
                         if let detail = option.detail {
-                            Text(detail).font(Theme.ui(13)).foregroundStyle(palette.tertiary)
+                            CallMarksText(
+                                line: detail, strong: palette.secondary, size: 13, color: palette.tertiary,
+                                crew: callCrew)
                         }
                     }
                     Spacer(minLength: 8)
@@ -198,12 +212,14 @@ struct CallBody: View {
             SectionLabel(CallWords.whyItCameUp).padding(.horizontal, -8).padding(.top, 10)
             VStack(alignment: .leading, spacing: 8) {
                 if let context {
-                    Text(CallMarks.line(context, strong: palette.ink)).font(Theme.ui(14.5)).lineSpacing(3)
-                        .foregroundStyle(palette.secondary)
+                    CallMarksText(
+                        line: context, strong: palette.ink, size: 14.5, lineSpacing: 3, color: palette.secondary,
+                        crew: callCrew)
                 }
                 ForEach(Array(evidence.enumerated()), id: \.offset) {
-                    Text(CallMarks.line($0.element.what, strong: palette.secondary)).font(Theme.ui(14)).foregroundStyle(
-                        palette.tertiary)
+                    CallMarksText(
+                        line: $0.element.what, strong: palette.secondary, size: 14, color: palette.tertiary,
+                        crew: callCrew)
                 }
             }
             .textSelection(.enabled)
@@ -419,11 +435,38 @@ struct PictureLabel: View {
     }
 }
 
+/// Renders one line of call markdown using Sikemux's code chips, link styling, service marks and `@Agent` pills.
+struct CallMarksText: View {
+    @Environment(\.palette) private var palette
+    @Environment(\.displayScale) private var scale
+    let line: String
+    let strong: Color
+    let size: CGFloat
+    var weight: Font.Weight = .regular
+    var tracking: CGFloat = 0
+    var lineSpacing: CGFloat = 0
+    let color: Color
+    let crew: Crew?
+
+    var body: some View {
+        FileGlyph.text(
+            CallMarks.line(line, strong: strong, palette: palette, crew: crew, size: size),
+            ink: palette.inkDim, scale: scale
+        )
+        .font(Theme.ui(size, weight))
+        .tracking(tracking)
+        .lineSpacing(lineSpacing)
+        .foregroundStyle(color)
+        .pillRenderer(palette: palette)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
 /// Draws a call's markdown as the Mac's ask sheet does.
 enum CallMarks {
-    /// One line of a call's words with its bold, italics, code and links drawn, bold in `strong`; a list item gets
+    /// One line of a call's words with its bold, italics, code chips, links and `@Agent` pills drawn; a list item gets
     /// its bullet.
-    static func line(_ line: String, strong: Color) -> AttributedString {
+    static func line(_ line: String, strong: Color, palette: Palette, crew: Crew?, size: CGFloat) -> AttributedString {
         var text = line
         var bullet = ""
         if let item = text.range(of: "^[-*+]\\s+", options: .regularExpression) {
@@ -431,10 +474,66 @@ enum CallMarks {
             bullet = "\u{2022} "
         }
         let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        var marked = (try? AttributedString(markdown: text, options: options)) ?? AttributedString(text)
-        for run in marked.runs where run.inlinePresentationIntent?.contains(.stronglyEmphasized) == true {
-            marked[run.range].foregroundColor = strong
+        let parsed = (try? AttributedString(markdown: text, options: options)) ?? AttributedString(text)
+        let linkInk = palette.accent.mixed(with: palette.ink, 0.5)
+        var out = AttributedString(bullet)
+        for run in parsed.runs {
+            let segmentText = String(parsed[run.range].characters)
+            let intent = run.inlinePresentationIntent ?? []
+            if intent.contains(.code) {
+                if segmentText.hasPrefix("@"), let parts = crew?.split(segmentText), parts.count == 1,
+                    let agent = parts[0].agent
+                {
+                    out += AgentChip.run(agent, palette: palette, size: size)
+                } else {
+                    var chip = AttributedString(segmentText)
+                    chip.font = Theme.mono(max(11.5, size - 2))
+                    chip.foregroundColor = palette.accent
+                    chip.backgroundColor = palette.accentSoft
+                    out += chip
+                }
+                continue
+            }
+            if let url = run.link {
+                var linked = AttributedString(segmentText)
+                linked.foregroundColor = linkInk
+                linked.underlineStyle = Text.LineStyle(pattern: .solid, color: linkInk.opacity(0.4))
+                if let mark = ServiceMark.of(url) {
+                    linked = FileGlyph.mark(icon: mark, size: 12, tint: linkInk) + AttributedString(" ") + linked
+                }
+                linked.link = url
+                out += linked
+                continue
+            }
+            if let crew, segmentText.contains("@") {
+                for (words, agent) in crew.split(segmentText) {
+                    if let agent {
+                        out += AgentChip.run(agent, palette: palette, size: size)
+                    } else {
+                        out += styled(words, intent: intent, strong: strong, palette: palette, size: size)
+                    }
+                }
+            } else {
+                out += styled(segmentText, intent: intent, strong: strong, palette: palette, size: size)
+            }
         }
-        return AttributedString(bullet) + marked
+        return out
+    }
+
+    private static func styled(
+        _ words: String, intent: InlinePresentationIntent, strong: Color, palette: Palette, size: CGFloat
+    ) -> AttributedString {
+        var run = AttributedString(words)
+        if intent.contains(.stronglyEmphasized) {
+            run.font = Theme.ui(size, .semibold)
+            run.foregroundColor = strong
+        } else if intent.contains(.emphasized) {
+            run.font = Theme.italic(size)
+        }
+        if intent.contains(.strikethrough) {
+            run.strikethroughStyle = .single
+            run.foregroundColor = palette.tertiary
+        }
+        return run
     }
 }
