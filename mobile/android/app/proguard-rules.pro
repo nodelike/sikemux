@@ -26,3 +26,12 @@
 
 # Kotlin 2.1+ stdlib annotation
 -dontwarn kotlin.MustUseReturnValues
+
+# OkHttp optional platform integrations
+-dontwarn okhttp3.internal.platform.**
+-dontwarn org.conscrypt.**
+-dontwarn org.openjsse.**
+-dontwarn org.bouncycastle.**
+
+# Google Play In-App Updates
+-keep class com.google.android.play.core.** { *; }

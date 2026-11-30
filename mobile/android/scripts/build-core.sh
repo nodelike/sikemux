@@ -124,6 +124,6 @@ rm -rf "$uniffi_out"
 mkdir -p "$uniffi_out"
 
 cargo run -q -p sikemux-mobile --features bindgen --bin uniffi-bindgen -- \
-  generate --no-format --library "$first_so" --language kotlin --out-dir "$uniffi_out"
+  generate --no-format --config "$android/scripts/uniffi.toml" --library "$first_so" --language kotlin --out-dir "$uniffi_out"
 
 echo "Built $jni_libs (${abis_csv}, profile=$profile) and $uniffi_out"

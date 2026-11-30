@@ -149,6 +149,40 @@ val appVersionName = providers.environmentVariable("SIKEMUX_MOBILE_VERSION").orE
 val appVersionCode = computeVersionCode(appVersionName)
 val isBundleBuild = gradle.startParameter.taskNames.any { it.contains("bundle", ignoreCase = true) }
 
+val releaseJsonText =
+    providers.fileContents(layout.projectDirectory.file("../../../server/protocol/src/release.json")).asText.get()
+
+fun extractJsonString(
+    block: String,
+    key: String,
+): String =
+    Regex(""""$key"\s*:\s*"([^"]+)"""").find(block)?.groupValues?.get(1)
+        ?: throw GradleException("release.json missing string '$key'")
+
+fun extractJsonInt(
+    block: String,
+    key: String,
+): Int =
+    Regex(""""$key"\s*:\s*(\d+)""").find(block)?.groupValues?.get(1)?.toInt()
+        ?: throw GradleException("release.json missing int '$key'")
+
+val prodAccountsBlock =
+    Regex(""""production"\s*:\s*\{[^}]*\}""").find(releaseJsonText)?.value
+        ?: throw GradleException("release.json missing accounts.production")
+val devAccountsBlock =
+    Regex(""""dev"\s*:\s*\{[^}]*\}""").find(releaseJsonText)?.value
+        ?: throw GradleException("release.json missing accounts.dev")
+val accountRetentionBlock =
+    Regex(""""account"\s*:\s*\{[^}]*\}""").find(releaseJsonText)?.value
+        ?: throw GradleException("release.json missing account")
+
+val prodClerkKey = extractJsonString(prodAccountsBlock, "clerkPublishableKey")
+val prodApiUrl = extractJsonString(prodAccountsBlock, "apiUrl")
+val devClerkKey = extractJsonString(devAccountsBlock, "clerkPublishableKey")
+val devApiPort = extractJsonInt(devAccountsBlock, "apiPort")
+val restorableDays = extractJsonInt(accountRetentionBlock, "restorableDays")
+val backupDays = extractJsonInt(accountRetentionBlock, "backupDays")
+
 android {
     namespace = "com.nodelike.sikemux"
     compileSdk = 36
@@ -160,6 +194,8 @@ android {
         targetSdk = 36
         versionCode = appVersionCode
         versionName = appVersionName
+        buildConfigField("int", "RESTORABLE_DAYS", restorableDays.toString())
+        buildConfigField("int", "BACKUP_DAYS", backupDays.toString())
     }
 
     androidResources {
@@ -172,12 +208,20 @@ android {
             dimension = "environment"
             manifestPlaceholders["appName"] = "Sikemux"
             manifestPlaceholders["appScheme"] = "sikemux"
+            buildConfigField("boolean", "IS_DEV", "false")
+            buildConfigField("String", "URL_SCHEME", "\"sikemux\"")
+            buildConfigField("String", "API_URL", "\"$prodApiUrl\"")
+            buildConfigField("String", "CLERK_PUBLISHABLE_KEY", "\"$prodClerkKey\"")
         }
         create("dev") {
             dimension = "environment"
             applicationIdSuffix = ".dev"
             manifestPlaceholders["appName"] = "Sikemux Dev"
             manifestPlaceholders["appScheme"] = "sikemux-dev"
+            buildConfigField("boolean", "IS_DEV", "true")
+            buildConfigField("String", "URL_SCHEME", "\"sikemux-dev\"")
+            buildConfigField("String", "API_URL", "\"http://10.0.2.2:$devApiPort\"")
+            buildConfigField("String", "CLERK_PUBLISHABLE_KEY", "\"$devClerkKey\"")
         }
     }
 
@@ -331,9 +375,16 @@ dependencies {
     implementation(libs.androidx.core.splashscreen)
     implementation(libs.androidx.lifecycle.runtime.compose)
     implementation(libs.androidx.lifecycle.process)
+    implementation(libs.androidx.biometric)
+    implementation(libs.androidx.browser)
+    implementation(libs.androidx.credentials)
+    implementation(libs.androidx.credentials.play.services)
+    implementation(libs.google.googleid)
 
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.kotlinx.serialization.json)
+    implementation(libs.okhttp)
+    implementation(libs.play.app.update.ktx)
 
     implementation(libs.jna) {
         artifact {
