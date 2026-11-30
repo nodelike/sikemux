@@ -42,8 +42,7 @@ use sikemux_view::chat::{
     OverruledDecision, PermissionAsk, PermissionKind, PermissionOption, PlanEntry, QueuedMessage,
     RestoredPart, Retrying, RuleChange, SentContext, SessionEnded, SignInCard, StopReason,
     SubagentCard, SubagentState, TaskNotice, TaskState, TaskUsage, ToolCall, ToolDetail,
-    ToolStatus, TurnStart, Unsourced, UsageCost, WhyChip, WorkerPage, WorkflowAgent, CHIEF_ROLE,
-    WHY_URI,
+    ToolStatus, TurnStart, Unsourced, UsageCost, WhyChip, WorkflowAgent, CHIEF_ROLE, WHY_URI,
 };
 use sikemux_view::shown::TurnShown;
 use sikemux_view::turn::TurnState;
@@ -475,8 +474,6 @@ pub struct Fold {
     notices: HashSet<String>,
     /// The line of ended tasks in the turn now running, by its row and part.
     turn_tasks: Option<(String, usize)>,
-    /// The worker that showed each page a notice named, by the page's id.
-    page_workers: HashMap<String, String>,
     /// The compactions already counted, as an agent may say one has finished more than once.
     compacted: HashSet<String>,
     suppress_user_echo: bool,
@@ -822,7 +819,6 @@ impl Fold {
             details: Details::default(),
             notices: HashSet::new(),
             turn_tasks: None,
-            page_workers: HashMap::new(),
             compacted: HashSet::new(),
             suppress_user_echo: false,
             head_dirty: BTreeSet::new(),
@@ -2317,8 +2313,7 @@ impl Fold {
             }
         });
         if let Some(page) = shown {
-            let worker = self.page_workers.get(&page.id).cloned();
-            self.earlier_cards_leave(&page.id, &page.title, worker.as_deref(), (row, part));
+            self.earlier_cards_leave(&page.id, &page.title, (row, part));
         }
     }
 
@@ -2873,6 +2868,9 @@ impl Fold {
         if title == "Task stopped by user" {
             return;
         }
+        if update.get("workerPage").is_some() {
+            return;
+        }
         let severity = match text_of(update.get("severity")) {
             Some("warning") => NoticeSeverity::Warning,
             Some("error") => NoticeSeverity::Error,
@@ -2900,9 +2898,6 @@ impl Fold {
             decided: update
                 .get("decided")
                 .and_then(|decided| serde_json::from_value(decided.clone()).ok()),
-            worker_page: update
-                .get("workerPage")
-                .and_then(|page| serde_json::from_value(page.clone()).ok()),
             closed_card: update
                 .get("closedCard")
                 .and_then(|closed| serde_json::from_value(closed.clone()).ok()),
@@ -2916,12 +2911,6 @@ impl Fold {
             }
             if card.open() {
                 self.earlier_sign_ins_leave(&card.agent_id);
-            }
-        }
-        if let Some(page) = notice.worker_page.as_ref() {
-            (self.page_workers).insert(page.id.clone(), page.agent_id.clone());
-            if self.worker_page_again(page) {
-                return;
             }
         }
         if let Some(overruled) = notice.overruled.as_ref() {
@@ -2978,10 +2967,6 @@ impl Fold {
             || notice.rule_change.is_some()
             || notice.closed_card.is_some()
             || notice.sign_in.is_some();
-        if let Some(page) = notice.worker_page.clone() {
-            self.add_worker_page(index, stamped_at(update), page, notice);
-            return;
-        }
         if own_line && !self.head.running {
             let at = stamped_at(update);
             self.push_between(index, at, |id| ChatPart::AgentNotice { id, notice });
@@ -2993,27 +2978,6 @@ impl Fold {
             |id| ChatPart::AgentNotice { id, notice },
             false,
         );
-    }
-
-    /// A worker's page goes in the running turn, with the page that worker showed just before
-    /// it, or in a row of its own between the turns.
-    fn add_worker_page(
-        &mut self,
-        index: u64,
-        at: Option<u64>,
-        page: WorkerPage,
-        notice: AgentNotice,
-    ) {
-        let part = |id| ChatPart::AgentNotice { id, notice };
-        let place = if self.head.running || self.worker_page_joins(&page) {
-            self.append_part(index, &None, part, false)
-        } else {
-            self.push_between(index, at, part)
-        };
-        if let Some((row, part)) = place {
-            let worker = Some(page.agent_id.as_str());
-            self.earlier_cards_leave(&page.id, &page.title, worker, (&row, part));
-        }
     }
 
     fn push_letter(&mut self, index: u64, at: Option<u64>, mut letter: AgentLetter) {
@@ -3030,86 +2994,22 @@ impl Fold {
         self.note_main_change(&None, position);
     }
 
-    /// Whether the chat's last row holds only pages `page`'s worker showed between turns, so
-    /// `page` joins them there rather than opening a row of its own.
-    fn worker_page_joins(&self, page: &WorkerPage) -> bool {
-        let Some(last) = self.main.rows.last() else {
-            return false;
-        };
-        last.msg.role == ChatRole::Assistant
-            && last.msg.opens_turn.is_some()
-            && (last.msg.parts.iter()).all(|part| {
-                matches!(part, ChatPart::AgentNotice { notice, .. }
-                if notice.worker_page.as_ref().is_some_and(|shown| shown.agent_id == page.agent_id))
-            })
-    }
-
-    /// A worker showed a page again under a title it showed before: the row for that one shows
-    /// this one instead of a new row. Answers whether the chat held that row.
-    fn worker_page_again(&mut self, page: &WorkerPage) -> bool {
-        let found = (self.main.rows.iter().enumerate().rev()).find_map(|(position, held)| {
-            let part = held.msg.parts.iter().position(|part| {
-                matches!(part, ChatPart::AgentNotice { notice, .. }
-                if notice.worker_page.as_ref().is_some_and(|shown| {
-                    shown.agent_id == page.agent_id
-                        && (shown.title == page.title || shown.id == page.id)
-                }))
-            })?;
-            Some((position, part))
-        });
-        let Some((position, part)) = found else {
-            return false;
-        };
-        let Some(held) = self.main.rows.get_mut(position) else {
-            return false;
-        };
-        if let Some(ChatPart::AgentNotice { notice, .. }) = held.msg.parts.get_mut(part) {
-            notice.worker_page = Some(page.clone());
-        }
-        held.touch_part(part);
-        let row = held.msg.id.clone();
-        self.main.touch(position);
-        self.note_main_change(&None, position);
-        self.earlier_cards_leave(&page.id, &page.title, Some(&page.agent_id), (&row, part));
-        true
-    }
-
     /// The chat shows one card of a page, its newest version, where it was last shown: every
-    /// other card of page `id`, or of one `worker` titled the same, leaves. A page the chat's
-    /// own agent made has no `worker`.
-    fn earlier_cards_leave(
-        &mut self,
-        id: &str,
-        title: &str,
-        worker: Option<&str>,
-        kept: (&str, usize),
-    ) {
+    /// other card of page `id`, or of one titled the same, leaves.
+    fn earlier_cards_leave(&mut self, id: &str, title: &str, kept: (&str, usize)) {
         let mut tools = Vec::new();
-        let mut notices = Vec::new();
         for (position, row) in self.main.rows.iter().enumerate() {
             for (at, part) in row.msg.parts.iter().enumerate() {
                 if (row.msg.id.as_str(), at) == kept {
                     continue;
                 }
-                match part {
-                    ChatPart::Tool {
-                        page: Some(page), ..
-                    } => {
-                        let by = self.page_workers.get(&page.id).map(String::as_str);
-                        if page.id == id || page.title == title && by == worker {
-                            tools.push((position, at));
-                        }
+                if let ChatPart::Tool {
+                    page: Some(page), ..
+                } = part
+                {
+                    if page.id == id || page.title == title {
+                        tools.push((position, at));
                     }
-                    ChatPart::AgentNotice { notice, .. } => {
-                        let same = notice.worker_page.as_ref().is_some_and(|page| {
-                            page.id == id
-                                || page.title == title && Some(page.agent_id.as_str()) == worker
-                        });
-                        if same {
-                            notices.push((position, at));
-                        }
-                    }
-                    _ => {}
                 }
             }
         }
@@ -3123,9 +3023,6 @@ impl Fold {
             row.touch_part(at);
             self.main.touch(position);
             self.note_main_change(&None, position);
-        }
-        for &(position, at) in notices.iter().rev() {
-            self.drop_main_part(position, at);
         }
     }
 

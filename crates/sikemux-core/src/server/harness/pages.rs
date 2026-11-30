@@ -814,18 +814,16 @@ async fn sync_pending(core: &Arc<Core>, data_dir: &Path, failures: u32) -> SyncO
     }
 }
 
-/// Whoever started `agent_id` sees the page as a row in their chat, and a call about its work
-/// links it.
+/// Records the latest page `agent_id` showed so an ask about its work can link it.
 fn shown_by(core: &Core, agent_id: &str, page: &crate::pages::PageRef) {
-    let lead = core.workspaces().agent_leads().remove(agent_id);
     let name = (core.names().get(agent_id)).map_or_else(|| agent_id.to_owned(), |named| named.name);
-    let shown = sikemux_view::chat::WorkerPage {
+    let shown = crate::server::chief::LastPage {
         id: page.id.clone(),
         title: page.title.clone(),
         agent_id: agent_id.to_owned(),
         name,
     };
-    crate::server::chief::page_shown(core, lead.as_deref(), shown);
+    crate::server::chief::page_shown(core, shown);
 }
 
 fn picture_path(dir: &Path, id: &str) -> PathBuf {

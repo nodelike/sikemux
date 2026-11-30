@@ -24,9 +24,7 @@ use serde_json::{json, Value};
 use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
 use sikemux_view::calls::{CallOpened, CallState, PersonCall};
-use sikemux_view::chat::{
-    ChiefWeek, ClosedCard, DecidedLine, OverruledDecision, RuleChange, WorkerPage,
-};
+use sikemux_view::chat::{ChiefWeek, ClosedCard, DecidedLine, OverruledDecision, RuleChange};
 use sikemux_view::slice::Decision;
 use sikemux_view::turn::TurnPhase;
 use sikemux_view::workspace::ProjectInfo;
@@ -115,13 +113,25 @@ struct Saved {
     lines: HashMap<String, Vec<Row>>,
     /// The last page each agent showed, and when, which a call about its work links.
     #[serde(default)]
-    last_pages: HashMap<String, (WorkerPage, u64)>,
+    last_pages: HashMap<String, (LastPage, u64)>,
     /// The files and diffs each agent opened lately, newest last, with when.
     #[serde(default)]
     last_opened: HashMap<String, Vec<(CallOpened, u64)>>,
 }
 
 type QuotaSnapshot = std::collections::BTreeMap<String, Vec<Vec<Option<u32>>>>;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LastPage {
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub agent_id: String,
+    #[serde(default)]
+    pub name: String,
+}
 
 /// What the core keeps for one chief.
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -589,7 +599,10 @@ pub(crate) fn rows_missing(core: &Core, agent: &str, feed: &Arc<Feed>) {
         let mut saved = core.chiefs().state.locked();
         let saved = &mut *saved;
         let seat_rows = (saved.seats.get_mut(agent)).map(|seat| &mut seat.rows);
-        let lines = saved.lines.get_mut(agent);
+        let mut lines = saved.lines.get_mut(agent);
+        if let Some(lines) = lines.as_deref_mut() {
+            lines.retain(|row| !row.key.starts_with("page|"));
+        }
         let missing: Vec<(Value, u64)> = (seat_rows.into_iter().chain(lines))
             .flat_map(|rows| rows.iter_mut())
             .filter(|row| row.feed.as_deref() != Some(id.as_str()))
@@ -1372,43 +1385,12 @@ fn decided_line_moved(core: &Core, project: &str, goal: Option<u64>, id: u64, up
     }
 }
 
-/// `page` was shown: a row in the chat of the agent that started its worker names it, kept with
-/// that chat's other lines, in place of the row for a page it showed before under the same title.
-/// The chats hold one card of a page, so lines kept for another agent showing it go.
-pub(crate) fn page_shown(core: &Core, lead: Option<&str>, page: WorkerPage) {
+/// Records the latest page an agent showed so an ask about its work can link it.
+pub(crate) fn page_shown(core: &Core, page: LastPage) {
     let at = epoch_ms();
-    let feed = lead.and_then(|lead| core.chats().heard(lead));
-    let key = format!("page|{}|{}", page.agent_id, page.title);
-    let update = sikemux_fold::update::worker_page_notice(page.clone());
     core.chiefs().change(|saved| {
-        let id = page.id.clone();
-        if let Some(own) = saved.lines.get_mut(&page.agent_id) {
-            own.retain(|row| !holds_page(row, &id));
-        }
-        (saved.last_pages).insert(page.agent_id.clone(), (page, at));
-        let Some(lead) = lead else {
-            return;
-        };
-        let lines = saved.lines.entry(lead.to_owned()).or_default();
-        lines.retain(|row| row.key == key || !holds_page(row, &id));
-        let first = (lines.iter().position(|row| row.key == key)).map(|at| lines.remove(at).at);
-        lines.push(Row {
-            key,
-            update: update.clone(),
-            at: first.unwrap_or(at),
-            feed: feed.as_ref().map(|feed| feed.id().to_owned()),
-        });
-        if lines.len() > MOST_ROWS {
-            lines.remove(0);
-        }
+        saved.last_pages.insert(page.agent_id.clone(), (page, at));
     });
-    if let Some((feed, lead)) = feed.zip(lead) {
-        emit_row(&feed, lead, update, at);
-    }
-}
-
-fn holds_page(row: &Row, id: &str) -> bool {
-    row.update.pointer("/workerPage/id").and_then(Value::as_str) == Some(id)
 }
 
 /// `update` goes in `agent`'s chat as its line kept under `key`, in place of the one there, whose
@@ -1495,7 +1477,7 @@ pub(crate) fn change_lines(core: &Core, prefix: &str, mut change: impl FnMut(&mu
 }
 
 /// The page `agent` showed last, if it did in the last `within` ms.
-pub(crate) fn last_page(core: &Core, agent: &str, within: u64) -> Option<WorkerPage> {
+pub(crate) fn last_page(core: &Core, agent: &str, within: u64) -> Option<LastPage> {
     let now = epoch_ms();
     let state = core.chiefs().state.locked();
     let (page, at) = state.last_pages.get(agent)?;
@@ -1957,5 +1939,27 @@ mod tests {
         let monday_nine_pdt = 1_793_030_400_000;
         let next_monday_nine_pst = 1_793_638_800_000;
         assert_eq!(week_before(next_monday_nine_pst), Some(monday_nine_pdt));
+    }
+
+    #[test]
+    fn page_shown_records_last_page_without_injecting_lead_transcript_rows() {
+        use crate::server::parts::Parts;
+        use crate::server::ServerCore;
+        use sikemux_process::sync::Locked;
+        let dir = tempfile::tempdir().unwrap();
+        let core = super::Core::new(Default::default(), Some(dir.path())).unwrap();
+        let shown = super::LastPage {
+            id: "ef047e9b111122223333444455556666".into(),
+            title: "Per-Project IA Review: Playbook vs Project Home".into(),
+            agent_id: "agent-hannes".into(),
+            name: "Hannes".into(),
+        };
+        super::page_shown(&core, shown.clone());
+
+        assert_eq!(super::last_page(&core, "agent-hannes", 60_000), Some(shown));
+        assert!(
+            core.chiefs().state.locked().lines.is_empty(),
+            "child page_show must not inject standalone lines into any lead transcript"
+        );
     }
 }

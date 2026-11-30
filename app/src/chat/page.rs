@@ -11,7 +11,7 @@ use gpui_kit::{
     div, img, px, AnyElement, App, FontWeight, Global, Image, InteractiveElement, IntoElement,
     MouseButton, ObjectFit, ParentElement, SharedString, Styled, StyledImage, Window,
 };
-use sikemux_view::chat::{PageRef, WorkerPage};
+use sikemux_view::chat::PageRef;
 
 use super::Looks;
 use crate::icons::Icon;
@@ -80,39 +80,6 @@ pub(super) fn tabs(
             let open = opens_page(&page.id, looks);
             let open_pinned = opens_page_pinned(&page.id, looks);
             tab_row_with_pin(page, picture, place, at > 0, open, Some(open_pinned), cx)
-        })
-        .collect();
-    tab_frame(frame_id(first, looks), rows, cx)
-}
-
-/// Pages one of the agent's workers showed, as rows like the agent's own pages, named as the
-/// worker's.
-pub(super) fn worker_pages(
-    first: &str,
-    pages: &[&WorkerPage],
-    looks: &Looks,
-    window: &mut Window,
-    cx: &mut App,
-) -> AnyElement {
-    let rows: Vec<AnyElement> = (pages.iter().enumerate())
-        .map(|(at, page)| {
-            let page_ref = PageRef {
-                id: page.id.clone(),
-                title: page.title.clone(),
-            };
-            let picture = shown(&page_ref, looks, window, cx).picture.clone();
-            let place = t!("@{name}'s artifact", name = page.name).into();
-            let open = opens_page(&page_ref.id, looks);
-            let open_pinned = opens_page_pinned(&page_ref.id, looks);
-            tab_row_with_pin(
-                &page_ref,
-                picture,
-                place,
-                at > 0,
-                open,
-                Some(open_pinned),
-                cx,
-            )
         })
         .collect();
     tab_frame(frame_id(first, looks), rows, cx)

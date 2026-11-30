@@ -1479,7 +1479,6 @@ mod reducer {
                     week: None,
                     rule_change: None,
                     decided: None,
-                    worker_page: None,
                     closed_card: None,
                     sign_in: None,
                 }
@@ -3368,43 +3367,38 @@ fn a_turn_that_ends_on_a_message_to_another_agent_folds_around_it() {
 }
 
 #[test]
-fn pages_a_worker_shows_between_turns_share_one_row() {
-    let page = |id: &str, title: &str, agent: &str| {
-        crate::update::worker_page_notice(WorkerPage {
-            id: id.into(),
-            title: title.into(),
-            agent_id: agent.into(),
-            name: agent.into(),
-        })
-    };
+fn worker_page_notices_are_ignored_in_parent_transcript() {
+    let legacy_worker_page = json!({
+        "sessionUpdate": "agent_notice",
+        "severity": "info",
+        "title": "Page shown",
+        "workerPage": {
+            "id": "a1b2c3d4e5f60718293a4b5c6d7e8f90",
+            "title": "Per-Project IA Review: Playbook vs Project Home",
+            "agentId": "agent-hannes",
+            "name": "Hannes",
+        },
+    });
     let mut chat = Chat::new();
-    chat.prompt(json!({ "text": "show me the limits float", "paths": [] }))
+    chat.prompt(json!({ "text": "check the IA review", "paths": [] }))
         .turn_started()
-        .update(chunk("Asked @Draken.", "m1"))
+        .update(legacy_worker_page.clone())
+        .update(chunk("Asked @Hannes.", "m1"))
         .turn_completed(Some("end_turn"))
-        .update(page("a", "Limits float A", "draken"))
-        .update(page("b", "Limits float B", "draken"))
-        .update(page("c", "Limits float C", "draken"))
-        .update(page("d", "Bar", "ogami"));
-    let shown: Vec<Vec<String>> = (chat.rows().iter())
-        .map(|row| {
-            (row.parts.iter())
-                .filter_map(|part| match part {
-                    ChatPart::AgentNotice { notice, .. } => {
-                        notice.worker_page.as_ref().map(|page| page.title.clone())
-                    }
-                    _ => None,
-                })
-                .collect()
+        .update(legacy_worker_page);
+
+    let notices: Vec<String> = chat
+        .rows()
+        .iter()
+        .flat_map(|row| &row.parts)
+        .filter_map(|part| match part {
+            ChatPart::AgentNotice { notice, .. } => Some(notice.title.clone()),
+            _ => None,
         })
-        .filter(|pages: &Vec<String>| !pages.is_empty())
         .collect();
-    assert_eq!(
-        shown,
-        vec![
-            vec!["Limits float A", "Limits float B", "Limits float C"],
-            vec!["Bar"],
-        ]
+    assert!(
+        notices.is_empty(),
+        "legacy workerPage notices must not render: {notices:?}"
     );
 }
 
@@ -3440,14 +3434,6 @@ fn take(held: &mut Vec<Value>, changes: &[ChatChange]) {
 #[test]
 fn a_page_shown_again_keeps_one_card_where_it_was_last_shown() {
     let page = "5dc71c02819c4ba09f523e337eb87c0b";
-    let showed = |agent: &str| {
-        crate::update::worker_page_notice(WorkerPage {
-            id: page.into(),
-            title: "Should we use BAML?".into(),
-            agent_id: agent.into(),
-            name: agent.into(),
-        })
-    };
     let lead_shows = |chat: &mut Chat, call: &str| {
         let shown = json!({ "page": { "id": page, "title": "Should we use BAML?" } });
         chat.update(json!({ "sessionUpdate": "tool_call", "toolCallId": call, "title": "mcp__sikemux-tools__page_show", "status": "in_progress" }))
@@ -3461,25 +3447,14 @@ fn a_page_shown_again_keeps_one_card_where_it_was_last_shown() {
     let cards = |rows: &[Value]| -> Vec<String> {
         (rows.iter())
             .flat_map(|row| row["parts"].as_array().into_iter().flatten())
-            .filter(|part| !part["page"].is_null() || !part["notice"]["workerPage"].is_null())
+            .filter(|part| !part["page"].is_null())
             .map(|part| part["id"].as_str().unwrap_or_default().to_owned())
             .collect()
     };
     let mut chat = Chat::new();
     let mut held = Vec::new();
     let mut seen = Vec::new();
-    chat.prompt(json!({ "text": "should we use it?", "paths": [] }))
-        .turn_started()
-        .update(chunk("Asked @Shota.", "m1"));
-    take(&mut held, &chat.flush());
-    chat.update(showed("shota"))
-        .update(chunk("It is on it.", "m2"));
-    take(&mut held, &chat.flush());
-    seen.push(cards(&held));
-    chat.turn_completed(Some("end_turn"))
-        .update(showed("ogami"));
-    take(&mut held, &chat.flush());
-    seen.push(cards(&held));
+    chat.prompt(json!({ "text": "should we use it?", "paths": [] }));
     for (turn, call) in ["page-1", "page-2"].into_iter().enumerate() {
         chat.turn_started();
         lead_shows(&mut chat, call);
@@ -3515,12 +3490,6 @@ fn pages_shown_during_a_turn_stay_out_of_its_fold() {
             "status": "completed",
             "rawOutput": json!({ "page": page, "note": "shown" }).to_string(),
         }))
-        .update(crate::update::worker_page_notice(WorkerPage {
-            id: "fedcba9876543210fedcba9876543210".into(),
-            title: "Segmented switch: darker fills".into(),
-            agent_id: "agent-ogami".into(),
-            name: "Ogami".into(),
-        }))
         .update(json!({ "sessionUpdate": "tool_call", "toolCallId": "send-1", "title": "agent_send", "status": "in_progress" }))
         .update(json!({ "sessionUpdate": "tool_call_update", "toolCallId": "send-1", "status": "completed" }))
         .update(chunk("The gap above the tabs is 5 pt.", "m1"))
@@ -3534,18 +3503,15 @@ fn pages_shown_during_a_turn_stay_out_of_its_fold() {
     let mut pages = Vec::new();
     for (row, fold) in folded {
         for at in &fold.shown {
-            match &row.parts[*at as usize] {
-                ChatPart::Tool {
-                    page: Some(page), ..
-                } => pages.push(page.title.clone()),
-                ChatPart::AgentNotice { notice, .. } => {
-                    pages.extend(notice.worker_page.as_ref().map(|page| page.title.clone()))
-                }
-                _ => {}
+            if let ChatPart::Tool {
+                page: Some(page), ..
+            } = &row.parts[*at as usize]
+            {
+                pages.push(page.title.clone());
             }
         }
     }
-    assert_eq!(pages, vec!["Revenue", "Segmented switch: darker fills"]);
+    assert_eq!(pages, vec!["Revenue"]);
 }
 
 #[test]

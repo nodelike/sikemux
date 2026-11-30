@@ -6,7 +6,7 @@ use gpui_kit::Pixels;
 use super::*;
 use crate::ui::Clicks;
 use sikemux_view::chat::{
-    ChiefWeek, GoalMoment, PageRef, TaskNotice, ToolCall, TriggerFired, WorkerPage, REPLY_URI,
+    ChiefWeek, GoalMoment, PageRef, TaskNotice, ToolCall, TriggerFired, REPLY_URI,
 };
 use sikemux_view::slice::SliceState;
 
@@ -167,7 +167,6 @@ pub(super) fn row(
                     sent_letter(row, part.id(), call, pen, looks, window, cx)
                 }
                 Shown::Tabs(first, pages) => self::page::tabs(first, &pages, looks, window, cx),
-                Shown::WorkerPages(first, pages) => worker_pages(first, &pages, looks, window, cx),
             });
         }
         if !tucked_away || whole_row_tucked {
@@ -914,12 +913,10 @@ pub(super) enum Shown<'a> {
     Sent(&'a ChatPart, &'a ToolCall),
     /// Pages the agent showed, from the part named on.
     Tabs(&'a str, Vec<&'a PageRef>),
-    WorkerPages(&'a str, Vec<&'a WorkerPage>),
 }
 
-/// A message's parts with each run of tool calls together, and pages shown one after another,
-/// the agent's or one worker's, in one frame. With `apart`, a message sent to another agent
-/// stands out of its run.
+/// A message's parts with each run of tool calls together, and pages shown one after another
+/// in one frame. With `apart`, a message sent to another agent stands out of its run.
 fn runs<'a>(parts: impl Iterator<Item = &'a ChatPart>, apart: bool) -> Vec<Shown<'a>> {
     let mut shown = Vec::new();
     for part in parts {
@@ -962,33 +959,6 @@ fn runs<'a>(parts: impl Iterator<Item = &'a ChatPart>, apart: bool) -> Vec<Shown
                 },
                 _,
             ) => shown.push(Shown::Run(vec![part])),
-            (
-                ChatPart::AgentNotice {
-                    notice:
-                        AgentNotice {
-                            worker_page: Some(page),
-                            ..
-                        },
-                    ..
-                },
-                Some(Shown::WorkerPages(_, pages)),
-            ) if pages
-                .first()
-                .is_some_and(|first| first.agent_id == page.agent_id) =>
-            {
-                pages.push(page)
-            }
-            (
-                ChatPart::AgentNotice {
-                    notice:
-                        AgentNotice {
-                            worker_page: Some(page),
-                            ..
-                        },
-                    ..
-                },
-                _,
-            ) => shown.push(Shown::WorkerPages(part.id(), vec![page])),
             _ => shown.push(Shown::Part(part)),
         }
     }
@@ -1335,42 +1305,6 @@ fn kept_rule(notice: &AgentNotice, looks: &Drawn) -> AnyElement {
                     }),
             )
         })
-        .into_any_element()
-}
-
-/// Pages one of the agent's workers showed one after another: a line naming the worker over
-/// their rows.
-fn worker_pages(
-    first: &str,
-    pages: &[&WorkerPage],
-    looks: &Drawn,
-    window: &mut Window,
-    cx: &mut App,
-) -> AnyElement {
-    let name = pages.first().map_or("", |page| page.name.as_str());
-    let said = match pages.len() {
-        1 => t!("@{name} showed an artifact", name = name),
-        count => t!(
-            "@{name} showed {count} artifacts",
-            name = name,
-            count = count
-        ),
-    };
-    div()
-        .flex()
-        .flex_col()
-        .child(
-            notice_box(looks)
-                .child(ui::icon(Icon::Presentation, 12.).text_color(looks.quiet))
-                .child(notice_name(said.to_string(), false, looks)),
-        )
-        .child(self::page::worker_pages(
-            first,
-            pages,
-            looks.looks,
-            window,
-            cx,
-        ))
         .into_any_element()
 }
 
@@ -1765,9 +1699,6 @@ pub(super) fn subagent(
                         sent_letter(row, part.id(), call, pen, looks, window, cx)
                     }
                     Shown::Tabs(first, pages) => self::page::tabs(first, &pages, looks, window, cx),
-                    Shown::WorkerPages(first, pages) => {
-                        worker_pages(first, &pages, looks, window, cx)
-                    }
                     Shown::Run(calls) => tools::run(
                         &calls,
                         &row.message.named,

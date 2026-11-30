@@ -726,7 +726,6 @@ mod tests {
                 moved: false,
             }),
             decided: None,
-            worker_page: None,
             closed_card: None,
             sign_in: None,
         };
