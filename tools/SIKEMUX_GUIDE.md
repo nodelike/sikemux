@@ -1323,7 +1323,7 @@ return await win.tree({ diff: true }); // compact +/~/->/- semantic diff
 ```
 
 Available methods:
-- `desktop.capabilities()`, `desktop.apps()`, `desktop.windows({ pid?, app? })`, `desktop.app(nameOrBundleId)`, `desktop.window(windowId)`, `desktop.isolated({ operation: "list"|"start"|"stop", backend?: "weston"|"Xvfb", width?, height?, command? })`
+- `desktop.capabilities()`, `desktop.apps({ sessionId? })`, `desktop.windows({ pid?, app?, sessionId? })`, `desktop.app(nameOrBundleId, { sessionId? })`, `desktop.window(windowId, { sessionId? })`, `desktop.isolated({ operation: "list"|"start"|"stop", sessionId?, backend?: "weston"|"Xvfb", width?, height? })` (launch apps inside the returned `DISPLAY`/`WAYLAND_DISPLAY` via Sikemux's gated shell/process tools)
 - `win.tree({ diff?, maxNodes?, maxDepth?, includeMenus?, deadlineMs? })` (returns `{ tree, nodes, find(q, role?), filter(q, role?) }`)
 - `win.invoke(token)`, `win.click(target, opts?)`, `win.doubleClick(target, opts?)`, `win.rightClick(target, opts?)`, `win.setValue(token, text)`, `win.fill(target, textOrVaultRef, opts?)`, `win.type(text, opts?)`, `win.key(key, modifiers?, opts?)`, `win.scroll(opts)`, `win.drag(from, to, opts?)`, `win.selectText(token, start, length)`, `win.invokeMenu(path)`, `win.setFrame({ x, y, w, h })`, `win.activate()`
 - `win.screenshot({ crop?, format?, maxDimension?, som?, dedup? })` (return directly for an MCP image block; unchanged frames return `screenUnchanged: true`)

@@ -17,8 +17,10 @@ for helper in "$@"; do
   [[ -f "$helper" && ! -L "$helper" ]] || { echo "missing helper: $helper" >&2; exit 1; }
   timestamp=()
   [[ "$IDENTITY" != "-" ]] && timestamp=(--timestamp)
+  entitlements=()
+  [[ "$name" != "sikemux-desktop" ]] && entitlements=(--entitlements "$ROOT/packaging/Entitlements.plist")
   /usr/bin/codesign --force --identifier "$identifier" --options runtime \
-    --entitlements "$ROOT/packaging/Entitlements.plist" ${timestamp[@]+"${timestamp[@]}"} \
+    ${entitlements[@]+"${entitlements[@]}"} ${timestamp[@]+"${timestamp[@]}"} \
     --sign "$IDENTITY" "$helper"
   /usr/bin/codesign --verify --strict "$helper"
 done

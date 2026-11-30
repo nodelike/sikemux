@@ -767,7 +767,7 @@ jobs:
         run: pnpm build:linux
 
       - name: Check the packages run on the oldest glibc the installer offers them to
-        run: scripts/check-glibc.sh app target/release/linux/package target/release/linux/Sikemux.AppDir
+        run: scripts/check-glibc.sh app target/release/linux/package target/release/linux/Sikemux.AppDir packaging/binaries/sikemux-desktop-*-unknown-linux-gnu
 
       - name: Keep the built packages on the run
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

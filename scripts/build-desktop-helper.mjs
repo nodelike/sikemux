@@ -38,6 +38,9 @@ if (isMac) {
   }
   if (!isWindows) {
     chmodSync(destination, 0o755);
+    if (!dev) {
+      run("strip", [destination]);
+    }
   }
   const version = run(destination, ["--version"], { capture: true });
   if (!version.startsWith(name)) {

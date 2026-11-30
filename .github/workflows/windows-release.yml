@@ -93,9 +93,11 @@ jobs:
         run: |
           if [ -f helpers/desktop/Cargo.toml ]; then
             cargo build --locked --release -p sikemux-desktop-helper --bin sikemux-desktop
-            target="$(rustc -vV | sed -n 's/^host: //p')"
+            target="$(rustc -vV | sed -n 's/^host: //p' | tr -d '\r')"
             mkdir -p packaging/binaries
-            cp target/release/sikemux-desktop.exe "packaging/binaries/sikemux-desktop-${target}.exe"
+            out="packaging/binaries/sikemux-desktop-${target}.exe"
+            cp target/release/sikemux-desktop.exe "$out"
+            test -s "$out"
           fi
 
       - name: Build ${{ matrix.part.bin }}.exe
@@ -108,7 +110,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-desktop-helper-${{ matrix.target.arch }}
-          if-no-files-found: ignore
+          if-no-files-found: error
           path: packaging/binaries/sikemux-desktop-*.exe
 
       - name: Keep it

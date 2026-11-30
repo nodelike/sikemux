@@ -529,7 +529,7 @@
           "maxLength": 128
         },
         "script": {
-          "description": "JS expression or body ending in return",
+          "description": "JS expression or body ending in return; may await",
           "type": "string",
           "minLength": 1,
           "maxLength": 20000
@@ -1755,7 +1755,7 @@
           "minimum": 1
         },
         "work": {
-          "description": "true: starts work asked this turn; not for remarks",
+          "description": "true: starts work asked this turn; never for a question or remark",
           "type": "boolean"
         },
         "to": {
@@ -1770,7 +1770,7 @@
           "maxLength": 65536
         },
         "answers": {
-          "description": "Question id that agent asked you",
+          "description": "Id of a question that agent asked you, never of your own call",
           "type": "string",
           "minLength": 1,
           "maxLength": 200
@@ -1804,7 +1804,7 @@
           "minimum": 1
         },
         "work": {
-          "description": "true: starts work asked this turn; not for remarks",
+          "description": "true: starts work asked this turn; never for a question or remark",
           "type": "boolean"
         },
         "cli": {
@@ -1968,7 +1968,7 @@
       "description": "Read what an agent said.",
       "properties": {
         "agent": {
-          "description": "Or a teammate's task from task_list, with a question about it",
+          "description": "Or teammate's task from task_list, with a question",
           "type": "string",
           "minLength": 1,
           "maxLength": 200
@@ -2306,7 +2306,7 @@
           "minimum": 1
         },
         "commit": {
-          "description": "With asked: the commit that did it; omit if it needed no change",
+          "description": "With asked: commit that did it; omit if unchanged",
           "type": "string",
           "minLength": 4,
           "maxLength": 64
@@ -2609,7 +2609,7 @@
           "type": "boolean"
         },
         "check": {
-          "description": "Fire only when command output changes",
+          "description": "With every or daily: fire only when command output changes",
           "type": "string",
           "minLength": 1,
           "maxLength": 4096
@@ -2621,7 +2621,7 @@
           "maxLength": 4096
         },
         "rundeck": {
-          "description": "Fire once this Rundeck run ends: its execution id or address",
+          "description": "Fire when Rundeck run ends: execution id or URL",
           "type": "string"
         },
         "process": {
@@ -2929,10 +2929,9 @@
       "row": {"verb": "drive", "kind": "edit", "icon": "steps", "target": ["{script}"]},
       "method": "desktop.drive",
       "answer": "image",
-      "description": "Drive desktop apps with async JS.",
+      "description": "Drive desktop apps (JS).",
       "properties": {
         "script": {
-          "description": "Async JS with desktop.*",
           "type": "string",
           "minLength": 1,
           "maxLength": 40000
