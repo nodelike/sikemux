@@ -419,7 +419,8 @@ async fn scan(core: &Weak<Core>, group: &Group) {
 fn usable_title(row: &AgentSession) -> Option<String> {
     let title = row.title.trim();
     let placeholder = title.chars().count() <= PLACEHOLDER_TITLE_CHARS && row.id.starts_with(title);
-    (!title.is_empty() && !placeholder).then(|| title.to_owned())
+    (!title.is_empty() && !placeholder && !sikemux_fold::is_envelope_title(title))
+        .then(|| title.to_owned())
 }
 
 /// Takes the CLI's title for an agent the person has not named, when it is new.
@@ -536,6 +537,13 @@ mod tests {
         let id = "019fd81d-c861-7920-bc88-a41a6b17aca4";
         assert_eq!(usable_title(&row(id, "019fd81d")), None);
         assert_eq!(usable_title(&row(id, "  ")), None);
+        assert_eq!(
+            usable_title(&row(
+                id,
+                r#"<agent-message from="@Chief" agent-id="agent-1" cli="antigravity" note="...""#,
+            )),
+            None
+        );
         assert_eq!(usable_title(&row(id, "Hello")).as_deref(), Some("Hello"));
     }
 }

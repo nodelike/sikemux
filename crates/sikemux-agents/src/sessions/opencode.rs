@@ -159,8 +159,7 @@ pub(super) fn opencode_recent(scan: &PageScan<'_>) -> Vec<Hit> {
 }
 
 /// How OpenCode 2 names a session it lists: its title, else the name it made up for it.
-const TITLE: &str =
-    "COALESCE(NULLIF(TRIM(s.title), ''), NULLIF(TRIM(s.slug), ''), substr(s.id, 1, 13))";
+const TITLE: &str = "COALESCE(s.title, ''), COALESCE(s.slug, '')";
 
 fn opencode_every_session(conn: &Connection) -> Vec<(String, AgentSession)> {
     let sql = format!(
@@ -170,7 +169,7 @@ fn opencode_every_session(conn: &Connection) -> Vec<(String, AgentSession)> {
     let Ok(mut stmt) = conn.prepare(&sql) else {
         return Vec::new();
     };
-    let Ok(rows) = stmt.query_map([], |row| Ok((row.get::<_, String>(3)?, session_row(row)?)))
+    let Ok(rows) = stmt.query_map([], |row| Ok((row.get::<_, String>(4)?, session_row(row)?)))
     else {
         return Vec::new();
     };
@@ -196,10 +195,16 @@ fn opencode_sessions_from_conn(conn: &Connection, cwd: &str) -> Vec<AgentSession
 }
 
 fn session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentSession> {
+    let id = row.get::<_, String>(0)?;
+    let title = row.get::<_, String>(1)?;
+    let slug = row.get::<_, String>(2)?;
+    let title = super::condense(&title)
+        .or_else(|| super::condense(&slug))
+        .unwrap_or_else(|| id.chars().take(13).collect());
     Ok(AgentSession {
-        id: row.get::<_, String>(0)?,
-        title: row.get::<_, String>(1)?,
-        mtime: normalize_unix_secs(row.get::<_, i64>(2).unwrap_or(0).max(0) as u64),
+        id,
+        title,
+        mtime: normalize_unix_secs(row.get::<_, i64>(3).unwrap_or(0).max(0) as u64),
     })
 }
 

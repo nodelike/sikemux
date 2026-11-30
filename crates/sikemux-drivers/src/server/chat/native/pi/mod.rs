@@ -539,7 +539,9 @@ impl Pi {
             turn,
             Some(&id),
             prompt.message_id.clone(),
-            crate::server::chat::feed::title(&prompt.text),
+            (!prompt.letter)
+                .then(|| crate::server::chat::feed::title(&prompt.text))
+                .flatten(),
         );
         session.turn_message = prompt.message_id.clone();
         session.stopped = false;
@@ -707,7 +709,7 @@ impl Pi {
         let leaf = read.get("leafId").and_then(Value::as_str);
         let branch = history::branch(entries, leaf);
         let title = text(state, "sessionName")
-            .map(str::to_owned)
+            .and_then(crate::server::chat::feed::title)
             .or_else(|| history::first_prompt(&branch));
         if let Some(title) = title {
             driver

@@ -328,10 +328,9 @@ impl Session {
                 Vec::new()
             }
             "session.renamed" => {
-                let title = text(data, "title");
-                if title.is_empty() {
+                let Some(title) = crate::server::chat::feed::title(text(data, "title")) else {
                     return Vec::new();
-                }
+                };
                 self.titled = true;
                 vec![Effect::Update(update::session_title(title))]
             }

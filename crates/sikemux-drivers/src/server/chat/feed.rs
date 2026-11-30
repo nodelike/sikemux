@@ -25,6 +25,9 @@ const MAX_TITLE_CHARS: usize = 256;
 /// code block keeps its characters.
 pub fn title(text: &str) -> Option<String> {
     let text = &without_image_tags(text);
+    if sikemux_fold::is_envelope_title(text) {
+        return None;
+    }
     let words = sikemux_markdown::words(text);
     let text = if words.trim().is_empty() {
         text
@@ -38,7 +41,7 @@ pub fn title(text: &str) -> Option<String> {
         .chars()
         .take(MAX_TITLE_CHARS)
         .collect();
-    (!title.is_empty()).then_some(title)
+    (!title.is_empty() && !sikemux_fold::is_envelope_title(&title)).then_some(title)
 }
 
 pub fn without_image_tags(text: &str) -> String {
@@ -58,4 +61,40 @@ pub fn without_image_tags(text: &str) -> String {
     }
     kept.push_str(rest);
     kept
+}
+
+#[cfg(test)]
+mod tests {
+    use super::title;
+
+    #[test]
+    fn title_rejects_internal_envelopes_and_keeps_normal_titles() {
+        assert_eq!(
+            title(
+                r#"<agent-message from="@Chief" agent-id="agent-1" cli="antigravity" note="...">"#
+            ),
+            None
+        );
+        assert_eq!(
+            title("  \n<agent-message from=\"@Chief\">\nFix the bug\n</agent-message>"),
+            None
+        );
+        assert_eq!(
+            title("[Image #1] <agent-message from=\"@Chief\">Fix</agent-message>"),
+            None
+        );
+        assert_eq!(
+            title("<question-answer asker=\"@Kishore\">Yes</question-answer>"),
+            None
+        );
+        assert_eq!(title("<USER_REQUEST>\nFix it\n</USER_REQUEST>"), None);
+        assert_eq!(
+            title("Fix <agent-message> leak in tab rail").as_deref(),
+            Some("Fix <agent-message> leak in tab rail")
+        );
+        assert_eq!(
+            title("Agent-message folding for worker reports").as_deref(),
+            Some("Agent-message folding for worker reports")
+        );
+    }
 }

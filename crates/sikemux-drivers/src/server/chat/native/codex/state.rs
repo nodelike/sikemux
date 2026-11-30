@@ -312,8 +312,15 @@ impl Session {
                 self.token_usage = Some(usage.token_usage.clone());
                 Vec::new()
             }
-            Notification::ThreadNamed(_) => {
-                self.turns.titled = true;
+            Notification::ThreadNamed(named) => {
+                if named
+                    .thread_name
+                    .as_str()
+                    .and_then(crate::server::chat::feed::title)
+                    .is_some()
+                {
+                    self.turns.titled = true;
+                }
                 Vec::new()
             }
             Notification::McpServerStatus(server) => {
@@ -404,7 +411,13 @@ impl Session {
             Notification::TokenUsage(usage) => {
                 items::usage(&usage.token_usage).into_iter().collect()
             }
-            Notification::ThreadNamed(named) => vec![session_title(&named.thread_name)],
+            Notification::ThreadNamed(named) => named
+                .thread_name
+                .as_str()
+                .and_then(crate::server::chat::feed::title)
+                .map(|title| session_title(&title))
+                .into_iter()
+                .collect(),
             Notification::ModelRerouted(rerouted) => vec![thought(
                 &format!(
                     "Model rerouted from {} to {} ({}).\n\n",

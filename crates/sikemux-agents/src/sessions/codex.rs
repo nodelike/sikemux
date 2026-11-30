@@ -102,7 +102,7 @@ fn read_codex_index(path: &Path) -> CodexTitles {
             .get("thread_name")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|title| !title.is_empty())
+            .filter(|title| !title.is_empty() && !sikemux_fold::is_envelope_title(title))
         else {
             continue;
         };

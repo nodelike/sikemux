@@ -190,7 +190,7 @@ const MAX_TITLE_CHARS: usize = 72;
 
 fn condense(text: &str) -> Option<String> {
     let c = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if c.is_empty() || c.starts_with('<') {
+    if c.is_empty() || sikemux_fold::is_envelope_title(&c) {
         return None;
     }
     Some(c.chars().take(MAX_TITLE_CHARS).collect())

@@ -22,6 +22,14 @@ const HARNESS_TAGS: [&str; 8] = [
 ];
 
 const LETTER_TAGS: [&str; 2] = ["agent-message", "question-answer"];
+const ENVELOPE_MARKERS: [&str; 6] = [
+    "<agent-message ",
+    "</agent-message>",
+    "<question-answer ",
+    "</question-answer>",
+    "<USER_REQUEST>",
+    "</USER_REQUEST>",
+];
 /// The sender the core names on the prompts of a chat's triggers.
 const TRIGGER: &str = "trigger";
 
@@ -32,6 +40,14 @@ pub fn is_agent_letter(text: &str) -> bool {
             .and_then(|rest| rest.strip_prefix(tag))
             .is_some_and(|rest| rest.starts_with(' '))
     })
+}
+
+pub fn is_envelope_title(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    trimmed.starts_with('<')
+        || ENVELOPE_MARKERS
+            .iter()
+            .any(|marker| trimmed.contains(marker))
 }
 
 fn tag_name(text: &str) -> Option<&str> {

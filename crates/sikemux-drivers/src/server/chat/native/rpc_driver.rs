@@ -267,7 +267,9 @@ impl<S: RpcAgent> Driver<S> {
             turn,
             id,
             prompt.message_id.clone(),
-            crate::server::chat::feed::title(&prompt.text),
+            (!prompt.letter)
+                .then(|| crate::server::chat::feed::title(&prompt.text))
+                .flatten(),
         );
         match self.rpc.request(method, params).await {
             Ok(answer) => {

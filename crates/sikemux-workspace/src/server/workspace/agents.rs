@@ -132,12 +132,16 @@ impl Workspaces {
     /// A first prompt's words stand in only while the agent has no title of
     /// its own, and a command never does. Answers whether the title changed.
     pub(super) fn note_title(&self, agent_id: &str, title: &str, stand_in: bool) -> bool {
-        if title.starts_with('/') || title.starts_with('<') {
+        let trimmed = title.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with('/')
+            || sikemux_fold::is_envelope_title(trimmed)
+        {
             return false;
         }
         let title: String = match stand_in {
-            true => crate::text::clipped(title, STAND_IN_TITLE_CHARS),
-            false => title.to_owned(),
+            true => crate::text::clipped(trimmed, STAND_IN_TITLE_CHARS),
+            false => trimmed.to_owned(),
         };
         self.change(|saved| {
             let Some(kept) = saved.kept(agent_id) else {
@@ -528,7 +532,11 @@ impl Workspaces {
 
 /// The agent's title when it has one beyond its CLI's name.
 pub(super) fn named(agent: &WorkspaceAgent) -> Option<String> {
-    Some(agent.title.clone()).filter(|title| !title.trim().is_empty() && title != &agent.provider)
+    Some(agent.title.clone()).filter(|title| {
+        !title.trim().is_empty()
+            && title != &agent.provider
+            && !sikemux_fold::is_envelope_title(title)
+    })
 }
 
 /// An agent new to the workspace, with nothing yet of what its running adds.
@@ -759,6 +767,7 @@ pub(super) fn untitled(saved: &Saved, agent: &WorkspaceAgent) -> bool {
     };
     agent.title.trim().is_empty()
         || agent.title == agent.provider
+        || sikemux_fold::is_envelope_title(&agent.title)
         || agent.profile_id.as_deref().and_then(profile).as_deref() == Some(&agent.title)
 }
 

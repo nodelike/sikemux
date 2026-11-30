@@ -330,6 +330,20 @@ fn a_first_prompt_names_an_agent_until_its_chat_titles_it_and_never_one_the_pers
     assert!(!workspaces.note_title("agent-2", "Fix the parser", true));
     assert!(!workspaces.note_title("agent-2", "Parser fixes", false));
     assert_eq!(title("agent-2"), "Parser rewrite");
+
+    agent("agent-3");
+    assert!(workspaces.note_title("agent-3", "Fix tab rail bug", false));
+    assert!(!workspaces.note_title(
+        "agent-3",
+        r#"  <agent-message from="@Chief" agent-id="agent-1" cli="antigravity" note="...">"#,
+        false,
+    ));
+    assert!(!workspaces.note_title(
+        "agent-3",
+        r#"Quoted <agent-message from="@Chief" agent-id="agent-1">"#,
+        false,
+    ));
+    assert_eq!(title("agent-3"), "Fix tab rail bug");
 }
 
 // A person on the built-in Claude account only, on 0.5.4-nightly.1 and .2:

@@ -306,6 +306,20 @@ mod reducer {
     }
 
     #[test]
+    fn session_info_update_ignores_agent_message_envelopes() {
+        let mut chat = Chat::new();
+        chat.update(json!({
+            "sessionUpdate": "session_info_update",
+            "title": "Fix tab rail bug"
+        }));
+        chat.update(json!({
+            "sessionUpdate": "session_info_update",
+            "title": "<agent-message from=\"@Chief\" agent-id=\"agent-1\" cli=\"antigravity\" note=\"...\">"
+        }));
+        assert_eq!(chat.head().title.as_deref(), Some("Fix tab rail bug"));
+    }
+
+    #[test]
     fn rebuilds_from_a_replay_with_streamed_text_joined_the_transcript_a_watching_client_built() {
         let tool = json!({ "sessionUpdate": "tool_call", "toolCallId": "call-1", "title": "Read file", "status": "in_progress" });
         let tool_done = json!({ "sessionUpdate": "tool_call_update", "toolCallId": "call-1", "status": "completed" });

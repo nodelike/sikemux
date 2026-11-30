@@ -216,7 +216,11 @@ impl Session {
                 self.context = Some(usage.window);
             }
             Notification::NameChanged(named) if root => {
-                if let Some(name) = named.name {
+                if let Some(name) = named
+                    .name
+                    .as_deref()
+                    .and_then(crate::server::chat::feed::title)
+                {
                     self.turns.titled = true;
                     effects.push(Effect::Update(session, update::session_title(&name)));
                 }

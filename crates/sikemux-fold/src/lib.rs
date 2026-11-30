@@ -8,7 +8,7 @@ mod event;
 mod find;
 pub mod pickers;
 mod prompt;
-pub use prompt::{is_agent_letter, sent_spans, SentNames};
+pub use prompt::{is_agent_letter, is_envelope_title, sent_spans, SentNames};
 mod kinds;
 mod left_out;
 mod own;
@@ -1654,7 +1654,9 @@ impl Fold {
                 );
             }
             UpdateKind::SessionInfoUpdate => {
-                if let Some(title) = text_of(update.get("title")).filter(|_| !self.head.chief) {
+                if let Some(title) = text_of(update.get("title"))
+                    .filter(|title| !self.head.chief && !is_envelope_title(title))
+                {
                     self.head.title = Some(title.to_owned());
                     self.set_head("title");
                 }

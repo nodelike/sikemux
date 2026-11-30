@@ -7,8 +7,7 @@ use sikemux_process::paths::home;
 
 use super::grok::percent_decode;
 use super::recent::{Found, Hit, Listed, PageScan};
-use super::AgentSession;
-use super::FileStamp;
+use super::{condense, AgentSession, FileStamp};
 use crate::agent_accounts::antigravity;
 use crate::agent_accounts::sign_in::SignIn;
 use crate::agent_accounts::status::AgentStatus;
@@ -305,7 +304,8 @@ fn sessions_in(conn: &Connection, projects: Option<&[&str]>) -> Vec<Found> {
     }
     let Ok(mut stmt) = conn.prepare(
         "SELECT conversation_id, \
-         COALESCE(NULLIF(TRIM(title), ''), NULLIF(TRIM(preview), ''), substr(conversation_id, 1, 13)), \
+         COALESCE(title, ''), \
+         COALESCE(preview, ''), \
          CAST(COALESCE(strftime('%s', last_modified_time), 0) AS INTEGER), \
          workspace_uris \
          FROM conversation_summaries \
@@ -315,12 +315,18 @@ fn sessions_in(conn: &Connection, projects: Option<&[&str]>) -> Vec<Found> {
         return Vec::new();
     };
     let Ok(rows) = stmt.query_map([], |row| {
+        let id = row.get::<_, String>(0)?;
+        let title = row.get::<_, String>(1)?;
+        let preview = row.get::<_, String>(2)?;
+        let title = condense(&title)
+            .or_else(|| condense(&preview))
+            .unwrap_or_else(|| id.chars().take(13).collect());
         Ok((
-            row.get::<_, String>(3)?,
+            row.get::<_, String>(4)?,
             AgentSession {
-                id: row.get::<_, String>(0)?,
-                title: row.get::<_, String>(1)?,
-                mtime: row.get::<_, i64>(2).unwrap_or(0).max(0) as u64,
+                id,
+                title,
+                mtime: row.get::<_, i64>(3).unwrap_or(0).max(0) as u64,
             },
         ))
     }) else {
@@ -535,5 +541,68 @@ mod tests {
 
         write_steps(temp.path(), child, &[(10, 17, 3)]);
         assert_eq!(subagent_run_in(temp.path(), child), SubagentRun::Failed);
+    }
+
+    #[test]
+    fn sessions_skip_agent_message_previews_when_title_is_empty() {
+        let conn = Connection::open_in_memory().expect("in-memory db");
+        conn.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT,
+                preview TEXT,
+                last_modified_time TEXT,
+                workspace_uris TEXT,
+                parent_conversation_id TEXT,
+                killed INTEGER,
+                step_count INTEGER
+            );",
+        )
+        .expect("create table");
+        let insert = |id: &str, title: &str, preview: &str, at: &str| {
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4, ?5, '', 0, 1)",
+                rusqlite::params![id, title, preview, at, r#"["file:///repo"]"#],
+            )
+            .expect("insert row");
+        };
+        insert(
+            "45c9d03f-9936-48a4-899b-73a74e83fcbf",
+            "",
+            r#"<agent-message from="@Chief" agent-id="agent-1" cli="antigravity" note="@Chief started you"#,
+            "2026-11-30 13:14:21+00:00",
+        );
+        insert(
+            "1f8a5a0b-0d2f-46bc-99c9-e5227d516d30",
+            "Fixing Agent Message Leaks",
+            r#"<agent-message from="@Chief" agent-id="agent-1" cli="antigravity" note="...">"#,
+            "2026-11-30 13:13:00+00:00",
+        );
+        insert(
+            "27707833-7c0b-4fab-b0e0-1e9b16ac2926",
+            "",
+            "Fix the sidebar width",
+            "2026-11-30 13:12:00+00:00",
+        );
+
+        let found = sessions_in(&conn, Some(&["/repo"]));
+        let titles: Vec<(&str, &str)> = found
+            .iter()
+            .map(|row| (row.session.id.as_str(), row.session.title.as_str()))
+            .collect();
+        assert_eq!(
+            titles,
+            vec![
+                ("45c9d03f-9936-48a4-899b-73a74e83fcbf", "45c9d03f-9936"),
+                (
+                    "1f8a5a0b-0d2f-46bc-99c9-e5227d516d30",
+                    "Fixing Agent Message Leaks",
+                ),
+                (
+                    "27707833-7c0b-4fab-b0e0-1e9b16ac2926",
+                    "Fix the sidebar width",
+                ),
+            ]
+        );
     }
 }

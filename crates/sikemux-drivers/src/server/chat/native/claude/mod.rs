@@ -819,7 +819,10 @@ impl Backend for Claude {
         let sent = self.writer().send(&user_message(&uuid, content, None));
         if sent.is_err() {
             self.shared.locked().turn = None;
-        } else if let Some(description) = first.then(|| title_description(&prompt.text)).flatten() {
+        } else if let Some(description) = (first && !prompt.letter)
+            .then(|| title_description(&prompt.text))
+            .flatten()
+        {
             self.shared.locked().untitled = None;
             self.name_chat(description);
         }
@@ -1194,6 +1197,9 @@ impl Backend for Claude {
 /// for its pictures, when there are enough of them.
 fn title_description(text: &str) -> Option<String> {
     let words = super::super::feed::without_image_tags(text);
+    if sikemux_fold::is_envelope_title(&words) {
+        return None;
+    }
     let description: String = words.trim().chars().take(1_000).collect();
     (description.chars().count() >= 10).then_some(description)
 }
