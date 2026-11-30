@@ -10136,6 +10136,45 @@ dependencies = [
 ]
 
 [[package]]
+name = "sikemux-desktop"
+version = "0.6.2"
+dependencies = [
+ "base64 0.22.1",
+ "hex",
+ "rquickjs",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "sikemux-base",
+ "sikemux-process",
+ "tempfile",
+ "tokio",
+ "workspace-hack",
+]
+
+[[package]]
+name = "sikemux-desktop-helper"
+version = "0.6.2"
+dependencies = [
+ "base64 0.22.1",
+ "block2 0.6.2",
+ "core-foundation 0.10.1",
+ "hex",
+ "image",
+ "libc",
+ "objc2 0.6.4",
+ "objc2-app-kit 0.3.2",
+ "objc2-core-graphics",
+ "objc2-foundation 0.3.2",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "windows 0.62.2",
+ "x11rb",
+ "zbus",
+]
+
+[[package]]
 name = "sikemux-drivers"
 version = "0.1.0"
 dependencies = [
@@ -10251,6 +10290,7 @@ dependencies = [
  "sikemux-calls",
  "sikemux-client",
  "sikemux-corekit",
+ "sikemux-desktop",
  "sikemux-fold",
  "sikemux-git",
  "sikemux-grid",
