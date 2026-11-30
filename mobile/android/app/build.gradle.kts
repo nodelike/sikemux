@@ -280,6 +280,11 @@ android {
             "SENTRY_RELEASE",
             "\"${providers.environmentVariable("SENTRY_RELEASE").orElse("").get()}\"",
         )
+        buildConfigField(
+            "String",
+            "SENTRY_PROGUARD_UUID",
+            "\"${providers.gradleProperty("sentryProguardUuid").orElse("").get()}\"",
+        )
         if (isBundleBuild) {
             ndk {
                 abiFilters += requestedAbis

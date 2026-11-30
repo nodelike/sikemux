@@ -63,6 +63,7 @@ class CrashReports(private val context: Context) {
                 BuildConfig.SENTRY_RELEASE.ifEmpty {
                     "sikemux-mobile@${BuildConfig.VERSION_NAME}+${BuildConfig.VERSION_CODE}"
                 }
+            BuildConfig.SENTRY_PROGUARD_UUID.takeIf { it.isNotEmpty() }?.let { options.proguardUuid = it }
             options.environment = "production"
             options.isSendDefaultPii = false
             options.tracesSampleRate = TRACES
