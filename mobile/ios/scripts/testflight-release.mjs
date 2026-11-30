@@ -22,7 +22,7 @@ import { createSign } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
 
-import { releaseNotes } from '../../app/scripts/play-release.mjs';
+import { releaseNotes } from '../../scripts/play-release.mjs';
 
 /** The App Store build's bundle id, as project.yml's Release settings name it. */
 const BUNDLE_ID = /\n {4}Release:\n(?: {6}.*\n)*? {6}SIKEMUX_BUNDLE_ID: (\S+)\n/.exec(

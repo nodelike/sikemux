@@ -147,3 +147,7 @@ test("phone-core.py script inputs all exist", () => {
   );
   assert.match(output.trim(), /^[0-9a-f]{16}-/);
 });
+
+test("testflight-release.mjs resolves its relocated play-release.mjs import", async () => {
+  await assert.doesNotReject(import("../ios/scripts/testflight-release.mjs"));
+});
