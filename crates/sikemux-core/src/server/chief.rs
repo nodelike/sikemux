@@ -653,6 +653,23 @@ pub(crate) async fn digest(core: &Arc<Core>, chief: &str) -> Vec<ChatContext> {
     .unwrap_or_default()
 }
 
+/// Strips volatile quota freshness/room text so `can-start` dedup only fires when the actual
+/// set of startable CLIs, providers, or offered models changes.
+fn can_start_key(text: &str) -> String {
+    text.lines()
+        .map(|line| {
+            let clean = line.replace(" (stale)", "");
+            if let Some((before, after)) = clean.split_once("; left: ") {
+                if let Some((_, rest)) = after.split_once("):") {
+                    return format!("{before}):{rest}");
+                }
+            }
+            clean
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Static model/provider catalog (deduped against `forgot_at`) plus a concise 1-line plan room
 /// update only when quota crosses a threshold or shifts meaningfully.
 fn can_start_untold(core: &Core, chief: &str) -> Vec<ChatContext> {
@@ -662,14 +679,16 @@ fn can_start_untold(core: &Core, chief: &str) -> Vec<ChatContext> {
         .static_contexts
         .iter()
         .map(|context| context.text.as_str())
-        .collect();
+        .collect::<Vec<_>>()
+        .join("\n");
+    let static_key = can_start_key(&static_text);
     let forgot = (core.chats().get(chief)).map_or(0, |chat| chat.meter.forgot_at());
     let now = epoch_ms();
     let outcome = core.chiefs().seat(chief, |seat| {
-        let catalog_told =
-            (seat.can_start.as_ref()).is_some_and(|(was, at)| *was == static_text && *at > forgot);
+        let catalog_told = (seat.can_start.as_ref())
+            .is_some_and(|(was, at)| can_start_key(was) == static_key && *at > forgot);
         if !catalog_told {
-            seat.can_start = Some((static_text.clone(), now));
+            seat.can_start = Some((static_key.clone(), now));
         }
         let fresh_quota = seat.quota_told.as_ref().is_none_or(|(_, at)| *at <= forgot);
         let mut told_map = match &seat.quota_told {
@@ -1881,7 +1900,24 @@ fn prune(core: &Core) {
 
 #[cfg(test)]
 mod tests {
-    use super::week_before;
+    use super::{can_start_key, week_before};
+
+    #[test]
+    fn can_start_key_ignores_stale_and_volatile_room_tags_but_tracks_catalog_changes() {
+        let fresh = "Model providers connected here:\n- lithosai (for opencode; paid per token): deepseek\nAgents you can start workers on here:\n- claude (plan; left: acct 1: Ultra: 7d 80%): default (Opus 5.5)\n- antigravity (plan; left: 5h 100%, 7d 90%): gemini-4-neon";
+        let stale = "Model providers connected here:\n- lithosai (for opencode; paid per token): deepseek\nAgents you can start workers on here:\n- claude (plan; left: acct 1: Ultra: 7d 79% (stale)): default (Opus 5.5)\n- antigravity (plan; left: 5h 98%, 7d 88% (stale)): gemini-4-neon";
+        let static_only = "Model providers connected here:\n- lithosai (for opencode; paid per token): deepseek\nAgents you can start workers on here:\n- claude (plan): default (Opus 5.5)\n- antigravity (plan): gemini-4-neon";
+        assert_eq!(can_start_key(fresh), can_start_key(stale));
+        assert_eq!(can_start_key(fresh), can_start_key(static_only));
+        assert!(!can_start_key(stale).contains("(stale)"));
+        assert!(!can_start_key(stale).contains("left:"));
+
+        let new_model = "Model providers connected here:\n- lithosai (for opencode; paid per token): deepseek\nAgents you can start workers on here:\n- claude (plan): default (Opus 5.5)\n- antigravity (plan): gemini-4-neon, gemini-4-carbon";
+        assert_ne!(can_start_key(static_only), can_start_key(new_model));
+
+        let removed_cli = "Model providers connected here:\n- lithosai (for opencode; paid per token): deepseek\nAgents you can start workers on here:\n- antigravity (plan): gemini-4-neon";
+        assert_ne!(can_start_key(static_only), can_start_key(removed_cli));
+    }
 
     #[test]
     fn the_week_before_a_clock_change_begins_at_nine_on_its_monday() {

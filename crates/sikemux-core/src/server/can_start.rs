@@ -87,7 +87,7 @@ impl StartableProvider {
 }
 
 pub(crate) fn for_chief(core: &Core, project: &Path) -> ChiefCatalog {
-    let catalog = collect(core, project, epoch_ms());
+    let catalog = collect(core, project, epoch_ms(), false);
     let providers = providers_text(&catalog.providers).map(|text| {
         crate::sessions::for_agent::sikemux_context(
             "model-providers",
@@ -176,7 +176,7 @@ pub(crate) fn room_context(rooms: &[&AgentRoom]) -> Option<ChatContext> {
 }
 
 pub(crate) fn for_tool(core: &Core, project: &Path, filter: &str) -> Result<Value, String> {
-    let catalog = collect(core, project, epoch_ms());
+    let catalog = collect(core, project, epoch_ms(), true);
     let wanted = filter.trim().to_ascii_lowercase();
     let note = "Pass the exact model id (before any $price or label) to agent_spawn; per-token prices are USD/M in/out.";
     if wanted == "all" {
@@ -262,7 +262,7 @@ fn provider_json(provider: &StartableProvider) -> Value {
     })
 }
 
-fn collect(core: &Core, project: &Path, now: u64) -> Catalog {
+fn collect(core: &Core, project: &Path, now: u64, order_by_recency: bool) -> Catalog {
     let mut grouped: Vec<(String, Vec<Launcher>)> = Vec::new();
     for launcher in core.workspaces().chat_launchers() {
         if !is_signed_in(&launcher) {
@@ -309,7 +309,13 @@ fn collect(core: &Core, project: &Path, now: u64) -> Catalog {
         .into_iter()
         .map(|(cli, launchers)| {
             let (billing, room, room_levels) = billing_and_room(&cli, &launchers, now);
-            let models = offered_models(core, &cli, billing.priced_models(), &prices);
+            let models = offered_models(
+                core,
+                &cli,
+                billing.priced_models(),
+                &prices,
+                order_by_recency,
+            );
             StartableAgent {
                 cli,
                 billing,
@@ -565,7 +571,13 @@ fn format_inline_models(models: &[String]) -> String {
     shown.join(", ")
 }
 
-fn offered_models(core: &Core, kind: &str, priced: bool, prices: &Prices) -> Vec<String> {
+fn offered_models(
+    core: &Core,
+    kind: &str,
+    priced: bool,
+    prices: &Prices,
+    order_by_recency: bool,
+) -> Vec<String> {
     let mut choices: Vec<_> = super::chat::models_of(core, kind)
         .into_iter()
         .flat_map(|picker| picker.choices)
@@ -578,7 +590,11 @@ fn offered_models(core: &Core, kind: &str, priced: bool, prices: &Prices) -> Vec
         })
         .collect();
     if priced {
-        let recent = core.workspaces().recent_models(kind);
+        let recent = if order_by_recency {
+            core.workspaces().recent_models(kind)
+        } else {
+            Vec::new()
+        };
         let recency = |value: &str| {
             recent
                 .iter()
@@ -594,6 +610,7 @@ fn offered_models(core: &Core, kind: &str, priced: bool, prices: &Prices) -> Vec
                     (Some(a), Some(b)) => a.total_cmp(&b),
                     (a, b) => b.is_some().cmp(&a.is_some()),
                 })
+                .then_with(|| a.value.cmp(&b.value))
         });
     }
     choices
