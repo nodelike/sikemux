@@ -44,7 +44,7 @@ Every agent Sikemux starts gets these tools through the `sikemux-tools` MCP serv
 | `sim type` | Type text into the focused field on the attached simulator. |
 | `sim button` | Press a hardware button on the attached simulator. |
 | `sim rotate` | Turn the attached simulator to an orientation and read its screen. |
-| `sim screenshot` | Capture the attached simulator's screen at its size in points. |
+| `sim screenshot` | Capture the attached simulator's screen at its size in points, optionally saving to path. |
 | `sim launch` | Launch an installed app by bundle id, relaunching it if it runs, and read the screen. |
 | `sim terminate` | Quit an app on the attached simulator by bundle id. |
 | `sim install` | Install a built .app from inside the project on the attached simulator. |
@@ -52,7 +52,7 @@ Every agent Sikemux starts gets these tools through the `sikemux-tools` MCP serv
 | `sim open_url` | Open a URL or deep link on the attached simulator. |
 | `sim touch_path` | Drag one finger through points over a duration, as a long-press drag or drawing. |
 | `sim touch2_path` | Move two fingers through points together, to pinch, spread or turn. |
-| `sim logs` | Read the attached simulator's log by cursor and generation, optionally filtered by process, level or tag. |
+| `sim logs` | Read the attached simulator's log by cursor, optionally filtered by process, level, tag, search or exclude. |
 | `sim detach` | Let go of the attached simulator, for another agent to use. |
 
 ## workspace

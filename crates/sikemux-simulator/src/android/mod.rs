@@ -35,6 +35,9 @@ const PACKAGE_SETTLE_TRIES: usize = 8;
 const PACKAGE_SETTLE_STEP: Duration = Duration::from_millis(150);
 const EMPTY_TREE_RETRIES: usize = 4;
 const EMPTY_TREE_STEP: Duration = Duration::from_millis(150);
+const RUNTIME_RESTART_WAIT: Duration = Duration::from_secs(15);
+const RUNTIME_RESTART_STEP: Duration = Duration::from_millis(500);
+const RUNTIME_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const LOGCAT_READY_WAIT: Duration = Duration::from_millis(500);
 const LOW_DATA_MB: u64 = 500;
 const LOW_DATA_KB: u64 = LOW_DATA_MB * 1024;
@@ -47,7 +50,9 @@ const LOW_WARNING_PACKAGES_TIMEOUT: Duration = Duration::from_secs(4);
 const PACKAGE_SIZES_CMD: &str = r#"pm list packages -3 -f | while IFS= read -r line; do p=${line#package:}; [ "$p" = "$line" ] && continue; pkg=${p##*=}; apk=${p%=*}; dir=${apk%/*}; set -- $(du -sk "$dir" 2>/dev/null); kb=$1; if [ -z "$kb" ]; then set -- $(du -sk "$apk" 2>/dev/null); kb=$1; fi; printf '%s %s\n' "${kb:-0}" "$pkg"; done"#;
 const DISPLAY_PROBE_CMD: &str = "wm size; echo '---'; wm density";
 const ATTACH_PROBE_CMD: &str =
-    "wm size; echo '---'; wm density; echo '---'; settings get system font_scale; echo '---'; getprop sys.boot_completed";
+    "wm size; echo '---'; wm density; echo '---'; settings get system font_scale; echo '---'; getprop sys.boot_completed; echo '---'; pidof system_server";
+const RUNTIME_PROBE_CMD: &str =
+    "pidof system_server; echo '---'; service check window; echo '---'; service check activity; echo '---'; df -k /data";
 const SWIPE_STEP: f64 = 1.0 / 60.0;
 
 /// Whether `udid` names an Android device rather than an iOS simulator.
@@ -82,6 +87,8 @@ pub struct Android {
     launchers: Mutex<HashMap<String, Option<String>>>,
     rotations: Mutex<HashMap<String, u8>>,
     pids: Mutex<HashMap<(String, String), i64>>,
+    system_server_pids: Mutex<HashMap<String, i64>>,
+    runtime_warnings: Mutex<HashMap<String, String>>,
     logs: Mutex<HashMap<String, Arc<Logcat>>>,
     releases: Mutex<HashMap<String, String>>,
 }
@@ -129,6 +136,22 @@ impl Android {
             return Duration::from_millis(10);
         }
         EMPTY_TREE_STEP
+    }
+
+    fn runtime_restart_step(&self) -> Duration {
+        #[cfg(all(test, unix))]
+        if self.sdk_override.is_some() {
+            return Duration::from_millis(10);
+        }
+        RUNTIME_RESTART_STEP
+    }
+
+    fn runtime_restart_wait(&self) -> Duration {
+        #[cfg(all(test, unix))]
+        if self.sdk_override.is_some() {
+            return Duration::from_millis(200);
+        }
+        RUNTIME_RESTART_WAIT
     }
 
     fn list_running(&self) -> Vec<sdk::Running> {
@@ -442,6 +465,74 @@ impl Android {
         self.pids.locked().retain(|(s, _), _| s != serial);
     }
 
+    fn drain_session(&self, serial: &str) {
+        if let Some(session) = self.sessions.locked().get(serial).cloned() {
+            session.drain();
+        }
+    }
+
+    fn record_system_server_pid(&self, serial: &str, pid: Option<i64>) {
+        if let Some(pid) = pid {
+            self.system_server_pids
+                .locked()
+                .insert(serial.to_owned(), pid);
+        }
+    }
+
+    fn note_runtime_warning(&self, serial: &str, space: Option<DataSpace>) {
+        self.runtime_warnings
+            .locked()
+            .insert(serial.to_owned(), runtime_restarted_warning(serial, space));
+    }
+
+    pub(crate) fn take_runtime_warning(&self, udid: &str) -> Option<String> {
+        let serial = self.target(udid).serial?;
+        self.runtime_warnings.locked().remove(&serial)
+    }
+
+    async fn probe_runtime(&self, serial: &str) -> Option<RuntimeProbe> {
+        let output = self
+            .adb(
+                &["-s", serial, "shell", RUNTIME_PROBE_CMD],
+                RUNTIME_PROBE_TIMEOUT,
+            )
+            .await
+            .ok()?;
+        Some(parse_runtime_probe(&output))
+    }
+
+    async fn wait_for_runtime_ready(
+        &self,
+        serial: &str,
+        limit: Duration,
+        had_pid: bool,
+    ) -> (bool, Option<RuntimeProbe>) {
+        let wait = limit.min(self.runtime_restart_wait());
+        let deadline = Instant::now() + wait;
+        let step = self.runtime_restart_step();
+        let mut last = None;
+        loop {
+            let probe = self.probe_runtime(serial).await;
+            let ready = probe.as_ref().is_some_and(|probe| {
+                !probe.window_missing
+                    && !probe.activity_missing
+                    && (!had_pid || probe.system_server_pid.is_some())
+            });
+            if let Some(probe) = &probe {
+                last = Some(probe.clone());
+            }
+            if ready {
+                if let Some(probe) = &last {
+                    self.record_system_server_pid(serial, probe.system_server_pid);
+                }
+                return (true, last);
+            }
+            if Instant::now() >= deadline || crate::pause(step).await.is_err() {
+                return (false, last);
+            }
+        }
+    }
+
     /// Asks the program on the device, reconnecting once if the helper stopped or its Binder
     /// connection to `system_server` died. Drains the session on timeout, cancellation, or dead
     /// Binder errors so a hung or stale reader never wedges later calls.
@@ -463,6 +554,7 @@ impl Android {
                 }
             }
         }
+        let started = Instant::now();
         fields.insert("type".into(), kind.into());
         let (session, program) = self.session(serial).await?;
         let mut guard = DrainOnDrop {
@@ -473,20 +565,107 @@ impl Android {
             .call_within(program.clone(), fields.clone(), limit)
             .await
         {
-            Err(error) if is_dead_session_error(&error) => {
+            Err(error) if is_dead_session_error(&error) || is_runtime_restart_error(&error) => {
                 session.drain();
                 self.reset_session_caches(serial);
+                let previous_pid = self.system_server_pids.locked().get(serial).copied();
+                let probe = self.probe_runtime(serial).await;
+                let services_down = probe
+                    .as_ref()
+                    .is_some_and(|probe| probe.window_missing || probe.activity_missing);
+                let pid_changed = previous_pid.is_some()
+                    && probe
+                        .as_ref()
+                        .is_some_and(|probe| probe.system_server_pid != previous_pid);
+                let mut space = probe.as_ref().and_then(|probe| probe.data_space);
+                let need_wait = services_down
+                    || (pid_changed
+                        && probe
+                            .as_ref()
+                            .is_some_and(|probe| probe.system_server_pid.is_none()));
+                if need_wait {
+                    let left = limit.saturating_sub(started.elapsed());
+                    let (ready, settled) = self
+                        .wait_for_runtime_ready(serial, left, previous_pid.is_some())
+                        .await;
+                    space = settled
+                        .as_ref()
+                        .and_then(|probe| probe.data_space)
+                        .or(space);
+                    if !ready {
+                        return Err(runtime_restarting_error(serial, space));
+                    }
+                } else if pid_changed {
+                    self.record_system_server_pid(
+                        serial,
+                        probe.as_ref().and_then(|probe| probe.system_server_pid),
+                    );
+                }
+                let runtime_restarted = services_down || pid_changed;
                 if error.contains("helper stopped") {
                     self.push_program(serial).await?;
                 }
-                session.call_within(program, fields, limit).await
+                if runtime_restarted && !matches!(kind, "tree" | "screenshot") {
+                    guard.armed = false;
+                    return Err(runtime_restarted_error(serial, kind, space));
+                }
+                let left = limit.saturating_sub(started.elapsed());
+                let mut retry = session
+                    .call_within(program.clone(), fields.clone(), left)
+                    .await;
+                if retry.is_err() && runtime_restarted {
+                    session.drain();
+                    if crate::pause(self.runtime_restart_step()).await.is_ok() {
+                        let left = limit.saturating_sub(started.elapsed());
+                        retry = session.call_within(program, fields, left).await;
+                    }
+                }
+                match retry {
+                    Ok(value) => {
+                        if runtime_restarted {
+                            self.note_runtime_warning(serial, space);
+                        }
+                        Ok(value)
+                    }
+                    Err(retry_err)
+                        if is_dead_session_error(&retry_err)
+                            || is_runtime_restart_error(&retry_err) =>
+                    {
+                        let after = self.probe_runtime(serial).await;
+                        let after_down = after
+                            .as_ref()
+                            .is_some_and(|probe| probe.window_missing || probe.activity_missing);
+                        let after_changed = previous_pid.is_some()
+                            && after
+                                .as_ref()
+                                .is_some_and(|probe| probe.system_server_pid != previous_pid);
+                        let after_space =
+                            after.as_ref().and_then(|probe| probe.data_space).or(space);
+                        if after_down {
+                            Err(runtime_restarting_error(serial, after_space))
+                        } else if runtime_restarted
+                            || after_changed
+                            || is_runtime_restart_error(&retry_err)
+                        {
+                            self.record_system_server_pid(
+                                serial,
+                                after.as_ref().and_then(|probe| probe.system_server_pid),
+                            );
+                            Err(runtime_restarted_error(serial, kind, after_space))
+                        } else {
+                            Err(retry_err)
+                        }
+                    }
+                    Err(retry_err) => Err(retry_err),
+                }
             }
             answer => answer,
         };
-        if !answer
-            .as_ref()
-            .is_err_and(|error| error.contains("in time") || is_dead_session_error(error))
-        {
+        if !answer.as_ref().is_err_and(|error| {
+            error.contains("in time")
+                || is_dead_session_error(error)
+                || is_runtime_restart_error(error)
+        }) {
             guard.armed = false;
         }
         answer
@@ -507,11 +686,49 @@ impl Android {
     }
 
     async fn refresh_display(&self, serial: &str) -> SimResult<Display> {
-        let output = self.shell(serial, DISPLAY_PROBE_CMD).await?;
+        let probed = self.shell(serial, DISPLAY_PROBE_CMD).await;
+        let restart_hit = match &probed {
+            Ok(output) => {
+                let state = parse_display_probe(output);
+                if let Some(display) = state.effective_display() {
+                    self.record_display(serial, display, None);
+                    return Ok(display);
+                }
+                is_runtime_restart_error(output)
+            }
+            Err(error) => is_runtime_restart_error(error),
+        };
+        if !restart_hit {
+            probed?;
+            return Err("the device did not say how large its screen is".into());
+        }
+        self.drain_session(serial);
+        self.reset_session_caches(serial);
+        let previous_pid = self.system_server_pids.locked().get(serial).copied();
+        let wait = crate::remaining().unwrap_or_else(|| self.runtime_restart_wait());
+        let (ready, probe) = self
+            .wait_for_runtime_ready(serial, wait, previous_pid.is_some())
+            .await;
+        let space = probe.and_then(|probe| probe.data_space);
+        if !ready {
+            return Err(runtime_restarting_error(serial, space));
+        }
+        self.note_runtime_warning(serial, space);
+        let output = match self.shell(serial, DISPLAY_PROBE_CMD).await {
+            Ok(output) => output,
+            Err(error) if is_runtime_restart_error(&error) => {
+                return Err(runtime_restarting_error(serial, space));
+            }
+            Err(error) => return Err(error),
+        };
         let state = parse_display_probe(&output);
-        let display = state
-            .effective_display()
-            .ok_or("the device did not say how large its screen is")?;
+        let display = state.effective_display().ok_or_else(|| {
+            if is_runtime_restart_error(&output) {
+                runtime_restarting_error(serial, space)
+            } else {
+                "the device did not say how large its screen is".to_owned()
+            }
+        })?;
         self.record_display(serial, display, None);
         Ok(display)
     }
@@ -522,7 +739,23 @@ impl Android {
         reset_overrides: bool,
     ) -> SimResult<Option<String>> {
         let mut serial = self.serial(udid).await?;
-        let mut output = self.shell(&serial, ATTACH_PROBE_CMD).await?;
+        let mut output = match self.shell(&serial, ATTACH_PROBE_CMD).await {
+            Ok(output) => output,
+            Err(error) if is_runtime_restart_error(&error) => {
+                self.drain_session(&serial);
+                self.reset_session_caches(&serial);
+                let wait = crate::remaining().unwrap_or_else(|| self.runtime_restart_wait());
+                let (ready, probe) = self.wait_for_runtime_ready(&serial, wait, false).await;
+                if !ready {
+                    return Err(runtime_restarting_error(
+                        &serial,
+                        probe.and_then(|probe| probe.data_space),
+                    ));
+                }
+                self.shell(&serial, ATTACH_PROBE_CMD).await?
+            }
+            Err(error) => return Err(error),
+        };
         let mut parsed = parse_attach_probe(&output);
         if !is_phone(udid) && parsed.boot_completed.is_some_and(|done| !done) {
             let budget = crate::remaining().unwrap_or(Duration::from_secs(60));
@@ -531,6 +764,7 @@ impl Android {
             output = self.shell(&serial, ATTACH_PROBE_CMD).await?;
             parsed = parse_attach_probe(&output);
         }
+        self.record_system_server_pid(&serial, parsed.system_server_pid);
         let state = parsed.display;
         if let Some(display) = state.effective_display() {
             self.record_display(&serial, display, None);
@@ -1325,6 +1559,8 @@ impl Android {
         }
         self.displays.locked().remove(serial);
         self.rotations.locked().remove(serial);
+        self.system_server_pids.locked().remove(serial);
+        self.runtime_warnings.locked().remove(serial);
         self.logs.locked().remove(serial);
     }
 
@@ -1592,6 +1828,15 @@ struct DisplayState {
 struct AttachProbe {
     display: DisplayState,
     boot_completed: Option<bool>,
+    system_server_pid: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct RuntimeProbe {
+    system_server_pid: Option<i64>,
+    window_missing: bool,
+    activity_missing: bool,
+    data_space: Option<DataSpace>,
 }
 
 impl DisplayState {
@@ -1782,9 +2027,36 @@ fn parse_attach_probe(output: &str) -> AttachProbe {
     let mut display = parse_display_probe(output);
     display.font_scale = sections.get(2).and_then(|text| parse_font_scale(text));
     let boot_completed = sections.get(3).map(|text| text.trim() == "1");
+    let system_server_pid = sections
+        .get(4)
+        .and_then(|text| text.split_whitespace().next())
+        .and_then(|pid| pid.parse().ok());
     AttachProbe {
         display,
         boot_completed,
+        system_server_pid,
+    }
+}
+
+fn service_missing(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("not found") || lower.contains("can't find service")
+}
+
+fn parse_runtime_probe(output: &str) -> RuntimeProbe {
+    let sections = split_probe_sections(output);
+    let system_server_pid = sections
+        .first()
+        .and_then(|text| text.split_whitespace().next())
+        .and_then(|pid| pid.parse().ok());
+    let window_missing = sections.get(1).is_some_and(|text| service_missing(text));
+    let activity_missing = sections.get(2).is_some_and(|text| service_missing(text));
+    let data_space = sections.get(3).and_then(|text| parse_df_k(text));
+    RuntimeProbe {
+        system_server_pid,
+        window_missing,
+        activity_missing,
+        data_space,
     }
 }
 
@@ -2000,6 +2272,48 @@ fn is_dead_session_error(error: &str) -> bool {
         || error.contains("UiAutomation not connected")
 }
 
+fn is_runtime_restart_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    lower.contains("can't find service")
+        || lower.contains("service window: not found")
+        || lower.contains("service activity: not found")
+        || lower.contains("service accessibility: not found")
+        || lower.contains("servicenotfoundexception")
+        || lower.contains("deadsystem")
+}
+
+fn low_data_restart_hint(space: Option<DataSpace>) -> String {
+    match space {
+        Some(space) if space.available_kb < LOW_DATA_KB => format!(
+            " Low /data storage ({} MB free of {} MB) may have triggered the restart.",
+            space.available_mb(),
+            space.total_mb()
+        ),
+        _ => String::new(),
+    }
+}
+
+fn runtime_restarting_error(serial: &str, space: Option<DataSpace>) -> String {
+    format!(
+        "Android runtime (system_server) is restarting on {serial} (window service unavailable); wait a moment and call sim state.{}",
+        low_data_restart_hint(space)
+    )
+}
+
+fn runtime_restarted_error(serial: &str, kind: &str, space: Option<DataSpace>) -> String {
+    format!(
+        "Android runtime (system_server) restarted on {serial} during `{kind}`; helper reconnected, but the foreground app may have reset (call sim state or relaunch).{}",
+        low_data_restart_hint(space)
+    )
+}
+
+fn runtime_restarted_warning(serial: &str, space: Option<DataSpace>) -> String {
+    format!(
+        "Android runtime (system_server) restarted on {serial}; helper reconnected, so the foreground app may have reset.{}",
+        low_data_restart_hint(space)
+    )
+}
+
 fn low_storage_warning_for(
     space: DataSpace,
     packages: &[(String, u64)],
@@ -2026,12 +2340,11 @@ fn low_storage_warning_for(
             "; largest apps: {}",
             format_package_sizes_limit(packages, MAX_WARNING_PACKAGES),
         ));
-    } else {
-        message.push_str("; APK installs may fail");
     }
     if mostly_system {
         message.push_str(" (most space is system/caches)");
     }
+    message.push_str("; APK installs may fail and Android may soft-restart");
     message.push_str(&format!(
         ". Free space with sim uninstall <bundleId>, trim caches ({trim_cmd})"
     ));
@@ -3614,5 +3927,187 @@ esac
             .await
             .unwrap_err();
         assert!(err.contains("is not ready"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn runtime_restart_distinguishes_system_server_restart_and_recovers_window_service() {
+        let dir = tempfile::tempdir().unwrap();
+        let stage = dir.path().join("stage");
+        let checks = dir.path().join("checks");
+        let wm_tries = dir.path().join("wm_tries");
+        std::fs::write(&stage, "steady").unwrap();
+        std::fs::write(&checks, "0").unwrap();
+        std::fs::write(&wm_tries, "0").unwrap();
+        let script = format!(
+            r#"#!/bin/sh
+if [ "$1" = "-s" ]; then shift 2; fi
+case "$1" in
+  get-state) echo "device" ;;
+  exec-in) cat >/dev/null ;;
+  shell)
+    shift
+    case "$*" in
+      *"settings get system font_scale"*)
+        echo "Physical size: 1080x2400"
+        echo "---"
+        echo "Physical density: 420"
+        echo "---"
+        echo "1.0"
+        echo "---"
+        echo "1"
+        echo "---"
+        echo "1001"
+        ;;
+      *"service check window"*)
+        st=$(cat '{stage}')
+        c=$(cat '{checks}')
+        c=$((c + 1))
+        printf '%s' "$c" > '{checks}'
+        if [ "$st" = "restarting-once" ]; then
+          if [ "$c" -le 2 ]; then
+            echo ""
+            echo "---"
+            echo "Service window: not found"
+            echo "---"
+            echo "Service activity: not found"
+            echo "---"
+            printf 'Filesystem      1K-blocks    Used Available Use%% Mounted on\n'
+            printf '/dev/block/dm-5   6082144 5829144    253000  96%% /data\n'
+          else
+            echo "2002"
+            echo "---"
+            echo "Service window: found"
+            echo "---"
+            echo "Service activity: found"
+            echo "---"
+            printf 'Filesystem      1K-blocks    Used Available Use%% Mounted on\n'
+            printf '/dev/block/dm-5   6082144 5829144    253000  96%% /data\n'
+          fi
+        elif [ "$st" = "stuck-down" ]; then
+          echo ""
+          echo "---"
+          echo "Service window: not found"
+          echo "---"
+          echo "Service activity: not found"
+          echo "---"
+          printf 'Filesystem      1K-blocks    Used Available Use%% Mounted on\n'
+          printf '/dev/block/dm-5   6082144 5829144    253000  96%% /data\n'
+        else
+          echo "1001"
+          echo "---"
+          echo "Service window: found"
+          echo "---"
+          echo "Service activity: found"
+          echo "---"
+          printf 'Filesystem      1K-blocks    Used Available Use%% Mounted on\n'
+          printf '/dev/block/dm-5   6082144 3000000   3082144  50%% /data\n'
+        fi
+        ;;
+      *"wm size"*"wm density"*)
+        st=$(cat '{stage}')
+        if [ "$st" = "stuck-down" ]; then
+          echo "cmd: Can't find service: window" >&2
+          exit 20
+        fi
+        t=$(cat '{wm_tries}')
+        t=$((t + 1))
+        printf '%s' "$t" > '{wm_tries}'
+        if [ "$st" = "restarting-once" ] && [ "$t" -eq 1 ]; then
+          echo "cmd: Can't find service: window" >&2
+          exit 20
+        fi
+        echo "Physical size: 1080x2400"
+        echo "---"
+        echo "Physical density: 420"
+        ;;
+      *"com.sikemux.device.Main"*)
+        echo '{{"type":"ready"}}'
+        while IFS= read -r line; do
+          id=$(printf '%s' "$line" | sed -E 's/.*"id":([0-9]+).*/\1/')
+          case "$line" in
+            *'"type":"key"'*)
+              if [ "$(cat '{stage}')" = "restarting-once" ]; then
+                exit 1
+              fi
+              echo "{{\"id\":$id,\"type\":\"result\"}}"
+              ;;
+            *'"type":"screenshot"'*)
+              echo "{{\"id\":$id,\"type\":\"result\",\"jpeg\":\"ZmFrZQ==\",\"width\":411,\"height\":914}}"
+              ;;
+            *) echo "{{\"id\":$id,\"type\":\"result\"}}" ;;
+          esac
+        done
+        ;;
+    esac
+    ;;
+esac
+"#,
+            stage = stage.display(),
+            checks = checks.display(),
+            wm_tries = wm_tries.display(),
+        );
+        let (_sdk, android) = fake_sdk(&script);
+
+        android
+            .prepare_attach("adb:pixel", true)
+            .await
+            .expect("attach records system_server pid");
+
+        // 1. Helper stops mid-button because system_server soft-restarted (low /data: 247 MB free).
+        std::fs::write(&stage, "restarting-once").unwrap();
+        let err = android
+            .request(
+                "button",
+                fields(json!({ "udid": "adb:pixel", "button": "back" })),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("Android runtime (system_server) restarted")
+                && err.contains("247 MB free"),
+            "{err}"
+        );
+
+        // 2. Next screenshot hits "cmd: Can't find service: window" on display probe, waits for
+        // window service to recover, and succeeds while recording a one-shot runtime warning.
+        std::fs::write(&checks, "0").unwrap();
+        std::fs::write(&wm_tries, "0").unwrap();
+        let shot = android
+            .request(
+                "screenshot",
+                fields(json!({ "udid": "adb:pixel", "format": "jpeg", "pointSize": true })),
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("screenshot recovers once window service returns");
+        assert_eq!(shot["jpeg"], json!("ZmFrZQ=="));
+        let warning = android
+            .take_runtime_warning("adb:pixel")
+            .expect("runtime restart warning queued for next state read");
+        assert!(
+            warning.contains("Android runtime (system_server) restarted")
+                && warning.contains("247 MB free"),
+            "{warning}"
+        );
+        assert_eq!(android.take_runtime_warning("adb:pixel"), None);
+
+        // 3. If window service stays gone past the wait budget, return a clear restarting error.
+        android.reset_session_caches("pixel");
+        std::fs::write(&stage, "stuck-down").unwrap();
+        let still_down = android
+            .request(
+                "screenshot",
+                fields(json!({ "udid": "adb:pixel", "format": "jpeg", "pointSize": true })),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            still_down.contains("Android runtime (system_server) is restarting")
+                && still_down.contains("window service unavailable"),
+            "{still_down}"
+        );
+        android.drain();
     }
 }

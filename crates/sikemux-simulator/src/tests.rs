@@ -2164,6 +2164,7 @@ done
         let filter = crate::tools::LogFilter {
             level: Some(crate::tools::LogLevel::Error),
             tag: Some("net".into()),
+            ..crate::tools::LogFilter::default()
         };
         crate::tools::filter_ios_logs(&mut reply, &filter, 1, 10_000);
         assert_eq!(
@@ -2820,6 +2821,99 @@ esac
             .unwrap_err(),
             "no simulator is attached; call sim attach first"
         );
+    }
+
+    #[test]
+    fn sim_screenshot_saves_inside_project_and_rejects_escapes() {
+        let project = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), project.path().join("escape")).unwrap();
+        let project_str = project.path().to_str().unwrap();
+
+        let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -E 's/.*"id":([0-9]+).*/\1/')
+  case "$line" in
+    *'"type":"devices"'*)
+      echo "{\"id\":$id,\"type\":\"result\",\"devices\":[{\"udid\":\"U1\",\"name\":\"iPhone 17\",\"runtime\":\"iOS 27\",\"state\":\"booted\"}]}"
+      ;;
+    *'"type":"screen"'*)
+      echo "{\"id\":$id,\"type\":\"result\",\"width\":390,\"height\":844,\"scale\":3,\"orientation\":\"portrait\"}"
+      ;;
+    *'"type":"tree"'*)
+      echo "{\"id\":$id,\"type\":\"result\",\"elements\":[{\"type\":\"Application\",\"label\":\"App\",\"frame\":{\"x\":0,\"y\":0,\"width\":390,\"height\":844},\"children\":[]}]}"
+      ;;
+    *'"type":"screenshot"'*)
+      case "$line" in
+        *'"format":"png"'*)
+          echo "{\"id\":$id,\"type\":\"result\",\"png\":\"iVBORw0K\",\"width\":390,\"height\":844}"
+          ;;
+        *)
+          echo "{\"id\":$id,\"type\":\"result\",\"jpeg\":\"/9j/4AAQ\",\"width\":390,\"height\":844}"
+          ;;
+      esac
+      ;;
+    *) echo "{\"id\":$id,\"type\":\"result\"}" ;;
+  esac
+done
+"#;
+        let (_dir, manager) = helper(script);
+        run_now(
+            &manager,
+            "agent-shot",
+            project_str,
+            "sim.attach",
+            &json!({ "device": "iPhone 17" }),
+        )
+        .expect("attach");
+
+        let saved_png = run_now(
+            &manager,
+            "agent-shot",
+            project_str,
+            "sim.screenshot",
+            &json!({ "path": "shots/home.png" }),
+        )
+        .expect("save png");
+        assert_eq!(saved_png["mimeType"], json!("image/png"));
+        assert_eq!(saved_png["data"], json!("iVBORw0K"));
+        assert_eq!(saved_png["bytes"], json!(6));
+        let png_path = std::path::PathBuf::from(saved_png["path"].as_str().unwrap());
+        assert_eq!(
+            std::fs::read(&png_path).unwrap(),
+            vec![0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a]
+        );
+
+        let saved_jpg = run_now(
+            &manager,
+            "agent-shot",
+            project_str,
+            "sim.screenshot",
+            &json!({ "path": "shots/home.jpg" }),
+        )
+        .expect("save jpg");
+        assert_eq!(saved_jpg["mimeType"], json!("image/jpeg"));
+        assert!(std::path::Path::new(saved_jpg["path"].as_str().unwrap()).is_file());
+
+        assert!(run_now(
+            &manager,
+            "agent-shot",
+            project_str,
+            "sim.screenshot",
+            &json!({ "path": "../outside.png" }),
+        )
+        .unwrap_err()
+        .contains("inside the project"));
+
+        assert!(run_now(
+            &manager,
+            "agent-shot",
+            project_str,
+            "sim.screenshot",
+            &json!({ "path": "escape/outside.png" }),
+        )
+        .unwrap_err()
+        .contains("inside the project"));
     }
 
     /// An agent's whole round on a real simulator:

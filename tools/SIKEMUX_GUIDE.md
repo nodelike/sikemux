@@ -647,6 +647,8 @@ Calls run one at a time, about 50 seconds each.
 - A `sim swipe` starting within 10 points of an edge is a system gesture (home,
   back, Notification Center); start inside the content to scroll.
 - `sim touch2_path` points name both fingers (`x1`, `y1`, `x2`, `y2`).
+- `sim screenshot` accepts an optional `path` inside the project to save the
+  image directly (PNG by default, JPEG for `.jpg`/`.jpeg`) as well as showing it.
 
 To try an iOS app: build it as a process with `xcodebuild -sdk iphonesimulator`
 and a `-derivedDataPath` inside the project, `sim install` the `.app`, and `sim
@@ -671,11 +673,11 @@ install`: they may pick another agent's device or the person's phone.
 
 `sim logs` pages like `process_read` (`cursor` and `generation`); filter with
 `process` (executable name on iOS, package name on Android), minimum `level`
-(`verbose`–`error`), or `tag` (logcat tag on Android, subsystem/category on iOS)
-before `limit` applies. On iOS it keeps `Logger`, `os_log` and `NSLog` at
-default level and above (`print()` and debug never reach it, so log at `.info`
-or higher). `restarted` means the log started over; carry on with its new
-`cursor`.
+(`verbose`–`error`), `tag` (logcat tag on Android, subsystem/category on iOS),
+or case-insensitive `search` / `exclude` substrings before `limit` applies. On
+iOS it keeps `Logger`, `os_log` and `NSLog` at default level and above (`print()`
+and debug never reach it, so log at `.info` or higher). `restarted` means the
+log started over; carry on with its new `cursor`.
 
 ## databases: Saved databases
 

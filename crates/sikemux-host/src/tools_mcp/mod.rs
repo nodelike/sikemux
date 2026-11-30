@@ -1047,6 +1047,9 @@ fn content_for(kind: Option<&str>, value: &Value) -> Vec<Value> {
             if let Some(scale) = picture.scale {
                 caption.push_str(&scaled_note(scale));
             }
+            if !field("path").is_empty() {
+                caption.push_str(&format!("\nsaved to {}", field("path")));
+            }
             if let Some(height) = value.get("cutAt").and_then(Value::as_f64) {
                 caption.push_str(&format!("\n(cut at {height}px; the page is taller)"));
             }

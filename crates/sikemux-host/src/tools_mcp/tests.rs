@@ -587,6 +587,21 @@ fn a_screenshot_comes_back_as_an_image() {
         "screenshot"
     );
     assert_eq!(
+        field(
+            &content_for(
+                Some("screenshot"),
+                &json!({
+                    "data": "aGk=",
+                    "mimeType": "image/png",
+                    "title": "Pixel 10 (Android 17)",
+                    "path": "/project/shots/home.png",
+                })
+            )[1],
+            "text"
+        ),
+        "Pixel 10 (Android 17)\nsaved to /project/shots/home.png"
+    );
+    assert_eq!(
         field(&content_for(None, &json!({ "tabs": [] }))[0], "text"),
         "{\"tabs\":[]}"
     );

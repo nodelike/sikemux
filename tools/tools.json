@@ -997,12 +997,18 @@
     },
     {
       "name": "sim_screenshot",
-      "row": {"verb": "shot", "kind": "read", "icon": "camera", "target": ["the simulator"]},
+      "row": {"verb": "shot", "kind": "read", "icon": "camera", "target": ["{path}", "the simulator"]},
       "method": "sim.screenshot",
       "answer": "screenshot",
       "offered": "simulator",
-      "description": "Capture the attached simulator's screen at its size in points.",
-      "properties": {},
+      "description": "Capture the attached simulator's screen at its size in points, optionally saving to path.",
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        }
+      },
       "required": []
     },
     {
@@ -1236,7 +1242,7 @@
       "row": {"verb": "read", "kind": "read", "icon": "log-lines", "target": ["{process} logs", "the simulator log"]},
       "method": "sim.logs",
       "offered": "simulator",
-      "description": "Read the attached simulator's log by cursor and generation, optionally filtered by process, level or tag.",
+      "description": "Read the attached simulator's log by cursor, optionally filtered by process, level, tag, search or exclude.",
       "properties": {
         "process": {
           "type": "string",
@@ -1257,6 +1263,16 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 120
+        },
+        "search": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "exclude": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
         },
         "cursor": {
           "type": "integer",

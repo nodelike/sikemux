@@ -13,10 +13,12 @@ use sikemux_process::sync::Locked;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::sync::Notify;
 
-use crate::tools::{clip, LogFilter, MAX_LOG_LINE};
+use crate::tools::{clip, parse_android_log_meta, LogFilter, MAX_LOG_LINE};
 
+const ALL_CAPACITY: usize = 8000;
 const CAPACITY: usize = 2000;
 const PID_LIMIT: usize = 64;
+const TAG_LIMIT: usize = 512;
 const BATCH_LIMIT: usize = 64;
 const READ_BUFFER: usize = 64 * 1024;
 const INITIAL_TAIL: &str = "500";
@@ -37,25 +39,33 @@ pub(crate) struct Logcat {
 struct Lines {
     all: Ring,
     by_pid: HashMap<i64, PidRing>,
+    by_tag: HashMap<String, TagRing>,
     uses: u64,
 }
 
 #[derive(Default)]
 struct Ring {
-    entries: VecDeque<String>,
+    entries: VecDeque<Arc<str>>,
     last: u64,
 }
 
 #[derive(Default)]
 struct PidRing {
-    entries: VecDeque<(u64, String)>,
+    entries: VecDeque<(u64, Arc<str>)>,
+    last: u64,
+    used: u64,
+}
+
+#[derive(Default)]
+struct TagRing {
+    entries: VecDeque<(u64, i64, Arc<str>)>,
     last: u64,
     used: u64,
 }
 
 impl Ring {
-    fn push(&mut self, line: String) {
-        if self.entries.len() == CAPACITY {
+    fn push(&mut self, line: Arc<str>) {
+        if self.entries.len() == ALL_CAPACITY {
             self.entries.pop_front();
         }
         self.entries.push_back(line);
@@ -81,7 +91,7 @@ impl Ring {
                 .entries
                 .range(from..)
                 .enumerate()
-                .map(|(offset, line)| (start + offset as u64, line.as_str()));
+                .map(|(offset, line)| (start + offset as u64, line.as_ref()));
             pick_filtered(iter, self.last, after, limit, filter, max_bytes)
         } else {
             (Vec::new(), after.max(start.saturating_sub(1)), false)
@@ -91,7 +101,7 @@ impl Ring {
 }
 
 impl PidRing {
-    fn push(&mut self, seq: u64, line: String, used: u64) {
+    fn push(&mut self, seq: u64, line: Arc<str>, used: u64) {
         if self.entries.len() == CAPACITY {
             self.entries.pop_front();
         }
@@ -119,7 +129,47 @@ impl PidRing {
                 .entries
                 .range(from..)
                 .enumerate()
-                .map(|(offset, (_, line))| (start + offset as u64, line.as_str()));
+                .map(|(offset, (_, line))| (start + offset as u64, line.as_ref()));
+            pick_filtered(iter, self.last, after, limit, filter, max_bytes)
+        } else {
+            (Vec::new(), after.max(start.saturating_sub(1)), false)
+        };
+        (picked, at, dropped, more, reset)
+    }
+}
+
+impl TagRing {
+    fn push(&mut self, seq: u64, pid: i64, line: Arc<str>, used: u64) {
+        if self.entries.len() == CAPACITY {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((seq, pid, line));
+        self.last += 1;
+        self.used = used;
+    }
+
+    fn read(
+        &self,
+        pids: Option<&[i64]>,
+        cursor: u64,
+        limit: usize,
+        generation_mismatch: bool,
+        filter: &LogFilter,
+        max_bytes: Option<usize>,
+    ) -> (Vec<Value>, u64, u64, bool, bool) {
+        let reset = generation_mismatch || cursor > self.last;
+        let after = if reset { 0 } else { cursor };
+        let first = self.last + 1 - self.entries.len() as u64;
+        let start = (after + 1).max(first);
+        let dropped = first.saturating_sub(after + 1);
+        let (picked, at, more) = if start <= self.last {
+            let from = (start - first) as usize;
+            let iter = self
+                .entries
+                .range(from..)
+                .enumerate()
+                .filter(|(_, (_, pid, _))| pids.is_none_or(|allowed| allowed.contains(pid)))
+                .map(|(offset, (_, _, line))| (start + offset as u64, line.as_ref()));
             pick_filtered(iter, self.last, after, limit, filter, max_bytes)
         } else {
             (Vec::new(), after.max(start.saturating_sub(1)), false)
@@ -168,23 +218,47 @@ fn pick_filtered<'a>(
 
 impl Lines {
     fn push_batch(&mut self, batch: &mut Vec<(i64, String)>) {
-        for (pid, line) in batch.drain(..) {
-            self.all.push(line.clone());
-            if pid <= 0 {
-                continue;
-            }
-            self.uses += 1;
+        for (pid, raw_line) in batch.drain(..) {
+            let line: Arc<str> = Arc::from(raw_line);
+            self.all.push(Arc::clone(&line));
             let seq = self.all.last;
-            let used = self.uses;
-            self.by_pid.entry(pid).or_default().push(seq, line, used);
-            if self.by_pid.len() > PID_LIMIT {
-                if let Some(stalest) = self
-                    .by_pid
-                    .iter()
-                    .min_by_key(|(_, ring)| ring.used)
-                    .map(|(pid, _)| *pid)
-                {
-                    self.by_pid.remove(&stalest);
+            if pid > 0 {
+                self.uses += 1;
+                let used = self.uses;
+                self.by_pid
+                    .entry(pid)
+                    .or_default()
+                    .push(seq, Arc::clone(&line), used);
+                if self.by_pid.len() > PID_LIMIT {
+                    if let Some(stalest) = self
+                        .by_pid
+                        .iter()
+                        .min_by_key(|(_, ring)| ring.used)
+                        .map(|(pid, _)| *pid)
+                    {
+                        self.by_pid.remove(&stalest);
+                    }
+                }
+            }
+            if let Some((_, tag)) = parse_android_log_meta(&line) {
+                if !tag.is_empty() {
+                    self.uses += 1;
+                    let used = self.uses;
+                    let key = tag.to_ascii_lowercase();
+                    self.by_tag
+                        .entry(key)
+                        .or_default()
+                        .push(seq, pid, line, used);
+                    if self.by_tag.len() > TAG_LIMIT {
+                        if let Some(stalest) = self
+                            .by_tag
+                            .iter()
+                            .min_by_key(|(_, ring)| ring.used)
+                            .map(|(tag, _)| tag.clone())
+                        {
+                            self.by_tag.remove(&stalest);
+                        }
+                    }
                 }
             }
         }
@@ -228,7 +302,7 @@ impl Lines {
             }
             for (seq, line) in &ring.entries {
                 if *seq > after {
-                    merged.push((*seq, line.as_str()));
+                    merged.push((*seq, line.as_ref()));
                 }
             }
         }
@@ -413,26 +487,43 @@ impl Logcat {
         let lines = &mut *guard;
         let generation_mismatch =
             generation.is_some_and(|generation| generation != self.generation);
-        let (picked, at, dropped, more, reset) = match pids {
-            None => lines
-                .all
-                .read(cursor, limit, generation_mismatch, filter, max_bytes),
-            Some([]) => {
+        let (picked, at, dropped, more, reset) = if let Some(tag) = filter.tag.as_deref() {
+            if matches!(pids, Some([])) {
                 let reset = generation_mismatch || cursor > 0;
                 (Vec::new(), 0, 0, false, reset)
-            }
-            Some([pid]) => {
-                if let Some(ring) = lines.by_pid.get_mut(pid) {
+            } else {
+                let key = tag.to_ascii_lowercase();
+                if let Some(ring) = lines.by_tag.get_mut(&key) {
                     lines.uses += 1;
                     ring.used = lines.uses;
-                    ring.read(cursor, limit, generation_mismatch, filter, max_bytes)
+                    ring.read(pids, cursor, limit, generation_mismatch, filter, max_bytes)
                 } else {
                     let reset = generation_mismatch || cursor > 0;
                     (Vec::new(), 0, 0, false, reset)
                 }
             }
-            Some(many) => {
-                lines.read_many(many, cursor, limit, generation_mismatch, filter, max_bytes)
+        } else {
+            match pids {
+                None => lines
+                    .all
+                    .read(cursor, limit, generation_mismatch, filter, max_bytes),
+                Some([]) => {
+                    let reset = generation_mismatch || cursor > 0;
+                    (Vec::new(), 0, 0, false, reset)
+                }
+                Some([pid]) => {
+                    if let Some(ring) = lines.by_pid.get_mut(pid) {
+                        lines.uses += 1;
+                        ring.used = lines.uses;
+                        ring.read(cursor, limit, generation_mismatch, filter, max_bytes)
+                    } else {
+                        let reset = generation_mismatch || cursor > 0;
+                        (Vec::new(), 0, 0, false, reset)
+                    }
+                }
+                Some(many) => {
+                    lines.read_many(many, cursor, limit, generation_mismatch, filter, max_bytes)
+                }
             }
         };
         json!({
@@ -474,7 +565,7 @@ mod tests {
                 format!("11-28 01:28:00.00{i}  6484  6484 I Academy: msg {i}"),
             ));
         }
-        for i in 0..5000 {
+        for i in 0..9000 {
             batch.push((
                 1000,
                 format!("11-28 01:28:01.000  1000  1001 D System: spam {i}"),
@@ -484,7 +575,7 @@ mod tests {
 
         let none = LogFilter::default();
         let all = lines.all.read(0, 50, false, &none, None);
-        assert_eq!(all.2, 5008 - CAPACITY as u64);
+        assert_eq!(all.2, 9008 - ALL_CAPACITY as u64);
 
         let app = lines
             .by_pid
@@ -582,6 +673,7 @@ mod tests {
         let filter = LogFilter {
             level: Some(LogLevel::Warn),
             tag: Some("reactnativejs".into()),
+            ..LogFilter::default()
         };
         let pid_ring = lines.by_pid.get(&6484).expect("pid ring");
         let page1 = pid_ring.read(0, 2, false, &filter, None);
@@ -609,5 +701,94 @@ mod tests {
         assert!(page3.0.is_empty());
         assert_eq!(page3.1, 7);
         assert!(!page3.3);
+    }
+
+    #[test]
+    fn per_tag_buffer_survives_noisy_tags_and_supports_search_and_exclude() {
+        let mut lines = Lines::default();
+        let mut batch = vec![
+            (
+                6484,
+                "11-28 01:28:00.001  6484  6484 I ReactNativeJS: mounted home".into(),
+            ),
+            (
+                6484,
+                "11-28 01:28:00.002  6484  6484 I dev.expo.updates: manifest check started".into(),
+            ),
+        ];
+        for i in 0..4000 {
+            batch.push((
+                6484,
+                format!("11-28 01:28:01.000  6484  6485 D dev.expo.updates: embeddedAssetFileMap entry {i}"),
+            ));
+        }
+        for i in 0..6000 {
+            batch.push((
+                1000,
+                format!("11-28 01:28:02.000  1000  1001 D SurfaceFlinger: frame {i}"),
+            ));
+        }
+        batch.push((
+            6484,
+            "11-28 01:28:03.000  6484  6484 I dev.expo.updates: update downloaded ok".into(),
+        ));
+        batch.push((
+            6484,
+            "11-28 01:28:03.001  6484  6484 W ReactNativeJS: slow render".into(),
+        ));
+        lines.push_batch(&mut batch);
+
+        // ReactNativeJS survives both 6000 system lines and 4000 same-PID dev.expo.updates lines.
+        let rn_filter = LogFilter {
+            tag: Some("ReactNativeJS".into()),
+            ..LogFilter::default()
+        };
+        let rn = lines
+            .by_tag
+            .get("reactnativejs")
+            .expect("reactnativejs ring")
+            .read(None, 0, 50, false, &rn_filter, None);
+        assert_eq!(rn.0.len(), 2);
+        assert_eq!(rn.2, 0);
+        assert!(rn.0[0].as_str().unwrap().contains("mounted home"));
+        assert!(rn.0[1].as_str().unwrap().contains("slow render"));
+
+        // Same-PID read with tag also uses the isolated tag ring.
+        let rn_pid = lines
+            .by_tag
+            .get("reactnativejs")
+            .expect("reactnativejs ring")
+            .read(Some(&[6484]), 0, 50, false, &rn_filter, None);
+        assert_eq!(rn_pid.0.len(), 2);
+        assert_eq!(rn_pid.2, 0);
+
+        // Exclude filters out embeddedAssetFileMap spam inside dev.expo.updates.
+        let updates_filter = LogFilter {
+            tag: Some("dev.expo.updates".into()),
+            exclude: Some("embeddedAssetFileMap".into()),
+            ..LogFilter::default()
+        };
+        let updates = lines
+            .by_tag
+            .get("dev.expo.updates")
+            .expect("updates ring")
+            .read(None, 0, 50, false, &updates_filter, None);
+        assert_eq!(updates.0.len(), 1);
+        assert!(updates.0[0]
+            .as_str()
+            .unwrap()
+            .contains("update downloaded ok"));
+
+        // Search narrows case-insensitively without requiring tag or level.
+        let search_filter = LogFilter {
+            search: Some("DOWNLOADED".into()),
+            ..LogFilter::default()
+        };
+        let found = lines.all.read(0, 50, false, &search_filter, None);
+        assert_eq!(found.0.len(), 1);
+        assert!(found.0[0]
+            .as_str()
+            .unwrap()
+            .contains("update downloaded ok"));
     }
 }

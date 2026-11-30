@@ -351,20 +351,53 @@ pub(super) async fn run(
             settled_state(manager, agent_id, Some(before), report(params)?).await
         }
         "sim.screenshot" => {
+            use base64::Engine;
             let device = attached(manager, agent_id)?;
+            let save_to = match text("path") {
+                Some(given) => Some(confine_output_path(project, given)?),
+                None => None,
+            };
+            let (format, mime_type) = match save_to.as_deref() {
+                Some(dest) if is_jpeg_path(dest) => ("jpeg", "image/jpeg"),
+                Some(_) => ("png", "image/png"),
+                None => ("jpeg", "image/jpeg"),
+            };
             let shot = manager
                 .request(
                     "screenshot",
-                    json!({ "udid": device.udid, "format": "jpeg", "pointSize": true }),
+                    json!({ "udid": device.udid, "format": format, "pointSize": true }),
                 )
                 .await?;
-            Ok(json!({
-                "data": shot.get("jpeg"),
-                "mimeType": "image/jpeg",
+            let encoded = shot
+                .get(format)
+                .or_else(|| shot.get("jpeg"))
+                .or_else(|| shot.get("png"));
+            let mut reply = json!({
+                "data": encoded,
+                "mimeType": mime_type,
                 "title": format!("{} ({})", device.name, device.os),
                 "width": shot.get("width"),
                 "height": shot.get("height"),
-            }))
+            });
+            if let Some(dest) = save_to {
+                let b64 = encoded
+                    .and_then(Value::as_str)
+                    .ok_or("the simulator returned no screenshot image")?;
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(b64)
+                    .map_err(|error| format!("could not decode screenshot image: {error}"))?;
+                sikemux_process::files::write_atomic(&dest, &bytes, false).map_err(|error| {
+                    format!("could not save screenshot to {}: {error}", dest.display())
+                })?;
+                if let Some(map) = reply.as_object_mut() {
+                    map.insert(
+                        "path".to_owned(),
+                        dest.to_string_lossy().into_owned().into(),
+                    );
+                    map.insert("bytes".to_owned(), bytes.len().into());
+                }
+            }
+            Ok(reply)
         }
         "sim.launch" => launch(manager, agent_id, params).await,
         "sim.terminate" => {
@@ -1435,6 +1468,73 @@ pub(super) fn inside_project(project: &str, path: &str) -> Result<PathBuf, Strin
     })
 }
 
+/// An output file path the agent gave, which may not exist yet and must resolve inside its project.
+pub(super) fn confine_output_path(project: &str, path: &str) -> Result<PathBuf, String> {
+    use std::path::Component;
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed.ends_with('/') || trimmed.ends_with('\\') {
+        return Err("screenshot path must name a file inside the project".into());
+    }
+    let root = sikemux_process::files::real_path(project)
+        .map_err(|error| format!("project path is unavailable: {error}"))?;
+    let expanded = sikemux_process::paths::expand_home(trimmed);
+    let candidate = if expanded.is_absolute() {
+        expanded
+    } else {
+        root.join(&expanded)
+    };
+    if let Ok(meta) = std::fs::symlink_metadata(&candidate) {
+        if meta.is_dir() {
+            return Err(format!("{} is a directory", candidate.display()));
+        }
+        let real = sikemux_process::files::real_path(&candidate)
+            .map_err(|error| format!("invalid screenshot path: {error}"))?;
+        if !real.starts_with(&root) || real == root {
+            return Err("screenshot path must be inside the project".into());
+        }
+        return Ok(real);
+    }
+    let Some(existing) = candidate
+        .ancestors()
+        .skip(1)
+        .find(|ancestor| std::fs::symlink_metadata(ancestor).is_ok())
+    else {
+        return Err("screenshot path must be inside the project".into());
+    };
+    let real_existing = sikemux_process::files::real_path(existing)
+        .map_err(|error| format!("invalid screenshot path: {error}"))?;
+    if !real_existing.starts_with(&root) {
+        return Err("screenshot path must be inside the project".into());
+    }
+    let tail = candidate
+        .strip_prefix(existing)
+        .map_err(|_| "screenshot path must be inside the project".to_owned())?;
+    let mut target = real_existing;
+    let mut saw_normal = false;
+    for component in tail.components() {
+        match component {
+            Component::Normal(part) => {
+                target.push(part);
+                saw_normal = true;
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err("screenshot path must be inside the project".into());
+            }
+        }
+    }
+    if !saw_normal || target == root || !target.starts_with(&root) {
+        return Err("screenshot path must name a file inside the project".into());
+    }
+    Ok(target)
+}
+
+fn is_jpeg_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg"))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum LogLevel {
     Verbose = 0,
@@ -1473,6 +1573,8 @@ impl LogLevel {
 pub(crate) struct LogFilter {
     pub level: Option<LogLevel>,
     pub tag: Option<String>,
+    pub search: Option<String>,
+    pub exclude: Option<String>,
 }
 
 impl LogFilter {
@@ -1481,21 +1583,47 @@ impl LogFilter {
             Some(text) => Some(LogLevel::parse(text)?),
             None => None,
         };
-        let tag = params
-            .get("tag")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|tag| !tag.is_empty())
-            .map(str::to_owned);
-        Ok(Self { level, tag })
+        let opt_text = |key: &str| {
+            params
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        };
+        Ok(Self {
+            level,
+            tag: opt_text("tag"),
+            search: opt_text("search"),
+            exclude: opt_text("exclude"),
+        })
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.level.is_none() && self.tag.is_none()
+        self.level.is_none()
+            && self.tag.is_none()
+            && self.search.is_none()
+            && self.exclude.is_none()
+    }
+
+    fn matches_text(&self, line: &str) -> bool {
+        self.search
+            .as_deref()
+            .is_none_or(|needle| contains_ignore_ascii_case(line, needle))
+            && self
+                .exclude
+                .as_deref()
+                .is_none_or(|needle| !contains_ignore_ascii_case(line, needle))
     }
 
     pub(crate) fn matches_android(&self, line: &str) -> bool {
         if self.is_empty() {
+            return true;
+        }
+        if !self.matches_text(line) {
+            return false;
+        }
+        if self.level.is_none() && self.tag.is_none() {
             return true;
         }
         let Some((level, tag)) = parse_android_log_meta(line) else {
@@ -1512,6 +1640,12 @@ impl LogFilter {
         if self.is_empty() {
             return true;
         }
+        if !self.matches_text(line) {
+            return false;
+        }
+        if self.level.is_none() && self.tag.is_none() {
+            return true;
+        }
         let Some((level, tag)) = parse_ios_log_meta(line) else {
             return false;
         };
@@ -1521,6 +1655,17 @@ impl LogFilter {
                 .as_deref()
                 .is_none_or(|wanted| ios_tag_matches(tag, wanted))
     }
+}
+
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    let needle = needle.as_bytes();
+    if needle.is_empty() {
+        return true;
+    }
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
 }
 
 fn next_ascii_token<'a>(rest: &mut &'a str) -> Option<&'a str> {
@@ -1542,7 +1687,7 @@ fn next_ascii_token<'a>(rest: &mut &'a str) -> Option<&'a str> {
     }
 }
 
-fn parse_android_log_meta(line: &str) -> Option<(LogLevel, &str)> {
+pub(crate) fn parse_android_log_meta(line: &str) -> Option<(LogLevel, &str)> {
     let mut rest = line;
     let _date = next_ascii_token(&mut rest)?;
     let _time = next_ascii_token(&mut rest)?;
@@ -1632,6 +1777,12 @@ async fn logs(manager: &SimulatorManager, agent_id: &str, params: &Value) -> Res
         }
         if let Some(tag) = &filter.tag {
             fields.insert("tag".to_owned(), tag.as_str().into());
+        }
+        if let Some(search) = &filter.search {
+            fields.insert("search".to_owned(), search.as_str().into());
+        }
+        if let Some(exclude) = &filter.exclude {
+            fields.insert("exclude".to_owned(), exclude.as_str().into());
         }
     }
     let generation = params
@@ -2230,6 +2381,11 @@ async fn finish_state(
             "screen".to_owned(),
             json!({ "width": width, "height": height }),
         );
+    }
+    if is_android(&device.udid) {
+        if let Some(warning) = manager.android().take_runtime_warning(&device.udid) {
+            state.insert("warning".to_owned(), warning.into());
+        }
     }
     if !matches!(report, Report::Outcome) {
         manager.remember_read(agent_id, latest.app.clone(), numbered);
