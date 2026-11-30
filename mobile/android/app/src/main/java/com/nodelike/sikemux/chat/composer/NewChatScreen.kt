@@ -4,6 +4,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
@@ -223,7 +224,7 @@ private fun NewChatHeader(
         IconActionButton(onClick = onBack, contentDescription = "Back") { BrandMark(PhoneIcons.Back, size = 20.dp) }
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s2),
+            horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s2, Alignment.CenterHorizontally),
             modifier = Modifier.weight(1f),
         ) {
             launcher?.let { parts.mark(it.provider, 18.dp) }
@@ -233,6 +234,8 @@ private fun NewChatHeader(
             IconActionButton(onClick = onAccount, contentDescription = "Chat settings") {
                 BrandMark(PhoneIcons.MoreVertical, size = 20.dp)
             }
+        } else {
+            Spacer(Modifier.size(44.dp))
         }
     }
 }

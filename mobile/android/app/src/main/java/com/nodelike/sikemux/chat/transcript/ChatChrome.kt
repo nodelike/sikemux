@@ -58,7 +58,7 @@ internal fun ChatHeaderBar(
             BrandMark(vector = PhoneIcons.Back, size = 18.dp)
         }
         Row(
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.weight(1f),
         ) {
