@@ -9,7 +9,6 @@ import com.nodelike.sikemux.core.LetterKind
 import com.nodelike.sikemux.core.PageRef
 import com.nodelike.sikemux.core.TeamLine
 import com.nodelike.sikemux.core.WorkFold
-import com.nodelike.sikemux.core.WorkerPage
 
 @Immutable
 data class TeamRowState(
@@ -249,9 +248,6 @@ sealed interface PartGroup {
     data class Pages(override val id: String, val pages: List<PageRef>) : PartGroup
 
     @Immutable
-    data class WorkerPages(override val id: String, val pages: List<WorkerPage>) : PartGroup
-
-    @Immutable
     data class Single(val part: ChatPart) : PartGroup {
         override val id: String get() = part.partId
     }
@@ -279,14 +275,6 @@ sealed interface PartGroup {
                     } else {
                         groups.add(Pages(part.id, listOf(part.page)))
                     }
-                part is ChatPart.AgentNotice && part.notice.workerPage != null -> {
-                    val wp = part.notice.workerPage
-                    if (last is WorkerPages && last.pages.lastOrNull()?.agentId == wp.agentId) {
-                        groups[groups.lastIndex] = last.copy(pages = last.pages + wp)
-                    } else {
-                        groups.add(WorkerPages(part.id, listOf(wp)))
-                    }
-                }
                 part is ChatPart.Tool && part.gif == null && (part.sent == null || part.id !in apart) ->
                     if (last is Tools) {
                         groups[groups.lastIndex] = last.copy(parts = last.parts + part)

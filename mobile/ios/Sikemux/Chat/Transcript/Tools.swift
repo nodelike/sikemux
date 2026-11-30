@@ -2,17 +2,16 @@ import SwiftUI
 
 typealias ToolPart = ChatPart.Tool
 
-/// Groups a message's parts: consecutive calls share one group, and so do consecutive pages the agent, or one of its
-/// workers, showed. A page, a GIF or a message in `apart` draws in its call's place and is part of the reply.
+/// Groups a message's parts: consecutive calls share one group, and so do consecutive pages the agent showed.
+/// A page, a GIF or a message in `apart` draws in its call's place and is part of the reply.
 enum PartGroup: Identifiable {
     case tools(String, [ToolPart])
     case pages(String, [PageRef])
-    case workerPages(String, [WorkerPage])
     case part(ChatPart)
 
     var id: String {
         switch self {
-        case .tools(let id, _), .pages(let id, _), .workerPages(let id, _): id
+        case .tools(let id, _), .pages(let id, _): id
         case .part(let part): part.id
         }
     }
@@ -25,12 +24,6 @@ enum PartGroup: Identifiable {
                     groups[groups.count - 1] = .pages(id, pages + [page])
                 } else {
                     groups.append(.pages(tool.id, [page]))
-                }
-            } else if case .agentNotice(let notice) = part, let page = notice.notice.workerPage {
-                if case .workerPages(let id, let pages) = groups.last, pages.last?.agentId == page.agentId {
-                    groups[groups.count - 1] = .workerPages(id, pages + [page])
-                } else {
-                    groups.append(.workerPages(notice.id, [page]))
                 }
             } else if case .tool(let tool) = part, tool.gif == nil, tool.sent == nil || !apart.contains(tool.id) {
                 if case .tools(let id, var tools) = groups.last {

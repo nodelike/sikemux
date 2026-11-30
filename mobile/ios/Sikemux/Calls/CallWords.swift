@@ -244,11 +244,6 @@ enum CallWords {
     static let pick = String(localized: "pick")
     static let againstIt = String(localized: "Against it:")
     static let about = String(localized: "about")
-    /// The line over a page one of a lead's workers showed.
-    static func showedPage(_ name: String) -> String { String(localized: "@\(name) showed an artifact") }
-    static func showedPages(_ name: String, _ count: Int) -> String {
-        String(localized: "@\(name) showed \(count) artifacts")
-    }
     static let addNote = String(localized: "Add a note…")
     static let secretField = String(localized: "Type or paste it…")
     static let goWithThis = String(localized: "Go with this")

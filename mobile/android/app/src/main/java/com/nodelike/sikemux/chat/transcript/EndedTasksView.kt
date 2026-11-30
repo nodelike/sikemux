@@ -40,7 +40,6 @@ import com.nodelike.sikemux.core.HostFiles
 import com.nodelike.sikemux.core.ImageDecoders
 import com.nodelike.sikemux.core.NoticeState
 import com.nodelike.sikemux.core.PageRef
-import com.nodelike.sikemux.core.WorkerPage
 import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.Hairline
 import com.nodelike.sikemux.design.PhoneIcons
@@ -51,14 +50,13 @@ import com.nodelike.sikemux.haptics.Haptics
 @Composable
 fun PageCardView(
     pages: List<PageRef>,
-    by: String? = null,
     onOpenArtifact: ((String, String) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val palette = SikemuxTheme.palette
     val typography = SikemuxTheme.typography
     val shape = RoundedCornerShape(10.dp)
-    val subtitle = by?.let { "${ChatWords.formatHandle(it)}'s artifact" } ?: "In Artifacts"
+    val subtitle = "In Artifacts"
 
     Column(
         modifier =
@@ -105,32 +103,6 @@ fun PageCardView(
                 }
             }
         }
-    }
-}
-
-@Composable
-fun WorkerPageLineView(
-    pages: List<WorkerPage>,
-    onOpenArtifact: ((String, String) -> Unit)? = null,
-) {
-    val palette = SikemuxTheme.palette
-    val name = pages.firstOrNull()?.name.orEmpty()
-    val handle = ChatWords.formatHandle(name)
-    val label = if (pages.size == 1) "$handle showed an artifact" else "$handle showed ${pages.size} artifacts"
-    Column(modifier = Modifier.fillMaxWidth()) {
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.padding(start = 12.dp, top = 4.dp, bottom = 2.dp),
-        ) {
-            BrandMark(vector = PhoneIcons.Presentation, size = 12.dp, tint = palette.inkDim)
-            Text(text = label, style = SikemuxTheme.typography.ui(12.5f), color = palette.inkDim, maxLines = 1)
-        }
-        PageCardView(
-            pages = pages.map { PageRef(id = it.id, title = it.title) },
-            by = name,
-            onOpenArtifact = onOpenArtifact,
-        )
     }
 }
 

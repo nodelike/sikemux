@@ -215,8 +215,6 @@ fun MessagePartsColumn(
                     )
                 is PartGroup.Pages ->
                     PageCardView(pages = group.pages, onOpenArtifact = callbacks.onOpenArtifact)
-                is PartGroup.WorkerPages ->
-                    WorkerPageLineView(pages = group.pages, onOpenArtifact = callbacks.onOpenArtifact)
                 is PartGroup.Single -> {
                     val topPad =
                         if (index > 0 && group.part is ChatPart.Text && group.part.text.isNotBlank()) 10.dp else 0.dp

@@ -401,8 +401,6 @@ struct Parts: View {
                     ToolGroup(id: "\(id)/\(first)", parts: tools, live: last)
                 case .pages(_, let pages):
                     PageCard(pages: pages)
-                case .workerPages(_, let pages):
-                    WorkerPageLine(pages: pages)
                 case .part(let part):
                     PartView(part: part, last: last, restored: restored)
                         .padding(.top, index > 0 && part.isText ? 10 : 0)

@@ -126,29 +126,6 @@ struct AgentNoticeLine: View {
     }
 }
 
-/// The pages one of the agent's workers showed in a row: a line naming the worker over the pages' card.
-struct WorkerPageLine: View {
-    @Environment(\.palette) private var palette
-    let pages: [WorkerPage]
-
-    var body: some View {
-        let name = pages.first?.name ?? ""
-        let said = pages.count == 1 ? CallWords.showedPage(name) : CallWords.showedPages(name, pages.count)
-        VStack(alignment: .leading, spacing: 0) {
-            NoticeLine {
-                HStack(spacing: 8) {
-                    IconView(icon: Icons.presentation, size: 12).foregroundStyle(palette.inkDim)
-                    Text(said).font(Theme.ui(12.5)).foregroundStyle(palette.inkDim).lineLimit(1)
-                }
-                .frame(minHeight: 18)
-            }
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(said)
-            PageCard(pages: pages.map { PageRef(id: $0.id, title: $0.title) }, by: name)
-        }
-    }
-}
-
 struct AccountLine: View {
     @Environment(\.palette) private var palette
     let move: AccountMove
@@ -253,14 +230,13 @@ struct ResourceChip: View {
     }
 }
 
-/// Pages the agent showed, or the worker it names, one row each in a shared frame. Tapping opens the artifact viewer
+/// Pages the agent showed, one row each in a shared frame. Tapping opens the artifact viewer
 /// when the host is available.
 struct PageCard: View {
     @Environment(\.palette) private var palette
     @Environment(\.hostCore) private var hostCore
     var core: String?
     let pages: [PageRef]
-    var by: String?
 
     private var targetCore: String? {
         let resolved = core ?? hostCore
@@ -283,7 +259,7 @@ struct PageCard: View {
 
     @ViewBuilder
     private func row(_ page: PageRef) -> some View {
-        let place = by.map { String(localized: "@\($0)'s artifact") } ?? String(localized: "In Artifacts")
+        let place = String(localized: "In Artifacts")
         let rowBody = HStack(spacing: 10) {
             IconView(icon: Icons.presentation, size: 14).foregroundStyle(palette.inkDim)
             VStack(alignment: .leading, spacing: 2) {
