@@ -8,6 +8,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { inflateSync } from "node:zlib";
 import opentype from "opentype.js";
 import { chromium } from "playwright-core";
 
@@ -119,26 +120,151 @@ for (const kind of ["wordmark", "lockup"])
       2048,
     ]);
 
-const browser = await chromium.launch({ channel: "chrome" });
-for (const [source, target, size] of pngs) {
-  const [, , viewWidth, viewHeight] = svgs[source]
+const decodePngRgba = (buf) => {
+  let pos = 8;
+  let width = 0;
+  let height = 0;
+  const idat = [];
+  while (pos < buf.length) {
+    const len = buf.readUInt32BE(pos);
+    const type = buf.subarray(pos + 4, pos + 8).toString("ascii");
+    const chunk = buf.subarray(pos + 8, pos + 8 + len);
+    pos += 12 + len;
+    if (type === "IHDR") {
+      width = chunk.readUInt32BE(0);
+      height = chunk.readUInt32BE(4);
+    } else if (type === "IDAT") {
+      idat.push(chunk);
+    } else if (type === "IEND") {
+      break;
+    }
+  }
+  const raw = inflateSync(Buffer.concat(idat));
+  const stride = width * 4;
+  const pixels = Buffer.alloc(stride * height);
+  let src = 0;
+  for (let y = 0; y < height; y++) {
+    const filter = raw[src++];
+    const rowOff = y * stride;
+    const prevOff = (y - 1) * stride;
+    for (let x = 0; x < stride; x++) {
+      const val = raw[src++];
+      const a = x >= 4 ? pixels[rowOff + x - 4] : 0;
+      const b = y > 0 ? pixels[prevOff + x] : 0;
+      const c = x >= 4 && y > 0 ? pixels[prevOff + x - 4] : 0;
+      let recon = val;
+      if (filter === 1) recon = (val + a) & 0xff;
+      else if (filter === 2) recon = (val + b) & 0xff;
+      else if (filter === 3) recon = (val + ((a + b) >> 1)) & 0xff;
+      else if (filter === 4) {
+        const p = a + b - c;
+        const pa = Math.abs(p - a);
+        const pb = Math.abs(p - b);
+        const pc = Math.abs(p - c);
+        const pr = pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+        recon = (val + pr) & 0xff;
+      }
+      pixels[rowOff + x] = recon;
+    }
+  }
+  return { width, height, pixels };
+};
+
+// rc.exe only accepts PNG ICO frames at 256 px; smaller sizes are 32-bit bottom-up DIBs with an AND mask.
+const dibFrameFromPng = (pngBuf) => {
+  const { width: side, pixels } = decodePngRgba(pngBuf);
+  const xorSize = side * side * 4;
+  const andStride = ((side + 31) >> 5) * 4;
+  const andSize = andStride * side;
+  const out = Buffer.alloc(40 + xorSize + andSize);
+  out.writeUInt32LE(40, 0);
+  out.writeInt32LE(side, 4);
+  out.writeInt32LE(side * 2, 8);
+  out.writeUInt16LE(1, 12);
+  out.writeUInt16LE(32, 14);
+  out.writeUInt32LE(0, 16);
+  out.writeUInt32LE(xorSize + andSize, 20);
+  for (let y = 0; y < side; y++) {
+    const srcRow = (side - 1 - y) * side * 4;
+    const dstXor = 40 + y * side * 4;
+    const dstAnd = 40 + xorSize + y * andStride;
+    for (let x = 0; x < side; x++) {
+      const r = pixels[srcRow + x * 4];
+      const g = pixels[srcRow + x * 4 + 1];
+      const b = pixels[srcRow + x * 4 + 2];
+      const a = pixels[srcRow + x * 4 + 3];
+      if (a !== 0) {
+        out[dstXor + x * 4] = b;
+        out[dstXor + x * 4 + 1] = g;
+        out[dstXor + x * 4 + 2] = r;
+        out[dstXor + x * 4 + 3] = a;
+      }
+      if (a < 128) {
+        out[dstAnd + (x >> 3)] |= 0x80 >> (x & 7);
+      }
+    }
+  }
+  return out;
+};
+
+const renderSvgPng = async (browser, svgText, size) => {
+  const [, , viewWidth, viewHeight] = svgText
     .match(/viewBox="([^"]+)"/)[1]
     .split(" ")
     .map(Number);
   const width = size;
   const height = Math.round((size * viewHeight) / viewWidth);
   const page = await browser.newPage({ viewport: { width, height } });
-  const svg = svgs[source].replace(
+  const svg = svgText.replace(
     "<svg ",
     `<svg width="${width}" height="${height}" `,
   );
   await page.setContent(
     `<html><body style="margin:0;background:transparent">${svg}</body></html>`,
   );
-  await page.screenshot({ path: join(OUT, target), omitBackground: true });
+  const buf = await page.screenshot({ omitBackground: true });
   await page.close();
+  return buf;
+};
+
+const browser = await chromium.launch({ channel: "chrome" });
+for (const [source, target, size] of pngs) {
+  const buf = await renderSvgPng(browser, svgs[source], size);
+  mkdirSync(join(OUT, target, ".."), { recursive: true });
+  writeFileSync(join(OUT, target), buf);
+}
+const winSizes = [16, 24, 32, 48, 64, 128, 256];
+const winFrames = [];
+for (const size of winSizes) {
+  const png =
+    size === 32 || size === 128 || size === 256
+      ? readFileSync(join(OUT, `linux/icon-${size}.png`))
+      : await renderSvgPng(browser, svgs["icon/icon-dark-rounded.svg"], size);
+  winFrames.push(size >= 256 ? png : dibFrameFromPng(png));
 }
 await browser.close();
+
+const icoHeader = Buffer.alloc(6 + 16 * winFrames.length);
+icoHeader.writeUInt16LE(0, 0);
+icoHeader.writeUInt16LE(1, 2);
+icoHeader.writeUInt16LE(winFrames.length, 4);
+let icoOffset = icoHeader.length;
+for (let i = 0; i < winFrames.length; i++) {
+  const side = winSizes[i] >= 256 ? 0 : winSizes[i];
+  const off = 6 + i * 16;
+  icoHeader[off] = side;
+  icoHeader[off + 1] = side;
+  icoHeader.writeUInt16LE(1, off + 4);
+  icoHeader.writeUInt16LE(32, off + 6);
+  icoHeader.writeUInt32LE(winFrames[i].length, off + 8);
+  icoHeader.writeUInt32LE(icoOffset, off + 12);
+  icoOffset += winFrames[i].length;
+}
+mkdirSync(join(OUT, "windows"), { recursive: true });
+writeFileSync(
+  join(OUT, "windows/sikemux.ico"),
+  Buffer.concat([icoHeader, ...winFrames]),
+);
 
 const APP = process.env.SIKEMUX_APP ?? "/Applications/Sikemux.app";
 const renderAppIcon = `

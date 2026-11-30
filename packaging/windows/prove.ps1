@@ -96,11 +96,19 @@ switch ($Part) {
     # The service starts the core with the signed-in person's saved environment, not this step's.
     [Environment]::SetEnvironmentVariable("DO_NOT_TRACK", "1", "Machine")
 
+    & "$PSScriptRoot\check-icon.ps1" -Path $Installer
     Run-Setup ($Silent + '/MERGETASKS="!shareusage"') "install.log"
     Check (Test-Path $App) "the app is in $Dir"
     Check (Test-Path $Shortcut) "the Start menu has Sikemux"
+    & "$PSScriptRoot\check-icon.ps1" -Path $App -RequireId1
+    & "$PSScriptRoot\check-icon.ps1" -Path $Core -RequireId1
+    & "$PSScriptRoot\check-icon.ps1" -Path "$Dir\unins000.exe"
+    $Shell = New-Object -ComObject WScript.Shell
+    $Link = $Shell.CreateShortcut($Shortcut)
+    Check ($Link.IconLocation -eq "$App,0") "the Start menu shortcut uses the Sikemux icon ($($Link.IconLocation))"
     $Entry = Get-ItemProperty $Uninstall
     Check ($Entry.DisplayVersion -eq $Version) "Apps & features lists $Version"
+    Check ($Entry.DisplayIcon -eq "$App,0") "Apps & features uses the Sikemux icon ($($Entry.DisplayIcon))"
     $Info = (Get-Item $App).VersionInfo
     Check ($Info.ProductName -eq "Sikemux" -and $Info.ProductVersion -eq $Version) "sikemux.exe says Sikemux $Version"
     $Info = (Get-Item $Core).VersionInfo

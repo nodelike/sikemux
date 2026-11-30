@@ -40,7 +40,7 @@ SourceDir={#Stage}
 OutputDir={#Output}
 OutputBaseFilename=Sikemux_{#Version}_{#Arch}-setup
 SetupIconFile=sikemux.ico
-UninstallDisplayIcon={app}\{#Exe}
+UninstallDisplayIcon={app}\{#Exe},0
 UninstallDisplayName={#Name}
 Compression=lzma2/ultra64
 SolidCompression=yes
@@ -58,7 +58,7 @@ Source: "{#Core}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "ThirdPartyNotices.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\{#Name}"; Filename: "{app}\{#Exe}"; AppUserModelID: "com.nodelike.sikemux"
+Name: "{autoprograms}\{#Name}"; Filename: "{app}\{#Exe}"; IconFilename: "{app}\{#Exe}"; IconIndex: 0; AppUserModelID: "com.nodelike.sikemux"
 
 [Run]
 Filename: "{app}\{#Core}"; Parameters: "--service install"; StatusMsg: "Starting the Sikemux service..."; Flags: runhidden waituntilterminated

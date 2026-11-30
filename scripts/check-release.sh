@@ -166,6 +166,69 @@ const publicLines = publicKeyText.split("\n");
 if (publicLines.length !== 2 || !publicLines[0].startsWith("untrusted comment:")) fail("invalid updater public-key envelope");
 const packet = Buffer.from(publicLines[1], "base64");
 if (packet.length !== 42 || packet.subarray(0, 2).toString("ascii") !== "Ed") fail("invalid updater Ed25519 public key");
+
+const winIco = fs.readFileSync("brand/windows/sikemux.ico");
+if (winIco.length < 6 || winIco.readUInt16LE(0) !== 0 || winIco.readUInt16LE(2) !== 1) fail("brand/windows/sikemux.ico has an invalid ICO header");
+const winIcoCount = winIco.readUInt16LE(4);
+const requiredWinSizes = [16, 24, 32, 48, 64, 128, 256];
+const foundWinSizes = new Set();
+for (let i = 0; i < winIcoCount; i++) {
+  const off = 6 + i * 16;
+  const w = winIco[off] || 256;
+  const h = winIco[off + 1] || 256;
+  const bpp = winIco.readUInt16LE(off + 6);
+  const size = winIco.readUInt32LE(off + 8);
+  const dataOff = winIco.readUInt32LE(off + 12);
+  if (w !== h || bpp !== 32 || dataOff + size > winIco.length) fail(`brand/windows/sikemux.ico has invalid entry ${i}`);
+  const frame = winIco.subarray(dataOff, dataOff + size);
+  if (w === 256) {
+    const pngSig = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+    if (!frame.subarray(0, 8).equals(pngSig) || frame.readUInt32BE(16) !== 256 || frame.readUInt32BE(20) !== 256) {
+      fail("brand/windows/sikemux.ico 256x256 frame is not a valid 256x256 PNG");
+    }
+  } else {
+    const andStride = ((w + 31) >> 5) * 4;
+    const expected = 40 + w * w * 4 + andStride * w;
+    if (
+      frame.readUInt32LE(0) !== 40 ||
+      frame.readInt32LE(4) !== w ||
+      frame.readInt32LE(8) !== w * 2 ||
+      frame.readUInt16LE(12) !== 1 ||
+      frame.readUInt16LE(14) !== 32 ||
+      frame.readUInt32LE(16) !== 0 ||
+      frame.length !== expected
+    ) {
+      fail(`brand/windows/sikemux.ico ${w}x${w} frame has an invalid DIB header or size`);
+    }
+    let hasAlpha = false;
+    for (let p = 3; p < w * w * 4; p += 4) {
+      if (frame[40 + p] !== 0) { hasAlpha = true; break; }
+    }
+    if (!hasAlpha) fail(`brand/windows/sikemux.ico ${w}x${w} frame is completely transparent`);
+    let hasMask = false;
+    for (let m = 40 + w * w * 4; m < expected; m++) {
+      if (frame[m] !== 0) { hasMask = true; break; }
+    }
+    if (!hasMask) fail(`brand/windows/sikemux.ico ${w}x${w} frame has an empty AND mask`);
+  }
+  foundWinSizes.add(w);
+}
+for (const size of requiredWinSizes) {
+  if (!foundWinSizes.has(size)) fail(`brand/windows/sikemux.ico is missing the ${size}x${size} frame`);
+}
+const iss = fs.readFileSync("packaging/windows/sikemux.iss", "utf8");
+if (!iss.includes("SetupIconFile=sikemux.ico") || !iss.includes("UninstallDisplayIcon={app}\\{#Exe},0") || !iss.includes('IconFilename: "{app}\\{#Exe}"; IconIndex: 0')) {
+  fail("packaging/windows/sikemux.iss lost its installer, uninstall or Start Menu icon wiring");
+}
+for (const buildRs of ["app/build.rs", "crates/sikemux-host/build.rs"]) {
+  if (!fs.readFileSync(buildRs, "utf8").includes("brand/windows/sikemux.ico")) {
+    fail(`${buildRs} no longer embeds brand/windows/sikemux.ico`);
+  }
+}
+const winReleaseWorkflow = fs.readFileSync(".github/workflows/windows-release.yml", "utf8");
+if (!winReleaseWorkflow.includes("packaging\\windows\\check-icon.ps1")) fail("Windows download workflow no longer checks embedded binary icons");
+if (!fs.readFileSync("packaging/windows/build.ps1", "utf8").includes("check-icon.ps1")) fail("Windows installer build no longer checks the setup exe icon");
+if (!fs.readFileSync("packaging/windows/prove.ps1", "utf8").includes("check-icon.ps1")) fail("Windows installer proof no longer checks installed icons");
 NODE
 
 # Shipped clients resolve this exact URL, so the endpoint is a fixed contract.

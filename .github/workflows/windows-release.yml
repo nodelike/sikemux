@@ -83,12 +83,6 @@ jobs:
       - name: Setup Rust
         uses: ./.github/actions/setup-rust
 
-      - name: Write the icon and version resources
-        shell: pwsh
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-        run: packaging\windows\resources.ps1 -Version $env:VERSION -Out "$env:RUNNER_TEMP\resources"
-
       - name: Build sikemux-desktop helper before the app so its hash is pinned
         id: desktop_helper
         if: matrix.part.name == 'App'
@@ -108,7 +102,11 @@ jobs:
       - name: Build ${{ matrix.part.bin }}.exe
         env:
           SIKEMUX_USAGE_REPORTING: app
-        run: cargo rustc --locked --release -p ${{ matrix.part.package }} --bin ${{ matrix.part.bin }} -- -C "link-arg=$RUNNER_TEMP\resources\${{ matrix.part.bin }}.res"
+        run: cargo build --locked --release -p ${{ matrix.part.package }} --bin ${{ matrix.part.bin }}
+
+      - name: Check the embedded icon
+        shell: pwsh
+        run: packaging\windows\check-icon.ps1 -Path "target\release\${{ matrix.part.bin }}.exe" -RequireId1
 
       - name: Keep the Windows desktop helper
         if: matrix.part.name == 'App' && steps.desktop_helper.outputs.built == 'true'
@@ -190,17 +188,11 @@ jobs:
           name: windows-proof-${{ matrix.arch }}
           path: ${{ runner.temp }}/proof-programs
 
-      - name: Write the icon
-        shell: pwsh
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-        run: packaging\windows\resources.ps1 -Version $env:VERSION -Out "$env:RUNNER_TEMP\resources"
-
       - name: Build the installer
         shell: pwsh
         env:
           VERSION: ${{ steps.version.outputs.version }}
-        run: packaging\windows\build.ps1 -Arch ${{ matrix.arch }} -Version $env:VERSION -Binaries "$env:RUNNER_TEMP\binaries" -Resources "$env:RUNNER_TEMP\resources" -Out "$env:RUNNER_TEMP\installer" | Tee-Object -Append -FilePath $env:GITHUB_STEP_SUMMARY
+        run: packaging\windows\build.ps1 -Arch ${{ matrix.arch }} -Version $env:VERSION -Binaries "$env:RUNNER_TEMP\binaries" -Out "$env:RUNNER_TEMP\installer" | Tee-Object -Append -FilePath $env:GITHUB_STEP_SUMMARY
 
       - name: Install it and open the app
         shell: pwsh
