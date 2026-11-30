@@ -306,6 +306,9 @@ fn go_to(
     let shown = change(bench, cx, |settings, cx| {
         settings.page = entry.page;
         settings.sub = entry.sub;
+        if entry.page == Page::Vault {
+            pages::vault::show_section(&mut settings.pages, entry.section);
+        }
         settings.query = SharedString::default();
         reveal(settings);
         if entry.shortcut.is_some() {

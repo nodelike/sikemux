@@ -3,15 +3,13 @@
 
 use std::sync::Arc;
 
-use crate::ui::Clicks;
 use chrono::TimeZone;
 use gpui_kit::base::Popover;
 use gpui_kit::component::input::InputState;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     div, px, relative, Anchor, AnyElement, App, AppContext, ClipboardItem, Context, Entity, Image,
-    ImageFormat, InteractiveElement, IntoElement, ParentElement, SharedString, Styled, WeakEntity,
-    Window,
+    ImageFormat, IntoElement, ParentElement, SharedString, Styled, WeakEntity, Window,
 };
 use serde_json::{json, Map, Value};
 use sikemux_calls::activity_log::ActivityModel;
@@ -28,7 +26,7 @@ use crate::core::{utc_offset_minutes, Target};
 use crate::icons::Icon;
 use crate::reads::Read;
 use crate::settings::index::Page::Usage;
-use crate::settings::index::{section, Entry};
+use crate::settings::index::{row, section, Entry};
 use crate::settings::rows;
 use crate::settings::Settings;
 use crate::theme::{
@@ -43,11 +41,22 @@ use crate::workbench::Workbench;
 
 /// What a search finds on this page.
 pub(in crate::settings) const ENTRIES: &[Entry] = &[
-    section(Usage, "Overview", "activity stats statistics analytics dashboard profile usage totals sessions tokens commits hours cost spend dollars money"),
-    section(Usage, "Calendar", "heatmap contributions streak days year"),
-    section(Usage, "By model", "cost price pricing spend opus sonnet gpt models"),
-    section(Usage, "By agent", "claude codex share breakdown"),
-    section(Usage, "By project", "repositories share breakdown"),
+    section(Usage, "Breakdown", "activity stats statistics analytics dashboard profile usage breakdown share"),
+    row(
+        Usage,
+        "Breakdown",
+        "Totals for 7 days, 30 days or all",
+        "overview usage totals sessions chats tokens commits hours agent time cost spend dollars money",
+    ),
+    row(
+        Usage,
+        "Breakdown",
+        "By model · By agent · By project",
+        "by model by agent by project breakdown cost split cache opus sonnet gpt claude codex repositories",
+    ),
+    row(Usage, "Breakdown", "Set price", "price pricing per million your price published"),
+    row(Usage, "Breakdown", "Share your week", "share week picture png copy image card"),
+    section(Usage, "Activity", "calendar heatmap contributions streak days year"),
 ];
 
 /// How wide the float shows the card.
@@ -58,6 +67,28 @@ pub struct Fields {
     model: Option<String>,
     prices: Vec<Entity<InputState>>,
     week: Week,
+    by: By,
+}
+
+/// Which list the breakdown shows.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum By {
+    #[default]
+    Model,
+    Agent,
+    Project,
+}
+
+impl By {
+    const ALL: [By; 3] = [By::Model, By::Agent, By::Project];
+
+    fn label(self) -> &'static str {
+        match self {
+            By::Model => t!("By model"),
+            By::Agent => t!("By agent"),
+            By::Project => t!("By project"),
+        }
+    }
 }
 
 /// The card of the last seven days, from the moment its float opens.
@@ -93,6 +124,7 @@ pub(super) fn make(bench: &mut Workbench, _: &mut Window, cx: &mut Context<Workb
         model: None,
         prices: Vec::new(),
         week: Week::Reading,
+        by: By::Model,
     };
     super::change_pages(bench, cx, |pages, _| pages.activity = Some(fields));
 }
@@ -460,35 +492,28 @@ fn models(
             .into_iter()
             .flatten()
             .collect();
-            let opener = |label: &'static str, tag: &'static str| {
-                let (this, id) = (this.clone(), id.clone());
-                div()
-                    .id(SharedString::from(format!("{tag}-{id}")))
-                    .text_size(crate::theme::ui_text(TEXT_2XS_H))
-                    .text_color(t.text_secondary)
-                    .hover(|style| style.text_color(t.text_primary))
-                    .child(label)
-                    .clicks(move |_, window, cx| {
-                        let id = id.clone();
-                        this.update(cx, |bench, cx| edit(bench, id, own, window, cx))
-                    })
-            };
             let value = match model.priced {
-                true => div().child(money(cost)).into_any_element(),
-                false => opener(t!("Set price"), "price-set").into_any_element(),
+                true => div().child(money(cost)),
+                false => div().text_color(t.text_tertiary).child(t!("No price")),
             };
             let row = share_row(
                 ui::mark(&model.agent, 20., cx),
                 name.clone(),
                 (name != id).then(|| id.clone()),
                 details.join(" · "),
-                value,
+                value.into_any_element(),
                 &t,
-            );
-            let row = match own.is_some() {
-                true => row.child(opener(t!("your price"), "price-own")),
-                false => row,
-            };
+            )
+            .when(own.is_some(), |row| {
+                row.child(
+                    div()
+                        .flex_none()
+                        .text_size(crate::theme::ui_text(TEXT_2XS_H))
+                        .text_color(t.text_tertiary)
+                        .child(t!("your price")),
+                )
+            })
+            .child(price_menu(&id, own, this));
             let split = (model.priced && cost > 0.).then(|| cost_split(model, &t, cx));
             div()
                 .border_b(crate::theme::border())
@@ -500,6 +525,50 @@ fn models(
                 })
         }))
         .into_any_element()
+}
+
+/// A model's ⋯ menu: give it a price of your own, or go back to the published one.
+fn price_menu(model: &str, own: Option<PriceOverride>, this: &Entity<Workbench>) -> AnyElement {
+    let (this, model) = (this.clone(), model.to_owned());
+    let trigger = ui::IconButton::new(
+        SharedString::from(format!("price-more-{model}")),
+        Icon::More,
+        t!("More"),
+    )
+    .compact();
+    ui::menu_button(
+        SharedString::from(format!("price-menu-{model}")),
+        Anchor::BottomRight,
+        trigger,
+        move |mut popup, _, cx| {
+            let (set_this, set_model) = (this.clone(), model.clone());
+            popup = popup.item(
+                ui::MenuRow::new(t!("Set price…"))
+                    .icon(Icon::Tag)
+                    .item(cx)
+                    .on_click(move |_, window, cx| {
+                        let model = set_model.clone();
+                        set_this.update(cx, |bench, cx| edit(bench, model, own, window, cx))
+                    }),
+            );
+            if own.is_some() {
+                let (back_this, back_model) = (this.clone(), model.clone());
+                popup = popup.item(
+                    ui::MenuRow::new(t!("Use the published price"))
+                        .icon(Icon::Refresh)
+                        .item(cx)
+                        .on_click(move |_, _, cx| {
+                            back_this.update(cx, |bench, cx| {
+                                set_price(bench, &back_model, None);
+                                close_form(bench, cx);
+                            })
+                        }),
+                );
+            }
+            popup
+        },
+    )
+    .into_any_element()
 }
 
 /// What a model's cost went on, by kind of token: cache writes first, as where a cold resume
@@ -566,7 +635,7 @@ fn pricing_note(summary: &ActivitySummary, cx: &App) -> AnyElement {
     let fetched = (summary.pricing.fetched_at_ms)
         .and_then(|ms| chrono::Local.timestamp_millis_opt(ms).single());
     let source = match fetched {
-        Some(at) => t!("Prices from models.dev, {date}", date = at.format("%b %-d")),
+        Some(at) => t!("Prices from {date}", date = at.format("%b %-d")),
         None => t!("Published prices could not be loaded").to_owned(),
     };
     let line = match unpriced > 0. {
@@ -585,7 +654,7 @@ fn pricing_note(summary: &ActivitySummary, cx: &App) -> AnyElement {
         .text_size(crate::theme::ui_text(TEXT_2XS_H))
         .text_color(t.text_tertiary)
         .child(t!(
-            "What these tokens would cost at API prices. Subscription plans bill separately."
+            "Cost is at API prices from models.dev; plans bill separately. Only work inside Sikemux counts."
         ))
         .child(line)
         .into_any_element()
@@ -657,7 +726,7 @@ pub fn week_read(
     .detach();
 }
 
-/// "Share week" on the Overview's heading, opening the card with ways to keep it.
+/// "Share your week" on the breakdown's heading, opening the card with ways to keep it.
 fn share_week(fields: &Fields, this: &Entity<Workbench>) -> AnyElement {
     let week = fields.week.clone();
     let opened = this.downgrade();
@@ -666,9 +735,13 @@ fn share_week(fields: &Fields, this: &Entity<Workbench>) -> AnyElement {
         .anchor(Anchor::TopRight)
         .offset(SPACE_1H)
         .trigger_with(|_, _, _| {
-            ui::Button::new("usage-share-week", t!("Share week"), ui::Variant::Outline)
-                .icon(Icon::Share)
-                .into_any_element()
+            ui::Button::new(
+                "usage-share-week",
+                t!("Share your week"),
+                ui::Variant::Outline,
+            )
+            .icon(Icon::Share)
+            .into_any_element()
         })
         .on_open_change(move |open, _, cx| {
             if *open {
@@ -810,7 +883,7 @@ pub fn render(
     let overview = match totals {
         _ if failed => rows::note(t!("Activity could not be read."), cx),
         Some(totals) if activity_view::is_empty(totals) => rows::note(
-            t!("Nothing yet. Start an agent and its sessions, turns, tokens and commits collect here."),
+            t!("Nothing counted yet. Agent time, tokens and commits show up after your first chat."),
             cx,
         ),
         Some(totals) => div()
@@ -826,31 +899,52 @@ pub fn render(
             .into_any_element(),
         None => div().into_any_element(),
     };
-    let by_model = summary
-        .map(|summary| models(summary, fields, this, cx))
-        .unwrap_or_else(|| div().into_any_element());
-    let by_agent = summary
-        .map(|summary| shares(bench, &summary.agents, true, measure, cx))
-        .unwrap_or_else(|| div().into_any_element());
-    let by_project = div()
-        .children(summary.map(|summary| {
+    let pick = {
+        let this = this.clone();
+        ui::Segmented::words(
+            "usage-by",
+            By::ALL
+                .iter()
+                .map(|by| (SharedString::from(by.label()), None))
+                .collect(),
+            By::ALL.iter().position(|by| *by == fields.by).unwrap_or(0),
+        )
+        .on_select(move |ix, _, cx| {
+            let by = By::ALL.get(*ix).copied().unwrap_or_default();
+            this.update(cx, |bench, cx| {
+                change_fields(bench, cx, |fields, _| fields.by = by);
+            });
+        })
+    };
+    let list = summary.map(|summary| match fields.by {
+        By::Model => models(summary, fields, this, cx),
+        By::Agent => shares(bench, &summary.agents, true, measure, cx),
+        By::Project => {
             let shown = summary.projects.get(..8).unwrap_or(&summary.projects);
             shares(bench, shown, false, measure, cx)
-        }))
-        .children(summary.map(|summary| pricing_note(summary, cx)));
+        }
+    });
+    let breakdown = div()
+        .flex()
+        .flex_col()
+        .child(overview)
+        .when(summary.is_some(), |body| {
+            body.child(div().px(SPACE_4).pb(SPACE_2).child(pick))
+        })
+        .children(list);
     vec![
         rows::section_with(
-            n!("Overview"),
+            n!("Breakdown"),
             since,
             Some(share_week(fields, this)),
-            Some(t!("Counted from agents run and commits made inside Sikemux. Work done elsewhere is never read.").into()),
-            lit("Overview"),
-            overview,
+            None,
+            lit("Breakdown"),
+            breakdown,
             cx,
         ),
-        rows::section(n!("Calendar"), None, None, lit("Calendar"), calendar, cx),
-        rows::section(n!("By model"), None, None, lit("By model"), by_model, cx),
-        rows::section(n!("By agent"), None, None, lit("By agent"), by_agent, cx),
-        rows::section(n!("By project"), None, None, lit("By project"), by_project, cx),
+        rows::section(n!("Activity"), None, None, lit("Activity"), calendar, cx),
     ]
+    .into_iter()
+    .chain(summary.map(|summary| rows::card(false, pricing_note(summary, cx), cx)))
+    .collect()
 }

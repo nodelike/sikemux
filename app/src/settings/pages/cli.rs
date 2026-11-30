@@ -13,7 +13,7 @@ use sikemux_calls::params::NoParams;
 use crate::core::Target;
 use crate::icons::Icon;
 use crate::settings::index::Page::Developer;
-use crate::settings::index::{section, Entry};
+use crate::settings::index::{row, section, Entry};
 use crate::settings::rows;
 use crate::theme::{
     self, Tokens, SPACE_1, SPACE_1H, SPACE_2, SPACE_2H, SPACE_3, SPACE_4, TEXT_2XS, TEXT_SM,
@@ -27,12 +27,13 @@ pub(in crate::settings) const ENTRIES: &[Entry] = &[
     section(
         Developer,
         "Command line",
-        "developer cli command line install terminal path shell integration",
+        "developer cli command line install update terminal path refresh check again shell integration",
     ),
-    section(
+    row(
         Developer,
-        "Opening from the shell",
-        "developer cli editor git commit open usage shell",
+        "Command line",
+        "Command line examples",
+        "opening from the shell examples editor open usage",
     ),
 ];
 
@@ -122,18 +123,6 @@ pub fn render(
         Some(CliInstallState::Outdated) => (t!("Outdated").into(), Tone::Pending),
         Some(CliInstallState::Conflict) => (t!("Conflict").into(), Tone::Failed),
     };
-    let install_path = status
-        .map(|status| {
-            if !status.cli_path.is_empty() {
-                status.cli_path.as_str()
-            } else if !status.install_dir.is_empty() {
-                status.install_dir.as_str()
-            } else {
-                "—"
-            }
-        })
-        .unwrap_or("—")
-        .to_owned();
     let install_dir = status
         .map(|status| status.install_dir.as_str())
         .filter(|dir| !dir.is_empty())
@@ -149,7 +138,6 @@ pub fn render(
     let button = match (busy, state) {
         (true, _) => t!("Installing…"),
         (_, Some(CliInstallState::Outdated)) => t!("Update CLI"),
-        (_, Some(CliInstallState::Installed)) => t!("Installed"),
         _ => t!("Install CLI"),
     };
     let can_install = !busy
@@ -193,44 +181,65 @@ pub fn render(
                     .child(release),
             )
         });
-    let about = div()
-        .font_family(theme::mono_font())
-        .text_size(theme::ui_text(TEXT_2XS))
-        .text_color(t.text_tertiary)
-        .truncate()
-        .child(install_path)
-        .into_any_element();
+    let about: SharedString = match state {
+        Some(CliInstallState::NotInstalled) => {
+            t!("Open projects and files from any terminal.").into()
+        }
+        Some(CliInstallState::Conflict) => t!("Another file already has its name.").into(),
+        Some(CliInstallState::Outdated) => t!(
+            "In {install_dir} · older than this app",
+            install_dir = install_dir
+        )
+        .into(),
+        Some(CliInstallState::Installed) => {
+            t!("In {install_dir}", install_dir = install_dir).into()
+        }
+        _ => SharedString::default(),
+    };
+    let about = (!about.is_empty()).then(|| {
+        div()
+            .text_size(theme::ui_text(TEXT_2XS))
+            .text_color(t.text_tertiary)
+            .truncate()
+            .child(about)
+            .into_any_element()
+    });
+    let shows_state = !matches!(
+        state,
+        Some(CliInstallState::NotInstalled | CliInstallState::Outdated)
+    );
     let (refresh, this_install) = (this.clone(), this.clone());
     let controls = div()
         .flex()
         .items_center()
         .gap(SPACE_2)
+        .when(shows_state, |controls| {
+            controls.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(SPACE_1H)
+                    .mr(SPACE_1)
+                    .child(ui::dot(tone, cx))
+                    .child(
+                        div()
+                            .text_size(theme::ui_text(TEXT_XS))
+                            .text_color(t.text_secondary)
+                            .child(label),
+                    ),
+            )
+        })
         .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(SPACE_1H)
-                .mr(SPACE_1)
-                .child(ui::dot(tone, cx))
-                .child(
-                    div()
-                        .text_size(theme::ui_text(TEXT_XS))
-                        .text_color(t.text_secondary)
-                        .child(label),
-                ),
-        )
-        .child(
-            ui::IconButton::new("cli-refresh", Icon::Refresh, t!("Refresh"))
+            ui::IconButton::new("cli-refresh", Icon::Refresh, t!("Check again"))
                 .on_click(move |_, _, cx| refresh.update(cx, read)),
         )
-        .child(
-            ui::Button::new("cli-install", button, ui::Variant::Outline)
-                .when(state == Some(CliInstallState::Installed), |button| {
-                    button.icon(Icon::Check)
-                })
-                .disabled(!can_install)
-                .on_click(move |_, _, cx| this_install.update(cx, install)),
-        );
+        .when(can_install || busy, |controls| {
+            controls.child(
+                ui::Button::new("cli-install", button, ui::Variant::Outline)
+                    .disabled(!can_install)
+                    .on_click(move |_, _, cx| this_install.update(cx, install)),
+            )
+        });
     let example = |command: &'static str, note: &'static str| {
         div()
             .flex()
@@ -262,10 +271,7 @@ pub fn render(
         .flex()
         .flex_col()
         .gap(SPACE_1)
-        .child(example(
-            "sikemux .",
-            t!("Focus or create a workspace for this folder"),
-        ))
+        .child(example("sikemux .", t!("Open this folder as a project")))
         .child(example(
             "sikemux src/App.tsx:42:5",
             t!("Open a file at a line and column"),
@@ -280,7 +286,7 @@ pub fn render(
         .child(rows::row_parts(
             Some(tile.into_any_element()),
             name,
-            Some(about),
+            about,
             controls,
             cx,
         ))
@@ -342,7 +348,7 @@ pub fn render(
         n!("Command line"),
         None,
         None,
-        lit("Command line") || lit("Opening from the shell"),
+        lit("Command line"),
         body,
         cx,
     )]

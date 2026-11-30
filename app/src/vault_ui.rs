@@ -92,15 +92,6 @@ pub fn category_label(category: VaultCategory) -> &'static str {
     }
 }
 
-pub fn protection_rule(category: VaultCategory) -> &'static str {
-    match category {
-        VaultCategory::Details => t!("Fills on trusted sites"),
-        VaultCategory::Secrets => t!("Ask before filling"),
-        VaultCategory::Payments => t!("Touch ID every time"),
-        VaultCategory::Documents => t!("Encrypted · blind upload"),
-    }
-}
-
 pub fn audit_status_meta(status: VaultAuditStatus, t: &Tokens) -> (&'static str, Hsla, Icon) {
     match status {
         VaultAuditStatus::Filled => (t!("Blind-filled"), t.live, Icon::ShieldCheck),
@@ -416,7 +407,7 @@ pub fn honest_privacy_badge(source: &VaultSource, cx: &App) -> Div {
             ui::icon(Icon::ShieldCheck, 13.)
                 .text_color(t.live)
                 .into_any_element(),
-            t!("Encrypted locally with AES-256-GCM. Browser blind-fill keeps values hidden from agents; shell commands and .env files remain readable to local processes."),
+            t!("Kept encrypted on this host. Agents in the browser never see it; a program in a terminal can."),
         ),
         VaultSource::OnePassword { .. } => (
             ui::picture(Icon::OnePassword, 14., t.accent),

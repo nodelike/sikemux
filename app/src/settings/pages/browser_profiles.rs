@@ -15,8 +15,7 @@ use sikemux_calls::browser_profiles::BrowserProfileUpsertParams;
 use sikemux_view::browser_profiles::{BrowserProfile, ProfileAccess};
 
 use crate::browser_profiles::{
-    access_description, access_label, access_segmented, flat_input, profile_mark,
-    profile_picker_trigger, NewProfileTarget, PickerMode,
+    access_description, access_label, access_segmented, flat_input, profile_mark, NewProfileTarget,
 };
 use crate::icons::Icon;
 use crate::settings::index::Page::Browser;
@@ -24,29 +23,61 @@ use crate::settings::index::{row, section, Entry};
 use crate::settings::rows;
 use crate::settings::Settings;
 use crate::theme::{
-    self, radius_1, radius_2, Tokens, SPACE_1H, SPACE_2, SPACE_3, SPACE_4, TEXT_2XS_H, TEXT_3XS_H,
-    TEXT_MD, TEXT_SM, TEXT_XS, TEXT_XS_H,
+    self, radius_1, Tokens, SPACE_1H, SPACE_2, SPACE_3, SPACE_4, TEXT_2XS_H, TEXT_3XS_H, TEXT_MD,
+    TEXT_SM, TEXT_XS, TEXT_XS_H,
 };
 use crate::toast;
-use crate::ui::{self, dialog, Button, Clicks, IconButton, Variant};
+use crate::ui::{self, dialog, Button, Clicks, IconButton, MenuRow, Variant};
 use crate::workbench::Workbench;
 
 pub(in crate::settings) const ENTRIES: &[Entry] = &[
     section(
         Browser,
-        "Default",
-        "browser profiles global default cookies sessions sign in",
+        "Profiles",
+        "browser profiles new profile create cookies sign-ins sessions spaces",
     ),
     row(
         Browser,
+        "Profiles",
         "Default",
-        "Global default",
-        "browser profile default fallback",
+        "global default fallback make it the default set as default",
     ),
-    section(
+    row(Browser, "Profiles", "Name", "rename profile name"),
+    row(
         Browser,
         "Profiles",
-        "browser profiles create rename delete clear site data cookies spaces playbook",
+        "What it’s for",
+        "note description agents read",
+    ),
+    row(
+        Browser,
+        "Profiles",
+        "Agents may use it",
+        "agent access standard ask manual only",
+    ),
+    row(
+        Browser,
+        "Profiles",
+        "Used by",
+        "space playbook tabs projects override",
+    ),
+    row(
+        Browser,
+        "Profiles",
+        "Make it the default",
+        "set as default global default",
+    ),
+    row(
+        Browser,
+        "Profiles",
+        "Clear its site data",
+        "clear site data cookies sign-ins storage",
+    ),
+    row(
+        Browser,
+        "Profiles",
+        "Delete profile",
+        "delete remove profile",
     ),
 ];
 
@@ -376,31 +407,6 @@ pub fn render(
     let global = bench.global_default_browser_profile();
     let multi = profiles.len() > 1;
 
-    let global_picker = profile_picker_trigger(
-        "bp-global-default-picker",
-        bench,
-        this.downgrade(),
-        PickerMode::GlobalDefault {
-            current_global_id: global.id.clone(),
-        },
-        Anchor::TopRight,
-        false,
-    );
-
-    let default_section = rows::section(
-        t!("Default"),
-        None,
-        None,
-        lit("Default"),
-        rows::row(
-            t!("Global default"),
-            Some(t!("When nothing else picks one")),
-            global_picker,
-            cx,
-        ),
-        cx,
-    );
-
     let profile_rows: Vec<AnyElement> = profiles
         .iter()
         .enumerate()
@@ -423,6 +429,11 @@ pub fn render(
             let (sel_this, sel_pid) = (this.clone(), pid.clone());
 
             let chevron = rows::chevron(format!("bp-chevron-{}", profile.id), is_selected, cx);
+            let more = div()
+                .id(SharedString::from(format!("bp-more-wrap-{}", profile.id)))
+                .flex_none()
+                .clicks_keep_cursor(|_, _, cx| cx.stop_propagation())
+                .child(profile_menu(profile, is_global, this));
 
             let header = div()
                 .id(row_id)
@@ -491,6 +502,7 @@ pub fn render(
                         .text_color(t.text_tertiary)
                         .child(summary),
                 )
+                .child(more)
                 .child(chevron);
 
             if !is_selected {
@@ -612,12 +624,6 @@ pub fn render(
                         .into_any_element()
                 };
 
-            let (def_this, def_pid) = (this.clone(), profile.id.clone());
-            let (clear_this, clear_pid) = (this.clone(), profile.id.clone());
-            let (del_btn_this, del_btn_pid) = (this.clone(), profile.id.clone());
-            let danger_ink = t.danger;
-            let danger_hover = t.danger.opacity(0.08);
-
             let detail_row = |label: &'static str,
                               sub: Option<&'static str>,
                               control: AnyElement,
@@ -666,91 +672,19 @@ pub fn render(
                 })
                 .when_some(desc_field, |col, field| {
                     col.child(detail_row(
-                        t!("Note"),
+                        t!("What it’s for"),
                         Some(t!("What agents read when choosing a profile")),
                         field,
                         false,
                     ))
                 })
                 .child(detail_row(
-                    t!("Agent access"),
+                    t!("Agents may use it"),
                     None,
                     access_control.into_any_element(),
                     true,
                 ))
-                .child(detail_row(t!("Used by"), None, used_body, true))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(SPACE_1H)
-                        .ml(px(-10.))
-                        .when(!is_global, |bar| {
-                            bar.child(
-                                Button::new(
-                                    SharedString::from(format!("bp-set-default-{}", profile.id)),
-                                    t!("Set as default"),
-                                    Variant::Ghost,
-                                )
-                                .on_click(move |_, _, cx| {
-                                    let pid = def_pid.clone();
-                                    def_this.update(cx, |bench, cx| {
-                                        bench.set_global_browser_profile(pid, cx);
-                                    });
-                                }),
-                            )
-                        })
-                        .child(
-                            Button::new(
-                                SharedString::from(format!("bp-clear-{}", profile.id)),
-                                t!("Clear site data"),
-                                Variant::Ghost,
-                            )
-                            .icon(Icon::Discard)
-                            .on_click(move |_, _, cx| {
-                                let pid = clear_pid.clone();
-                                clear_this.update(cx, |bench, cx| {
-                                    bench.clear_browser_profile_data(&pid, cx);
-                                });
-                            }),
-                        )
-                        .when(!profile.is_default_store, |bar| {
-                            bar.child(
-                                div()
-                                    .id(SharedString::from(format!("bp-del-detail-{}", profile.id)))
-                                    .h(px(28.))
-                                    .px(px(11.))
-                                    .rounded(radius_2())
-                                    .flex()
-                                    .items_center()
-                                    .gap(SPACE_1H)
-                                    .cursor_pointer()
-                                    .text_size(theme::ui_text(TEXT_XS_H))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(danger_ink)
-                                    .hover(move |btn| btn.bg(danger_hover))
-                                    .clicks(move |_, _, cx| {
-                                        let pid = del_btn_pid.clone();
-                                        del_btn_this.update(cx, |bench, cx| {
-                                            change_fields(bench, cx, |fields, _| {
-                                                fields.confirm_delete = Some(pid);
-                                            });
-                                        });
-                                    })
-                                    .child(ui::icon(Icon::Trash, 13.).text_color(danger_ink))
-                                    .child(t!("Delete profile")),
-                            )
-                        })
-                        .when(profile.is_default_store, |bar| {
-                            bar.child(
-                                div()
-                                    .pl(SPACE_2)
-                                    .text_size(theme::ui_text(TEXT_2XS_H))
-                                    .text_color(t.text_tertiary)
-                                    .child(t!("Default store · cannot be deleted")),
-                            )
-                        }),
-                );
+                .child(detail_row(t!("Used by"), None, used_body, true));
 
             div()
                 .flex()
@@ -794,7 +728,7 @@ pub fn render(
 
     let profiles_section = rows::section(
         t!("Profiles"),
-        multi.then(|| format!("{}", profiles.len()).into()),
+        Some(profiles.len().to_string().into()),
         None,
         lit("Profiles"),
         div()
@@ -805,7 +739,92 @@ pub fn render(
         cx,
     );
 
-    vec![default_section, profiles_section]
+    vec![profiles_section]
+}
+
+/// A profile's ⋯ menu: make it the default, clear its site data, or delete it.
+fn profile_menu(profile: &BrowserProfile, is_global: bool, this: &Entity<Workbench>) -> AnyElement {
+    let this = this.clone();
+    let id = profile.id.clone();
+    let name = profile.name.clone();
+    let deletable = !profile.is_default_store;
+    let trigger = IconButton::new(
+        SharedString::from(format!("bp-more-{id}")),
+        Icon::More,
+        t!("More"),
+    );
+    ui::menu_button(
+        SharedString::from(format!("bp-menu-{id}")),
+        Anchor::BottomRight,
+        trigger,
+        move |mut popup, _, cx| {
+            if !is_global {
+                let (def_this, def_id, def_name) = (this.clone(), id.clone(), name.clone());
+                popup = popup.item(
+                    MenuRow::new(t!("Make it the default"))
+                        .icon(Icon::Check)
+                        .item(cx)
+                        .on_click(move |_, _, cx| {
+                            let (id, name) = (def_id.clone(), def_name.clone());
+                            def_this.update(cx, |bench, cx| {
+                                bench.set_global_browser_profile(id, cx);
+                                bench.notify(
+                                    toast::success(t!("{name} is the default profile", name = name)),
+                                    cx,
+                                );
+                            });
+                        }),
+                );
+            }
+            let (clear_this, clear_id) = (this.clone(), id.clone());
+            popup = popup
+                .item(
+                    MenuRow::new(t!("Clear its site data…"))
+                        .icon(Icon::Discard)
+                        .danger(true)
+                        .item(cx)
+                        .on_click(move |_, _, cx| {
+                            let id = clear_id.clone();
+                            clear_this.update(cx, |bench, cx| {
+                                bench.confirm(
+                                    t!("Clear this profile’s site data?"),
+                                    t!("Cookies, sign-ins and saved site storage are removed. You sign in again on every site."),
+                                    t!("Clear site data"),
+                                    true,
+                                    move |bench, yes, _, cx| {
+                                        if yes {
+                                            bench.clear_browser_profile_data(&id, cx);
+                                        }
+                                    },
+                                    cx,
+                                );
+                            });
+                        }),
+                )
+                .separator();
+            match deletable {
+                true => {
+                    let (del_this, del_id) = (this.clone(), id.clone());
+                    popup.item(
+                        MenuRow::new(t!("Delete profile…"))
+                            .icon(Icon::Trash)
+                            .danger(true)
+                            .item(cx)
+                            .on_click(move |_, _, cx| {
+                                let id = del_id.clone();
+                                del_this.update(cx, |bench, cx| {
+                                    change_fields(bench, cx, |fields, _| {
+                                        fields.confirm_delete = Some(id);
+                                    });
+                                });
+                            }),
+                    )
+                }
+                false => popup.label(t!("The default store can’t be deleted")),
+            }
+        },
+    )
+    .into_any_element()
 }
 
 pub(super) fn dialog(bench: &Workbench, this: &Entity<Workbench>, cx: &App) -> Option<AnyElement> {

@@ -20,7 +20,7 @@ use crate::screens::whats_new::RELEASES;
 use crate::settings::index::Page::About;
 use crate::settings::index::{row, section, Entry};
 use crate::settings::rows;
-use crate::theme::{Tokens, SPACE_2, SPACE_3H, SPACE_4, TEXT_2XS_H, TEXT_XS};
+use crate::theme::{Tokens, SPACE_1H, SPACE_2, SPACE_3H, SPACE_4, TEXT_2XS_H, TEXT_XS};
 use crate::toast;
 use crate::ui;
 use crate::ui::Clicks;
@@ -28,21 +28,26 @@ use crate::workbench::Workbench;
 
 /// What a search finds on this page.
 pub(in crate::settings) const ENTRIES: &[Entry] = &[
-    section(About, "Sikemux", "version build"),
-    section(About, "Updates", "version upgrade release"),
+    section(About, "Updates", "version upgrade release sikemux"),
+    row(About, "Updates", "Version", "version build sikemux"),
     row(
         About,
         "Updates",
-        "Channel",
-        "nightly stable prerelease beta",
+        "Check now",
+        "check for updates last checked now",
     ),
     row(
         About,
         "Updates",
-        "Install updates",
-        "automatic automatically idle ask me auto update",
+        "Install updates automatically",
+        "install updates automatic automatically idle ask me auto update",
     ),
-    row(About, "Updates", "Last checked", "check for updates now"),
+    row(
+        About,
+        "Updates",
+        "Release channel",
+        "channel nightly stable staff prerelease beta get",
+    ),
     section(About, "Privacy", "analytics telemetry tracking"),
     row(
         About,
@@ -50,10 +55,19 @@ pub(in crate::settings) const ENTRIES: &[Entry] = &[
         "Share usage and crash reports",
         "analytics telemetry tracking opt out posthog crash reports sentry do_not_track what's sent",
     ),
-    section(
+    section(About, "Help", "help"),
+    row(
         About,
         "Help",
-        "what's new changelog diagnostics welcome onboarding",
+        "What’s new",
+        "what's new changelog release notes",
+    ),
+    row(About, "Help", "Welcome tour", "show welcome onboarding"),
+    row(
+        About,
+        "Help",
+        "Runtime diagnostics",
+        "troubleshooting diagnostics doctor",
     ),
 ];
 
@@ -104,12 +118,9 @@ pub fn render(
         .this_view()
         .and_then(|view| view.account.as_deref())
         .is_some_and(|account| account.flags.contains(&Flag::StaffFeed));
+    let on_stable = preferences.update_channel == UpdateChannel::Stable;
     let channel = {
         let this = this.clone();
-        let chosen = match preferences.update_channel {
-            UpdateChannel::Stable => 0,
-            _ => 1,
-        };
         ui::Segmented::new(
             "update-channel",
             vec![
@@ -119,7 +130,7 @@ pub fn render(
                     false => (Icon::Flask, SharedString::from(t!("Nightly"))),
                 },
             ],
-            chosen,
+            usize::from(!on_stable),
         )
         .on_select(move |chosen, _, cx| {
             let channel = if *chosen == 0 {
@@ -130,46 +141,66 @@ pub fn render(
             this.update(cx, |bench, cx| follow(bench, channel, cx))
         })
     };
-    let status = bench.reads.update.as_ref();
-    let updates: AnyElement = match status
-        .filter(|status| status.updates || status.install_command.is_some())
-    {
-        Some(status) => {
-            let busy = matches!(
-                status.state,
-                UpdateState::Downloading | UpdateState::Installing | UpdateState::Ready
-            );
-            let last: SharedString = match status.checked.as_ref().and_then(|checked| {
+    let channel_about = match (on_stable, staff_feed) {
+        (true, _) => t!("Stable follows the latest signed release."),
+        (false, true) => {
+            t!("Staff gets each build of main the moment it is published, before nightly.")
+        }
+        (false, false) => t!("Nightly gets the newest build each day, a little rougher."),
+    };
+    let t = Tokens::get(cx).clone();
+    let status = bench
+        .reads
+        .update
+        .as_ref()
+        .filter(|status| status.updates || status.install_command.is_some());
+    let checked = status.map(|status| {
+        let busy = matches!(
+            status.state,
+            UpdateState::Downloading | UpdateState::Installing | UpdateState::Ready
+        );
+        let (tone, last): (ui::Tone, SharedString) =
+            match status.checked.as_ref().and_then(|checked| {
                 let at = chrono::DateTime::from_timestamp_millis(checked.at as i64)?;
                 Some((checked, at))
             }) {
-                None => t!("Not checked yet this session.").into(),
+                None => (ui::Tone::Idle, t!("Not checked yet this session.").into()),
                 Some((checked, at)) => {
                     let when = at.with_timezone(&chrono::Local).format("%-I:%M:%S %p");
                     let channel = crate::updates::channel_name(checked.channel);
                     match &checked.error {
-                        Some(error) => t!(
-                            "Last {channel} check failed at {when} — {error}",
-                            channel = channel,
-                            when = when,
-                            error = error
-                        )
-                        .into(),
-                        None => t!(
-                            "Checked {channel} at {when}.",
-                            channel = channel,
-                            when = when
-                        )
-                        .into(),
+                        Some(error) => (
+                            ui::Tone::Failed,
+                            t!(
+                                "Last {channel} check failed at {when} — {error}",
+                                channel = channel,
+                                when = when,
+                                error = error
+                            )
+                            .into(),
+                        ),
+                        None => (
+                            ui::Tone::Ok,
+                            t!(
+                                "Checked {channel} at {when}.",
+                                channel = channel,
+                                when = when
+                            )
+                            .into(),
+                        ),
                     }
                 }
             };
-            let check = {
-                let this = this.clone();
-                ui::Button::new("update-check", t!("Check now"), ui::Variant::Outline)
-                    .disabled(busy)
-                    .on_click(move |_, _, cx| this.update(cx, check_now))
-            };
+        let check = {
+            let this = this.clone();
+            ui::Button::new("update-check", t!("Check now"), ui::Variant::Outline)
+                .disabled(busy)
+                .on_click(move |_, _, cx| this.update(cx, check_now))
+        };
+        (tone, last, check)
+    });
+    let updates: AnyElement = match status {
+        Some(status) => {
             let by_hand = crate::updates::is_pending_for(status, env!("CARGO_PKG_VERSION"))
                 .then(|| crate::updates::by_installer(status))
                 .flatten()
@@ -197,41 +228,28 @@ pub fn render(
                         cx,
                     )
                 });
-            let when_idle = status.automatic.map(|on| {
-                let this = this.clone();
-                let picker = ui::Segmented::new(
-                    "update-when-idle",
-                    vec![
-                        (Icon::Hourglass, SharedString::from(t!("Automatically when idle"))),
-                        (Icon::Message, SharedString::from(t!("Ask me"))),
-                    ],
-                    usize::from(!on),
-                )
-                .on_select(move |chosen, _, cx| {
-                    let on = *chosen == 0;
-                    this.update(cx, |bench, _| {
-                        crate::settings::set(bench, PreferenceChange::UpdateWhenIdle(Some(on)))
-                    })
-                });
+            let automatic = status.automatic.map(|on| {
                 rows::row(
-                    t!("Install updates"),
-                    Some(t!("Automatically installs once no agent is mid-turn and you have left the keys for 10 minutes; terminals and chats carry over. Ask me shows the notes first and waits for Install.")),
-                    picker,
+                    t!("Install updates automatically"),
+                    Some(t!("Once no agent is mid-turn and you have been away 10 minutes; terminals and chats carry over. Off asks you before each one.")),
+                    rows::switch(
+                        "update-when-idle",
+                        |on| PreferenceChange::UpdateWhenIdle(Some(on)),
+                        on,
+                        this,
+                    ),
                     cx,
                 )
             });
             div()
-                .child(rows::row(
-                    t!("Channel"),
-                    Some(match staff_feed {
-                        true => t!("Stable follows the latest signed release; staff takes each build of main the moment it is published, before nightly."),
-                        false => t!("Stable follows the latest signed release; nightly the newest build, prerelease or stable."),
-                    }),
+                .children(automatic)
+                .child(rows::row_with(
+                    None,
+                    t!("Release channel"),
+                    Some(channel_about.into()),
                     channel,
                     cx,
                 ))
-                .children(when_idle)
-                .child(rows::row_with(None, t!("Last checked"), Some(last), check, cx))
                 .children(by_hand)
                 .into_any_element()
         }
@@ -251,7 +269,6 @@ pub fn render(
     };
     let privacy = {
         let open = pages.whats_sent;
-        let t = Tokens::get(cx);
         let toggling = this.clone();
         let header = rows::row(
             t!("Share usage and crash reports"),
@@ -324,49 +341,59 @@ pub fn render(
                 )
             })
     };
-    let help =
-        {
-            let (news, welcome, diagnostics) = (this.clone(), this.clone(), this.clone());
-            div()
-                .flex()
-                .gap(SPACE_2)
-                .p(SPACE_4)
-                .child(
-                    ui::Button::new("help-whats-new", t!("What’s New"), ui::Variant::Outline)
-                        .on_click(move |_, window, cx| {
-                            news.update(cx, |bench, cx| {
-                                crate::settings::close(bench, window, cx);
-                                crate::screens::experience::open_whats_new(bench, cx);
-                            })
-                        }),
-                )
-                .child(
-                    ui::Button::new("help-welcome", t!("Show welcome"), ui::Variant::Outline)
-                        .on_click(move |_, window, cx| {
-                            welcome.update(cx, |bench, cx| {
-                                crate::settings::close(bench, window, cx);
-                                crate::screens::experience::open_welcome(bench, cx);
-                            })
-                        }),
-                )
-                .child(
-                    ui::Button::new(
-                        "help-diagnostics",
-                        t!("Runtime diagnostics"),
-                        ui::Variant::Outline,
-                    )
-                    .on_click(move |_, window, cx| {
-                        diagnostics.update(cx, |bench, cx| {
-                            crate::settings::close(bench, window, cx);
-                            crate::screens::experience::open_diagnostics(bench, cx);
-                        })
-                    }),
-                )
-        };
-    let t = crate::theme::Tokens::get(cx).clone();
+    let help = div()
+        .flex()
+        .flex_col()
+        .child(help_link(
+            "help-whats-new",
+            t!("What’s new"),
+            None,
+            crate::screens::experience::open_whats_new,
+            this,
+            cx,
+        ))
+        .child(help_link(
+            "help-welcome",
+            t!("Welcome tour"),
+            None,
+            crate::screens::experience::open_welcome,
+            this,
+            cx,
+        ))
+        .child(help_link(
+            "help-diagnostics",
+            t!("Runtime diagnostics"),
+            Some(t!(
+                "What Sikemux found on this host: agents, shells and tools."
+            )),
+            crate::screens::experience::open_diagnostics,
+            this,
+            cx,
+        ));
     let version = match bench.connection.version.is_empty() {
         true => t!("Version unknown").to_owned(),
         false => t!("Version {version}", version = bench.connection.version),
+    };
+    let (status_line, check) = match checked {
+        Some((tone, last, check)) => (
+            Some(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(SPACE_1H)
+                    .min_w_0()
+                    .child(ui::dot(tone, cx))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(crate::theme::ui_text(TEXT_XS))
+                            .text_color(t.text_tertiary)
+                            .child(last),
+                    ),
+            ),
+            Some(check),
+        ),
+        None => (None, None),
     };
     let app = div()
         .flex()
@@ -388,6 +415,8 @@ pub fn render(
         )
         .child(
             div()
+                .flex_1()
+                .min_w_0()
                 .flex()
                 .flex_col()
                 .gap(px(3.))
@@ -395,21 +424,52 @@ pub fn render(
                     ui::text("Sikemux", 17., gpui_kit::FontWeight::SEMIBOLD)
                         .text_color(t.text_primary),
                 )
-                .child(ui::mono(version, TEXT_2XS_H, cx)),
-        );
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(SPACE_2)
+                        .min_w_0()
+                        .child(ui::mono(version, TEXT_2XS_H, cx))
+                        .children(status_line),
+                ),
+        )
+        .children(check);
     vec![
-        rows::card(lit("Sikemux"), app, cx),
+        rows::card(lit("Updates"), app, cx),
         rows::section(n!("Updates"), None, None, lit("Updates"), updates, cx),
         rows::section(n!("Privacy"), None, None, lit("Privacy"), privacy, cx),
-        rows::section(
-            n!("Help"),
-            None,
-            Some(t!("All three are also searchable from the command deck.").into()),
-            lit("Help"),
-            help,
-            cx,
-        ),
+        rows::section(n!("Help"), None, None, lit("Help"), help, cx),
     ]
+}
+
+/// A row that closes settings and opens what `open` opens.
+fn help_link(
+    id: &'static str,
+    label: &'static str,
+    about: Option<&'static str>,
+    open: fn(&mut Workbench, &mut Context<Workbench>),
+    this: &Entity<Workbench>,
+    cx: &App,
+) -> AnyElement {
+    let t = Tokens::get(cx);
+    let this = this.clone();
+    rows::row(
+        label,
+        about,
+        ui::icon(Icon::Chevron, 13.).text_color(t.text_tertiary),
+        cx,
+    )
+    .id(id)
+    .cursor_pointer()
+    .hover(|style| style.bg(t.surface_hover))
+    .clicks(move |_, window, cx| {
+        this.update(cx, |bench, cx| {
+            crate::settings::close(bench, window, cx);
+            open(bench, cx);
+        })
+    })
+    .into_any_element()
 }
 
 /// A check the person asked for, which says how it went, as on the Mac.

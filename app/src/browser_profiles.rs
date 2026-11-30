@@ -994,9 +994,6 @@ pub enum PickerMode {
         space_name: String,
         current_profile_id: Option<String>,
     },
-    GlobalDefault {
-        current_global_id: String,
-    },
 }
 
 /// Single strictly flat Aura Noir browser profile picker menu reused across Desk, Playbook,
@@ -1075,7 +1072,7 @@ pub fn profile_picker_menu(
                 )
                 .separator();
         }
-        PickerMode::DeskTab { .. } | PickerMode::GlobalDefault { .. } => {}
+        PickerMode::DeskTab { .. } => {}
     }
 
     for profile in &profiles {
@@ -1089,7 +1086,6 @@ pub fn profile_picker_menu(
             PickerMode::Space {
                 current_profile_id, ..
             } => current_profile_id.as_deref() == Some(profile.id.as_str()),
-            PickerMode::GlobalDefault { current_global_id } => current_global_id == &profile.id,
         };
         let show_inherited = match &mode {
             PickerMode::DeskTab {
@@ -1240,11 +1236,6 @@ pub fn profile_picker_menu(
                         bench.set_space_browser_profile(sid, Some(pid), false, cx);
                     });
                 }
-                PickerMode::GlobalDefault { .. } => {
-                    let _ = bench_pick.update(cx, |bench, cx| {
-                        bench.set_global_browser_profile(pid, cx);
-                    });
-                }
             }
         });
         menu = menu.item(item);
@@ -1290,7 +1281,6 @@ pub fn profile_picker_menu(
                 true,
             )
         }
-        PickerMode::GlobalDefault { .. } => (NewProfileTarget::Settings, None, false),
     };
 
     let bench_add = bench.clone();
@@ -1462,13 +1452,6 @@ fn trigger_labels(bench: &Workbench, mode: &PickerMode) -> (SharedString, Option
                     Some(format!("· {}", global.name).into()),
                 )
             }
-        }
-        PickerMode::GlobalDefault { current_global_id } => {
-            let name = bench
-                .browser_profile_by_id(current_global_id)
-                .map(|p| p.name)
-                .unwrap_or_else(|| bench.global_default_browser_profile().name);
-            (name.into(), None)
         }
         PickerMode::DeskTab {
             active_profile_id, ..

@@ -7,6 +7,7 @@ use std::rc::Rc;
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::Anchor;
 use gpui_kit::{
     div, px, AnyElement, App, AppContext, ClipboardItem, Context, Entity, Focusable, FontWeight,
     InteractiveElement, IntoElement, ParentElement, PathPromptOptions, SharedString,
@@ -39,38 +40,41 @@ use crate::workbench::Workbench;
 pub(in crate::settings) const ENTRIES: &[Entry] = &[
     section(
         Vault,
-        "Vault",
-        "vault autofill blind fill encrypted personal details secrets passwords payments cards documents audit log 1password op",
+        "Contact details",
+        "vault details names addresses email phone identity profile company legal entity gst pan tax vat billing shipping autofill",
+    ),
+    row(Vault, "Contact details", "Add custom field", "custom field key value"),
+    section(
+        Vault,
+        "Passwords & keys",
+        "vault secrets api key token env login password 2fa totp 1password op:// blind fill encrypted",
     ),
     row(
         Vault,
-        "Vault",
-        "Details",
-        "profile name address phone company legal entity gst pan tax vat billing shipping",
+        "Passwords & keys",
+        "Ask before filling",
+        "ask before blind-filling blind fill approval",
     ),
     row(
         Vault,
-        "Vault",
-        "Secrets",
-        "secrets api key token env login password 2fa totp 1password op://",
+        "Passwords & keys",
+        "Only on these sites",
+        "bound domains allowed on sites",
     ),
-    row(
+    section(
         Vault,
-        "Vault",
-        "Payments",
-        "payments credit card debit card visa mastercard amex cvc touch id biometric checkout",
+        "Cards",
+        "vault payments credit card debit card visa mastercard amex cvc touch id biometric checkout",
     ),
-    row(
+    section(
         Vault,
-        "Vault",
-        "Docs",
-        "documents pdf passport pan aadhaar rent agreement bill upload encrypted",
+        "Documents",
+        "vault docs documents pdf passport pan aadhaar id sha256 reveal in finder upload encrypted",
     ),
-    row(
+    section(
         Vault,
-        "Vault",
-        "Activity",
-        "activity audit log blind fill upload history approvals",
+        "History",
+        "vault activity audit log blind fill upload approvals",
     ),
 ];
 
@@ -117,14 +121,52 @@ impl Tab {
         Self::ALL.get(ix).copied().unwrap_or(Tab::Details)
     }
 
+    /// The section it shows, what search entries name it, and the line under it.
+    fn section(self) -> (&'static str, &'static str) {
+        match self {
+            Tab::Details => (
+                n!("Contact details"),
+                t!("Save a name or address once and agents can fill forms with it."),
+            ),
+            Tab::Secrets => (
+                n!("Passwords & keys"),
+                t!("Passwords and keys you add are filled in for agents, never shown to them."),
+            ),
+            Tab::Payments => (
+                n!("Cards"),
+                t!("A card is never used without asking you first, with Touch ID."),
+            ),
+            Tab::Docs => (
+                n!("Documents"),
+                t!("PDFs, images and IDs up to 25 MB, encrypted on this host."),
+            ),
+            Tab::Activity => (
+                n!("History"),
+                t!("Every time an agent fills something in, it is listed here."),
+            ),
+        }
+    }
+
     fn add_label(self) -> &'static str {
         match self {
-            Tab::Details => t!("Add detail"),
-            Tab::Secrets => t!("Add secret"),
+            Tab::Details => t!("Add contact"),
+            Tab::Secrets => t!("Add password"),
             Tab::Payments => t!("Add card"),
             Tab::Docs => t!("Add document"),
             Tab::Activity => t!("Refresh"),
         }
+    }
+}
+
+/// Opens the tab that holds `section`, for a search that found it.
+pub(in crate::settings) fn show_section(pages: &mut super::State, section: &str) {
+    let Some(fields) = pages.vault.as_mut() else {
+        return;
+    };
+    if let Some(tab) = Tab::ALL.into_iter().find(|tab| tab.section().0 == section) {
+        fields.tab = tab;
+        fields.selected = None;
+        fields.revealed = None;
     }
 }
 
@@ -935,7 +977,6 @@ pub(super) fn render(
         )];
     };
 
-    let t = Tokens::get(cx).clone();
     let account = bench.this_view().and_then(|view| view.account.as_deref());
     let orgs: Vec<_> = accounts::shown_orgs(account).cloned().collect();
 
@@ -951,27 +992,27 @@ pub(super) fn render(
     let tab_options = [
         (
             Some(Icon::User),
-            SharedString::from(t!("Details")),
+            SharedString::from(t!("Contact details")),
             Some(count_of(VaultCategory::Details)),
         ),
         (
             Some(Icon::Key),
-            SharedString::from(t!("Secrets")),
+            SharedString::from(t!("Passwords & keys")),
             Some(count_of(VaultCategory::Secrets)),
         ),
         (
             Some(Icon::CreditCard),
-            SharedString::from(t!("Payments")),
+            SharedString::from(t!("Cards")),
             Some(count_of(VaultCategory::Payments)),
         ),
         (
             Some(Icon::File),
-            SharedString::from(t!("Docs")),
+            SharedString::from(t!("Documents")),
             Some(count_of(VaultCategory::Documents)),
         ),
         (
             Some(Icon::ShieldCheck),
-            SharedString::from(t!("Activity")),
+            SharedString::from(t!("History")),
             Some(fields.audit.len() as u64),
         ),
     ];
@@ -1052,167 +1093,26 @@ pub(super) fn render(
         }
     };
 
-    let controls = div()
+    let toolbar = div()
         .px(SPACE_4)
         .py(SPACE_3)
-        .border_b(theme::border())
-        .border_color(t.line_soft)
         .flex()
         .flex_col()
         .gap(SPACE_2)
+        .when(fields.tab != Tab::Activity, |bar| {
+            bar.child(ui::Field::new(&fields.search).small().icon(Icon::Search))
+        })
         .child(
             div()
                 .flex()
                 .flex_wrap()
                 .items_center()
-                .justify_between()
                 .gap(SPACE_2)
                 .child(seg)
-                .children(scope_bar),
-        )
-        .when(fields.tab != Tab::Activity, |bar| {
-            bar.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(SPACE_2)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(ui::Field::new(&fields.search).small().icon(Icon::Search)),
-                    )
-                    .child(make_add_button()),
-            )
-        })
-        .when(fields.tab == Tab::Activity, |bar| {
-            bar.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(SPACE_2)
-                    .child(
-                        div()
-                            .text_size(theme::ui_text(TEXT_XS))
-                            .text_color(t.text_tertiary)
-                            .child(t!("Metadata-only log of zero-exposure blind-fills, blind-uploads, and approvals.")),
-                    )
-                    .child(make_add_button()),
-            )
-        });
-
-    let tab_banner: Option<AnyElement> = match fields.tab {
-        Tab::Details => Some(
-            div()
-                .px(SPACE_4)
-                .py(SPACE_2)
-                .border_b(theme::border())
-                .border_color(t.line_soft)
-                .flex()
-                .items_center()
-                .gap(SPACE_2)
-                .child(vault_ui::pill(
-                    vault_ui::protection_rule(VaultCategory::Details),
-                    t.live,
-                    Some(Icon::Check),
-                    cx,
-                ))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(theme::ui_text(TEXT_2XS))
-                        .text_color(t.text_tertiary)
-                        .child(t!("Profiles, addresses, legal entity, GST/PAN and custom key-value pairs.")),
-                )
-                .into_any_element(),
-        ),
-        Tab::Secrets => Some(
-            div()
-                .px(SPACE_4)
-                .py(SPACE_2)
-                .border_b(theme::border())
-                .border_color(t.line_soft)
-                .flex()
-                .flex_col()
-                .gap(SPACE_2)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(SPACE_2)
-                        .child(vault_ui::pill(
-                            vault_ui::protection_rule(VaultCategory::Secrets),
-                            t.warn,
-                            Some(Icon::Lock),
-                            cx,
-                        ))
-                        .child(vault_ui::onepassword_badge(None, cx))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(theme::ui_text(TEXT_2XS))
-                                .text_color(t.text_tertiary)
-                                .child(t!("Store encrypted in Sikemux Vault or link an op:// reference from 1Password.")),
-                        ),
-                )
-                .child(vault_ui::honest_privacy_badge(&VaultSource::Sikemux, cx))
-                .into_any_element(),
-        ),
-        Tab::Payments => Some(
-            div()
-                .px(SPACE_4)
-                .py(SPACE_2)
-                .border_b(theme::border())
-                .border_color(t.line_soft)
-                .flex()
-                .items_center()
-                .gap(SPACE_2)
-                .child(vault_ui::pill(
-                    vault_ui::protection_rule(VaultCategory::Payments),
-                    t.danger,
-                    Some(Icon::Fingerprint),
-                    cx,
-                ))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(theme::ui_text(TEXT_2XS))
-                        .text_color(t.text_tertiary)
-                        .child(t!("Always approval-gated with Touch ID. Card numbers and CVCs are never exposed to agents.")),
-                )
-                .into_any_element(),
-        ),
-        Tab::Docs => Some(
-            div()
-                .px(SPACE_4)
-                .py(SPACE_2)
-                .border_b(theme::border())
-                .border_color(t.line_soft)
-                .flex()
-                .items_center()
-                .gap(SPACE_2)
-                .child(vault_ui::pill(
-                    vault_ui::protection_rule(VaultCategory::Documents),
-                    t.warn,
-                    Some(Icon::ShieldCheck),
-                    cx,
-                ))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(theme::ui_text(TEXT_2XS))
-                        .text_color(t.text_tertiary)
-                        .child(t!("Encrypted locally and staged into private 0600 temp files for blind browser uploads.")),
-                )
-                .into_any_element(),
-        ),
-        Tab::Activity => None,
-    };
+                .children(scope_bar)
+                .child(div().flex_1())
+                .child(make_add_button()),
+        );
 
     let content = match fields.tab {
         Tab::Activity => render_activity(fields, cx),
@@ -1222,27 +1122,18 @@ pub(super) fn render(
         }
     };
 
-    let meta = if fields.loading {
-        Some(t!("Loading…").into())
-    } else {
-        Some(t!("AES-256-GCM · zero-exposure host fill").into())
-    };
-
-    let body = div()
-        .flex()
-        .flex_col()
-        .child(controls)
-        .children(tab_banner)
-        .child(content);
-
-    vec![rows::section(
-        n!("Vault"),
-        meta,
-        None,
-        lit("Vault"),
-        body,
-        cx,
-    )]
+    let (name, sub) = fields.tab.section();
+    vec![
+        rows::card(false, toolbar, cx),
+        rows::section(
+            name,
+            fields.loading.then(|| t!("Loading…").into()),
+            Some(sub.into()),
+            lit(name),
+            content,
+            cx,
+        ),
+    ]
 }
 
 fn render_entries(
@@ -1271,20 +1162,20 @@ fn render_entries(
     if shown.is_empty() {
         let (title, body) = match category {
             VaultCategory::Details => (
-                t!("No details saved yet"),
-                t!("Save your personal or business profile once — or let an agent prompt you inline the first time it hits a form."),
+                t!("No contact details yet"),
+                t!("Save a name or address once and agents can fill forms with it."),
             ),
             VaultCategory::Secrets => (
-                t!("No secrets saved yet"),
-                t!("Store API keys, logins, and 2FA seeds encrypted locally, or link 1Password op:// references for host blind-fill."),
+                t!("No passwords or keys yet"),
+                t!("Passwords and keys you add are filled in for agents, never shown to them."),
             ),
             VaultCategory::Payments => (
-                t!("No payment cards saved yet"),
-                t!("Add a card for biometric-gated blind checkout. Card numbers and CVCs are never shown to agents."),
+                t!("No cards yet"),
+                t!("A card is never used without asking you first, with Touch ID."),
             ),
             VaultCategory::Documents => (
-                t!("No encrypted documents yet"),
-                t!("Attach PAN, Aadhaar, passport, or agreements to upload blind into browser forms without exposing the file to agents."),
+                t!("No documents yet"),
+                t!("PDFs, images and IDs up to 25 MB, encrypted on this host."),
             ),
         };
         return vault_ui::empty_state(vault_ui::category_icon(category), title, body, cx)
@@ -1336,11 +1227,6 @@ fn render_entry_row(
 
     let select_this = this.clone();
     let select_id = id.clone();
-    let edit_this = this.clone();
-    let edit_id = id.clone();
-    let del_this = this.clone();
-    let del_id = id.clone();
-    let del_title = title.clone();
 
     let header = div()
         .id(SharedString::from(format!("vault-row-{id}")))
@@ -1423,34 +1309,10 @@ fn render_entry_row(
                     )
                 })
                 .child(
-                    ui::IconButton::new(
-                        SharedString::from(format!("vault-edit-{id}")),
-                        Icon::Pencil,
-                        t!("Edit"),
-                    )
-                    .compact()
-                    .on_click(move |_, window, cx| {
-                        cx.stop_propagation();
-                        edit_this.update(cx, |bench, cx| {
-                            open_edit_editor(bench, edit_id.clone(), window, cx)
-                        });
-                    }),
-                )
-                .child(
-                    ui::IconButton::new(
-                        SharedString::from(format!("vault-delete-{id}")),
-                        Icon::Trash,
-                        t!("Delete"),
-                    )
-                    .compact()
-                    .on_click(move |_, _, cx| {
-                        cx.stop_propagation();
-                        del_this.update(cx, |bench, cx| {
-                            change_fields(bench, cx, |fields, _| {
-                                fields.confirm_delete = Some((del_id.clone(), del_title.clone()));
-                            });
-                        });
-                    }),
+                    div()
+                        .id(SharedString::from(format!("vault-more-{id}")))
+                        .clicks_keep_cursor(|_, _, cx| cx.stop_propagation())
+                        .child(entry_menu(id.clone(), title.clone(), this)),
                 ),
         );
 
@@ -1464,6 +1326,52 @@ fn render_entry_row(
         .child(header)
         .children(inspector)
         .into_any_element()
+}
+
+fn entry_menu(id: String, title: String, this: &Entity<Workbench>) -> AnyElement {
+    let this = this.clone();
+    let trigger = ui::IconButton::new(
+        SharedString::from(format!("vault-more-button-{id}")),
+        Icon::More,
+        t!("More"),
+    )
+    .compact();
+    ui::menu_button(
+        SharedString::from(format!("vault-menu-{id}")),
+        Anchor::BottomRight,
+        trigger,
+        move |popup, _, cx| {
+            let (edit_this, edit_id) = (this.clone(), id.clone());
+            let (del_this, del_id, del_title) = (this.clone(), id.clone(), title.clone());
+            popup
+                .item(
+                    ui::MenuRow::new(t!("Edit…"))
+                        .icon(Icon::Pencil)
+                        .item(cx)
+                        .on_click(move |_, window, cx| {
+                            edit_this.update(cx, |bench, cx| {
+                                open_edit_editor(bench, edit_id.clone(), window, cx)
+                            });
+                        }),
+                )
+                .separator()
+                .item(
+                    ui::MenuRow::new(t!("Delete…"))
+                        .icon(Icon::Trash)
+                        .danger(true)
+                        .item(cx)
+                        .on_click(move |_, _, cx| {
+                            del_this.update(cx, |bench, cx| {
+                                change_fields(bench, cx, |fields, _| {
+                                    fields.confirm_delete =
+                                        Some((del_id.clone(), del_title.clone()));
+                                });
+                            });
+                        }),
+                )
+        },
+    )
+    .into_any_element()
 }
 
 fn render_entry_detail(
@@ -1698,7 +1606,7 @@ fn render_entry_detail(
                     div()
                         .text_size(theme::ui_text(TEXT_3XS))
                         .text_color(t.text_tertiary)
-                        .child(t!("ALLOWED ON")),
+                        .child(t!("ONLY ON THESE SITES")),
                 )
                 .children(
                     all_domains
@@ -1711,7 +1619,7 @@ fn render_entry_detail(
         div()
             .text_size(theme::ui_text(TEXT_3XS))
             .text_color(t.text_tertiary)
-            .child(t!("Last blind-filled {when}", when = ago(ts)))
+            .child(t!("Last filled {when}", when = ago(ts)))
     });
 
     div()
@@ -1757,8 +1665,8 @@ fn render_activity(fields: &Fields, cx: &App) -> AnyElement {
     if fields.audit.is_empty() {
         return vault_ui::empty_state(
             Icon::ShieldCheck,
-            t!("No Vault activity yet"),
-            t!("Every zero-exposure blind-fill, blind-upload, approval, and save is logged here with metadata only — never secret values."),
+            t!("Nothing filled in yet"),
+            t!("Every time an agent fills something in, it is listed here."),
             cx,
         )
         .into_any_element();
@@ -1851,8 +1759,8 @@ pub(super) fn dialog(
         let title_clone = title.clone();
         return Some(
             ui::Confirm::new(
-                t!("Remove “{title}” from Vault?", title = title),
-                t!("Its encrypted data will be permanently deleted from this host. Agents will no longer be able to blind-fill it."),
+                t!("Delete {title}?", title = title),
+                t!("It is deleted from this host, and agents can no longer fill it in. This can’t be undone."),
                 t!("Delete"),
             )
             .destructive(true)
@@ -1874,12 +1782,12 @@ pub(super) fn dialog(
     let editor = fields.editor.as_ref()?;
     let t = Tokens::get(cx).clone();
     let heading: SharedString = match (editor.id.is_some(), editor.category) {
-        (true, VaultCategory::Details) => t!("Edit detail").into(),
-        (false, VaultCategory::Details) => t!("Add detail").into(),
-        (true, VaultCategory::Secrets) => t!("Edit secret").into(),
-        (false, VaultCategory::Secrets) => t!("Add secret").into(),
-        (true, VaultCategory::Payments) => t!("Edit payment card").into(),
-        (false, VaultCategory::Payments) => t!("Add payment card").into(),
+        (true, VaultCategory::Details) => t!("Edit contact").into(),
+        (false, VaultCategory::Details) => t!("Add contact").into(),
+        (true, VaultCategory::Secrets) => t!("Edit password").into(),
+        (false, VaultCategory::Secrets) => t!("Add password").into(),
+        (true, VaultCategory::Payments) => t!("Edit card").into(),
+        (false, VaultCategory::Payments) => t!("Add card").into(),
         (true, VaultCategory::Documents) => t!("Edit document").into(),
         (false, VaultCategory::Documents) => t!("Add document").into(),
     };
@@ -2210,15 +2118,13 @@ pub(super) fn dialog(
                             .text_size(theme::ui_text(TEXT_XS))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(t.text_primary)
-                            .child(t!("Ask before blind-filling")),
+                            .child(t!("Ask before filling")),
                     )
                     .child(
                         div()
                             .text_size(theme::ui_text(TEXT_3XS))
                             .text_color(t.text_tertiary)
-                            .child(t!(
-                                "Require explicit approval each time an agent fills this item."
-                            )),
+                            .child(t!("Agents ask you each time before filling it in.")),
                     ),
             )
             .child(
@@ -2266,7 +2172,7 @@ pub(super) fn dialog(
                 .flex_col()
                 .gap(SPACE_1)
                 .child(vault_ui::field_label(
-                    t!("Bound domains"),
+                    t!("Only on these sites"),
                     Some(t!("Optional · comma-separated")),
                     cx,
                 ))
