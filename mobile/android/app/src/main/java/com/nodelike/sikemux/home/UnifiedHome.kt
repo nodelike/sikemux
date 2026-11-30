@@ -17,6 +17,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.nodelike.sikemux.core.HostJoins
 import com.nodelike.sikemux.core.Hub
+import com.nodelike.sikemux.core.formatAgeShort
 import com.nodelike.sikemux.design.ListRow
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxSpace
@@ -35,12 +36,18 @@ fun UnifiedHome(
     toast: AwayToastController,
     callbacks: HomeCallbacks,
     modifier: Modifier = Modifier,
+    initialTab: HomeTab = HomeTab.Agents,
     asksTabContent: (@Composable (hosts: List<UnifiedHostEntry>) -> Unit)? = null,
     artifactsTabContent: (@Composable (hosts: List<UnifiedHostEntry>) -> Unit)? = null,
 ) {
     val scope = rememberCoroutineScope()
     val nowMs = rememberMinuteClockMs()
-    val pagerState = rememberPagerState(initialPage = HomeTab.Agents.ordinal, pageCount = { HomeTab.entries.size })
+    val pagerState = rememberPagerState(initialPage = initialTab.ordinal, pageCount = { HomeTab.entries.size })
+    androidx.compose.runtime.LaunchedEffect(initialTab) {
+        if (pagerState.currentPage != initialTab.ordinal) {
+            pagerState.scrollToPage(initialTab.ordinal)
+        }
+    }
     var refreshing by remember { mutableStateOf(false) }
 
     val showHostTags = hosts.size > 1

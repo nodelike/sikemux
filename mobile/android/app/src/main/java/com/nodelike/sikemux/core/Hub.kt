@@ -41,6 +41,9 @@ class Hub(
     private val forgotten = HashSet<String>()
     private var nextOverlayId: Long = 0L
 
+    @Volatile
+    private var showcaseWorld: ShowcaseWorld? = showcase
+
     private val platformBridge =
         HubPlatformBridge(
             identityStore = identityStore,
@@ -52,7 +55,7 @@ class Hub(
             defaultDispatcher = defaultDispatcher,
             clockMs = clockMs,
             hostsProvider = { hosts.values },
-            canRefreshEndpoint = ::canRefreshEndpoint,
+            canRefreshEndpoint = { canRefreshEndpoint(hosts.values) },
         )
 
     private val coordinator =
@@ -62,7 +65,8 @@ class Hub(
 
             override fun isForgotten(core: String): Boolean = forgotten.contains(core)
 
-            override fun canRefreshEndpoint(excluding: Set<String>): Boolean = this@Hub.canRefreshEndpoint(excluding)
+            override fun canRefreshEndpoint(excluding: Set<String>): Boolean =
+                canRefreshEndpoint(hosts.values, excluding)
 
             override fun refreshEndpoint() {
                 identityStore.refreshDevice()
@@ -71,12 +75,14 @@ class Hub(
             override suspend fun dial(
                 core: String,
                 listener: CoreListener,
-            ): ConnectionInterface =
-                if (showcase != null) {
-                    ShowcaseConnection(showcase, core, listener, scope, defaultDispatcher)
+            ): ConnectionInterface {
+                val activeShowcase = showcaseWorld
+                return if (activeShowcase != null) {
+                    ShowcaseConnection(activeShowcase, core, listener, scope, defaultDispatcher)
                 } else {
                     identityStore.device().connect(core = core, listener = listener)
                 }
+            }
 
             override fun onSnapshotChanged(
                 core: String,
@@ -124,13 +130,25 @@ class Hub(
     }
 
     suspend fun reloadDevices() {
-        val devices = showcase?.paired ?: pairedStore.all()
-        val damaged = showcase == null && pairedStore.damaged
+        val activeShowcase = showcaseWorld
+        val devices = activeShowcase?.paired ?: pairedStore.all()
+        val damaged = activeShowcase == null && pairedStore.damaged
         withContext(mainDispatcher) {
             _paired.value = PairedHostsState(devices, loaded = true, problem = if (damaged) DAMAGED_PROBLEM else null)
             _selection.value = resolveSelection(_selection.value, devices)
             hooks.onDevicesReloaded(devices)
         }
+    }
+
+    suspend fun enterShowcase(world: ShowcaseWorld) {
+        withContext(mainDispatcher) {
+            showcaseWorld = world
+            forgotten.clear()
+            hosts.values.forEach { it.close() }
+            hosts.clear()
+            publishSnapshots()
+        }
+        reloadDevices()
     }
 
     suspend fun readDevicesAgain() {
@@ -217,7 +235,7 @@ class Hub(
         found.retryJob?.cancel()
         found.attempt = 0
         found.tryingSinceMs = clockMs()
-        if (canRefreshEndpoint(setOf(core))) {
+        if (canRefreshEndpoint(hosts.values, setOf(core))) {
             identityStore.refreshDevice()
         } else {
             identityStore.notifyNetworkChange()
@@ -286,9 +304,6 @@ class Hub(
         publishSnapshots()
     }
 
-    private fun canRefreshEndpoint(excluding: Set<String> = emptySet()): Boolean =
-        hosts.values.none { it.core !in excluding && (it.isOpen || it.probing) }
-
     private fun syncHostInfo(
         core: String,
         info: HostInfo,
@@ -331,6 +346,11 @@ class Hub(
             "The list of paired hosts couldn't be read, so it was started again. Connect your hosts again."
     }
 }
+
+private fun canRefreshEndpoint(
+    hosts: Collection<HostLive>,
+    excluding: Set<String> = emptySet(),
+): Boolean = hosts.none { it.core !in excluding && (it.isOpen || it.probing) }
 
 private fun resolveSelection(
     current: ActiveHostSelection,

@@ -1,50 +1,29 @@
 package com.nodelike.sikemux.app
 
+import android.content.Intent
 import android.graphics.Color
 import android.os.Bundle
-import androidx.activity.ComponentActivity
+import android.view.WindowManager
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawingPadding
-import androidx.compose.material3.Text
-import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.unit.dp
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
-import com.nodelike.sikemux.design.ActionButton
-import com.nodelike.sikemux.design.AgentInlinePill
-import com.nodelike.sikemux.design.ButtonKind
-import com.nodelike.sikemux.design.ImageInlinePill
-import com.nodelike.sikemux.design.PaneBackdrop
-import com.nodelike.sikemux.design.SectionLabel
-import com.nodelike.sikemux.design.SegmentedTrack
-import com.nodelike.sikemux.design.ShimmerText
-import com.nodelike.sikemux.design.SikemuxMark
-import com.nodelike.sikemux.design.SikemuxSpace
+import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.lifecycleScope
 import com.nodelike.sikemux.design.SikemuxTheme
-import com.nodelike.sikemux.design.TrackOption
-import com.nodelike.sikemux.design.TrackOptions
 import com.nodelike.sikemux.haptics.Haptics
 import com.nodelike.sikemux.haptics.LocalHaptics
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.launch
 
-class MainActivity : ComponentActivity() {
+class MainActivity : FragmentActivity() {
+    private val container: AppContainer
+        get() = (application as SikemuxApp).container
+
+    private val callSecretActive = MutableStateFlow(false)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         installSplashScreen()
         super.onCreate(savedInstanceState)
@@ -52,96 +31,77 @@ class MainActivity : ComponentActivity() {
             statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
         )
+        handleIncomingIntent(intent)
+        observeWindowSecurity()
+
         setContent {
             CompositionLocalProvider(LocalHaptics provides Haptics.current()) {
                 SikemuxTheme {
-                    FoundationShell()
+                    RootScreen(
+                        container = container,
+                        activity = this@MainActivity,
+                        onCallSecure = { secret -> callSecretActive.value = secret },
+                    )
                 }
             }
         }
     }
-}
 
-private enum class ShellTab {
-    Agents,
-    Terminals,
-    Asks,
-    Artifacts,
-}
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingIntent(intent)
+    }
 
-@Composable
-private fun FoundationShell() {
-    val palette = SikemuxTheme.palette
-    val typography = SikemuxTheme.typography
-    val haptics = LocalHaptics.current
-    var activeTab by remember { mutableStateOf(ShellTab.Agents) }
-    val tabs =
-        remember {
-            TrackOptions(
-                listOf(
-                    TrackOption(ShellTab.Agents, "Agents"),
-                    TrackOption(ShellTab.Terminals, "Terminals"),
-                    TrackOption(ShellTab.Asks, "Asks"),
-                    TrackOption(ShellTab.Artifacts, "Artifacts"),
-                ),
-            )
+    override fun onResume() {
+        super.onResume()
+        container.providerSignIn.resumed()
+        if (!container.showcaseMode.value) {
+            container.lockStore.onAppForeground()
+            container.accountStore.foreground()
         }
+        container.hub.onAppForeground()
+        container.updateController.onForegroundResume()
+    }
 
-    Box(
-        modifier =
-            Modifier
-                .fillMaxSize()
-                .background(palette.ground),
-    ) {
-        PaneBackdrop()
-        Column(
-            modifier =
-                Modifier
-                    .fillMaxSize()
-                    .safeDrawingPadding()
-                    .padding(horizontal = SikemuxSpace.s4, vertical = SikemuxSpace.s3),
-        ) {
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s2h),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                SikemuxMark(size = 22.dp, tint = palette.ink)
-                Text(
-                    text = "Sikemux",
-                    style = typography.heading,
-                    color = palette.ink,
-                )
+    override fun onPause() {
+        if (!container.showcaseMode.value) {
+            container.lockStore.onAppInactive()
+        }
+        super.onPause()
+    }
+
+    override fun onStop() {
+        if (!container.showcaseMode.value) {
+            container.lockStore.onAppBackground()
+            container.accountStore.background()
+        }
+        container.hub.onAppBackground()
+        super.onStop()
+    }
+
+    private fun handleIncomingIntent(intent: Intent?) {
+        val showcase = ShowcaseHarness.parseIntent(this, intent)
+        if (showcase != null) {
+            container.enterShowcase(showcase)
+            return
+        }
+        val uri = intent?.data ?: return
+        if (container.providerSignIn.handBack(uri)) return
+        container.router.openUri(uri)
+    }
+
+    private fun observeWindowSecurity() {
+        lifecycleScope.launch {
+            combine(container.lockStore.state, callSecretActive) { lockState, secret ->
+                lockState.on || secret
+            }.collect { secure ->
+                if (secure) {
+                    window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                } else {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                }
             }
-            Spacer(modifier = Modifier.height(SikemuxSpace.s4))
-            SegmentedTrack(
-                options = tabs,
-                selectedValue = activeTab,
-                onSelect = { tab ->
-                    activeTab = tab
-                    haptics.tabSwitch()
-                },
-            )
-            SectionLabel(text = "Native Foundation")
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s2),
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.padding(horizontal = SikemuxSpace.s2, vertical = SikemuxSpace.s1h),
-            ) {
-                AgentInlinePill(agentName = "Chief")
-                ImageInlinePill(index = 1)
-            }
-            ShimmerText(
-                text = "Aura Noir · 120Hz · AGSL · X-Axis LRA",
-                style = typography.meta,
-                modifier = Modifier.padding(horizontal = SikemuxSpace.s2, vertical = SikemuxSpace.s2),
-            )
-            Spacer(modifier = Modifier.weight(1f))
-            ActionButton(
-                title = "Continue",
-                kind = ButtonKind.Primary,
-                onClick = { haptics.askApprove() },
-                modifier = Modifier.fillMaxWidth(),
-            )
         }
     }
 }

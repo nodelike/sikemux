@@ -1,0 +1,256 @@
+package com.nodelike.sikemux.app
+
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalContext
+import com.nodelike.sikemux.chat.composer.ComposerChat
+import com.nodelike.sikemux.chat.composer.ComposerChatState
+import com.nodelike.sikemux.chat.composer.ComposerDraft
+import com.nodelike.sikemux.chat.composer.ComposerFocus
+import com.nodelike.sikemux.chat.composer.ComposerSession
+import com.nodelike.sikemux.chat.composer.ConnectionLink
+import com.nodelike.sikemux.chat.composer.MentionSearch
+import com.nodelike.sikemux.chat.composer.Outbox
+import com.nodelike.sikemux.chat.composer.OutboxChat
+import com.nodelike.sikemux.chat.composer.Upload
+import com.nodelike.sikemux.chat.transcript.ChatAttached
+import com.nodelike.sikemux.chat.transcript.ChatOutboxOverlay
+import com.nodelike.sikemux.chat.transcript.ChatScreen
+import com.nodelike.sikemux.chat.transcript.ChatScreenNavigation
+import com.nodelike.sikemux.chat.transcript.ChatSession
+import com.nodelike.sikemux.chat.transcript.DiskKeptChat
+import com.nodelike.sikemux.chat.transcript.NoOpKeptChat
+import com.nodelike.sikemux.chat.transcript.UnsentStatus
+import com.nodelike.sikemux.core.CallState
+import com.nodelike.sikemux.core.DeviceAccess
+import com.nodelike.sikemux.core.HostLive
+import com.nodelike.sikemux.home.AwayToastController
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.delay
+
+private const val STASH_TOAST_MS = 5_000L
+
+@Composable
+internal fun ChatHostScreen(
+    route: Route.Chat,
+    container: AppContainer,
+    onBack: () -> Unit,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val core = route.core
+    val agentId = route.agentId
+    val showcase by container.showcaseMode.collectAsState()
+    val live = remember(container.hub, core) { container.hub.live(core) }
+    val hostSnap by live.state.collectAsState()
+    val stash by container.stashStore.stash.collectAsState()
+    val focus = remember(core, agentId) { ComposerFocus() }
+
+    val keptStore =
+        remember(core, agentId, showcase) {
+            if (showcase) NoOpKeptChat else DiskKeptChat(container.keptView, core, agentId)
+        }
+    val chatSession =
+        remember(core, agentId, keptStore) {
+            ChatSession(core, agentId, container.hub, keptStore, container.hostFiles, scope)
+        }
+    DisposableEffect(chatSession) { onDispose { chatSession.close() } }
+    val chatState by chatSession.state.collectAsState()
+
+    val draft =
+        remember(core, agentId) {
+            ComposerDraft(core, agentId, scope, container.draftStore, { chatSession.state.value.rows.head.draft }) {
+                live.connection
+            }
+        }
+    val outbox = rememberChatOutbox(core, agentId, scope, container, live, chatSession)
+    val composerSession = rememberComposerSession(core, agentId, scope, draft, outbox, live, chatSession, container)
+    val mentions =
+        remember(core, agentId, draft) {
+            MentionSearch(agentId, draft, scope, { live.connection }, { live.currentSnapshot.view })
+        }
+
+    var stashPickerOpen by remember { mutableStateOf(false) }
+    var stashedPromptId by remember { mutableStateOf<String?>(null) }
+    var awaySheetOpen by remember { mutableStateOf(false) }
+    var wasRunning by remember { mutableStateOf(false) }
+    val awayToast = remember(scope) { AwayToastController(scope) }
+
+    LaunchedEffect(core, agentId) { container.notifyHooks.dismissFor(core, agentId) }
+    LaunchedEffect(chatState.attached, hostSnap.isOpen) {
+        if (chatState.attached == ChatAttached.Live && hostSnap.isOpen) {
+            outbox.pushWaiting()
+            val pending = container.router.consumeFirstSend(core, agentId)
+            if (pending != null) {
+                if (pending.text.isNotBlank() || pending.sent.isNotEmpty()) {
+                    outbox.deliver(text = pending.text, files = pending.sent)
+                } else {
+                    focus.request()
+                }
+            }
+        }
+    }
+    LaunchedEffect(chatState.rows) {
+        val running = chatState.rows.running
+        outbox.settle(turnEnded = wasRunning && !running)
+        wasRunning = running
+        outbox.dropTaken()
+        draft.takeIn()
+    }
+    LaunchedEffect(stashedPromptId) {
+        if (stashedPromptId != null) {
+            delay(STASH_TOAST_MS)
+            stashedPromptId = null
+        }
+    }
+
+    val view = hostSnap.view
+    val info = remember(view, agentId) { view?.chats?.firstOrNull { it.agentId == agentId } }
+    val shownAgent = remember(view, agentId) { view?.inbox?.agents?.firstOrNull { it.agentId == agentId } }
+    val openCalls =
+        remember(view, agentId) {
+            view?.calls.orEmpty().filter { it.state == CallState.OPEN && it.asker.agentId == agentId }
+        }
+    val device = container.hub.device(core)
+    val provider = info?.provider ?: shownAgent?.cli ?: "agent"
+    val composerChat =
+        remember(provider, hostSnap, device, chatState.rows.head.capabilities, stash.fresh.size) {
+            val launcher = view?.workspace?.launchers?.firstOrNull { it.provider == provider }
+            ComposerChat(
+                provider = provider,
+                catalog = hostSnap.catalog,
+                hostName = device?.displayName ?: "the host",
+                steers = chatState.rows.head.capabilities.steering == true,
+                watchOnly = device?.access == DeviceAccess.WATCH,
+                offline = !hostSnap.isOpen,
+                agents = view?.workspace?.launchers.orEmpty().map { it.provider }.distinct(),
+                recent = launcher?.recentModels.orEmpty(),
+                freshInStash = stash.fresh.size,
+            )
+        }
+    val outboxOverlay = rememberOutboxOverlay(outbox)
+    val navigation =
+        remember(core, container, onBack, shownAgent != null) {
+            ChatScreenNavigation(
+                onBack = onBack,
+                onOpenAgent = { nextId -> container.router.push(Route.Chat(core, nextId)) },
+                onOpenArtifact = { pageId, title -> container.router.push(Route.Artifact(core, pageId, title)) },
+                onOpenUrl = { url -> openExternalUrl(context, url) },
+                onOpenAway = if (shownAgent != null) ({ awaySheetOpen = true }) else null,
+                onPickRecentPrompt = { picked -> draft.write(picked) },
+                onSaveImage = { img, name -> saveImageToGallery(context, img, name) },
+                onShareImage = { img, name -> shareImageBitmap(context, img, name) },
+            )
+        }
+
+    ChatScreen(
+        hub = container.hub,
+        session = chatSession,
+        fileCache = container.hostFiles,
+        navigation = navigation,
+        outbox = outboxOverlay,
+        composerSlot = { _, _ ->
+            ChatComposerArea(
+                core = core,
+                container = container,
+                draft = draft,
+                composerSession = composerSession,
+                mentions = mentions,
+                composerChat = composerChat,
+                focus = focus,
+                stash = stash,
+                openCalls = openCalls,
+                stashedPromptId = stashedPromptId,
+                onClearStashed = { stashedPromptId = null },
+                onOpenStashPicker = { stashPickerOpen = true },
+                onStashed = { stashedPromptId = it },
+            )
+        },
+    )
+
+    ChatHostOverlays(
+        core = core,
+        container = container,
+        draft = draft,
+        composerSession = composerSession,
+        shownAgent = shownAgent,
+        stashPickerOpen = stashPickerOpen,
+        awaySheetOpen = awaySheetOpen,
+        awayToast = awayToast,
+        onDismissStash = { stashPickerOpen = false },
+        onStashed = { stashedPromptId = it },
+        onDismissAway = { awaySheetOpen = false },
+    )
+}
+
+@Composable
+private fun rememberChatOutbox(
+    core: String,
+    agentId: String,
+    scope: CoroutineScope,
+    container: AppContainer,
+    live: HostLive,
+    chatSession: ChatSession,
+): Outbox =
+    remember(core, agentId) {
+        Outbox(
+            core = core,
+            agentId = agentId,
+            scope = scope,
+            store = container.outboxStore,
+            link = { live.connection?.let { ConnectionLink(it, agentId) } },
+            chat = {
+                val rows = chatSession.state.value.rows
+                OutboxChat(rows.messages.mapNotNull { it.promptId }.toSet(), rows.head.queued, rows.running)
+            },
+            attached = { chatSession.state.value.attached == ChatAttached.Live },
+        )
+    }
+
+@Composable
+private fun rememberComposerSession(
+    core: String,
+    agentId: String,
+    scope: CoroutineScope,
+    draft: ComposerDraft,
+    outbox: Outbox,
+    live: HostLive,
+    chatSession: ChatSession,
+    container: AppContainer,
+): ComposerSession =
+    remember(core, agentId, draft, outbox) {
+        ComposerSession(
+            core = core,
+            agentId = agentId,
+            scope = scope,
+            draft = draft,
+            outbox = outbox,
+            connection = { live.connection },
+            state = {
+                val current = chatSession.state.value
+                ComposerChatState(current.rows.head, current.attached == ChatAttached.Live, current.rows.running)
+            },
+            onSideChat = { sideId -> container.router.push(Route.Chat(core, sideId)) },
+        )
+    }
+
+@Composable
+private fun rememberOutboxOverlay(outbox: Outbox): ChatOutboxOverlay =
+    remember(outbox.rows, outbox.unsent, outbox.sending) {
+        ChatOutboxOverlay(
+            rows = outbox.rows,
+            unsent =
+                outbox.unsent.mapValues { (_, u) ->
+                    UnsentStatus(u.state == Upload.Sending, u.state == Upload.Failed, u.problem)
+                },
+            onRetryUnsent = outbox::retry,
+            sending = outbox.sending,
+        )
+    }

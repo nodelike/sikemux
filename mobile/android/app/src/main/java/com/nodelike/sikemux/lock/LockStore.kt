@@ -85,6 +85,13 @@ class LockStore(
         openApp()
     }
 
+    fun bypassForShowcase() {
+        locked = false
+        leftAtMs = null
+        signedIn = true
+        _state.value = LockState(phase = LockPhase.Open, on = false, opened = true)
+    }
+
     suspend fun whenOpen() {
         if (_state.value.isOpen) return
         _state.first { it.isOpen }

@@ -62,6 +62,24 @@ abstract class SyncFontsTask : DefaultTask() {
     }
 }
 
+abstract class SyncShowcaseFixturesTask : DefaultTask() {
+    @get:InputDirectory
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val recordedDir: DirectoryProperty
+
+    @get:OutputDirectory
+    abstract val outputDir: DirectoryProperty
+
+    @TaskAction
+    fun sync() {
+        val target = outputDir.get().asFile.resolve("showcase")
+        target.mkdirs()
+        recordedDir.get().asFile.listFiles().orEmpty()
+            .filter { it.isFile && it.extension == "json" }
+            .forEach { file -> file.copyTo(target.resolve(file.name), overwrite = true) }
+    }
+}
+
 abstract class CheckArchitectureTask : DefaultTask() {
     @get:InputDirectory
     @get:PathSensitive(PathSensitivity.RELATIVE)
@@ -351,9 +369,22 @@ val syncFonts =
         outputDir.set(layout.buildDirectory.dir("generated/res/fonts"))
     }
 
+val syncShowcaseFixtures =
+    tasks.register<SyncShowcaseFixturesTask>("syncShowcaseFixtures") {
+        val repoRoot = layout.projectDirectory.dir("../../..")
+        recordedDir.set(repoRoot.dir("mobile/showcase/recorded"))
+        outputDir.set(layout.buildDirectory.dir("generated/assets/showcase"))
+    }
+
 androidComponents {
     onVariants { variant ->
         variant.sources.res?.addGeneratedSourceDirectory(syncFonts, SyncFontsTask::outputDir)
+        if (variant.buildType == "debug") {
+            variant.sources.assets?.addGeneratedSourceDirectory(
+                syncShowcaseFixtures,
+                SyncShowcaseFixturesTask::outputDir,
+            )
+        }
     }
 }
 
