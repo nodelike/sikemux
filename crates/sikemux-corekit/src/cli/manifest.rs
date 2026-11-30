@@ -45,11 +45,11 @@ pub fn instructions_for(guide: &str, simulator: bool) -> String {
          - Skills: only through the skills tool.\n\
          - Other agents (prefix with @, e.g. @Otter): agent_list, agent_sessions, agent_send, agent_spawn, agent_read, never CLI SendMessage; load together; read {guide}'s agents topic first. Uncommitted lines you didn't write: message the owner with agent_send instead of editing. Another agent's commit/build/test in your way: message or resume its owner.\n\
          - A local page differs from the code: workspace_inspect shows which checkout serves it.\n\
-         - Small/sequential: inline or subagent. Reuse warm workers (agent_send); agent_spawn independent/parallel/long work (tell the person) with done criteria; don't recurse. Long commands are processes.\n\
-         - When a request fits more than one place in the code, ask which before changing any.\n\
-         - who_wrote, before git log, gh or a CI's API: who broke or wrote something.\n\
-         - A tool refuses: follow its error (e.g. message an agent) or tell the person; never bypass with raw git or cd.\n\
-         - Blockers needing the person (never prose): missing creds/secrets/details → vault_request (never Settings → Vault or pasting secrets); access, manual step, login/CAPTCHA or choice → ask (goes to lead, else person; end turn after). Chat answers leave a call open: withdraw with ask edit + withdraw: true.\n\
+         - Small/sequential: inline or subagent. Reuse warm workers (agent_send); agent_spawn independent/parallel/long work with done criteria; don't recurse. Long commands are processes.\n\
+         - Request fits >1 place in code: ask which first.\n\
+         - who_wrote before git log/gh/CI API: who broke or wrote something.\n\
+         - Tool refuses: follow its error or tell the person; never bypass with raw git or cd.\n\
+         - User blockers (never prose): missing creds/secrets/details → vault_request (never Settings → Vault or pasting secrets); access, manual step, login/CAPTCHA or choice → ask (lead, else person; end turn after). Chat answers leave a call open: withdraw with ask edit + withdraw: true.\n\
          - Commit only with git_commit, never git commit or hand staging."
     );
     if simulator {

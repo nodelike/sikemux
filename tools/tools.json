@@ -2132,7 +2132,7 @@
       "name": "sign_in",
       "row": {"verb": "sign in", "kind": "think", "icon": "user", "target": ["{connectors}", "{harnesses}"]},
       "method": "plugins.signin",
-      "description": "Show a sign-in card here for connectors or agent harnesses (optionally on one of your own linked hosts).",
+      "description": "Show sign-in card for connectors or harnesses.",
       "properties": {
         "connectors": {
           "type": "array",
@@ -2163,7 +2163,7 @@
       "name": "ask",
       "row": {"verb": "ask", "kind": "think", "icon": "message", "target": ["{question}"]},
       "method": "agent.ask",
-      "description": "Ask lead, else person (never prose).",
+      "description": "Ask lead/person; no prose.",
       "properties": {
         "question": {"type": "string", "minLength": 1, "maxLength": 8192},
         "choices": {
@@ -2860,7 +2860,7 @@
       "name": "vault_request",
       "row": {"verb": "ask", "kind": "think", "icon": "message", "target": ["for {title}", "for {category}"]},
       "method": "vault.request",
-      "description": "Ask person to save creds/info to Vault.",
+      "description": "Request Vault card (no prose).",
       "properties": {
         "category": {
           "type": "string",
