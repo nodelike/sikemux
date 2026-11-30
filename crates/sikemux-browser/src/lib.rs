@@ -282,7 +282,7 @@ impl TabStall {
     }
 }
 
-/// An alert, confirm or prompt the page is blocked on until someone answers.
+/// An alert, confirm, prompt or HTTP authentication challenge the page is blocked on until answered.
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct PageDialog {
@@ -439,6 +439,10 @@ pub trait TabEvents: Send + Sync + 'static {
     fn upload(&self) -> Option<Vec<PathBuf>>;
     fn document(&self, event: DocumentEvent);
     fn health(&self, stall: Option<TabStall>);
+    /// Whether this tab surfaces HTTP Basic/Digest auth challenges instead of cancelling them.
+    fn accepts_auth_challenges(&self) -> bool {
+        true
+    }
     /// The desk currently displaying this tab, when it may differ from its owning agent.
     fn display_desk(&self) -> Option<String> {
         None

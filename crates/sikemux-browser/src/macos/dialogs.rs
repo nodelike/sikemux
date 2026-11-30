@@ -40,8 +40,46 @@ impl Drop for PendingDialog {
     }
 }
 
+enum AuthReply<'a> {
+    Use(&'a str, &'a str),
+    Cancel,
+    Abort,
+}
+
+type AuthAnswer = Box<dyn FnOnce(AuthReply<'_>)>;
+
+/// WebKit throws an Objective-C exception if an auth completion handler is dropped unanswered, so
+/// `Drop` always cancels it when a tab closes mid-challenge.
+struct PendingAuth {
+    challenge: AuthChallenge,
+    proposed_username: Option<String>,
+    answer: Option<AuthAnswer>,
+    events: Arc<dyn TabEvents>,
+}
+
+impl PendingAuth {
+    fn page_dialog(&self) -> PageDialog {
+        self.challenge.page_dialog(self.proposed_username.clone())
+    }
+
+    fn resolve(mut self, reply: AuthReply<'_>) {
+        if let Some(answer) = self.answer.take() {
+            answer(reply);
+        }
+    }
+}
+
+impl Drop for PendingAuth {
+    fn drop(&mut self) {
+        if let Some(answer) = self.answer.take() {
+            answer(AuthReply::Abort);
+        }
+    }
+}
+
 thread_local! {
     static OPEN_DIALOGS: RefCell<HashMap<String, PendingDialog>> = RefCell::new(HashMap::new());
+    static OPEN_AUTH: RefCell<HashMap<String, VecDeque<PendingAuth>>> = RefCell::new(HashMap::new());
 }
 
 define_class!(
@@ -289,6 +327,7 @@ fn hold_dialog(
         },
         message: message.to_owned(),
         default_text: default_text.clone(),
+        auth: None,
     };
     let pending = PendingDialog {
         answer: Some(Box::new(answer)),
@@ -428,6 +467,73 @@ pub fn answer_dialog(tab_id: &str, accept: bool, text: Option<&str>) -> Result<(
     let pending = OPEN_DIALOGS
         .with(|open| open.borrow_mut().remove(tab_id))
         .ok_or("this tab has no open dialog")?;
+    let next_auth = OPEN_AUTH.with(|open| {
+        open.borrow()
+            .get(tab_id)
+            .and_then(|queue| queue.front())
+            .map(|auth| (auth.events.clone(), auth.page_dialog()))
+    });
     pending.resolve(accept, text);
+    if let Some((events, dialog)) = next_auth {
+        events.dialog(Some(dialog));
+    }
     Ok(())
+}
+
+/// Resolves the tab's pending HTTP Basic/Digest auth challenge (and any queued challenges for
+/// the same protection space) with `Some((username, password))` or cancels with `None`.
+pub fn answer_auth(tab_id: &str, credentials: Option<(&str, &str)>) -> Result<(), String> {
+    let (batch, next_dialog, events) = OPEN_AUTH.with(|open| {
+        let mut open = open.borrow_mut();
+        let Some(queue) = open.get_mut(tab_id) else {
+            return Err("this tab has no open HTTP auth challenge".to_owned());
+        };
+        let Some(first) = queue.pop_front() else {
+            open.remove(tab_id);
+            return Err("this tab has no open HTTP auth challenge".to_owned());
+        };
+        let key = first.challenge.space_key();
+        let events = first.events.clone();
+        let mut batch = vec![first];
+        let mut remaining = VecDeque::new();
+        while let Some(item) = queue.pop_front() {
+            if item.challenge.space_key() == key {
+                batch.push(item);
+            } else {
+                remaining.push_back(item);
+            }
+        }
+        let next = remaining.front().map(PendingAuth::page_dialog);
+        if remaining.is_empty() {
+            open.remove(tab_id);
+        } else {
+            *queue = remaining;
+        }
+        Ok((batch, next, events))
+    })?;
+    let has_js_dialog = OPEN_DIALOGS.with(|open| open.borrow().contains_key(tab_id));
+    if !has_js_dialog {
+        events.dialog(next_dialog);
+    }
+    for item in batch {
+        match credentials {
+            Some((username, password)) => item.resolve(AuthReply::Use(username, password)),
+            None => item.resolve(AuthReply::Cancel),
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn forget(tab_id: &str) {
+    let pending_dialog = OPEN_DIALOGS.with(|open| open.borrow_mut().remove(tab_id));
+    let pending_auth = OPEN_AUTH.with(|open| open.borrow_mut().remove(tab_id));
+    if let Some(dialog) = pending_dialog {
+        dialog.resolve(false, None);
+    }
+    if let Some(queue) = pending_auth {
+        if let Some(first) = queue.front() {
+            first.events.dialog(None);
+        }
+        drop(queue);
+    }
 }
