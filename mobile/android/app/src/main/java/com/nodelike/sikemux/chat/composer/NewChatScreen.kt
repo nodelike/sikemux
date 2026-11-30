@@ -18,6 +18,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -124,7 +125,8 @@ fun NewChatScreen(
     val agentLabel = launcher?.let { l -> snapshot.catalog.firstOrNull { it.type == l.provider }?.label ?: l.provider }
     var sheet by rememberSaveable { mutableStateOf<NewChatSheet?>(null) }
     val blocked = blockedBy(snapshot, project)
-    val sendable = state.written && launcher != null && project != null && snapshot.isOpen && !state.starting
+    val written by remember(state) { derivedStateOf { state.written } }
+    val sendable = written && launcher != null && project != null && snapshot.isOpen && !state.starting
 
     NewChatEffects(live, state, launcher, project, snapshot.isOpen)
 
@@ -200,7 +202,7 @@ private fun NewChatEffects(
         snapshotFlow { Triple(state.draft.text, state.attachments.map { it.id }, state.chips.map { it.uri }) }
             .collectLatest {
                 delay(KEEP_AFTER_MS)
-                state.keep()
+                state.keepAsync()
             }
     }
     DisposableEffect(state) { onDispose { state.keep() } }

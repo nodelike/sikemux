@@ -68,12 +68,13 @@ data class NewChatStarted(
 class NewChatState(
     val core: String,
     private val scope: CoroutineScope,
-    private val drafts: DraftStore,
+    internal val drafts: DraftStore,
     private val connection: () -> ConnectionInterface?,
 ) {
     var draft by mutableStateOf(TextFieldValue(""))
     var externalVersion by mutableIntStateOf(0)
         private set
+    internal var onExternalEdit: ((TextFieldValue) -> Unit)? = null
     var attachments by mutableStateOf(emptyList<Attachment>())
     var chips by mutableStateOf(emptyList<ChatContext>())
     var projectId by mutableStateOf<String?>(null)
@@ -95,7 +96,7 @@ class NewChatState(
     private var flipped by mutableStateOf<Pair<String, Boolean>?>(null)
     private val chosenConfig = mutableStateMapOf<String, String>()
 
-    private val keptKey get() = "$core:new"
+    internal val keptKey get() = "$core:new"
 
     val starting: Boolean get() = sending != null
 
@@ -130,6 +131,7 @@ class NewChatState(
     fun write(value: TextFieldValue) {
         draft = value
         externalVersion += 1
+        onExternalEdit?.invoke(value)
     }
 
     fun pickAgent(
@@ -345,4 +347,20 @@ fun NewChatState.syncFromField(
 ) {
     if (draft.text == text && draft.selection == selection) return
     draft = TextFieldValue(text, selection)
+}
+
+fun NewChatState.syncSelection(selection: TextRange) {
+    if (draft.selection == selection) return
+    draft = draft.copy(selection = selection)
+}
+
+internal suspend fun NewChatState.keepAsync() {
+    if (sending != null) return
+    val key = keptKey
+    if (!written) {
+        withContext(Dispatchers.IO) { drafts.clear(key) }
+        return
+    }
+    val snapshot = UnsavedDraft(draft.text, attachments, chips, emptyList(), emptyMap())
+    withContext(Dispatchers.IO) { drafts.save(key, snapshot) }
 }

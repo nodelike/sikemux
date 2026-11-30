@@ -22,15 +22,16 @@ import androidx.compose.foundation.text.input.TextFieldBuffer
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.FocusRequester
@@ -127,29 +128,41 @@ private fun shownRanges(pills: List<Pill>): List<IntRange> {
 }
 
 // Shows each chip in the draft by its words, such as `Image 1` for `[Image #1]`, so the caret steps over it whole.
-private class PillOutput(
-    private val text: String,
-    private val pills: List<Pill>,
+// Held as one stable instance per draft so BasicTextField never rebuilds TransformedTextFieldState or restarts the IME
+// on keystrokes; Compose's derivedStateOf tracks reads of draft.text and draft.tokens inside transformOutput().
+internal class PillOutput(
+    private val draft: ComposerDraft,
 ) : OutputTransformation {
     override fun TextFieldBuffer.transformOutput() {
-        if (length != text.length || asCharSequence().toString() != text) return
-        pills.asReversed().forEach { replace(it.start, it.end, it.shown) }
+        val tokens = draft.tokens
+        if (tokens.isEmpty()) return
+        val current = asCharSequence().toString()
+        if (current != draft.text) return
+        pillsOf(current, tokens).asReversed().forEach { replace(it.start, it.end, it.shown) }
     }
+
+    override fun equals(other: Any?): Boolean = other is PillOutput && other.draft === draft
+
+    override fun hashCode(): Int = System.identityHashCode(draft)
 }
 
 // Hands each edit the person makes to the draft, which may take a whole chip out when part of it was cut.
-private class DraftInput(
-    private val draft: () -> ComposerDraft,
+internal class DraftInput(
+    private val draft: ComposerDraft,
 ) : InputTransformation {
     override fun TextFieldBuffer.transformInput() {
         val typed = asCharSequence().toString()
-        val kept = draft().syncFromField(typed)
+        val kept = draft.syncFromField(typed)
         if (kept == typed) return
         var same = 0
         while (same < kept.length && same < typed.length && kept[same] == typed[same]) same++
         replace(0, length, kept)
         selection = TextRange(same)
     }
+
+    override fun equals(other: Any?): Boolean = other is DraftInput && other.draft === draft
+
+    override fun hashCode(): Int = System.identityHashCode(draft)
 }
 
 private fun DrawScope.drawPills(
@@ -198,25 +211,27 @@ fun ComposerInput(
     val field = remember(draft) { TextFieldState(draft.text) }
     val scroll = rememberScrollState()
     val focusManager = LocalFocusManager.current
-    val current by rememberUpdatedState(draft)
-    val input = remember { DraftInput { current } }
+    val input = remember(draft) { DraftInput(draft) }
+    val output = remember(draft) { PillOutput(draft) }
     var layout by remember { mutableStateOf<(() -> TextLayoutResult?)?>(null) }
-    val text = draft.text
-    val pills = remember(text, draft.tokens) { pillsOf(text, draft.tokens) }
-    val ranges = remember(pills) { shownRanges(pills) }
-    val output = remember(text, pills) { if (pills.isEmpty()) null else PillOutput(text, pills) }
+    val rangesState = remember(draft) { derivedStateOf { shownRanges(pillsOf(draft.text, draft.tokens)) } }
+    val empty by remember(field) { derivedStateOf { field.text.isEmpty() } }
     focus.state = field
     focus.release = { focusManager.clearFocus() }
 
-    LaunchedEffect(draft, field) {
-        snapshotFlow { draft.externalVersion }.collect {
-            val next = draft.text
+    DisposableEffect(draft, field) {
+        val sync: (String, Int?) -> Unit = { next, caret ->
             if (field.text.toString() != next) {
                 field.edit {
                     replace(0, length, next)
-                    selection = TextRange(length)
+                    selection = TextRange((caret ?: length).coerceIn(0, length))
                 }
             }
+        }
+        sync(draft.text, draft.externalCaret)
+        draft.onExternalEdit = sync
+        onDispose {
+            if (draft.onExternalEdit === sync) draft.onExternalEdit = null
         }
     }
     LaunchedEffect(focusOnShow) { if (focusOnShow) focus.request() }
@@ -242,10 +257,11 @@ fun ComposerInput(
                 Box(
                     Modifier.matchParentSize().drawBehind {
                         val result = layout?.invoke() ?: return@drawBehind
+                        val ranges = rangesState.value
                         if (ranges.isNotEmpty()) drawPills(result, ranges, palette.active, scroll.value.toFloat())
                     },
                 )
-                if (field.text.isEmpty()) Text(placeholder, style = style.copy(color = palette.inkFaint), maxLines = 1)
+                if (empty) Text(placeholder, style = style.copy(color = palette.inkFaint), maxLines = 1)
                 inner()
             }
         },

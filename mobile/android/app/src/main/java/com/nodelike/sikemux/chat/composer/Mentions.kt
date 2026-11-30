@@ -94,6 +94,11 @@ object Mentions {
             tail++
         }
         var removedEnd = before.length - tail
+        if (start == removedEnd) {
+            val shifted = insertionStartBeforeToken(before, after, start, tokens)
+            start = shifted
+            removedEnd = shifted
+        }
         var text = after
         val cut = tokens.filter { it.end > start && it.start < removedEnd }
         if (cut.isNotEmpty() && after.length - tail == start) {
@@ -111,6 +116,19 @@ object Mentions {
                 }
             }
         return Edited(text, kept)
+    }
+
+    private fun insertionStartBeforeToken(
+        before: String,
+        after: String,
+        start: Int,
+        tokens: List<TextToken>,
+    ): Int {
+        val inserted = after.length - before.length
+        if (inserted <= 0) return start
+        val spanned = tokens.firstOrNull { it.start < start && it.end > start } ?: return start
+        val intact = after.regionMatches(spanned.start + inserted, before, spanned.start, spanned.end - spanned.start)
+        return if (intact) spanned.start else start
     }
 
     // The chips a draft from the host holds, whose places it counts in UTF-8 bytes; one that no longer fits its text

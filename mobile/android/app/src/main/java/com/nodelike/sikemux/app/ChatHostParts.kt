@@ -12,6 +12,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
@@ -62,7 +64,7 @@ internal fun ChatComposerArea(
     onRecent: (() -> Unit)? = null,
 ) {
     val scope = rememberCoroutineScope()
-    val stashQuery = remember(draft.text) { activeStashQuery(draft.text) }
+    val stashQuery by remember(draft) { derivedStateOf { activeStashQuery(draft.text) } }
     Column(modifier = Modifier.fillMaxWidth()) {
         if (stashedPromptId != null) {
             Box(Modifier.fillMaxWidth().padding(horizontal = 10.dp), contentAlignment = Alignment.Center) {
@@ -78,10 +80,10 @@ internal fun ChatComposerArea(
                 )
             }
         }
-        if (stashQuery != null) {
+        stashQuery?.let { query ->
             StashMenu(
                 stash = stash,
-                query = stashQuery,
+                query = query,
                 onPick = { item ->
                     draft.write(stripTrailingStashToken(draft.text))
                     composerSession.attachStash(listOf(item.id))

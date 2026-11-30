@@ -14,6 +14,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -162,7 +163,8 @@ private fun Writing(
     var adding by remember { mutableStateOf(false) }
     var configuring by remember { mutableStateOf(false) }
     var focused by remember { mutableStateOf(false) }
-    val sendable = sender.sendable
+    val sendable by remember(sender) { derivedStateOf { sender.sendable } }
+    val empty by remember(draft) { derivedStateOf { draft.text.isEmpty() } }
 
     val menus = Menus(session, mentions)
     val docked = Docked(session, chat, slots)
@@ -180,7 +182,7 @@ private fun Writing(
     Column(
         Modifier
             .fillMaxWidth()
-            .pullUp(draft.text.isEmpty() && slots.onRecent != null) {
+            .pullUp(empty && slots.onRecent != null) {
                 haptics.pullThreshold()
                 onRecent?.invoke()
             }.onFocusChanged { focused = it.hasFocus }
@@ -205,7 +207,6 @@ private fun Writing(
             focus = focus,
             onPaste = { session.attach(it, focus.caret) },
             placeholder = chat.placeholder,
-            editable = !draft.uploading,
         )
         ComposerBar(
             session = session,

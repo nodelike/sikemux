@@ -29,6 +29,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -81,16 +82,20 @@ fun ComposerAttachments(
             horizontalArrangement = Arrangement.spacedBy(7.dp),
         ) {
             lead()
-            chips.forEach { chip -> ContextChip(chip, onRemove = { onRemoveChip(chip.uri) }) }
+            chips.forEach { chip ->
+                key(chip.uri) { ContextChip(chip, onRemove = { onRemoveChip(chip.uri) }) }
+            }
             attachments.forEachIndexed { index, attachment ->
-                AttachmentTile(
-                    attachment = attachment,
-                    number = index + 1,
-                    core = core,
-                    hostFiles = hostFiles,
-                    onRemove = { onRemove(attachment.id) },
-                    onRetry = onRetry,
-                )
+                key(attachment.id) {
+                    AttachmentTile(
+                        attachment = attachment,
+                        number = index + 1,
+                        core = core,
+                        hostFiles = hostFiles,
+                        onRemove = { onRemove(attachment.id) },
+                        onRetry = onRetry,
+                    )
+                }
             }
         }
         failed.firstOrNull()?.let { first ->

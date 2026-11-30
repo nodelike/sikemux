@@ -13,10 +13,13 @@ import com.nodelike.sikemux.core.SetDraftParams
 import com.nodelike.sikemux.core.URIS
 import com.nodelike.sikemux.core.call
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import uniffi.sikemux_mobile.ConnectionInterface
 import java.io.File
 
@@ -42,10 +45,14 @@ class ComposerDraft(
     private val held: () -> ChatDraft?,
     private val live: () -> ConnectionInterface?,
 ) {
+    internal var ioDispatcher: CoroutineDispatcher = Dispatchers.IO
     var text by mutableStateOf("")
         private set
     var externalVersion by mutableIntStateOf(0)
         private set
+    internal var externalCaret: Int? = null
+        private set
+    internal var onExternalEdit: ((String, Int?) -> Unit)? = null
     var attachments by mutableStateOf(emptyList<Attachment>())
     var chips by mutableStateOf(emptyList<ChatContext>())
         private set
@@ -60,14 +67,29 @@ class ComposerDraft(
 
     val uploading: Boolean get() = attachments.any { it.upload == Upload.Sending }
 
+    private val unsaved: UnsavedDraft?
+        get() =
+            if (edits == 0) {
+                null
+            } else {
+                UnsavedDraft(
+                    text = text,
+                    attachments = attachments.filter { it.upload == null },
+                    chips = chips,
+                    tokens = Mentions.kept(text, tokens),
+                    tracked = liveTracked(),
+                    rev = rev,
+                )
+            }
+
     init {
-        store.load(key)?.let { unsaved ->
-            text = unsaved.text
-            attachments = unsaved.attachments.filter { it.path != null || File(it.uri).exists() }
-            tokens = Mentions.tokens(unsaved.text, unsaved.tokens)
-            tracked = unsaved.tracked
-            chips = unsaved.chips
-            rev = unsaved.rev
+        store.load(key)?.let { kept ->
+            text = kept.text
+            attachments = kept.attachments.filter { it.path != null || File(it.uri).exists() }
+            tokens = Mentions.tokens(kept.text, kept.tokens)
+            tracked = kept.tracked
+            chips = kept.chips
+            rev = kept.rev
             edits = 1
         }
     }
@@ -75,7 +97,7 @@ class ComposerDraft(
     fun write(next: String) {
         if (next == text) return
         applyEdit(next)
-        externalVersion += 1
+        bumpExternal()
     }
 
     // Applies an edit coming directly from the text field without triggering an async echo-back into the field.
@@ -96,6 +118,12 @@ class ComposerDraft(
         edited()
     }
 
+    private fun bumpExternal(caret: Int? = null) {
+        externalCaret = caret
+        externalVersion += 1
+        onExternalEdit?.invoke(text, caret)
+    }
+
     // Writes what was picked from the mention menu over the word from `start` that asked for it, as a chip when it
     // is one.
     fun mention(
@@ -111,7 +139,7 @@ class ComposerDraft(
         tokens = kept
         if (context != null && id == null && chips.none { it.uri == context.uri }) chips = chips + context
         text = if (written.isEmpty()) before else "$before$written "
-        externalVersion += 1
+        bumpExternal()
         edited()
     }
 
@@ -160,11 +188,12 @@ class ComposerDraft(
                 if (index > 0) start += 1
                 TextToken(start, start + tag.written.length, tag.id, tag.label).also { start = it.end }
             }
-        val next = before + lead + tags.joinToString(" ") { it.written } + trail + after
+        val inserted = lead + tags.joinToString(" ") { it.written } + trail
+        val next = before + inserted + after
         val moved = Mentions.edit(text, next, tokens).tokens
         text = next
         tokens = (moved + placed).sortedBy { it.start }
-        externalVersion += 1
+        bumpExternal(before.length + inserted.length)
     }
 
     fun removeChip(uri: String) {
@@ -177,7 +206,7 @@ class ComposerDraft(
         if (uploading) return false
         val before = text
         detach(id)
-        if (text != before) externalVersion += 1
+        if (text != before) bumpExternal()
         edited()
         return true
     }
@@ -245,7 +274,7 @@ class ComposerDraft(
         text = next
         tokens = emptyList()
         attachments = files + attachments
-        if (changed) externalVersion += 1
+        if (changed) bumpExternal()
     }
 
     // Empties the draft once the host holds it elsewhere, such as in the stash.
@@ -256,7 +285,7 @@ class ComposerDraft(
         chips = emptyList()
         tokens = emptyList()
         tracked = emptyMap()
-        if (changed) externalVersion += 1
+        if (changed) bumpExternal()
     }
 
     // Saves the draft on the host now, answering whether everything written here is saved.
@@ -273,25 +302,16 @@ class ComposerDraft(
         saving =
             scope.launch {
                 delay(REST_MS)
-                keep()
+                val snapshot = unsaved
+                if (snapshot != null) withContext(ioDispatcher) { store.save(key, snapshot) }
                 save()
             }
     }
 
     // Writes down what is not saved on the host yet, so it outlives the app quitting.
     fun keep() {
-        if (edits == 0) return
-        store.save(
-            key,
-            UnsavedDraft(
-                text = text,
-                attachments = attachments.filter { it.upload == null },
-                chips = chips,
-                tokens = Mentions.kept(text, tokens),
-                tracked = liveTracked(),
-                rev = rev,
-            ),
-        )
+        val snapshot = unsaved ?: return
+        store.save(key, snapshot)
     }
 
     // Saves the draft as the chat's own on the host, naming the revision last taken in, so the host keeps whatever it
@@ -300,6 +320,7 @@ class ComposerDraft(
         val connection = live()
         if (edits == 0 || uploading || connection == null) return
         val counted = edits
+        val seenRev = held()?.rev
         val paths = Uploads.paths(attachments)
         val liveTracked = liveTracked()
         val extra =
@@ -317,9 +338,11 @@ class ComposerDraft(
             return
         }
         if (edits != counted) return
+        val currentRev = rev
+        if (seenRev != null && (currentRev == null || seenRev > currentRev)) rev = seenRev
         edits = 0
-        store.clear(key)
         takeIn()
+        withContext(ioDispatcher) { store.clear(key) }
     }
 
     // The tags as the host names them, a picture by where the host keeps it; one not there yet stays plain words.
@@ -336,11 +359,14 @@ class ComposerDraft(
     fun takeIn() {
         if (edits != 0) return
         val host = held()
-        if (host?.rev == rev) return
+        val hostRev = host?.rev
+        val currentRev = rev
+        if (hostRev == currentRev) return
+        if (hostRev != null && currentRev != null && hostRev <= currentRev) return
         val extra = host?.extra
         val kept = attachments.mapNotNull { file -> file.path?.let { it to file } }.toMap()
         val previous = text
-        rev = host?.rev
+        rev = hostRev
         text = host?.text.orEmpty()
         tracked = extra?.tracked.orEmpty()
         chips = extra?.context.orEmpty()
@@ -353,7 +379,7 @@ class ComposerDraft(
                 val id = byPath[token.id.removePrefix(Mentions.IMAGE)]
                 if (token.id.startsWith(Mentions.IMAGE) && id != null) token.copy(id = Mentions.IMAGE + id) else token
             }
-        if (text != previous) externalVersion += 1
+        if (text != previous) bumpExternal()
     }
 
     companion object {
