@@ -7,6 +7,9 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 const ios = fileURLToPath(new URL("../ios/", import.meta.url));
+const wireGenerator = fileURLToPath(
+  new URL("../../scripts/generate-wire-types.mjs", import.meta.url),
+);
 const vector = fileURLToPath(
   new URL("../../server/protocol/vectors/push.json", import.meta.url),
 );
@@ -16,6 +19,7 @@ const swiftAvailable =
   spawnSync("xcrun", ["--find", "swiftc"]).status === 0;
 
 function openVectorInSwift() {
+  execFileSync(process.execPath, [wireGenerator], { stdio: "pipe" });
   const dir = mkdtempSync(join(tmpdir(), "sikemux-notify-"));
   try {
     const notify = readdirSync(join(ios, "Shared", "Notify")).map((name) =>
