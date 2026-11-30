@@ -163,9 +163,22 @@ fun computeVersionCode(version: String): Int {
     return major * 10_000_000 + minor * 100_000 + patch * 1_000 + (nightly ?: 999)
 }
 
-val appVersionName = providers.environmentVariable("SIKEMUX_MOBILE_VERSION").orElse("0.2.1").get()
-val appVersionCode = computeVersionCode(appVersionName)
+val appVersionName =
+    providers.gradleProperty("versionName")
+        .orElse(providers.environmentVariable("SIKEMUX_MOBILE_VERSION"))
+        .orElse("0.2.1")
+        .get()
+val appVersionCode =
+    providers.gradleProperty("versionCode").orNull?.toInt()
+        ?: computeVersionCode(appVersionName)
 val isBundleBuild = gradle.startParameter.taskNames.any { it.contains("bundle", ignoreCase = true) }
+val requestedAbis =
+    providers.gradleProperty("abiFilters").orNull
+        ?.split(",")
+        ?.map { it.trim() }
+        ?.filter { it.isNotEmpty() }
+        ?.takeIf { it.isNotEmpty() }
+        ?: listOf("arm64-v8a", "x86_64")
 
 val releaseJsonText =
     providers.fileContents(layout.projectDirectory.file("../../../server/protocol/src/release.json")).asText.get()
@@ -217,7 +230,7 @@ android {
         buildConfigField(
             "String",
             "COMMIT",
-            "\"${providers.environmentVariable("EXPO_PUBLIC_COMMIT").orElse("").get()}\"",
+            "\"${providers.environmentVariable("SIKEMUX_MOBILE_COMMIT").orElse("").get()}\"",
         )
         buildConfigField(
             "String",
@@ -227,13 +240,18 @@ android {
         buildConfigField(
             "boolean",
             "CRASH_REPORTS",
-            (providers.environmentVariable("EXPO_PUBLIC_SENTRY").orNull == "1").toString(),
+            (providers.environmentVariable("SIKEMUX_MOBILE_SENTRY").orNull == "1").toString(),
         )
         buildConfigField(
             "String",
             "SENTRY_RELEASE",
             "\"${providers.environmentVariable("SENTRY_RELEASE").orElse("").get()}\"",
         )
+        if (isBundleBuild) {
+            ndk {
+                abiFilters += requestedAbis
+            }
+        }
     }
 
     androidResources {
@@ -263,15 +281,16 @@ android {
         }
     }
 
+    val uploadKeystorePath = providers.environmentVariable("SIKEMUX_UPLOAD_KEYSTORE").orNull
+    val uploadKeystorePassword = providers.environmentVariable("SIKEMUX_UPLOAD_PASSWORD").orNull
+
     signingConfigs {
         create("upload") {
-            val keystorePath = System.getenv("SIKEMUX_UPLOAD_KEYSTORE")
-            val password = System.getenv("SIKEMUX_UPLOAD_PASSWORD")
-            if (!keystorePath.isNullOrBlank()) {
-                storeFile = file(keystorePath)
-                storePassword = password
+            if (!uploadKeystorePath.isNullOrBlank()) {
+                storeFile = file(uploadKeystorePath)
+                storePassword = uploadKeystorePassword
                 keyAlias = "upload"
-                keyPassword = password
+                keyPassword = uploadKeystorePassword
             }
         }
     }
@@ -287,8 +306,7 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
             )
-            val keystorePath = System.getenv("SIKEMUX_UPLOAD_KEYSTORE")
-            signingConfig = if (!keystorePath.isNullOrBlank()) signingConfigs.getByName("upload") else null
+            signingConfig = if (!uploadKeystorePath.isNullOrBlank()) signingConfigs.getByName("upload") else null
         }
     }
 
@@ -296,7 +314,7 @@ android {
         abi {
             isEnable = !isBundleBuild
             reset()
-            include("arm64-v8a", "x86_64")
+            include(*requestedAbis.toTypedArray())
             isUniversalApk = false
         }
     }

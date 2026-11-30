@@ -1,8 +1,8 @@
 name: Mobile CI
 
-# Checks the phone apps before their code ships: ci.yml leaves mobile/ out, and the update and release
-# workflows only run after the fact. Builds the iPhone app for the simulator, and runs the Android
-# notifications module's Kotlin tests, which nothing else does.
+# Checks the phone apps before their code ships: ci.yml leaves mobile/ out, and the release
+# workflow only runs after the fact. Builds the iPhone app for the simulator, and runs the native
+# Android app's lint, architecture, unit tests, release APK build, and 15 MiB / 16 KB ELF gate.
 on:
   push:
     branches: [main]
@@ -24,6 +24,7 @@ on:
       - "crates/sikemux-base/**"
       - "helpers/notch/Sources/NotchKit/**"
       - "helpers/notch/settings.json"
+      - "scripts/generate-android-icons.mjs"
       - "scripts/generate-notch-icons.mjs"
       - "scripts/generate-notch-sources.mjs"
       - "scripts/generate-wire-types.mjs"
@@ -49,8 +50,8 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  check:
-    name: Check the phone app and its Kotlin
+  android:
+    name: Check and build the Android app
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -63,7 +64,6 @@ jobs:
       - name: Setup pnpm
         uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5.0.0
         with:
-          package_json_file: mobile/package.json
           run_install: false
 
       - name: Setup Node
@@ -71,11 +71,24 @@ jobs:
         with:
           node-version: 22
           cache: pnpm
-          cache-dependency-path: |
-            mobile/pnpm-lock.yaml
+
+      - name: Install the codegen dependencies
+        run: pnpm install --frozen-lockfile
 
       - name: Setup Android
         uses: ./.github/actions/setup-android
+
+      - name: Ensure the pinned Android NDK is installed
+        run: |
+          ndk="$(sed -n 's/^[[:space:]]*ndkVersion = "\(.*\)"$/\1/p' mobile/android/app/build.gradle.kts)"
+          if [[ ! -d "$ANDROID_HOME/ndk/$ndk" ]]; then
+            for _ in 1 2 3; do
+              yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$ndk" >/dev/null && break
+              sleep 20
+            done
+          fi
+          test -d "$ANDROID_HOME/ndk/$ndk"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$ndk" >>"$GITHUB_ENV"
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
@@ -83,45 +96,28 @@ jobs:
           shared-key: mobile-android
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Install phone dependencies
-        working-directory: mobile
-        run: pnpm install --frozen-lockfile
+      - name: Cache Gradle
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-android-${{ hashFiles('mobile/android/gradle/wrapper/gradle-wrapper.properties', 'mobile/android/gradle/libs.versions.toml', 'mobile/android/build.gradle.kts', 'mobile/android/app/build.gradle.kts') }}
+          restore-keys: |
+            gradle-android-
 
-      # Gradle would otherwise download React Native's NDK mid-build, and that download fails often.
-      - name: Install the NDK React Native builds with
-        working-directory: mobile/app
+      - name: Build the Rust client and Android codegen
+        run: mobile/android/scripts/build-core.sh --profile mobile --abis arm64-v8a
+
+      - name: Check, test, and build the Android release APK
+        working-directory: mobile/android
         run: |
-          ndk="$(sed -n 's/^ndkVersion = "\(.*\)"$/\1/p' node_modules/react-native/gradle/libs.versions.toml)"
-          for _ in 1 2 3; do
-            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$ndk" >/dev/null && break
-            sleep 20
-          done
-          test -d "$ANDROID_HOME/ndk/$ndk"
-
-      # The app's JavaScript imports the bindings generated alongside the Rust client, and the
-      # Android project links it.
-      - name: Build the Rust client
-        working-directory: mobile
-        run: pnpm native:android:release
-
-      - name: Check the phone app
-        working-directory: mobile
-        run: pnpm check
-
-      - name: Generate the Android project
-        working-directory: mobile/app
-        run: node scripts/run.mjs prebuild android development
-
-      - name: Test the notifications module and build the widgets
-        working-directory: mobile/app/android
-        run: |
-          # The generated wrapper gives up on downloading Gradle after 10 seconds, too short from a runner.
-          sed -i 's/^networkTimeout=.*/networkTimeout=120000/' gradle/wrapper/gradle-wrapper.properties
-          # Maven Central and the plugin portal now and then answer "not found" for files they hold, and
-          # no Gradle download is cached between runs, so the build's plugins are fetched first, with retries.
           ./gradlew help --no-daemon || ./gradlew help --no-daemon --refresh-dependencies ||
             ./gradlew help --no-daemon --refresh-dependencies
-          ./gradlew :notify:testDebugUnitTest :widgets:compileDebugKotlin --no-daemon
+          ./gradlew :app:ktlintCheck :app:detekt :app:checkArchitecture :app:testProdDebugUnitTest :app:assembleProdRelease -PabiFilters=arm64-v8a --no-daemon
+
+      - name: Check APK size and 16 KB ELF alignment
+        run: node mobile/android/scripts/check-apk-size.mjs
 
   ios:
     name: Build the iPhone app
