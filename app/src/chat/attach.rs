@@ -20,7 +20,8 @@ use gpui_kit::{
 use gpui_transcript::FilePress;
 use sikemux_view::chat::{
     tracked_at, tracked_title, SentChip, SentChipKind, SentSpan, TrackedKind, AGENT_URI,
-    ARTIFACT_URI, CALL_URI, EARLIER_URI, REPLY_URI, SIDE_URI, SKILL_URI, STASH_URI, WOKEN_URI,
+    ARTIFACT_URI, CALL_URI, EARLIER_URI, ELEMENT_URI, REPLY_URI, SIDE_URI, SKILL_URI, STASH_URI,
+    WOKEN_URI,
 };
 use sikemux_view::chat::{ChatMessage, SentContext, WhyChip, WhyKind, WhyOpen, WHY_URI};
 use sikemux_wire::protocol::ChatContext;
@@ -319,7 +320,7 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if paths.is_empty() {
+        if paths.is_empty() && notes.is_empty() {
             return;
         }
         let Some(composing) = self.composing_mut(agent) else {
@@ -328,7 +329,9 @@ impl Workbench {
             held.1.extend(notes);
             return;
         };
-        composing.attach(paths, window, cx);
+        if !paths.is_empty() {
+            composing.attach(paths, window, cx);
+        }
         let attached: Vec<String> = composing
             .attachments
             .iter()
@@ -337,8 +340,35 @@ impl Workbench {
         composing.context.extend(
             notes
                 .into_iter()
-                .filter(|note| attached.contains(&note.uri)),
+                .filter(|note| !note.for_agent_only() || attached.contains(&note.uri)),
         );
+        self.typed_draft(agent, cx);
+        self.redraw_composer(agent, cx);
+    }
+
+    /// Attaches a visible context chip (such as a picked artifact DOM element) to `agent`'s composer.
+    pub(crate) fn attach_context(
+        &mut self,
+        agent: &str,
+        item: ChatContext,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(composing) = self.composing_mut(agent) else {
+            let held = self.chats.held_files.entry(agent.to_owned()).or_default();
+            held.1.push(item);
+            return;
+        };
+        if !composing
+            .context
+            .iter()
+            .any(|held| held.title == item.title && held.text == item.text)
+        {
+            composing.context.push(item);
+        }
+        composing
+            .draft
+            .update(cx, |draft, cx| draft.focus(window, cx));
         self.typed_draft(agent, cx);
         self.redraw_composer(agent, cx);
     }
@@ -1723,6 +1753,7 @@ pub(crate) fn context_chip(
         ),
         None if uri.starts_with(EARLIER_URI) => (Icon::Message, title.to_owned()),
         None if uri.starts_with(ARTIFACT_URI) => (Icon::Presentation, title.to_owned()),
+        None if uri.starts_with(ELEMENT_URI) => (Icon::Focus, title.to_owned()),
         None if uri.starts_with(CALL_URI) => (Icon::Bell, title.to_owned()),
         None if uri.starts_with(STASH_URI) => (Icon::Text, title.to_owned()),
         None if uri.starts_with(SIDE_URI) => (Icon::Message, title.to_owned()),
@@ -1737,7 +1768,10 @@ pub(crate) fn context_chip(
         None if title.is_empty() => (Icon::File, uri.to_owned()),
         None => (Icon::File, title.to_owned()),
     };
-    let tooltip = match uri.starts_with(ARTIFACT_URI) || uri.starts_with(CALL_URI) {
+    let tooltip = match uri.starts_with(ARTIFACT_URI)
+        || uri.starts_with(CALL_URI)
+        || uri.starts_with(ELEMENT_URI)
+    {
         true => title.clone(),
         false => uri.to_owned(),
     };

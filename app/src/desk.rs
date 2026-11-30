@@ -418,8 +418,14 @@ pub(crate) enum Heard {
     Acting(String),
     Snipped(sikemux_browser::snip::Snip),
     SnipEnded(String),
-    /// A click in snip mode on `agent`'s page, with the note written on it.
+    /// A click in snip/pin mode on `agent`'s page, with the note written on it.
     Pinned(String, String, serde_json::Value),
+    /// A numbered draft pin added to `agent`'s review batch without firing a turn yet.
+    DraftPinned(String, String, serde_json::Value),
+    /// An element picked from `agent`'s page to attach as a chip in the composer.
+    ElementPicked(String, String, serde_json::Value),
+    /// A lightweight direct DOM edit made on `agent`'s preview.
+    DomEdited(String, String, serde_json::Value),
     PinAnswered(sikemux_browser::pins::PinAnswer),
     BlindFill {
         agent: String,
@@ -1267,6 +1273,11 @@ impl Workbench {
                 self.show_pins(cx);
             }
             Heard::Pinned(agent, tab, pin) => self.pinned(&agent, tab, pin, cx),
+            Heard::DraftPinned(agent, tab, pin) => self.draft_pinned(&agent, tab, pin, cx),
+            Heard::ElementPicked(agent, tab, element) => {
+                self.element_picked(&agent, tab, element, window, cx)
+            }
+            Heard::DomEdited(agent, tab, edit) => self.dom_edited(&agent, tab, edit, cx),
             Heard::PinAnswered(answer) => self.pin_answered(answer, cx),
             Heard::Snipped(snip) => self.snipped(snip, window, cx),
             Heard::SnipEnded(agent) => self.snip_ended(&agent, cx),
@@ -2451,6 +2462,201 @@ impl Workbench {
         (self.stored_desk_kind(&agent, cx) == DeskKind::Pages).then_some(agent)
     }
 
+    pub(crate) fn set_desk_zoom(
+        &mut self,
+        owner: &str,
+        tab_id: &str,
+        zoom: f64,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(engine) = self.desks.read(cx).engine.clone() else {
+            return;
+        };
+        engine.set_zoom(owner, tab_id, zoom);
+        self.parts.redraw_stage(cx);
+    }
+
+    pub(crate) fn step_desk_zoom(
+        &mut self,
+        owner: &str,
+        tab_id: &str,
+        delta: f64,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(engine) = self.desks.read(cx).engine.clone() else {
+            return;
+        };
+        let current = engine.zoom(owner, tab_id);
+        engine.set_zoom(owner, tab_id, current + delta);
+        self.parts.redraw_stage(cx);
+    }
+
+    pub(crate) fn fit_desk_zoom(&mut self, owner: &str, tab_id: &str, cx: &mut Context<Self>) {
+        let Some(engine) = self.desks.read(cx).engine.clone() else {
+            return;
+        };
+        let (owner, tab_id) = (owner.to_owned(), tab_id.to_owned());
+        cx.spawn(async move |bench, cx| {
+            let result = run(async move { engine.fit_zoom(&owner, &tab_id).await }).await;
+            let _ = bench.update(cx, |bench, cx| {
+                if let Some(Err(error)) = result {
+                    bench.notify(toast::error(error), cx);
+                }
+                bench.parts.redraw_stage(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Zooms the focused desk page when Cmd+=/Cmd+-/Cmd+0 is pressed while a browser/artifact
+    /// pane holds keyboard focus.
+    pub(crate) fn zoom_focused_desk_page(
+        &mut self,
+        grow: Option<bool>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(agent) = self.focused_desk(window, cx) else {
+            return false;
+        };
+        if self.stored_desk_kind(&agent, cx) != DeskKind::Pages {
+            return false;
+        }
+        let target = {
+            let desks = self.desks.read(cx);
+            desks.displayed_page(&agent).map(|displayed| {
+                (
+                    displayed.owner(&agent).to_owned(),
+                    displayed.tab().id.clone(),
+                )
+            })
+        };
+        let Some((owner, tab_id)) = target else {
+            return false;
+        };
+        match grow {
+            Some(true) => self.step_desk_zoom(&owner, &tab_id, 0.15, cx),
+            Some(false) => self.step_desk_zoom(&owner, &tab_id, -0.15, cx),
+            None => self.set_desk_zoom(&owner, &tab_id, 1.0, cx),
+        }
+        true
+    }
+
+    pub(crate) fn export_desk_png(
+        &mut self,
+        owner: &str,
+        tab_id: &str,
+        title: &str,
+        full_page: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(engine) = self.desks.read(cx).engine.clone() else {
+            return;
+        };
+        let folder = default_export_folder();
+        let suggested = format!("{}.png", safe_export_stem(title));
+        let picked = cx.prompt_for_new_path(&folder, Some(&suggested));
+        let (owner, tab_id) = (owner.to_owned(), tab_id.to_owned());
+        let bench = cx.weak_entity();
+        cx.spawn(async move |_, cx| {
+            let Ok(Ok(Some(path))) = picked.await else {
+                return;
+            };
+            let captured = run(async move { engine.export_png(&owner, &tab_id, full_page).await })
+                .await
+                .unwrap_or_else(|| Err("PNG export did not run".into()));
+            let written = captured.and_then(|bytes| {
+                std::fs::write(&path, bytes)
+                    .map(|()| path)
+                    .map_err(|error| format!("Could not save PNG: {error}"))
+            });
+            cx.update(|cx| {
+                let note = match written {
+                    Ok(path) => {
+                        let name = path
+                            .file_name()
+                            .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                        toast::success(t!("Saved {name}", name = name))
+                    }
+                    Err(error) => toast::error(error),
+                };
+                toast::show(&bench, note, cx);
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn copy_desk_png(
+        &mut self,
+        owner: &str,
+        tab_id: &str,
+        full_page: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(engine) = self.desks.read(cx).engine.clone() else {
+            return;
+        };
+        let (owner, tab_id) = (owner.to_owned(), tab_id.to_owned());
+        let bench = cx.weak_entity();
+        cx.spawn(async move |_, cx| {
+            let captured = run(async move { engine.export_png(&owner, &tab_id, full_page).await })
+                .await
+                .unwrap_or_else(|| Err("PNG capture did not run".into()));
+            cx.update(|cx| match captured {
+                Ok(bytes) => {
+                    let image = gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Png, bytes);
+                    cx.write_to_clipboard(ClipboardItem::new_image(&image));
+                    toast::show(&bench, toast::success(t!("Copied PNG to clipboard")), cx);
+                }
+                Err(error) => toast::show(&bench, toast::error(error), cx),
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn export_desk_pdf(
+        &mut self,
+        owner: &str,
+        tab_id: &str,
+        title: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(engine) = self.desks.read(cx).engine.clone() else {
+            return;
+        };
+        let folder = default_export_folder();
+        let suggested = format!("{}.pdf", safe_export_stem(title));
+        let picked = cx.prompt_for_new_path(&folder, Some(&suggested));
+        let (owner, tab_id) = (owner.to_owned(), tab_id.to_owned());
+        let bench = cx.weak_entity();
+        cx.spawn(async move |_, cx| {
+            let Ok(Ok(Some(path))) = picked.await else {
+                return;
+            };
+            let captured = run(async move { engine.export_pdf(&owner, &tab_id).await })
+                .await
+                .unwrap_or_else(|| Err("PDF export did not run".into()));
+            let written = captured.and_then(|bytes| {
+                std::fs::write(&path, bytes)
+                    .map(|()| path)
+                    .map_err(|error| format!("Could not save PDF: {error}"))
+            });
+            cx.update(|cx| {
+                let note = match written {
+                    Ok(path) => {
+                        let name = path
+                            .file_name()
+                            .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                        toast::success(t!("Saved {name}", name = name))
+                    }
+                    Err(error) => toast::error(error),
+                };
+                toast::show(&bench, note, cx);
+            });
+        })
+        .detach();
+    }
+
     /// The file the front agent's desk shows, while it is open on its pages.
     pub(crate) fn desk_file(&self, cx: &App) -> Option<PathBuf> {
         match self.desks.read(cx).front.get(&self.front_pages(cx)?)? {
@@ -3300,6 +3506,42 @@ fn snip_toggle(bench: &Workbench, agent: &str, cx: &Context<Workbench>) -> IconB
         }))
 }
 
+fn default_export_folder() -> PathBuf {
+    if let Some(home) = crate::ui::path::this_home() {
+        let desktop = PathBuf::from(&home).join("Desktop");
+        if desktop.is_dir() {
+            return desktop;
+        }
+        return PathBuf::from(home);
+    }
+    PathBuf::from(".")
+}
+
+fn safe_export_stem(title: &str) -> String {
+    let cleaned: String = title
+        .trim()
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == ' ' {
+                ch
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let compact = cleaned
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join("-")
+        .trim_matches('-')
+        .to_lowercase();
+    if compact.is_empty() {
+        "artifact".to_owned()
+    } else {
+        compact.chars().take(60).collect()
+    }
+}
+
 /// What the address bar shows for a page: a local file as its path, a blank page as nothing.
 fn shown_address(tab: &sikemux_browser::BrowserTab) -> String {
     if let Some(path) = &tab.local_file {
@@ -4135,6 +4377,7 @@ fn pages_desk(
                     id,
                     title,
                     group,
+                    owner: front_owner.to_owned(),
                     tab_id,
                     asked_call_id: asked.map(|call| call.id),
                 },

@@ -8,18 +8,22 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use base64::Engine as _;
-use gpui_kit::{Context, Hsla};
+use gpui_kit::{App, Context, Hsla, Window};
 use serde_json::{json, Value};
+use sikemux_base::pages::page_id_of;
 use sikemux_browser::pins::{self, PinAnswer};
+use sikemux_browser::snip;
 use sikemux_browser::{BrowserManager, BrowserTab};
 use sikemux_calls::call;
+use sikemux_view::chat::ELEMENT_URI;
 use sikemux_view::pins::{
-    Pin, PinAfterParams, PinBy, PinNoteParams, PinParams, PinPictureParams, PinState,
-    PlacePinParams,
+    Pin, PinAfterParams, PinBy, PinDomEdit, PinNoteParams, PinParams, PinPictureParams, PinState,
+    PlacePinParams, PlacePinsParams,
 };
+use sikemux_wire::protocol::ChatContext;
 use tokio::sync::mpsc;
 
-use super::Heard;
+use super::{Desks, Heard};
 use crate::theme::Tokens;
 use crate::toast;
 use crate::workbench::Workbench;
@@ -32,6 +36,33 @@ const KEPT_PICTURES: usize = 16;
 /// How long a picture the core did not give waits before it is asked for again.
 const ASK_AGAIN: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// A numbered draft pin queued in a review batch before sending to the agent.
+#[derive(Clone, Debug)]
+pub(crate) struct DraftPin {
+    pub(crate) id: String,
+    pub(crate) url: String,
+    pub(crate) title: String,
+    pub(crate) artifact_group: Option<(String, String)>,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) label: String,
+    pub(crate) selector: String,
+    pub(crate) html: String,
+    pub(crate) note: String,
+    pub(crate) before: Option<String>,
+}
+
+/// A lightweight direct DOM edit queued for handoff.
+#[derive(Clone, Debug)]
+pub(crate) struct DraftEdit {
+    pub(crate) url: String,
+    pub(crate) title: String,
+    pub(crate) artifact_group: Option<(String, String)>,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) edit: PinDomEdit,
+}
+
 /// What the desks keep of the pins they draw.
 #[derive(Default)]
 pub(crate) struct PinsShown {
@@ -42,14 +73,30 @@ pub(crate) struct PinsShown {
     /// Answered pins whose after picture is being taken.
     taking: HashSet<String>,
     pictures: Pictures,
+    /// Queued multi-pin review drafts per agent desk.
+    drafts: HashMap<String, Vec<DraftPin>>,
+    /// Queued direct DOM edits per agent desk.
+    edits: HashMap<String, Vec<DraftEdit>>,
 }
 
 impl PinsShown {
     pub(crate) fn forget(&mut self, agent: &str) {
         self.told.remove(agent);
+        self.drafts.remove(agent);
+        self.edits.remove(agent);
         if let Some(on) = self.waits.remove(agent) {
             on.store(false, Ordering::Relaxed);
         }
+    }
+}
+
+impl Desks {
+    pub(crate) fn draft_pin_count(&self, agent: &str) -> usize {
+        self.pins_shown.drafts.get(agent).map_or(0, Vec::len)
+    }
+
+    pub(crate) fn draft_edit_count(&self, agent: &str) -> usize {
+        self.pins_shown.edits.get(agent).map_or(0, Vec::len)
     }
 }
 
@@ -104,6 +151,35 @@ fn page_of(url: &str) -> &str {
     url.split(['?', '#']).next().unwrap_or(url)
 }
 
+/// Resolves the canonical `(agent_id, title)` artifact group of `tab`, if it shows an artifact.
+fn artifact_group_of(bench: &Workbench, tab: &BrowserTab) -> Option<(String, String)> {
+    if let Some(group) = tab
+        .artifact_group
+        .as_ref()
+        .filter(|(agent, title)| !agent.is_empty() && !title.is_empty())
+    {
+        return Some(group.clone());
+    }
+    let id = page_id_of(tab.local_file.as_deref()?)?;
+    let page = bench.pages.page(id)?;
+    (!page.agent_id.is_empty() && !page.title.is_empty())
+        .then(|| (page.agent_id.clone(), page.title.clone()))
+}
+
+fn matches_tab(
+    pin_group: &Option<(String, String)>,
+    pin_url: &str,
+    front_group: &Option<(String, String)>,
+    front_url: &str,
+) -> bool {
+    if let (Some(a), Some(b)) = (pin_group, front_group) {
+        if a == b {
+            return true;
+        }
+    }
+    page_of(pin_url) == page_of(front_url)
+}
+
 /// What decides how a pin is drawn, so a page is told again only when one of these moves.
 fn key_of(pin: &Pin, pictures: &Pictures) -> String {
     let has = |id: &Option<String>| id.as_ref().is_some_and(|id| pictures.data.contains_key(id));
@@ -140,6 +216,7 @@ fn drawn(pin: &Pin, pictures: &mut Pictures) -> Value {
     let mut data = |id: &Option<String>| answered.then(|| pictures.get(id.as_deref()?)).flatten();
     json!({
         "id": pin.id,
+        "label": pin.label,
         "selector": pin.selector,
         "state": if answered { "answered" } else { "open" },
         "reopened": pin.reopened,
@@ -196,7 +273,14 @@ impl Workbench {
         let Some(view) = self.this_view() else {
             return;
         };
-        if view.pins.is_empty() && self.desks.read(cx).pins_shown.told.is_empty() {
+        let has_drafts = self
+            .desks
+            .read(cx)
+            .pins_shown
+            .drafts
+            .values()
+            .any(|list| !list.is_empty());
+        if view.pins.is_empty() && !has_drafts && self.desks.read(cx).pins_shown.told.is_empty() {
             return;
         }
         let pins: Vec<Pin> = view.pins.clone();
@@ -221,11 +305,15 @@ impl Workbench {
                     .update(cx, |desks, _| desks.pins_shown.told.remove(&agent));
                 continue;
             };
+            let front_group = artifact_group_of(self, &front);
             let to = self
                 .agent_by_id(&agent)
                 .and_then(|row| row.handle().map(|name| format!("@{name}")));
             let mine: Vec<&Pin> = (pins.iter())
-                .filter(|pin| pin.agent_id == agent && page_of(&pin.url) == page_of(&front.url))
+                .filter(|pin| {
+                    pin.agent_id == agent
+                        && matches_tab(&pin.artifact_group, &pin.url, &front_group, &front.url)
+                })
                 .collect();
             let wanted: Vec<String> = (mine.iter())
                 .filter(|pin| pin.state == PinState::Answered)
@@ -235,17 +323,51 @@ impl Workbench {
                 in_sight.insert(id.clone());
                 self.fetch_pin_picture(id, cx);
             }
-            let told = self.desks.update(cx, |desks, _| {
+            let (told, has_any_pins) = self.desks.update(cx, |desks, _| {
                 let shown = &mut desks.pins_shown;
-                let mut key = format!("{}|{}|{to:?}", front.id, page_of(&front.url));
+                let draft_mine: Vec<(usize, &DraftPin)> = shown
+                    .drafts
+                    .get(&agent)
+                    .into_iter()
+                    .flatten()
+                    .filter(|draft| {
+                        matches_tab(&draft.artifact_group, &draft.url, &front_group, &front.url)
+                    })
+                    .enumerate()
+                    .map(|(idx, draft)| (idx + 1, draft))
+                    .collect();
+                let has_any = !mine.is_empty() || !draft_mine.is_empty();
+                let mut key = format!(
+                    "{}|{}|{front_group:?}|{to:?}",
+                    front.id,
+                    page_of(&front.url)
+                );
                 for pin in &mine {
                     key.push('|');
                     key.push_str(&key_of(pin, &shown.pictures));
                 }
+                for (num, draft) in &draft_mine {
+                    key.push_str(&format!(
+                        "|d:{num}:{}:{}:{}",
+                        draft.id, draft.selector, draft.note
+                    ));
+                }
                 if shown.told.get(&agent) == Some(&key) {
-                    return None;
+                    return (None, has_any);
                 }
                 shown.told.insert(agent.clone(), key);
+                let draft_values: Vec<Value> = draft_mine
+                    .iter()
+                    .map(|(num, draft)| {
+                        json!({
+                            "id": draft.id,
+                            "number": num,
+                            "selector": draft.selector,
+                            "label": draft.label,
+                            "note": draft.note,
+                        })
+                    })
+                    .collect();
                 let list: Vec<Value> = (mine.iter())
                     .map(|pin| drawn(pin, &mut shown.pictures))
                     .collect();
@@ -257,15 +379,18 @@ impl Workbench {
                     &hex(t.border),
                     to.as_deref(),
                 );
-                Some((Value::Array(list), look))
+                (
+                    Some((Value::Array(list), look, Value::Array(draft_values))),
+                    has_any,
+                )
             });
-            if let Some((list, look)) = told {
+            if let Some((list, look, drafts)) = told {
                 let (engine, agent) = (engine.clone(), agent.clone());
                 super::spawn(async move {
-                    let _ = pins::show(&engine, &agent, &list, &look).await;
+                    let _ = pins::show(&engine, &agent, &list, &look, &drafts).await;
                 });
             }
-            self.keep_pin_wait(&agent, !mine.is_empty(), &engine, cx);
+            self.keep_pin_wait(&agent, has_any_pins, &engine, cx);
             for pin in mine.iter().filter(|pin| {
                 pin.state == PinState::Answered && pin.after.is_none() && pin.after_by_hand
             }) {
@@ -429,8 +554,368 @@ impl Workbench {
         .detach();
     }
 
-    /// The person clicked an element in snip mode and wrote a note: a picture of the spot is
-    /// taken from their own tab, and the pin goes to the desk's agent.
+    fn active_artifact_group(
+        &self,
+        agent: &str,
+        tab_id: &str,
+        cx: &App,
+    ) -> Option<(String, String)> {
+        let desks = self.desks.read(cx);
+        let tab = desks
+            .live_tab(agent, tab_id)
+            .or_else(|| desks.displayed_page(agent).map(|p| p.tab()))?;
+        artifact_group_of(self, tab)
+    }
+
+    /// Adds a numbered draft pin to `agent`'s review batch without immediately firing a turn.
+    pub(crate) fn draft_pinned(
+        &mut self,
+        agent: &str,
+        tab_id: String,
+        pin: Value,
+        cx: &mut Context<Self>,
+    ) {
+        let text = |key: &str| {
+            (pin.get(key).and_then(Value::as_str))
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let size = |key: &str| {
+            (pin.get("viewport").and_then(|viewport| viewport.get(key)))
+                .and_then(Value::as_f64)
+                .unwrap_or(0.)
+                .round() as u32
+        };
+        let note = text("note");
+        if note.trim().is_empty() {
+            return;
+        }
+        let artifact_group = self.active_artifact_group(agent, &tab_id, cx);
+        let id = format!("draft-{}", uuid::Uuid::new_v4().simple());
+        let draft = DraftPin {
+            id: id.clone(),
+            url: text("url"),
+            title: text("page"),
+            artifact_group,
+            width: size("width"),
+            height: size("height"),
+            label: text("label"),
+            selector: text("selector"),
+            html: text("html"),
+            note,
+            before: None,
+        };
+        let count = self.desks.update(cx, |desks, cx| {
+            let list = desks.pins_shown.drafts.entry(agent.to_owned()).or_default();
+            list.push(draft);
+            let len = list.len();
+            cx.notify();
+            len
+        });
+        self.show_pins(cx);
+        self.parts.redraw_stage(cx);
+        self.notify(
+            toast::info(t!(
+                "Added pin #{count} — click Send when ready",
+                count = count
+            )),
+            cx,
+        );
+        if let Some(engine) = self.desks.read(cx).engine.clone() {
+            let (owner, area) = (
+                agent.to_owned(),
+                pin.get("rect").cloned().unwrap_or_default(),
+            );
+            cx.spawn(async move |bench, cx| {
+                let spot_owner = owner.clone();
+                let taken = super::run(async move {
+                    pins::spot(&engine, &spot_owner, tab_id, &area).await.ok()
+                })
+                .await
+                .flatten()
+                .map(|jpeg| encoded(&jpeg));
+                if let Some(before) = taken {
+                    let _ = bench.update(cx, |bench, cx| {
+                        bench.desks.update(cx, |desks, _| {
+                            if let Some(list) = desks.pins_shown.drafts.get_mut(&owner) {
+                                if let Some(item) = list.iter_mut().find(|item| item.id == id) {
+                                    item.before = Some(before);
+                                }
+                            }
+                        });
+                    });
+                }
+            })
+            .detach();
+        }
+    }
+
+    /// Records a lightweight direct DOM edit (inline text or hide) on `agent`'s active preview.
+    pub(crate) fn dom_edited(
+        &mut self,
+        agent: &str,
+        tab_id: String,
+        edit: Value,
+        cx: &mut Context<Self>,
+    ) {
+        let text = |key: &str| {
+            (edit.get(key).and_then(Value::as_str))
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let size = |key: &str| {
+            (edit.get("viewport").and_then(|viewport| viewport.get(key)))
+                .and_then(Value::as_f64)
+                .unwrap_or(0.)
+                .round() as u32
+        };
+        let kind = text("kind");
+        let selector = text("selector");
+        if kind.is_empty() || selector.is_empty() {
+            return;
+        }
+        let label = text("label");
+        let artifact_group = self.active_artifact_group(agent, &tab_id, cx);
+        let entry = DraftEdit {
+            url: text("url"),
+            title: text("page"),
+            artifact_group,
+            width: size("width"),
+            height: size("height"),
+            edit: PinDomEdit {
+                kind: kind.clone(),
+                selector: selector.clone(),
+                label: label.clone(),
+                before: text("before"),
+                after: text("after"),
+                html: text("html"),
+            },
+        };
+        let count = self.desks.update(cx, |desks, cx| {
+            let list = desks.pins_shown.edits.entry(agent.to_owned()).or_default();
+            if let Some(existing) = list
+                .iter_mut()
+                .find(|item| item.edit.selector == selector && item.edit.kind == kind)
+            {
+                existing.edit.after = entry.edit.after;
+                existing.edit.html = entry.edit.html;
+            } else {
+                list.push(entry);
+            }
+            let len = list.len();
+            cx.notify();
+            len
+        });
+        self.parts.redraw_stage(cx);
+        let what = if kind == "hide" {
+            t!(
+                "Hid {label} ({count} pending)",
+                label = label,
+                count = count
+            )
+        } else {
+            t!(
+                "Edited {label} ({count} pending)",
+                label = label,
+                count = count
+            )
+        };
+        self.notify(toast::info(what), cx);
+    }
+
+    /// Attaches a picked artifact/page DOM element as a crisp chip in the agent's composer.
+    pub(crate) fn element_picked(
+        &mut self,
+        agent: &str,
+        _tab_id: String,
+        element: Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let text = |key: &str| {
+            (element.get(key).and_then(Value::as_str))
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let num = |pointer: &str| {
+            element
+                .pointer(pointer)
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0)
+                .round() as i64
+        };
+        let tag = text("tag");
+        let label = text("label");
+        let snippet = text("text");
+        let selector = text("selector");
+        let html = text("html");
+        let page = text("page");
+        let url = text("url");
+        let title_label = if !label.is_empty() && label != tag {
+            format!("<{tag}> {label}")
+        } else if !snippet.is_empty() {
+            format!("<{tag}> {snippet}")
+        } else if !selector.is_empty() {
+            selector.clone()
+        } else {
+            format!("<{tag}>")
+        };
+        let detail = format!(
+            "Attached element from \"{page}\" ({url}):\n\
+             - Tag: <{tag}>\n\
+             - Label: {label}\n\
+             - Text: {snippet}\n\
+             - Selector: `{selector}`\n\
+             - Box: {}×{} at {},{} in {}×{} viewport\n\
+             - Markup: {html}",
+            num("/rect/width"),
+            num("/rect/height"),
+            num("/rect/left"),
+            num("/rect/top"),
+            num("/viewport/width"),
+            num("/viewport/height"),
+        );
+        let context = ChatContext {
+            uri: format!("{ELEMENT_URI}{}", uuid::Uuid::new_v4().simple()),
+            title: title_label.clone(),
+            text: detail,
+        };
+        self.attach_context(agent, context, window, cx);
+        let to = self
+            .agent_by_id(agent)
+            .and_then(|row| row.handle().map(|name| format!("@{name}")))
+            .unwrap_or_else(|| t!("the agent").to_owned());
+        self.notify(
+            toast::success(t!("Attached {el} to {to}", el = title_label, to = to)),
+            cx,
+        );
+    }
+
+    /// Sends all queued draft pins and/or direct DOM edits for `agent` in one unified turn.
+    pub(crate) fn send_review_batch(&mut self, agent: &str, cx: &mut Context<Self>) {
+        let (drafts, edits) = self.desks.update(cx, |desks, cx| {
+            let drafts = desks.pins_shown.drafts.remove(agent).unwrap_or_default();
+            let edits = desks.pins_shown.edits.remove(agent).unwrap_or_default();
+            desks.stop_review_mode(agent, cx);
+            cx.notify();
+            (drafts, edits)
+        });
+        self.show_pins(cx);
+        self.parts.redraw_stage(cx);
+        if drafts.is_empty() && edits.is_empty() {
+            return;
+        }
+        let pin_count = drafts.len();
+        let edit_count = edits.len();
+        let first_url = drafts
+            .first()
+            .map(|d| d.url.clone())
+            .or_else(|| edits.first().map(|e| e.url.clone()))
+            .unwrap_or_default();
+        let first_title = drafts
+            .first()
+            .map(|d| d.title.clone())
+            .or_else(|| edits.first().map(|e| e.title.clone()))
+            .unwrap_or_default();
+        let first_group = drafts
+            .iter()
+            .find_map(|d| d.artifact_group.clone())
+            .or_else(|| edits.iter().find_map(|e| e.artifact_group.clone()));
+        let first_width = drafts
+            .first()
+            .map(|d| d.width)
+            .or_else(|| edits.first().map(|e| e.width))
+            .unwrap_or(0);
+        let first_height = drafts
+            .first()
+            .map(|d| d.height)
+            .or_else(|| edits.first().map(|e| e.height))
+            .unwrap_or(0);
+        let pins: Vec<PlacePinParams> = drafts
+            .into_iter()
+            .map(|d| PlacePinParams {
+                agent_id: agent.to_owned(),
+                url: d.url,
+                title: d.title,
+                artifact_group: d.artifact_group,
+                width: d.width,
+                height: d.height,
+                label: d.label,
+                selector: d.selector,
+                html: d.html,
+                before: d.before,
+                note: d.note,
+            })
+            .collect();
+        let dom_edits: Vec<PinDomEdit> = edits.into_iter().map(|e| e.edit).collect();
+        let params = PlacePinsParams {
+            agent_id: agent.to_owned(),
+            url: first_url,
+            title: first_title,
+            artifact_group: first_group,
+            width: first_width,
+            height: first_height,
+            pins,
+            edits: dom_edits,
+        };
+        let to = self
+            .agent_by_id(agent)
+            .and_then(|row| row.handle().map(|name| format!("@{name}")))
+            .unwrap_or_else(|| t!("the agent").to_owned());
+        let target = self.chat_target(agent);
+        let bench = cx.weak_entity();
+        cx.spawn(async move |_, cx| {
+            let placed = target.request_typed::<call::PlacePins>(params).await;
+            cx.update(|cx| {
+                let note = match placed {
+                    Ok(_) => match (pin_count, edit_count) {
+                        (1, 0) => toast::success(t!("Pin sent to {to}", to = to)),
+                        (p, 0) => toast::success(t!("Sent {p} pins to {to}", p = p, to = to)),
+                        (0, e) => toast::success(t!("Sent {e} edits to {to}", e = e, to = to)),
+                        (p, e) => toast::success(t!(
+                            "Sent {p} pins and {e} edits to {to}",
+                            p = p,
+                            e = e,
+                            to = to
+                        )),
+                    },
+                    Err(error) => {
+                        toast::error(t!("Review batch did not go: {error}", error = error))
+                    }
+                };
+                toast::show(&bench, note, cx);
+            })
+        })
+        .detach();
+    }
+
+    /// Discards queued draft pins and restores any temporary direct DOM edits on `agent`'s desk.
+    pub(crate) fn clear_review_batch(&mut self, agent: &str, cx: &mut Context<Self>) {
+        let had_edits = self.desks.update(cx, |desks, cx| {
+            desks.pins_shown.drafts.remove(agent);
+            let had_edits = desks
+                .pins_shown
+                .edits
+                .remove(agent)
+                .is_some_and(|list| !list.is_empty());
+            cx.notify();
+            had_edits
+        });
+        if had_edits {
+            if let Some(engine) = self.desks.read(cx).engine.clone() {
+                let owner = agent.to_owned();
+                super::spawn(async move {
+                    snip::reset_edits(&engine, &owner).await;
+                });
+            }
+        }
+        self.show_pins(cx);
+        self.parts.redraw_stage(cx);
+        self.notify(toast::info(t!("Cleared review draft")), cx);
+    }
+
+    /// The person clicked an element in snip/pin mode and chose immediate send: a picture of the
+    /// spot is taken from their own tab, and the pin (plus any queued drafts/edits) goes in one turn.
     pub(crate) fn pinned(
         &mut self,
         agent: &str,
@@ -452,10 +937,14 @@ impl Workbench {
                 .unwrap_or(0.)
                 .round() as u32
         };
+        let artifact_group = self.active_artifact_group(agent, &tab_id, cx);
+        let has_queued = self.desks.read(cx).draft_pin_count(agent) > 0
+            || self.desks.read(cx).draft_edit_count(agent) > 0;
         let mut params = PlacePinParams {
             agent_id: agent.to_owned(),
             url: text("url"),
             title: text("page"),
+            artifact_group,
             width: size("width"),
             height: size("height"),
             label: text("label"),
@@ -470,13 +959,90 @@ impl Workbench {
             .unwrap_or_else(|| t!("the agent").to_owned());
         let target = self.chat_target(agent);
         let bench = cx.weak_entity();
-        let (agent, area) = (
+        let (owner, area) = (
             agent.to_owned(),
             pin.get("rect").cloned().unwrap_or_default(),
         );
+        if has_queued {
+            let (drafts, edits) = self.desks.update(cx, |desks, cx| {
+                let drafts = desks.pins_shown.drafts.remove(agent).unwrap_or_default();
+                let edits = desks.pins_shown.edits.remove(agent).unwrap_or_default();
+                desks.stop_review_mode(agent, cx);
+                cx.notify();
+                (drafts, edits)
+            });
+            self.show_pins(cx);
+            self.parts.redraw_stage(cx);
+            let mut all_pins: Vec<PlacePinParams> = drafts
+                .into_iter()
+                .map(|d| PlacePinParams {
+                    agent_id: owner.clone(),
+                    url: d.url,
+                    title: d.title,
+                    artifact_group: d.artifact_group,
+                    width: d.width,
+                    height: d.height,
+                    label: d.label,
+                    selector: d.selector,
+                    html: d.html,
+                    before: d.before,
+                    note: d.note,
+                })
+                .collect();
+            let dom_edits: Vec<PinDomEdit> = edits.into_iter().map(|e| e.edit).collect();
+            let edit_count = dom_edits.len();
+            cx.spawn(async move |_, cx| {
+                let taken =
+                    super::run(
+                        async move { pins::spot(&engine, &owner, tab_id, &area).await.ok() },
+                    )
+                    .await
+                    .flatten();
+                params.before = taken.map(|jpeg| encoded(&jpeg));
+                let fallback_url = params.url.clone();
+                let fallback_title = params.title.clone();
+                let fallback_group = params.artifact_group.clone();
+                let fallback_w = params.width;
+                let fallback_h = params.height;
+                let agent_id = params.agent_id.clone();
+                all_pins.push(params);
+                let pin_count = all_pins.len();
+                let placed = target
+                    .request_typed::<call::PlacePins>(PlacePinsParams {
+                        agent_id,
+                        url: fallback_url,
+                        title: fallback_title,
+                        artifact_group: fallback_group,
+                        width: fallback_w,
+                        height: fallback_h,
+                        pins: all_pins,
+                        edits: dom_edits,
+                    })
+                    .await;
+                cx.update(|cx| {
+                    let note = match placed {
+                        Ok(_) if edit_count > 0 => toast::success(t!(
+                            "Sent {p} pins and {e} edits to {to}",
+                            p = pin_count,
+                            e = edit_count,
+                            to = to
+                        )),
+                        Ok(_) => {
+                            toast::success(t!("Sent {p} pins to {to}", p = pin_count, to = to))
+                        }
+                        Err(error) => {
+                            toast::error(t!("The pin did not go: {error}", error = error))
+                        }
+                    };
+                    toast::show(&bench, note, cx);
+                })
+            })
+            .detach();
+            return;
+        }
         cx.spawn(async move |_, cx| {
             let taken =
-                super::run(async move { pins::spot(&engine, &agent, tab_id, &area).await.ok() })
+                super::run(async move { pins::spot(&engine, &owner, tab_id, &area).await.ok() })
                     .await
                     .flatten();
             params.before = taken.map(|jpeg| encoded(&jpeg));
@@ -521,6 +1087,32 @@ impl Workbench {
                     Box::pin(target.request_typed::<call::PinLooksRight>(PinParams { id })),
                     "",
                 )
+            }
+            PinAnswer::RemoveDraft { agent_id, id } => {
+                self.desks.update(cx, |desks, cx| {
+                    if let Some(list) = desks.pins_shown.drafts.get_mut(&agent_id) {
+                        list.retain(|item| item.id != id);
+                        if list.is_empty() {
+                            desks.pins_shown.drafts.remove(&agent_id);
+                        }
+                    }
+                    cx.notify();
+                });
+                self.show_pins(cx);
+                self.parts.redraw_stage(cx);
+                return;
+            }
+            PinAnswer::UpdateDraft { agent_id, id, note } => {
+                self.desks.update(cx, |desks, cx| {
+                    if let Some(list) = desks.pins_shown.drafts.get_mut(&agent_id) {
+                        if let Some(item) = list.iter_mut().find(|item| item.id == id) {
+                            item.note = note;
+                        }
+                    }
+                    cx.notify();
+                });
+                self.show_pins(cx);
+                return;
             }
             PinAnswer::Nothing => return,
         };

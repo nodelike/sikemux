@@ -149,15 +149,15 @@ commands! {
     };
     NewTerminal = "terminal.new" opens |bench, _, cx| bench.new_terminal(cx);
     Triage = "sikemux.triage" opens |bench, _, cx| bench.triage(cx);
-    /// Bigger text in the chat, editor or terminal that has the focus.
-    TextSizeIncrease = "text.sizeIncrease" (KeepsSettings) acts |bench, _, _| {
-        bench.resize_front_text(Some(true))
+    /// Bigger text in the chat, editor or terminal that has the focus, or zooms a desk page.
+    TextSizeIncrease = "text.sizeIncrease" (KeepsSettings) acts |bench, window, cx| {
+        bench.resize_front_text(Some(true), window, cx)
     };
-    TextSizeDecrease = "text.sizeDecrease" (KeepsSettings) acts |bench, _, _| {
-        bench.resize_front_text(Some(false))
+    TextSizeDecrease = "text.sizeDecrease" (KeepsSettings) acts |bench, window, cx| {
+        bench.resize_front_text(Some(false), window, cx)
     };
-    TextSizeReset = "text.sizeReset" (KeepsSettings) acts |bench, _, _| {
-        bench.resize_front_text(None)
+    TextSizeReset = "text.sizeReset" (KeepsSettings) acts |bench, window, cx| {
+        bench.resize_front_text(None, window, cx)
     };
     FocusGit = "window.git" opens |bench, _, cx| bench.open_git(cx);
     ToggleSettings = "settings.toggle" (OverModals) acts |bench, window, cx| {
