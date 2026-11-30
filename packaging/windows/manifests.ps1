@@ -64,7 +64,7 @@ PackageName: Sikemux
 PackageUrl: https://sikemux.com
 License: MIT
 LicenseUrl: https://github.com/nodelike/sikemux/blob/main/LICENSE
-ShortDescription: $Description
+ShortDescription: $(ConvertTo-Json $Description)
 Moniker: sikemux
 Tags:
   - ai
