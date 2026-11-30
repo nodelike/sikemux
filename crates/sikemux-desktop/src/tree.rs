@@ -1,0 +1,380 @@
+//! AX tree representation, opaque element tokens (`s<gen>:<id>`), compact
+//! semantic tree formatting, and incremental tree diffs (`+`, `~`, `-`, `>`).
+
+use std::collections::{HashMap, HashSet};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Rect {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowInfo {
+    pub window_id: u64,
+    pub pid: u32,
+    pub app: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_id: Option<String>,
+    pub title: String,
+    pub bounds: Rect,
+    pub scale: f64,
+    pub frontmost: bool,
+    pub on_current_space: bool,
+    pub minimized: bool,
+    pub elevated: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AxNode {
+    pub id: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<u32>,
+    pub depth: u16,
+    pub role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subrole: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub enabled: bool,
+    pub focused: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounds: Option<Rect>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub path: Vec<usize>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unreadable: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TreeSnapshot {
+    pub window: WindowInfo,
+    pub nodes: Vec<AxNode>,
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncation_reason: Option<String>,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct StoredSnapshot {
+    pub generation: u64,
+    pub snapshot: TreeSnapshot,
+}
+
+impl StoredSnapshot {
+    pub fn token_for(&self, id: u32) -> String {
+        format!("s{}:{id}", self.generation)
+    }
+
+    pub fn resolve_token(&self, token: &str) -> Result<&AxNode, String> {
+        let rest = token.strip_prefix('s').ok_or_else(|| {
+            format!("invalid element token '{token}'; expected s<gen>:<id> from desktop state")
+        })?;
+        let (gen_str, id_str) = rest.split_once(':').ok_or_else(|| {
+            format!("invalid element token '{token}'; expected s<gen>:<id> from desktop state")
+        })?;
+        let gen: u64 = gen_str
+            .parse()
+            .map_err(|_| format!("invalid element token generation in '{token}'"))?;
+        let id: u32 = id_str
+            .parse()
+            .map_err(|_| format!("invalid element token id in '{token}'"))?;
+        if gen != self.generation {
+            return Err(format!(
+                "stale element token '{token}' (current snapshot is s{}); call desktop state again",
+                self.generation
+            ));
+        }
+        self.snapshot
+            .nodes
+            .iter()
+            .find(|n| n.id == id)
+            .ok_or_else(|| format!("element '{token}' not found in current snapshot"))
+    }
+}
+
+/// Stable semantic key used to align nodes across consecutive snapshots for incremental diffs.
+fn semantic_key(node: &AxNode) -> String {
+    let path_str = node
+        .path
+        .iter()
+        .map(usize::to_string)
+        .collect::<Vec<_>>()
+        .join(".");
+    format!("{}|{}|{}", node.depth, node.role, path_str)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct NodeDigest {
+    role: String,
+    name: Option<String>,
+    value: Option<String>,
+    enabled: bool,
+    focused: bool,
+    bounds: Option<[i32; 4]>,
+}
+
+fn digest_of(node: &AxNode) -> NodeDigest {
+    NodeDigest {
+        role: node.role.clone(),
+        name: node.name.clone(),
+        value: node.value.clone(),
+        enabled: node.enabled,
+        focused: node.focused,
+        bounds: node.bounds.map(|b| {
+            [
+                b.x.round() as i32,
+                b.y.round() as i32,
+                b.w.round() as i32,
+                b.h.round() as i32,
+            ]
+        }),
+    }
+}
+
+/// Formats a compact, token-efficient outline of the AX tree with opaque tokens.
+pub fn format_tree_text(stored: &StoredSnapshot) -> String {
+    let mut lines = Vec::with_capacity(stored.snapshot.nodes.len());
+    for node in &stored.snapshot.nodes {
+        let indent = "  ".repeat(usize::from(node.depth.min(12)));
+        lines.push(format!("{indent}{}", format_node_line(stored, node)));
+    }
+    lines.join("\n")
+}
+
+fn format_node_line(stored: &StoredSnapshot, node: &AxNode) -> String {
+    let tok = stored.token_for(node.id);
+    let mut line = format!("[{tok}] {}", node.role);
+    if let Some(name) = node.name.as_deref().filter(|s| !s.is_empty()) {
+        line.push_str(&format!(" \"{}\"", escape_inline(name)));
+    }
+    if let Some(val) = node.value.as_deref().filter(|s| !s.is_empty()) {
+        if node.name.as_deref() != Some(val) {
+            line.push_str(&format!(" val=\"{}\"", escape_inline(val)));
+        }
+    }
+    if !node.enabled {
+        line.push_str(" (disabled)");
+    }
+    if node.focused {
+        line.push_str(" *focused*");
+    }
+    if let Some(b) = node.bounds {
+        line.push_str(&format!(
+            " @({},{},{}x{})",
+            b.x.round() as i32,
+            b.y.round() as i32,
+            b.w.round() as i32,
+            b.h.round() as i32
+        ));
+    }
+    line
+}
+
+fn escape_inline(s: &str) -> String {
+    s.replace(['\n', '\r'], " ").replace('"', "'")
+}
+
+/// Computes an incremental semantic diff (`+` added, `~` changed, `-` removed, `>` focus moved)
+/// between `previous` and `current`, returning compact lines and change counts.
+pub fn diff_snapshots(previous: &StoredSnapshot, current: &StoredSnapshot) -> Value {
+    let mut prev_by_key: HashMap<String, &AxNode> = HashMap::new();
+    for node in &previous.snapshot.nodes {
+        prev_by_key.insert(semantic_key(node), node);
+    }
+
+    let mut curr_keys: HashSet<String> = HashSet::new();
+    let mut patch_lines = Vec::new();
+    let mut added = 0usize;
+    let mut changed = 0usize;
+    let mut removed = 0usize;
+    let mut focus_changed = false;
+
+    let prev_focused = previous
+        .snapshot
+        .nodes
+        .iter()
+        .find(|n| n.focused)
+        .map(semantic_key);
+    let curr_focused = current
+        .snapshot
+        .nodes
+        .iter()
+        .find(|n| n.focused)
+        .map(|n| (semantic_key(n), current.token_for(n.id), n));
+
+    if let Some((ref fk, ref ftok, fnode)) = curr_focused {
+        if prev_focused.as_deref() != Some(fk.as_str()) {
+            focus_changed = true;
+            patch_lines.push(format!(
+                ">{ftok} {} {}",
+                fnode.role,
+                fnode.name.as_deref().unwrap_or_default()
+            ));
+        }
+    }
+
+    for node in &current.snapshot.nodes {
+        let key = semantic_key(node);
+        curr_keys.insert(key.clone());
+        match prev_by_key.get(&key) {
+            None => {
+                added += 1;
+                patch_lines.push(format!("+{}", format_node_line(current, node)));
+            }
+            Some(old) => {
+                let d_old = digest_of(old);
+                let d_new = digest_of(node);
+                if d_old != d_new {
+                    changed += 1;
+                    let mut deltas = Vec::new();
+                    if d_old.name != d_new.name {
+                        deltas.push(format!(
+                            "name={:?}->{:?}",
+                            d_old.name.as_deref().unwrap_or(""),
+                            d_new.name.as_deref().unwrap_or("")
+                        ));
+                    }
+                    if d_old.value != d_new.value {
+                        deltas.push(format!(
+                            "val={:?}->{:?}",
+                            d_old.value.as_deref().unwrap_or(""),
+                            d_new.value.as_deref().unwrap_or("")
+                        ));
+                    }
+                    if d_old.enabled != d_new.enabled {
+                        deltas.push(format!("enabled={}", d_new.enabled));
+                    }
+                    if d_old.focused != d_new.focused {
+                        deltas.push(format!("focused={}", d_new.focused));
+                    }
+                    if d_old.bounds != d_new.bounds {
+                        if let Some(b) = d_new.bounds {
+                            deltas.push(format!("bounds=({},{},{}x{})", b[0], b[1], b[2], b[3]));
+                        }
+                    }
+                    patch_lines.push(format!(
+                        "~[{}] {} {}",
+                        current.token_for(node.id),
+                        node.role,
+                        deltas.join(" ")
+                    ));
+                }
+            }
+        }
+    }
+
+    for node in &previous.snapshot.nodes {
+        let key = semantic_key(node);
+        if !curr_keys.contains(&key) {
+            removed += 1;
+            patch_lines.push(format!(
+                "-[{}] {} {}",
+                previous.token_for(node.id),
+                node.role,
+                node.name.as_deref().unwrap_or_default()
+            ));
+        }
+    }
+
+    let unchanged = added == 0 && changed == 0 && removed == 0 && !focus_changed;
+    json!({
+        "diff": true,
+        "unchanged": unchanged,
+        "baseGeneration": format!("s{}", previous.generation),
+        "generation": format!("s{}", current.generation),
+        "summary": {
+            "added": added,
+            "changed": changed,
+            "removed": removed,
+            "focusChanged": focus_changed,
+            "totalNodes": current.snapshot.nodes.len(),
+        },
+        "patch": patch_lines.join("\n"),
+    })
+}
+
+/// Converts AX nodes to compact agent-facing JSON objects with opaque tokens.
+pub fn nodes_to_json(stored: &StoredSnapshot) -> Vec<Value> {
+    stored
+        .snapshot
+        .nodes
+        .iter()
+        .map(|node| {
+            let mut obj = serde_json::Map::new();
+            obj.insert("token".into(), json!(stored.token_for(node.id)));
+            obj.insert("role".into(), json!(node.role));
+            obj.insert("depth".into(), json!(node.depth));
+            if let Some(name) = &node.name {
+                obj.insert("name".into(), json!(name));
+            }
+            if let Some(val) = &node.value {
+                obj.insert("value".into(), json!(val));
+            }
+            if !node.enabled {
+                obj.insert("enabled".into(), json!(false));
+            }
+            if node.focused {
+                obj.insert("focused".into(), json!(true));
+            }
+            if let Some(bounds) = &node.bounds {
+                obj.insert("bounds".into(), json!(bounds));
+            }
+            if !node.actions.is_empty() {
+                obj.insert("actions".into(), json!(node.actions));
+            }
+            if node.unreadable {
+                obj.insert("unreadable".into(), json!(true));
+            }
+            Value::Object(obj)
+        })
+        .collect()
+}
+
+pub fn redact_text(input: &str, secrets: &[String]) -> String {
+    let mut out = input.to_owned();
+    for secret in secrets {
+        if secret.len() >= 3 {
+            out = out.replace(secret, "[REDACTED]");
+        }
+    }
+    out
+}
+
+pub fn redact_value(val: &mut Value, secrets: &[String]) {
+    if secrets.is_empty() {
+        return;
+    }
+    match val {
+        Value::String(s) => {
+            *s = redact_text(s, secrets);
+        }
+        Value::Array(items) => {
+            for item in items {
+                redact_value(item, secrets);
+            }
+        }
+        Value::Object(map) => {
+            for v in map.values_mut() {
+                redact_value(v, secrets);
+            }
+        }
+        _ => {}
+    }
+}

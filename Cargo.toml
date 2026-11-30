@@ -1,5 +1,5 @@
 [workspace]
-members = ["app", "app/lib", "app/crates/*", "crates/*", "plugins/*"]
+members = ["app", "app/lib", "app/crates/*", "crates/*", "plugins/*", "helpers/desktop"]
 # A bare cargo run here leaves out the GPUI app and its crates, which take far longer to build than the
 # core; name them with -p to build them.
 default-members = ["crates/*", "plugins/*"]
@@ -152,6 +152,10 @@ opt-level = "z"
 opt-level = "z"
 # Phone simulators are driven at an agent's or the person's request, never per frame.
 [profile.release.package.sikemux-simulator]
+opt-level = "z"
+[profile.release.package.sikemux-desktop]
+opt-level = "z"
+[profile.release.package.sikemux-desktop-helper]
 opt-level = "z"
 # The browser's tabs and tools act on a click or an agent's call; WebKit draws the pages.
 [profile.release.package.sikemux-browser]
