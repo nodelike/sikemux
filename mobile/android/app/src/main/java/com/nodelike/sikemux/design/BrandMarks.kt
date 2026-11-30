@@ -196,7 +196,8 @@ fun BrandMark(
     tint: Color? = LocalContentColor.current,
     contentDescription: String? = null,
 ) {
-    val effectiveTint = if (vector.name in BrandMarks.multicolorNames) null else tint
+    val effectiveTint =
+        if (vector.name in BrandMarks.multicolorNames || PhoneIcons.isMulticolor(vector.name)) null else tint
     val filter = remember(effectiveTint) { effectiveTint?.let { ColorFilter.tint(it) } }
     Image(
         imageVector = vector,

@@ -7,6 +7,7 @@
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { check, root, typescriptLoader, write } from "./lib/generated.mjs";
+import { maskedBlurLayers } from "./lib/svg-mask-blur.mjs";
 
 const iconsPath = resolve(root, "shared/ui/Icons.tsx");
 const logosDir = resolve(root, "shared/assets/agent-logos");
@@ -167,13 +168,23 @@ function normalizeColor(text) {
   return trimmed;
 }
 
-function colorLiteral(hex) {
+function colorLiteral(hex, opacity = 1) {
   const clean = hex.slice(1);
-  if (clean.length === 6) return `Color(0xFF${clean.toUpperCase()})`;
+  if (clean.length === 6) {
+    const alpha = Math.round(Math.min(1, Math.max(0, opacity)) * 255)
+      .toString(16)
+      .padStart(2, "0")
+      .toUpperCase();
+    return `Color(0x${alpha}${clean.toUpperCase()})`;
+  }
   if (clean.length === 8) {
     // SVG #RRGGBBAA -> Compose Color(0xAARRGGBB)
     const rrggbb = clean.slice(0, 6).toUpperCase();
-    const aa = clean.slice(6, 8).toUpperCase();
+    const baseAlpha = Number.parseInt(clean.slice(6, 8), 16) / 255;
+    const aa = Math.round(Math.min(1, Math.max(0, baseAlpha * opacity)) * 255)
+      .toString(16)
+      .padStart(2, "0")
+      .toUpperCase();
     return `Color(0x${aa}${rrggbb})`;
   }
   throw new Error(`generate-android-icons: unsupported color ${hex}`);
@@ -196,6 +207,10 @@ function gradients(svg) {
       return {
         offset: fraction(attrs.offset),
         color: normalizeColor(attrs["stop-color"]),
+        opacity:
+          attrs["stop-opacity"] !== undefined
+            ? number(attrs["stop-opacity"], 1)
+            : 1,
       };
     });
     const rawStart = [fraction(own.x1), fraction(own.y1)];
@@ -583,6 +598,23 @@ function svgFileToSpec(svg, defaultBrand = null) {
       gradient,
     };
   });
+  for (const layer of maskedBlurLayers(svg, normalizeColor)) {
+    shapes.push({
+      d: layer.d,
+      fill: null,
+      stroke: null,
+      strokeWidth: 0,
+      opacity: 1,
+      evenOdd: false,
+      translate: [0, 0],
+      gradient: {
+        radial: true,
+        stops: layer.stops,
+        center: layer.center,
+        radius: layer.radius,
+      },
+    });
+  }
   return { box, shapes };
 }
 
@@ -601,9 +633,15 @@ function kotlinPropertyName(exportName) {
 }
 
 function brushExpr(color, gradient) {
+  if (gradient?.radial) {
+    const stops = gradient.stops
+      .map((s) => `${flt(s.offset)} to ${colorLiteral(s.color, s.opacity ?? 1)}`)
+      .join(", ");
+    return `Brush.radialGradient(${stops}, center = Offset(${flt(gradient.center[0])}, ${flt(gradient.center[1])}), radius = ${flt(gradient.radius)})`;
+  }
   if (gradient) {
     const stops = gradient.stops
-      .map((s) => `${flt(s.offset)} to ${colorLiteral(s.color)}`)
+      .map((s) => `${flt(s.offset)} to ${colorLiteral(s.color, s.opacity ?? 1)}`)
       .join(", ");
     return `Brush.linearGradient(${stops}, start = Offset(${flt(gradient.start[0])}, ${flt(gradient.start[1])}), end = Offset(${flt(gradient.end[0])}, ${flt(gradient.end[1])}))`;
   }

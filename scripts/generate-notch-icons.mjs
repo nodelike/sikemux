@@ -8,6 +8,7 @@
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { typescriptLoader, write } from "./lib/generated.mjs";
+import { maskedBlurLayers } from "./lib/svg-mask-blur.mjs";
 
 const root = resolve(import.meta.dirname, "..");
 const iconsPath = resolve(root, "shared/ui/Icons.tsx");
@@ -224,9 +225,17 @@ function gradients(svg) {
     /<linearGradient\b([^>]*)>([\s\S]*?)<\/linearGradient>/g,
   )) {
     const own = attributes(open);
-    const stops = [...body.matchAll(/<stop\b([^>]*)\/>/g)].map(([, stop]) => {
-      const { offset, "stop-color": stopColour } = attributes(stop);
-      return { offset: fraction(offset), colour: colour(stopColour) };
+    const stops = [...body.matchAll(/<stop\b([^>]*?)\/?>/g)].map(([, stop]) => {
+      const {
+        offset,
+        "stop-color": stopColour,
+        "stop-opacity": stopOpacity,
+      } = attributes(stop);
+      return {
+        offset: fraction(offset),
+        colour: colour(stopColour),
+        opacity: stopOpacity !== undefined ? number(stopOpacity, 1) : 1,
+      };
     });
     const turned = own.gradientTransform?.startsWith("matrix(0");
     const start = turned ? [0.5, 0] : [fraction(own.x1), fraction(own.y1)];
@@ -241,15 +250,15 @@ function gradients(svg) {
   return found;
 }
 
+function stopLiteral(stop) {
+  const opacity = stop.opacity !== undefined && stop.opacity !== 1 ? `, opacity: ${stop.opacity}` : "";
+  return `.init(offset: ${stop.offset}, hex: ${swiftString(stop.colour ?? stop.color)}${opacity})`;
+}
+
 function paint(fill, brand, svgGradients) {
   if (fill?.startsWith("url(#")) {
     const gradient = svgGradients[fill.slice(5, -1)];
-    const stops = gradient.stops
-      .map(
-        (stop) =>
-          `.init(offset: ${stop.offset}, hex: ${swiftString(stop.colour)})`,
-      )
-      .join(", ");
+    const stops = gradient.stops.map(stopLiteral).join(", ");
     return `.gradient([${stops}], start: (${gradient.start.join(", ")}), end: (${gradient.end.join(", ")}))`;
   }
   if (fill && fill !== "currentColor" && fill !== "none")
@@ -313,6 +322,10 @@ for (const [key, name] of Object.entries(MARK_FUNCTIONS)) {
 for (const [key, file] of Object.entries(MARK_FILES)) {
   const svg = await readFile(resolve(logosDir, file), "utf8");
   const box = svg.match(/viewBox="([^"]+)"/)?.[1];
+  const [vx, vy, vw, vh] = (box ?? "0 0 16 16")
+    .trim()
+    .split(/[\s,]+/)
+    .map((v) => number(v));
   const svgGradients = gradients(svg);
   const unmasked = svg
     .replace(/<defs>[\s\S]*?<\/defs>/, "")
@@ -321,6 +334,16 @@ for (const [key, file] of Object.entries(MARK_FILES)) {
   const body = shapes(unmasked).map(
     (shape) => `        ${shapeLiteral(shape, "fill", null, svgGradients)},`,
   );
+  const scale = Math.max(vw, vh) || 1;
+  for (const layer of maskedBlurLayers(svg, (value) => value && colour(value))) {
+    const stops = layer.stops.map(stopLiteral).join(", ");
+    const cx = fixed((layer.center[0] - vx) / vw);
+    const cy = fixed((layer.center[1] - vy) / vh);
+    const radius = fixed(layer.radius / scale);
+    body.push(
+      `        IconShape(d: ${swiftString(layer.d)}, style: .fill(.radial([${stops}], center: (${cx}, ${cy}), radius: ${radius})), opacity: 1, evenOdd: false, translate: (0, 0)),`,
+    );
+  }
   marks.push(
     `        case ${swiftString(key)}: return IconDef(viewBox: ${viewBox(box)}, shapes: [\n${body.join("\n")}\n        ])`,
   );
