@@ -1397,6 +1397,7 @@ fn render_entry_row(
                 ),
         )
         .children(domain_badge)
+        .child(rows::chevron(format!("vault-chevron-{id}"), expanded, cx))
         .child(
             div()
                 .flex_none()

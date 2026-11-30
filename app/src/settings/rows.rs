@@ -282,6 +282,16 @@ fn laid_out(
         .child(div().flex_none().ml_auto().child(control))
 }
 
+/// The chevron before a row that opens in place, turned down while it is open.
+pub fn chevron(key: impl Into<SharedString>, open: bool, cx: &App) -> impl IntoElement {
+    crate::motion::turn(
+        key,
+        crate::motion::fold_angle(open),
+        crate::motion::DETAIL_FOLD,
+        ui::icon(crate::icons::Icon::Chevron, 12.).text_color(Tokens::get(cx).text_tertiary),
+    )
+}
+
 /// A switch that sets a boolean preference, as `change` says.
 pub fn switch(
     id: &'static str,

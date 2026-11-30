@@ -8,8 +8,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
     div, px, AnyElement, App, AppContext, Context, Entity, Hsla, InteractiveElement, IntoElement,
-    ParentElement, Radians, SharedString, StatefulInteractiveElement, Styled, Transformation,
-    Window,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
 };
 use sikemux_agents::agent_accounts::status::AgentStatus;
 use sikemux_agents::custom_agents::CustomAgentConfig;
@@ -18,11 +17,9 @@ use sikemux_calls::call;
 use sikemux_calls::custom_agents::RemoveParams;
 use sikemux_view::catalog::CatalogAgent;
 use std::collections::BTreeMap;
-use std::f32::consts::FRAC_PI_2;
 
 use crate::agents::setup::{installing, run, signing_in, update_everywhere, Found, Sheet};
 use crate::core::Target;
-use crate::icons::Icon;
 use crate::settings::rows;
 use crate::theme::{
     self, Tokens, SPACE_1, SPACE_1H, SPACE_2, SPACE_3, SPACE_4, TEXT_2XS, TEXT_2XS_H, TEXT_XS,
@@ -328,13 +325,11 @@ fn row(
                 .justify_end()
                 .child(state(bench, agent, this, cx)),
         )
-        .child(
-            ui::icon(Icon::Chevron, 10.)
-                .text_color(t.text_tertiary)
-                .when(open, |chevron| {
-                    chevron.with_transformation(Transformation::rotate(Radians(FRAC_PI_2)))
-                }),
-        );
+        .child(rows::chevron(
+            format!("agent-chevron-{}", agent.kind),
+            open,
+            cx,
+        ));
     let kind = agent.kind.to_owned();
     let toggle = this.clone();
     let missing = agent.installed().next().is_none();

@@ -9,8 +9,7 @@ use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     div, px, Anchor, AnyElement, App, AppContext, Context, Entity, FontWeight, InteractiveElement,
-    IntoElement, ParentElement, Radians, SharedString, Styled, Subscription, Transformation,
-    Window,
+    IntoElement, ParentElement, SharedString, Styled, Subscription, Window,
 };
 use sikemux_calls::browser_profiles::BrowserProfileUpsertParams;
 use sikemux_view::browser_profiles::{BrowserProfile, ProfileAccess};
@@ -423,14 +422,7 @@ pub fn render(
             let row_id = SharedString::from(format!("bp-row-{}", profile.id));
             let (sel_this, sel_pid) = (this.clone(), pid.clone());
 
-            let chevron =
-                ui::icon(Icon::Chevron, 14.)
-                    .text_color(t.icon_quiet)
-                    .when(is_selected, |chev| {
-                        chev.with_transformation(Transformation::rotate(Radians(
-                            std::f32::consts::FRAC_PI_2,
-                        )))
-                    });
+            let chevron = rows::chevron(format!("bp-chevron-{}", profile.id), is_selected, cx);
 
             let header = div()
                 .id(row_id)
