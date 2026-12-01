@@ -8,10 +8,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::acp::pickers;
-use crate::sessions::opencode_server::{start_gate, Client, Server};
+use crate::sessions::opencode_server::{start_gate, Client, Refused, Server};
 
-const PLUGIN_WAIT: Duration = Duration::from_secs(10);
-const PLUGIN_POLL: Duration = Duration::from_millis(50);
+const PLUGIN_WAIT: Duration = Duration::from_secs(30);
+const PLUGIN_POLL: Duration = Duration::from_millis(100);
 
 /// What OpenCode runs a model at when no effort is picked: the provider's own default.
 pub const DEFAULT_EFFORT: &str = "default";
@@ -107,32 +107,31 @@ pub struct Catalog {
 }
 
 impl Catalog {
-    async fn read_models(client: &Client) -> Result<Vec<Listed>, String> {
-        let listed = client.get("/api/model").await.map_err(String::from)?;
-        let mut listed: Vec<Listed> = serde_json::from_value(listed).map_err(|error| {
-            format!("OpenCode listed its models in a shape Sikemux cannot read: {error}")
+    async fn read_models(client: &Client) -> Result<Vec<Listed>, Refused> {
+        let listed = client.get("/api/model").await?;
+        let mut listed: Vec<Listed> = serde_json::from_value(listed).map_err(|error| Refused {
+            status: Some(200),
+            message: format!("OpenCode listed its models in a shape Sikemux cannot read: {error}"),
         })?;
         listed.retain(|model| model.enabled);
         Ok(listed)
     }
 
     /// OpenCode activates built-in plugins (including the free OpenCode provider) asynchronously
-    /// after opening its HTTP socket, so `/api/model` on a cold start can arrive empty even after
-    /// `/api/plugin` lists plugins while model hydration finishes.
+    /// after opening its HTTP socket, so `/api/model` on a cold start can transiently fail or
+    /// arrive empty while model hydration finishes.
     async fn wait_for_models(client: &Client) -> Result<Vec<Listed>, String> {
-        let mut listed = Self::read_models(client).await?;
-        if !listed.is_empty() {
-            return Ok(listed);
-        }
         let deadline = Instant::now() + PLUGIN_WAIT;
-        while Instant::now() < deadline {
-            tokio::time::sleep(PLUGIN_POLL).await;
-            listed = Self::read_models(client).await?;
-            if !listed.is_empty() {
-                break;
+        loop {
+            match Self::read_models(client).await {
+                Ok(listed) if !listed.is_empty() => return Ok(listed),
+                Ok(listed) if Instant::now() >= deadline => return Ok(listed),
+                Err(error) if error.status.is_some() || Instant::now() >= deadline => {
+                    return Err(error.message);
+                }
+                Ok(_) | Err(_) => tokio::time::sleep(PLUGIN_POLL).await,
             }
         }
-        Ok(listed)
     }
 
     pub async fn read(client: &Client) -> Result<Self, String> {
@@ -267,10 +266,14 @@ pub async fn read_options(
     effort: Option<&str>,
 ) -> Result<Value, String> {
     let gate = start_gate().await;
-    let server = Server::start_with(&gate, command, directory).await?;
-    let catalog = Catalog::read(&server).await;
-    server.close().await;
+    let mut server = Server::start_with(&gate, command, directory).await?;
     drop(gate);
+    let client = (*server).clone();
+    let catalog = tokio::select! {
+        catalog = Catalog::read(&client) => catalog,
+        exited = server.exited() => Err(exited),
+    };
+    server.close().await;
     let catalog = catalog?;
     let model = catalog.model(model);
     let effort = catalog.effort(&model, effort);
@@ -363,5 +366,82 @@ mod tests {
 
         assert_eq!(catalog.model(None), "opencode/gpt-5-free");
         assert!(model_calls.load(Ordering::SeqCst) >= 3);
+    }
+
+    #[tokio::test]
+    async fn cold_start_retries_transient_transport_error_on_model_probe() {
+        let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let served_attempts = attempts.clone();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let attempts = served_attempts.clone();
+                tokio::spawn(async move {
+                    if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                        drop(socket);
+                        return;
+                    }
+                    let mut buf = [0u8; 4096];
+                    let Ok(read) = socket.read(&mut buf).await else {
+                        return;
+                    };
+                    let request = String::from_utf8_lossy(buf.get(..read).unwrap_or_default());
+                    let path = request
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let body = match path {
+                        "/api/model" => json!({
+                            "data": [{
+                                "id": "gpt-5-free",
+                                "providerID": "opencode",
+                                "name": "GPT-5 Free",
+                                "enabled": true,
+                            }]
+                        }),
+                        "/api/model/default" => json!({
+                            "data": {
+                                "id": "gpt-5-free",
+                                "providerID": "opencode",
+                                "enabled": true,
+                            }
+                        }),
+                        "/api/agent" => json!({
+                            "data": [{
+                                "id": "build",
+                                "name": "Build",
+                                "mode": "primary",
+                            }]
+                        }),
+                        _ => json!({ "data": [] }),
+                    }
+                    .to_string();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+
+        let client = Client::new(
+            format!("http://{addr}"),
+            "test-password".to_owned(),
+            Path::new("/tmp"),
+        );
+        let catalog = Catalog::read(&client).await.unwrap();
+        server.abort();
+
+        assert_eq!(catalog.model(None), "opencode/gpt-5-free");
+        assert!(attempts.load(Ordering::SeqCst) >= 2);
     }
 }

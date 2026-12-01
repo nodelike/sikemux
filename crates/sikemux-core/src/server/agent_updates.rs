@@ -219,7 +219,7 @@ fn installer_command(script: &str) -> sikemux_process::command::AsyncCommand {
     {
         let preload = sikemux_pty::shell::WINDOWS_POWERSHELL_PRELOAD;
         let wrapped = format!(
-            "{preload}\n$ProgressPreference = 'SilentlyContinue'\n$ErrorActionPreference = 'Stop'\n$global:LASTEXITCODE = 0\ntry {{\n{script}\n}} catch {{\n[Console]::Error.WriteLine($_)\nif ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }} else {{ exit 1 }}\n}}\nif (-not $?) {{ if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }} else {{ exit 1 }} }}\nif ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\nexit 0"
+            "{preload}\n[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n$ProgressPreference = 'SilentlyContinue'\n$ErrorActionPreference = 'Stop'\n$global:LASTEXITCODE = 0\ntry {{\n{script}\n}} catch {{\n[Console]::Error.WriteLine($_)\nif ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }} else {{ exit 1 }}\n}}\nif (-not $?) {{ if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }} else {{ exit 1 }} }}\nif ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\nexit 0"
         );
         let mut command = Command::into_async(user_environment::agent_command("powershell.exe"));
         command.args([
@@ -272,6 +272,9 @@ pub(super) async fn install(core: &Arc<Core>, asked: InstallAgent) -> super::Cor
         set(&core, def.kind, Some(Updating::Running { said: None }));
         let command = installer_command(script);
         let ended = run_command(&core, def.kind, command, "installer").await;
+        if cfg!(windows) {
+            user_environment::reread();
+        }
         discovery::forget_failures();
         crate::agent_accounts::status::forget(Some(def.kind), None);
         let failed = ended.as_ref().err().cloned();
@@ -349,6 +352,9 @@ pub(super) async fn update(core: &Arc<Core>, asked: UpdateAgents) -> super::Core
             };
             set(&core, &kind, Some(Updating::Running { said: None }));
             let ended = run(&core, def, &program).await;
+            if cfg!(windows) {
+                user_environment::reread();
+            }
             discovery::forget_failures();
             set(
                 &core,
@@ -411,9 +417,17 @@ async fn run_command(
     ] {
         let lines = lines.clone();
         tokio::spawn(async move {
-            let mut read = BufReader::new(out).lines();
-            while let Ok(Some(line)) = read.next_line().await {
-                let _ = lines.send(line);
+            let mut read = BufReader::new(out);
+            let mut buf = Vec::new();
+            loop {
+                buf.clear();
+                match read.read_until(b'\n', &mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let line = String::from_utf8_lossy(&buf);
+                        let _ = lines.send(line.trim_end_matches(['\r', '\n']).to_owned());
+                    }
+                }
             }
         });
     }

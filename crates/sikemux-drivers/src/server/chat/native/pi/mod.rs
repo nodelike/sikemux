@@ -94,12 +94,13 @@ pub async fn read_options(
         json!({ "type": "get_state", "id": "state" }),
         json!({ "type": "get_available_models", "id": "models" }),
     );
-    let said = crate::agent_accounts::usage::ask(
+    let said = crate::agent_accounts::usage::ask_with_timeout(
         "pi",
         "model lookup",
         command,
         &["--mode", "rpc", "--no-session"],
         &asked,
+        crate::agent_accounts::usage::MODEL_LOOKUP_TIMEOUT,
     )
     .await?;
     let answer = |id: &str| {

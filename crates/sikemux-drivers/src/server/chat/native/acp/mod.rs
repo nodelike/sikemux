@@ -1515,14 +1515,15 @@ impl Acp {
         let (reading, _) = Reading::start(driver.clone(), lines);
         let failed = |error: String| process.start_error(error);
 
-        let initialized = driver
-            .call(
+        let initialized = tokio::select! {
+            result = driver.call(
                 AGENT_METHOD_NAMES.initialize,
                 initialize(),
                 Some(ANSWER_WAIT),
-            )
-            .await
-            .map_err(failed)?;
+            ) => result,
+            ended = process.exited() => Err(ended),
+        }
+        .map_err(failed)?;
         let command =
             crate::agent_catalog::agent(&launch.provider).map_or("", |entry| entry.command);
         let sign_in = match account {
@@ -1555,16 +1556,22 @@ impl Acp {
             Reopens::No
         };
 
-        let opened = match Self::open(&driver, launch, brief, reopens).await {
-            Err(Refused::SignIn(_)) if key_sign_in.is_some() => {
-                let method = json!({ "methodId": key_sign_in });
-                (driver
-                    .call(AGENT_METHOD_NAMES.authenticate, method, Some(ANSWER_WAIT))
-                    .await)
-                    .map_err(failed)?;
-                Self::open(&driver, launch, brief, reopens).await
+        let opening = async {
+            match Self::open(&driver, launch, brief, reopens).await {
+                Err(Refused::SignIn(_)) if key_sign_in.is_some() => {
+                    let method = json!({ "methodId": key_sign_in });
+                    driver
+                        .call(AGENT_METHOD_NAMES.authenticate, method, Some(ANSWER_WAIT))
+                        .await
+                        .map_err(Refused::Other)?;
+                    Self::open(&driver, launch, brief, reopens).await
+                }
+                opened => opened,
             }
-            opened => opened,
+        };
+        let opened = tokio::select! {
+            result = opening => result,
+            ended = process.exited() => Err(Refused::Other(ended)),
         };
         let (session_id, setup) = match opened {
             Ok(opened) => opened,

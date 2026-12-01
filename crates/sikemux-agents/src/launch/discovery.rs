@@ -21,10 +21,15 @@ before the probe gives up. A test spawns the same real process while hundreds
 of its siblings run beside it, so the shipped budget fails there for being
 busy rather than for being broken. A test that means to catch a hanging probe
 says its own timeout. */
-#[cfg(not(test))]
+#[cfg(all(not(test), windows))]
+const AGENT_PROBE_TIMEOUT: Duration = Duration::from_secs(6);
+#[cfg(all(not(test), not(windows)))]
 const AGENT_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 #[cfg(test)]
 const AGENT_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(windows)]
+const AGENT_RETRY_TIMEOUT: Duration = Duration::from_secs(12);
+#[cfg(not(windows))]
 const AGENT_RETRY_TIMEOUT: Duration = Duration::from_secs(8);
 /// How long after a check timed out it is tried again, each time it times out again.
 const RETRY_AFTER: [Duration; 2] = [Duration::from_secs(15), Duration::from_secs(60)];

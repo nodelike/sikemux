@@ -39,7 +39,11 @@ async fn read(launch: &ChatLaunch) -> Result<Value, String> {
         let session = NewSessionRequest::new(&launch.cwd);
         call(&rpc, AGENT_METHOD_NAMES.session_new, session, None).await
     };
-    let setup = answer.await.map_err(|error| process.start_error(error));
+    let setup = tokio::select! {
+        result = answer => result,
+        ended = process.exited() => Err(ended),
+    }
+    .map_err(|error| process.start_error(error));
     let confirmed = match account {
         Some(account) if setup.is_ok() => account.confirmed().await,
         _ => true,

@@ -514,11 +514,28 @@ pub fn replay_saved(
 }
 
 async fn ready(process: &Process, lines: &mut Lines) -> Result<String, String> {
-    let line: Option<Value> = tokio::time::timeout(READY_WAIT, lines.next())
-        .await
-        .map_err(|_| process.start_error("OpenCode's server did not start in time".to_owned()))?;
-    let line = line.ok_or_else(|| process.start_error("OpenCode's server stopped".to_owned()))?;
-    ready_url(&line)
+    let started = tokio::time::timeout(READY_WAIT, async {
+        loop {
+            tokio::select! {
+                line = lines.next::<Value>() => {
+                    let Some(line) = line else {
+                        return Err(process.start_error("OpenCode's server stopped".to_owned()));
+                    };
+                    if let Ok(url) = ready_url(&line) {
+                        return Ok(url);
+                    }
+                }
+                exited = process.exited() => {
+                    return Err(process.start_error(exited));
+                }
+            }
+        }
+    })
+    .await;
+    match started {
+        Ok(result) => result,
+        Err(_) => Err(process.start_error("OpenCode's server did not start in time".to_owned())),
+    }
 }
 
 impl Backend for Opencode {
@@ -540,12 +557,17 @@ impl Backend for Opencode {
         drop(gate);
         let failed = |error: String| process.start_error(error);
         let client = Client::new(url, password, &launch.cwd);
-        let (catalog, (), commands) = tokio::try_join!(
-            Catalog::read(&client),
-            Self::register_tools(&client, launch),
-            Self::read_commands(&client),
-        )
-        .map_err(failed)?;
+        let (catalog, commands) = tokio::select! {
+            result = async {
+                let catalog = Catalog::read(&client).await?;
+                let ((), commands) = tokio::try_join!(
+                    Self::register_tools(&client, launch),
+                    Self::read_commands(&client),
+                )?;
+                Ok::<_, String>((catalog, commands))
+            } => result.map_err(failed)?,
+            exited = process.exited() => return Err(failed(exited)),
+        };
         let model = catalog.model(launch.model.as_deref());
         let effort = catalog.effort(&model, launch.effort.as_deref());
         let driver = Driver {

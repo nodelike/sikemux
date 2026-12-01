@@ -123,12 +123,13 @@ pub async fn read_options(
         "request_id": ASKED,
         "request": { "subtype": "initialize", "hooks": {} },
     });
-    let said = crate::agent_accounts::usage::ask(
+    let said = crate::agent_accounts::usage::ask_with_timeout(
         "claude",
         "model lookup",
         command,
         crate::agent_accounts::usage::CLAUDE_STREAM_ARGS,
         &format!("{request}\n"),
+        crate::agent_accounts::usage::MODEL_LOOKUP_TIMEOUT,
     )
     .await?;
     let models = crate::agent_accounts::usage::control_answer(&said, ASKED)
@@ -504,7 +505,7 @@ impl Claude {
                 "forwardSubagentText": true,
                 "perTaskStopAffordance": true,
             })) => answer,
-            ended = running.process.ended() => Err(ended),
+            ended = running.process.exited() => Err(ended),
         };
         match initialized {
             Ok(response) => Ok((running, response)),

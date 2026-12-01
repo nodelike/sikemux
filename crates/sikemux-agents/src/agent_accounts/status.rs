@@ -80,7 +80,7 @@ pub struct AccountStatus {
 }
 
 /// Long enough for a CLI that starts slowly; a check that takes longer answers `Unknown`.
-const CHECK_TIMEOUT: Duration = Duration::from_secs(12);
+const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_KEPT: usize = 64;
 
 /// What one look at an account found: whether it is signed in and, for

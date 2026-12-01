@@ -13,8 +13,8 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::ChildStdin;
 use tokio::sync::mpsc;
 
-pub const READY_WAIT: Duration = Duration::from_secs(30);
-const ANSWER_WAIT: Duration = Duration::from_secs(30);
+pub const READY_WAIT: Duration = Duration::from_secs(60);
+const ANSWER_WAIT: Duration = Duration::from_secs(60);
 
 static STARTUP: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 
@@ -93,6 +93,20 @@ impl From<Refused> for String {
     fn from(refused: Refused) -> Self {
         refused.message
     }
+}
+
+fn request_error(error: &reqwest::Error) -> String {
+    let mut message = error.to_string();
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        let detail = cause.to_string();
+        if !detail.is_empty() && !message.contains(&detail) {
+            message.push_str(": ");
+            message.push_str(&detail);
+        }
+        source = cause.source();
+    }
+    message
 }
 
 fn answers() -> Result<&'static reqwest::Client, String> {
@@ -180,14 +194,17 @@ impl Client {
         if let Some(body) = body {
             request = request.json(&body);
         }
-        let answer = request
-            .send()
-            .await
-            .map_err(|error| unreached(format!("OpenCode did not answer {path}: {error}")))?;
+        let answer = request.send().await.map_err(|error| {
+            unreached(format!(
+                "OpenCode did not answer {path}: {}",
+                request_error(&error)
+            ))
+        })?;
         let status = answer.status();
         let text = answer.text().await.map_err(|error| {
             unreached(format!(
-                "Could not read OpenCode's answer to {path}: {error}"
+                "Could not read OpenCode's answer to {path}: {}",
+                request_error(&error)
             ))
         })?;
         let body: Value = serde_json::from_str(&text).unwrap_or_default();
@@ -217,7 +234,12 @@ impl Client {
             .header("accept", "text/event-stream")
             .send()
             .await
-            .map_err(|error| format!("OpenCode's events could not be followed: {error}"))?;
+            .map_err(|error| {
+                format!(
+                    "OpenCode's events could not be followed: {}",
+                    request_error(&error)
+                )
+            })?;
         if !answer.status().is_success() {
             return Err(format!(
                 "OpenCode answered its events with {}",
@@ -296,6 +318,68 @@ impl std::ops::Deref for Server {
     }
 }
 
+fn exited_before_ready(status: std::io::Result<std::process::ExitStatus>, last: &str) -> String {
+    let why = match status {
+        Ok(status) => match status.code() {
+            Some(code) => format!("OpenCode's server exited before it was ready (status {code})"),
+            None => "OpenCode's server stopped before it was ready".to_owned(),
+        },
+        Err(error) => format!("OpenCode's server stopped before it was ready: {error}"),
+    };
+    if last.is_empty() {
+        why
+    } else {
+        format!("{why}: {last}")
+    }
+}
+
+async fn read_ready(
+    child: &mut AsyncChild,
+    stdout: tokio::process::ChildStdout,
+) -> Result<String, String> {
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    let mut last = String::new();
+    loop {
+        line.clear();
+        let read = tokio::select! {
+            read = reader.read_line(&mut line) => read,
+            status = child.wait() => return Err(exited_before_ready(status, &last)),
+        };
+        match read {
+            Ok(0) => {
+                if let Some(status) = child.try_wait().ok().flatten() {
+                    return Err(exited_before_ready(Ok(status), &last));
+                }
+                if let Ok(status) =
+                    tokio::time::timeout(Duration::from_millis(200), child.wait()).await
+                {
+                    return Err(exited_before_ready(status, &last));
+                }
+                return Err(if last.is_empty() {
+                    "OpenCode's server stopped before it was ready".to_owned()
+                } else {
+                    format!("OpenCode's server said {last:?} instead of where it listens")
+                });
+            }
+            Ok(_) => {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Ok(ready) = serde_json::from_str::<Value>(trimmed) {
+                    if let Ok(url) = ready_url(&ready) {
+                        return Ok(url);
+                    }
+                }
+                last.clear();
+                last.push_str(trimmed);
+            }
+            Err(error) => return Err(format!("Could not read OpenCode's server: {error}")),
+        }
+    }
+}
+
 impl Server {
     /// Starts `command` as a server for `directory` and waits until it says where it listens.
     pub async fn start(command: AsyncCommand, directory: &Path) -> Result<Self, String> {
@@ -326,27 +410,32 @@ impl Server {
             .stdout
             .take()
             .ok_or("OpenCode's server has no output")?;
-        let mut line = String::new();
-        tokio::time::timeout(READY_WAIT, BufReader::new(stdout).read_line(&mut line))
+        let url = tokio::time::timeout(READY_WAIT, read_ready(&mut child, stdout))
             .await
-            .map_err(|_| "OpenCode's server did not start in time".to_owned())?
-            .map_err(|error| format!("Could not read OpenCode's server: {error}"))?;
-        let ready: Value = serde_json::from_str(line.trim()).map_err(|_| {
-            format!(
-                "OpenCode's server said {:?} instead of where it listens",
-                line.trim()
-            )
-        })?;
+            .map_err(|_| "OpenCode's server did not start in time".to_owned())??;
         Ok(Self {
-            client: Client::new(ready_url(&ready)?, password, directory),
+            client: Client::new(url, password, directory),
             lease,
             child,
         })
     }
 
+    pub async fn exited(&mut self) -> String {
+        match self.child.wait().await {
+            Ok(status) => match status.code() {
+                Some(code) => format!("OpenCode's server exited with status {code}"),
+                None => "OpenCode's server stopped".to_owned(),
+            },
+            Err(error) => format!("OpenCode's server stopped: {error}"),
+        }
+    }
+
     /// Ends the lease and waits for the server to leave.
     pub async fn close(mut self) {
         drop(self.lease.take());
+        if matches!(self.child.try_wait(), Ok(Some(_))) {
+            return;
+        }
         if tokio::time::timeout(Duration::from_secs(5), self.child.wait())
             .await
             .is_err()
@@ -428,5 +517,42 @@ mod tests {
 
         probe.await.unwrap();
         chat.await.unwrap();
+    }
+
+    #[cfg(unix)]
+    fn sh_command(script: &str) -> AsyncCommand {
+        #[allow(clippy::disallowed_methods)]
+        let mut command = sikemux_process::command::Command::new("/bin/sh");
+        command.args(["-c", script, "opencode"]);
+        sikemux_process::command::Command::into_async(command)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn early_exit_fails_fast_without_waiting_for_ready_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let started = std::time::Instant::now();
+        let error = match Server::start(sh_command("exit 17"), dir.path()).await {
+            Ok(_) => panic!("exited server should fail"),
+            Err(error) => error,
+        };
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(error.contains("17"), "unexpected error: {error}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ignores_preamble_lines_until_ready_url_arrives() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(
+            sh_command(
+                "printf 'migrating database\\n'; sleep 0.05; printf '{\"url\":\"http://127.0.0.1:42\"}\\n'; cat >/dev/null",
+            ),
+            dir.path(),
+        )
+        .await
+        .expect("server with startup preamble should become ready");
+        assert_eq!(server.url(), "http://127.0.0.1:42");
+        server.close().await;
     }
 }

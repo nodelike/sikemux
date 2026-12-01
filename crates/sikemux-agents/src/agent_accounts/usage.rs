@@ -536,7 +536,8 @@ fn clean(value: &str) -> Option<String> {
 const CLAUDE_USAGE_REQUEST_ID: &str = "sikemux-usage";
 const CODEX_USAGE_INITIALIZE_ID: u64 = 1;
 const CODEX_USAGE_REQUEST_ID: u64 = 2;
-const USAGE_LOOKUP_TIMEOUT: Duration = Duration::from_secs(12);
+const USAGE_LOOKUP_TIMEOUT: Duration = Duration::from_secs(30);
+pub const MODEL_LOOKUP_TIMEOUT: Duration = Duration::from_secs(60);
 const USAGE_LOOKUP_OUTPUT_LIMIT: usize = 2 * 1024 * 1024;
 
 /// Each of these makes the Claude CLI authenticate as something other than the
@@ -617,12 +618,25 @@ async fn run(
 pub async fn ask(
     provider: &str,
     lookup: &str,
-    mut command: AsyncCommand,
+    command: AsyncCommand,
     args: &[&str],
     input: &str,
 ) -> Result<String, String> {
+    ask_with_timeout(provider, lookup, command, args, input, USAGE_LOOKUP_TIMEOUT).await
+}
+
+/// Runs `command` once with `args`, writing `input` and answering what it printed within `timeout`.
+pub async fn ask_with_timeout(
+    provider: &str,
+    lookup: &str,
+    mut command: AsyncCommand,
+    args: &[&str],
+    input: &str,
+    timeout: Duration,
+) -> Result<String, String> {
     command
         .args(args)
+        .kill_on_drop(true)
         .stdin(sikemux_process::command::Stdio::piped())
         .stdout(sikemux_process::command::Stdio::piped())
         .stderr(sikemux_process::command::Stdio::piped());
@@ -633,13 +647,15 @@ pub async fn ask(
         .stdin
         .take()
         .ok_or_else(|| format!("Could not open the {provider} {lookup} input"))?;
-    stdin
-        .write_all(input.as_bytes())
-        .await
-        .map_err(|_| format!("Could not write the {provider} {lookup} input"))?;
+    let write_result = stdin.write_all(input.as_bytes()).await;
     // A CLI reading stream-json input answers and exits only once its input ends.
     drop(stdin);
-    let output = tokio::time::timeout(USAGE_LOOKUP_TIMEOUT, child.wait_with_output())
+    if let Err(error) = write_result {
+        if error.kind() != std::io::ErrorKind::BrokenPipe {
+            return Err(format!("Could not write the {provider} {lookup} input"));
+        }
+    }
+    let output = tokio::time::timeout(timeout, child.wait_with_output())
         .await
         .map_err(|_| format!("The {provider} {lookup} timed out"))?
         .map_err(|_| format!("Could not read the {provider} {lookup} output"))?;
@@ -744,13 +760,25 @@ pub(super) async fn codex_app_server(
 
 /// Asks `command`, a `codex` program, one question as a short-lived app server.
 pub async fn codex_ask(
-    mut command: AsyncCommand,
+    command: AsyncCommand,
     method: &str,
     params: Value,
     topic: &str,
 ) -> Result<Value, String> {
+    codex_ask_with_timeout(command, method, params, topic, USAGE_LOOKUP_TIMEOUT).await
+}
+
+/// Asks `command`, a `codex` program, one question as a short-lived app server within `timeout`.
+pub async fn codex_ask_with_timeout(
+    mut command: AsyncCommand,
+    method: &str,
+    params: Value,
+    topic: &str,
+    timeout: Duration,
+) -> Result<Value, String> {
     command
         .args(["app-server", "--stdio"])
+        .kill_on_drop(true)
         .stdin(sikemux_process::command::Stdio::piped())
         .stdout(sikemux_process::command::Stdio::piped())
         .stderr(sikemux_process::command::Stdio::null());
@@ -767,7 +795,7 @@ pub async fn codex_ask(
         .ok_or_else(|| format!("Could not read Codex {topic} lookup output"))?;
     let mut lines = BufReader::new(stdout).lines();
 
-    let lookup = tokio::time::timeout(USAGE_LOOKUP_TIMEOUT, async {
+    let lookup = tokio::time::timeout(timeout, async {
         let initialize = serde_json::json!({
             "id": CODEX_USAGE_INITIALIZE_ID,
             "method": "initialize",

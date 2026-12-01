@@ -172,8 +172,14 @@ pub async fn read_options(
     command: sikemux_process::command::AsyncCommand,
 ) -> Result<Value, String> {
     let params = json!({ "cursor": null, "limit": null, "includeHidden": false });
-    let listed =
-        crate::agent_accounts::usage::codex_ask(command, "model/list", params, "models").await?;
+    let listed = crate::agent_accounts::usage::codex_ask_with_timeout(
+        command,
+        "model/list",
+        params,
+        "models",
+        crate::agent_accounts::usage::MODEL_LOOKUP_TIMEOUT,
+    )
+    .await?;
     let models = config::models(
         listed
             .get("data")

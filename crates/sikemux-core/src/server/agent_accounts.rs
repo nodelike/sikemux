@@ -870,6 +870,9 @@ pub(super) fn forget(core: &Arc<Core>, forget: Forget) {
         usage::forget(provider, config_path);
         unpaid::clear(provider, config_path);
     }
+    if cfg!(windows) {
+        sikemux_process::user_environment::reread();
+    }
     discovery::forget_failures();
     tokio::spawn(refresh_launchers(core.clone()));
 }
