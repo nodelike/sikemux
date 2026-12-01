@@ -117,28 +117,20 @@ impl Catalog {
     }
 
     /// OpenCode activates built-in plugins (including the free OpenCode provider) asynchronously
-    /// after opening its HTTP socket, so the first `/api/model` read on a cold start can arrive
-    /// empty before plugins finish loading.
+    /// after opening its HTTP socket, so `/api/model` on a cold start can arrive empty even after
+    /// `/api/plugin` lists plugins while model hydration finishes.
     async fn wait_for_models(client: &Client) -> Result<Vec<Listed>, String> {
         let mut listed = Self::read_models(client).await?;
         if !listed.is_empty() {
             return Ok(listed);
         }
         let deadline = Instant::now() + PLUGIN_WAIT;
-        let mut plugins_ready = false;
         while Instant::now() < deadline {
-            match client.get("/api/plugin").await {
-                Ok(Value::Array(plugins)) if !plugins.is_empty() => {
-                    plugins_ready = true;
-                }
-                Ok(Value::Array(_)) => {}
-                Ok(_) | Err(_) => break,
-            }
+            tokio::time::sleep(PLUGIN_POLL).await;
             listed = Self::read_models(client).await?;
-            if !listed.is_empty() || plugins_ready {
+            if !listed.is_empty() {
                 break;
             }
-            tokio::time::sleep(PLUGIN_POLL).await;
         }
         Ok(listed)
     }
@@ -281,4 +273,93 @@ pub async fn read_options(
     let model = catalog.model(model);
     let effort = catalog.effort(&model, effort);
     Ok(catalog.rows(&model, effort.as_deref(), None))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn cold_start_waits_for_models_even_when_plugins_are_already_ready() {
+        let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let model_calls = Arc::new(AtomicUsize::new(0));
+        let served_calls = model_calls.clone();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let calls = served_calls.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let Ok(read) = socket.read(&mut buf).await else {
+                        return;
+                    };
+                    let request = String::from_utf8_lossy(buf.get(..read).unwrap_or_default());
+                    let path = request
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let body = match path {
+                        "/api/plugin" => json!({ "data": [{ "id": "opencode-free" }] }),
+                        "/api/model" => {
+                            if calls.fetch_add(1, Ordering::SeqCst) < 2 {
+                                json!({ "data": [] })
+                            } else {
+                                json!({
+                                    "data": [{
+                                        "id": "gpt-5-free",
+                                        "providerID": "opencode",
+                                        "name": "GPT-5 Free",
+                                        "enabled": true,
+                                    }]
+                                })
+                            }
+                        }
+                        "/api/model/default" => json!({
+                            "data": {
+                                "id": "gpt-5-free",
+                                "providerID": "opencode",
+                                "enabled": true,
+                            }
+                        }),
+                        "/api/agent" => json!({
+                            "data": [{
+                                "id": "build",
+                                "name": "Build",
+                                "mode": "primary",
+                            }]
+                        }),
+                        _ => json!({ "data": [] }),
+                    }
+                    .to_string();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+
+        let client = Client::new(
+            format!("http://{addr}"),
+            "test-password".to_owned(),
+            Path::new("/tmp"),
+        );
+        let catalog = Catalog::read(&client).await.unwrap();
+        server.abort();
+
+        assert_eq!(catalog.model(None), "opencode/gpt-5-free");
+        assert!(model_calls.load(Ordering::SeqCst) >= 3);
+    }
 }

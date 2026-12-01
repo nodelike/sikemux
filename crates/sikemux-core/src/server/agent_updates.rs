@@ -218,7 +218,7 @@ fn installer_command(script: &str) -> sikemux_process::command::AsyncCommand {
     #[cfg(windows)]
     {
         let wrapped = format!(
-            "$ErrorActionPreference = 'Stop'\n$global:LASTEXITCODE = 0\n{script}\nif (-not $?) {{ if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }} else {{ exit 1 }} }}\nif ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\nexit 0"
+            "$ProgressPreference = 'SilentlyContinue'\n$ErrorActionPreference = 'Stop'\n$global:LASTEXITCODE = 0\ntry {{\n{script}\n}} catch {{\n[Console]::Error.WriteLine($_)\nif ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }} else {{ exit 1 }}\n}}\nif (-not $?) {{ if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }} else {{ exit 1 }} }}\nif ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\nexit 0"
         );
         let mut command = Command::into_async(user_environment::agent_command("powershell.exe"));
         command.args([

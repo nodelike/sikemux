@@ -171,6 +171,7 @@ impl State {
 pub(crate) struct Harness {
     state: Mutex<State>,
     changes: watch::Sender<u64>,
+    output_wake: watch::Sender<u64>,
     tool_calls: Option<PathBuf>,
     plugins: watch::Sender<u64>,
     /// Messages between agents waiting for their turn to end.
@@ -194,6 +195,7 @@ impl Harness {
                 output_pending: HashSet::new(),
             }),
             changes: watch::channel(0).0,
+            output_wake: watch::channel(0).0,
             tool_calls: data_dir.map(|dir| dir.join(TOOL_CALLS_FILE)),
             plugins: watch::channel(0).0,
             mailbox: Mailbox::new(data_dir, &known),
@@ -410,15 +412,23 @@ impl Harness {
 /// New output from a task session. Several arrivals close together make one
 /// event.
 pub(crate) fn note_output(core: &Arc<Core>, id: SessionId) {
-    let pending = core.harness().read(|state| {
-        let run = state.runs.by_pty_mut(id)?;
+    let (known, pending) = core.harness().read(|state| {
+        let Some(run) = state.runs.by_pty_mut(id) else {
+            return (false, None);
+        };
         let execution_id = run.execution_id.clone();
         let project = run.project.clone();
-        state
+        let pending = state
             .output_pending
             .insert(execution_id.clone())
-            .then_some((execution_id, project))
+            .then_some((execution_id, project));
+        (true, pending)
     });
+    if known {
+        core.harness()
+            .output_wake
+            .send_modify(|version| *version += 1);
+    }
     let Some((execution_id, project)) = pending else {
         return;
     };

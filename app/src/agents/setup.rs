@@ -846,12 +846,27 @@ fn sheet_startup(command: &str) -> (String, HashMap<String, String>) {
     )
 }
 
+#[cfg(any(windows, test))]
+fn windows_sheet_startup(command: &str) -> String {
+    format!(
+        "$ProgressPreference = 'SilentlyContinue'\n\
+         $ErrorActionPreference = 'Stop'\n\
+         $global:LASTEXITCODE = 0\n\
+         try {{\n\
+         {command}\n\
+         }} catch {{\n\
+         [Console]::Error.WriteLine($_)\n\
+         if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }} else {{ exit 1 }}\n\
+         }}\n\
+         if (-not $?) {{ if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }} else {{ exit 1 }} }}\n\
+         if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\n\
+         exit 0"
+    )
+}
+
 #[cfg(windows)]
 fn sheet_startup(command: &str) -> (String, HashMap<String, String>) {
-    (
-        format!("$ErrorActionPreference = 'Stop'\n{command}"),
-        HashMap::new(),
-    )
+    (windows_sheet_startup(command), HashMap::new())
 }
 
 /// What the box leaves its terminal, inside its edge.
@@ -1231,4 +1246,33 @@ pub fn sheet(
             .keys_to(terminal)
             .into_any_element(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::windows_sheet_startup;
+
+    #[test]
+    fn windows_sheet_startup_suppresses_progress_and_exits_with_status() {
+        let command = "irm https://claude.ai/install.ps1 | iex";
+        let script = windows_sheet_startup(command);
+
+        let progress = script
+            .find("$ProgressPreference = 'SilentlyContinue'")
+            .expect("progress bar suppression must be set");
+        let body = script
+            .find(command)
+            .expect("install command must be embedded");
+        assert!(
+            progress < body,
+            "progress suppression must run before irm/Expand-Archive"
+        );
+        assert!(script.contains("$ErrorActionPreference = 'Stop'"));
+        assert!(script.contains("$global:LASTEXITCODE = 0"));
+        assert!(script.contains("try {\nirm https://claude.ai/install.ps1 | iex\n} catch {"));
+        assert!(script.contains("[Console]::Error.WriteLine($_)"));
+        assert!(script.contains("exit $LASTEXITCODE"));
+        assert!(script.contains("exit 1"));
+        assert!(script.ends_with("\nexit 0"));
+    }
 }

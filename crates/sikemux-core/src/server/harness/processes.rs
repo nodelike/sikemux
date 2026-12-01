@@ -513,6 +513,7 @@ pub(super) async fn output_appears(
 ) -> Result<bool, String> {
     loop {
         let mut changed = core.harness().changes.subscribe();
+        let mut output = core.harness().output_wake.subscribe();
         let run = core
             .harness()
             .read(|state| state.run(project, execution_id))?;
@@ -524,11 +525,12 @@ pub(super) async fn output_appears(
         {
             return Ok(false);
         }
+        let poll = (Instant::now() + READY_POLL).min(until);
         tokio::select! {
             _ = changed.changed() => {}
-            _ = tokio::time::sleep_until(until) => {}
+            _ = output.changed() => {}
+            _ = tokio::time::sleep_until(poll) => {}
         }
-        tokio::time::sleep_until((Instant::now() + READY_POLL).min(until)).await;
     }
 }
 
@@ -604,4 +606,89 @@ pub(super) async fn port_holders(core: &Arc<Core>, run: &FailedRun) -> Option<St
             held.join(", ")
         ),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::ServerCore;
+
+    #[tokio::test]
+    async fn output_appears_matches_soon_after_start_and_wakes_immediately_on_exit() {
+        let core = Arc::new(Core::new(Default::default(), None).unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let project = sikemux_process::files::real_path(dir.path())
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        #[cfg(unix)]
+        let command = "sleep 0.1; echo streamok; sleep 10";
+        #[cfg(windows)]
+        let command = "Start-Sleep -Milliseconds 100; echo streamok; Start-Sleep -Seconds 10";
+
+        let request = HarnessRequest {
+            id: "start".to_owned(),
+            project: project.clone(),
+            agent_id: None,
+            method: "process.start".to_owned(),
+            params: json!({
+                "command": command,
+                "readyWhen": "streamok",
+            }),
+        };
+        let started = Instant::now();
+        let answer = process_start(&core, &request, false).await.unwrap();
+        let elapsed = started.elapsed();
+        let execution_id = answer["executionId"].as_str().unwrap().to_owned();
+        let _ = stop_run(&core, &execution_id).await;
+
+        assert_eq!(answer["ready"], json!(true), "answer: {answer}");
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "readyWhen waited too long ({elapsed:?})"
+        );
+
+        let exit_id = "exit-wake".to_owned();
+        core.harness().change(|state| {
+            state
+                .runs
+                .insert(Run::new(exit_id.clone(), "sh:exit".into(), project.clone()))
+                .unwrap();
+        });
+        let task = TaskSessionInfo {
+            execution_id: exit_id.clone(),
+            terminal_key: "key".into(),
+            task_id: "sh:exit".into(),
+            label: "Exit".into(),
+            project: project.clone(),
+            source: sikemux_pty::task::TaskSource::Project,
+            command: "exit 0".into(),
+            cwd: project.clone(),
+            agent_id: None,
+        };
+        assert!(!core.harness().session_started(999_001, &task));
+
+        let finishing = core.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            finishing.harness().session_exited(999_001, Some(0), None);
+        });
+        let started = Instant::now();
+        let found = output_appears(
+            &core,
+            &project,
+            &exit_id,
+            "never-printed",
+            Instant::now() + Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+        assert!(!found);
+        assert!(
+            started.elapsed() < READY_POLL,
+            "output_appears should wake immediately on exit without extra poll delay (took {:?})",
+            started.elapsed()
+        );
+    }
 }
