@@ -94,29 +94,12 @@ pub(super) fn populate(
         .unwrap_or(1)
         .max(1);
 
-    let title_cluster = div()
-        .flex_1()
-        .min_w_0()
-        .pl(SPACE_1)
-        .flex()
-        .items_center()
-        .gap(SPACE_1H)
-        .child(
-            ui::icon(Icon::Presentation, 13.)
-                .text_color(t.text_tertiary)
-                .flex_none(),
-        )
-        .child(div().flex_none().text_color(t.text_tertiary).child("·"))
-        .child(title_switcher(
-            agent,
-            &input.id,
-            &input.title,
-            input.tab_id.clone(),
-            cx,
-        ))
-        .when(!narrow, |row| {
-            row.child(ui::mono(format!("v{versions}"), TEXT_3XS_H, cx).flex_none())
-        });
+    let title_cluster = title_cluster(
+        title_switcher(agent, &input.id, &input.title, input.tab_id.clone(), cx),
+        versions,
+        narrow,
+        cx,
+    );
 
     let quiet_pill = pending.map(|pending| {
         let is_revision = pending.group.is_some() && pending.group == input.group;
@@ -141,9 +124,11 @@ pub(super) fn populate(
         artifact_stepper(agent, ids, current_idx, cx)
     });
 
-    let asked = input
-        .asked_call_id
-        .map(|call_id| super::back_to_ask(call_id, agent, cx));
+    let asked = input.asked_call_id.map(|call_id| {
+        div()
+            .flex_none()
+            .child(super::back_to_ask(call_id, agent, cx))
+    });
     let keeping = bookmark_and_share(bench, &input.id, &input.title, cx);
 
     let hairline = |t: &Tokens| {
@@ -426,7 +411,7 @@ fn zoom_cluster(
     );
 
     if narrow {
-        return pct_menu.into_any_element();
+        return div().flex_none().child(pct_menu).into_any_element();
     }
 
     let (o_out, t_out) = (owner.to_owned(), tab_id.to_owned());
@@ -498,61 +483,66 @@ fn export_menu(owner: &str, tab_id: &str, title: &str, cx: &Context<Workbench>) 
         t!("Export PNG / PDF"),
     )
     .glyph(13.);
-    ui::menu_button(
-        "artifact-export",
-        Anchor::TopRight,
-        face,
-        move |popup, _, cx| {
-            let (b1, o1, t1, n1) = (bench.clone(), owner.clone(), tab_id.clone(), title.clone());
-            let (b2, o2, t2, n2) = (bench.clone(), owner.clone(), tab_id.clone(), title.clone());
-            let (b3, o3, t3, n3) = (bench.clone(), owner.clone(), tab_id.clone(), title.clone());
-            let (b4, o4, t4) = (bench.clone(), owner.clone(), tab_id.clone());
-            popup
-                .min_w(px(210.))
-                .item(
-                    MenuRow::new(t!("Export PNG (Full page)"))
-                        .icon(Icon::Image)
-                        .item(cx)
-                        .on_click(move |_, _, cx| {
-                            let _ = b1.update(cx, |bench, cx| {
-                                bench.export_desk_png(&o1, &t1, &n1, true, cx);
-                            });
-                        }),
-                )
-                .item(
-                    MenuRow::new(t!("Export PNG (Visible view)"))
-                        .icon(Icon::Camera)
-                        .item(cx)
-                        .on_click(move |_, _, cx| {
-                            let _ = b2.update(cx, |bench, cx| {
-                                bench.export_desk_png(&o2, &t2, &n2, false, cx);
-                            });
-                        }),
-                )
-                .item(
-                    MenuRow::new(t!("Export PDF"))
-                        .icon(Icon::File)
-                        .item(cx)
-                        .on_click(move |_, _, cx| {
-                            let _ = b3.update(cx, |bench, cx| {
-                                bench.export_desk_pdf(&o3, &t3, &n3, cx);
-                            });
-                        }),
-                )
-                .separator()
-                .item(
-                    MenuRow::new(t!("Copy PNG to clipboard"))
-                        .icon(Icon::Copy)
-                        .item(cx)
-                        .on_click(move |_, _, cx| {
-                            let _ = b4.update(cx, |bench, cx| {
-                                bench.copy_desk_png(&o4, &t4, false, cx);
-                            });
-                        }),
-                )
-        },
-    )
-    .into_any_element()
+    div()
+        .flex_none()
+        .child(ui::menu_button(
+            "artifact-export",
+            Anchor::TopRight,
+            face,
+            move |popup, _, cx| {
+                let (b1, o1, t1, n1) =
+                    (bench.clone(), owner.clone(), tab_id.clone(), title.clone());
+                let (b2, o2, t2, n2) =
+                    (bench.clone(), owner.clone(), tab_id.clone(), title.clone());
+                let (b3, o3, t3, n3) =
+                    (bench.clone(), owner.clone(), tab_id.clone(), title.clone());
+                let (b4, o4, t4) = (bench.clone(), owner.clone(), tab_id.clone());
+                popup
+                    .min_w(px(210.))
+                    .item(
+                        MenuRow::new(t!("Export PNG (Full page)"))
+                            .icon(Icon::Image)
+                            .item(cx)
+                            .on_click(move |_, _, cx| {
+                                let _ = b1.update(cx, |bench, cx| {
+                                    bench.export_desk_png(&o1, &t1, &n1, true, cx);
+                                });
+                            }),
+                    )
+                    .item(
+                        MenuRow::new(t!("Export PNG (Visible view)"))
+                            .icon(Icon::Camera)
+                            .item(cx)
+                            .on_click(move |_, _, cx| {
+                                let _ = b2.update(cx, |bench, cx| {
+                                    bench.export_desk_png(&o2, &t2, &n2, false, cx);
+                                });
+                            }),
+                    )
+                    .item(
+                        MenuRow::new(t!("Export PDF"))
+                            .icon(Icon::File)
+                            .item(cx)
+                            .on_click(move |_, _, cx| {
+                                let _ = b3.update(cx, |bench, cx| {
+                                    bench.export_desk_pdf(&o3, &t3, &n3, cx);
+                                });
+                            }),
+                    )
+                    .separator()
+                    .item(
+                        MenuRow::new(t!("Copy PNG to clipboard"))
+                            .icon(Icon::Copy)
+                            .item(cx)
+                            .on_click(move |_, _, cx| {
+                                let _ = b4.update(cx, |bench, cx| {
+                                    bench.copy_desk_png(&o4, &t4, false, cx);
+                                });
+                            }),
+                    )
+            },
+        ))
+        .into_any_element()
 }
 
 #[derive(IntoElement)]
@@ -593,7 +583,6 @@ impl RenderOnce for TitleMenuTrigger {
             .flex_shrink(1.)
             .h(px(26.))
             .px(SPACE_1H)
-            .ml(px(-4.))
             .rounded(radius_2())
             .flex()
             .items_center()
@@ -1029,4 +1018,187 @@ fn bookmark_and_share(
             cx.listener(move |bench, _, _, cx| bench.open_page_share(&share_id, &share_title, cx)),
         );
     Some([keep, share])
+}
+
+fn title_cluster(switcher: impl IntoElement, versions: u64, narrow: bool, cx: &App) -> Div {
+    let t = Tokens::get(cx);
+    div()
+        .flex_1()
+        .min_w_0()
+        .overflow_hidden()
+        .pl(SPACE_1)
+        .flex()
+        .items_center()
+        .gap(SPACE_1H)
+        .child(
+            ui::icon(Icon::Presentation, 13.)
+                .text_color(t.text_tertiary)
+                .flex_none(),
+        )
+        .child(div().flex_none().text_color(t.text_tertiary).child("·"))
+        .child(div().min_w_0().flex_shrink(1.).ml(px(-4.)).child(switcher))
+        .when(!narrow, |row| {
+            row.child(ui::mono(format!("v{versions}"), TEXT_3XS_H, cx).flex_none())
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::{Bounds, Pixels, Render, TestAppContext};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    #[derive(Default, Clone, Debug)]
+    struct Measured {
+        cluster: Option<Bounds<Pixels>>,
+        trigger: Option<Bounds<Pixels>>,
+        version: Option<Bounds<Pixels>>,
+        right: Option<Bounds<Pixels>>,
+    }
+
+    fn probe(slot: Rc<RefCell<Option<Bounds<Pixels>>>>) -> impl IntoElement {
+        canvas(
+            move |bounds, _, _| {
+                *slot.borrow_mut() = Some(bounds);
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0()
+    }
+
+    struct BarHarness {
+        bar_width: f32,
+        right_width: f32,
+        title: &'static str,
+        narrow: bool,
+        measured: Rc<RefCell<Measured>>,
+    }
+
+    impl Render for BarHarness {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let m = self.measured.clone();
+            let cluster_slot = Rc::new(RefCell::new(None));
+            let trigger_slot = Rc::new(RefCell::new(None));
+            let version_slot = Rc::new(RefCell::new(None));
+            let right_slot = Rc::new(RefCell::new(None));
+
+            let (cs, ts, vs, rs) = (
+                cluster_slot.clone(),
+                trigger_slot.clone(),
+                version_slot.clone(),
+                right_slot.clone(),
+            );
+
+            let trigger = TitleMenuTrigger {
+                frame: div().id("test-artifact-title").relative().child(probe(ts)),
+                title: self.title.into(),
+                selected: false,
+            }
+            .dropdown_menu_with_anchor(Anchor::TopLeft, ui::menu(|popup, _, _| popup));
+
+            let cluster = title_cluster(trigger, 2, self.narrow, cx)
+                .relative()
+                .child(probe(cs));
+            let version_probe = div().w(px(1.)).h(px(1.)).relative().child(probe(vs));
+
+            let right = div()
+                .flex_none()
+                .w(px(self.right_width))
+                .h(px(24.))
+                .relative()
+                .child(probe(rs));
+
+            let record = canvas(
+                move |_, _, _| {
+                    let mut out = m.borrow_mut();
+                    out.cluster = *cluster_slot.borrow();
+                    out.trigger = *trigger_slot.borrow();
+                    out.version = *version_slot.borrow();
+                    out.right = *right_slot.borrow();
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .inset_0();
+
+            div()
+                .w(px(self.bar_width))
+                .h(px(38.))
+                .flex()
+                .items_center()
+                .gap(crate::theme::SPACE_0)
+                .px(SPACE_1H)
+                .py(SPACE_1)
+                .relative()
+                .child(cluster.child(version_probe))
+                .child(right)
+                .child(record)
+        }
+    }
+
+    #[gpui::test]
+    fn long_artifact_title_does_not_overlap_right_controls(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(cx);
+        });
+        for (bar_width, right_width, narrow) in [
+            (720., 540., false),
+            (480., 340., true),
+            (1100., 540., false),
+        ] {
+            let measured = Rc::new(RefCell::new(Measured::default()));
+            let (_, view_cx) = cx.add_window_view(|_, _| BarHarness {
+                bar_width,
+                right_width,
+                title: "Mobile UX Simplification Review",
+                narrow,
+                measured: measured.clone(),
+            });
+            let _ = view_cx.refresh();
+            cx.run_until_parked();
+            let m = measured.borrow().clone();
+            let cluster = m.cluster.expect("cluster bounds");
+            let trigger = m.trigger.expect("trigger bounds");
+            let version = m.version.expect("version probe bounds");
+            let right = m.right.expect("right bounds");
+            assert!(
+                trigger.size.width > px(0.),
+                "trigger collapsed at {bar_width}: trigger={trigger:?}"
+            );
+            assert!(
+                trigger.right() <= cluster.right(),
+                "trigger overflowed cluster at {bar_width}: trigger={trigger:?} cluster={cluster:?} right={right:?}"
+            );
+            assert!(
+                version.right() <= cluster.right(),
+                "version badge overflowed cluster at {bar_width}: version={version:?} cluster={cluster:?} right={right:?}"
+            );
+            assert!(
+                cluster.right() <= right.left(),
+                "cluster overlapped right at {bar_width}: cluster={cluster:?} right={right:?}"
+            );
+        }
+
+        let measured = Rc::new(RefCell::new(Measured::default()));
+        let (_, view_cx) = cx.add_window_view(|_, _| BarHarness {
+            bar_width: 1100.,
+            right_width: 540.,
+            title: "Plan",
+            narrow: false,
+            measured: measured.clone(),
+        });
+        let _ = view_cx.refresh();
+        cx.run_until_parked();
+        let m = measured.borrow().clone();
+        let cluster = m.cluster.expect("cluster bounds");
+        let trigger = m.trigger.expect("trigger bounds");
+        let version = m.version.expect("version probe bounds");
+        assert!(
+            version.left() - trigger.right() < px(60.),
+            "short title should keep version badge snug beside it: trigger={trigger:?} version={version:?} cluster={cluster:?}"
+        );
+    }
 }

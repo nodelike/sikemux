@@ -123,71 +123,73 @@ pub(super) fn chip(
         .glyph(13.);
     let chosen = move |preset: Option<&str>| !all && preset_of(held) == preset;
     let (bench, agent, tab_id) = (cx.entity().downgrade(), agent.to_owned(), tab_id.to_owned());
-    ui::menu_button(
-        "desk-width",
-        gpui_kit::Anchor::TopRight,
-        face,
-        move |mut popup, _, cx| {
-            popup = popup.min_w(px(200.));
-            let fit = std::iter::once((None, t!("Fit"), Icon::Resize));
-            let fixed = WIDTHS
-                .iter()
-                .map(|(preset, name, icon)| (Some(*preset), crate::i18n::tr(name), *icon));
-            for (preset, name, icon) in fit.chain(fixed) {
-                let size = preset.and_then(Viewport::preset);
+    div()
+        .flex_none()
+        .child(ui::menu_button(
+            "desk-width",
+            gpui_kit::Anchor::TopRight,
+            face,
+            move |mut popup, _, cx| {
+                popup = popup.min_w(px(200.));
+                let fit = std::iter::once((None, t!("Fit"), Icon::Resize));
+                let fixed = WIDTHS
+                    .iter()
+                    .map(|(preset, name, icon)| (Some(*preset), crate::i18n::tr(name), *icon));
+                for (preset, name, icon) in fit.chain(fixed) {
+                    let size = preset.and_then(Viewport::preset);
+                    let (bench, agent, tab_id) = (bench.clone(), agent.clone(), tab_id.clone());
+                    popup = popup.item(
+                        MenuRow::new(name)
+                            .icon(icon)
+                            .when_some(size, |row, size| {
+                                row.hint(format!("{}×{}", size.width, size.height))
+                            })
+                            .chosen(chosen(preset))
+                            .item(cx)
+                            .on_click(move |_, _, cx| {
+                                crate::keymap::counted("browser.width", cx);
+                                bench
+                                    .update(cx, |bench, cx| {
+                                        bench.with_engine(cx, |engine| {
+                                            engine.set_all_widths(&agent, &tab_id, false);
+                                            engine.set_viewport(&agent, &tab_id, size)
+                                        });
+                                        cx.notify();
+                                    })
+                                    .ok();
+                            }),
+                    );
+                }
                 let (bench, agent, tab_id) = (bench.clone(), agent.clone(), tab_id.clone());
-                popup = popup.item(
-                    MenuRow::new(name)
-                        .icon(icon)
-                        .when_some(size, |row, size| {
-                            row.hint(format!("{}×{}", size.width, size.height))
-                        })
-                        .chosen(chosen(preset))
+                popup.separator().item(
+                    MenuRow::new(t!("All three"))
+                        .icon(Icon::Viewport)
+                        .chosen(all)
                         .item(cx)
                         .on_click(move |_, _, cx| {
-                            crate::keymap::counted("browser.width", cx);
+                            crate::keymap::counted("browser.widthAll", cx);
                             bench
                                 .update(cx, |bench, cx| {
                                     bench.with_engine(cx, |engine| {
-                                        engine.set_all_widths(&agent, &tab_id, false);
-                                        engine.set_viewport(&agent, &tab_id, size)
+                                        engine.set_all_widths(&agent, &tab_id, true);
+                                        match engine.viewport(&agent, &tab_id) {
+                                            Some(held) if preset_of(Some(held)).is_some() => Ok(()),
+                                            _ => engine.set_viewport(
+                                                &agent,
+                                                &tab_id,
+                                                Viewport::preset("mobile"),
+                                            ),
+                                        }
                                     });
+                                    bench.take_pictures(&agent, cx);
                                     cx.notify();
                                 })
                                 .ok();
                         }),
-                );
-            }
-            let (bench, agent, tab_id) = (bench.clone(), agent.clone(), tab_id.clone());
-            popup.separator().item(
-                MenuRow::new(t!("All three"))
-                    .icon(Icon::Viewport)
-                    .chosen(all)
-                    .item(cx)
-                    .on_click(move |_, _, cx| {
-                        crate::keymap::counted("browser.widthAll", cx);
-                        bench
-                            .update(cx, |bench, cx| {
-                                bench.with_engine(cx, |engine| {
-                                    engine.set_all_widths(&agent, &tab_id, true);
-                                    match engine.viewport(&agent, &tab_id) {
-                                        Some(held) if preset_of(Some(held)).is_some() => Ok(()),
-                                        _ => engine.set_viewport(
-                                            &agent,
-                                            &tab_id,
-                                            Viewport::preset("mobile"),
-                                        ),
-                                    }
-                                });
-                                bench.take_pictures(&agent, cx);
-                                cx.notify();
-                            })
-                            .ok();
-                    }),
-            )
-        },
-    )
-    .into_any_element()
+                )
+            },
+        ))
+        .into_any_element()
 }
 
 /// Whether the desk shows `tab` with All.
