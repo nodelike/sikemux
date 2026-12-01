@@ -3,7 +3,7 @@ title: Updates
 description: "Stable, nightly and staff channels, and when Sikemux installs an update."
 ---
 
-On a Mac, on Windows, and from the AppImage on Linux, Sikemux tells you when a new build is out. On stable it installs it when you ask; on nightly and staff it installs it by itself once you are idle. Choose how new under **Release channel**, and when to install, in **Settings → About → Updates**:
+On a Mac, on Windows and on Linux, Sikemux tells you when a new build is out. On stable it installs it when you ask; on nightly and staff it installs it by itself once you are idle. Choose how new under **Release channel**, and when to install, in **Settings → About → Updates**:
 
 | Channel | What you get |
 |---|---|
@@ -36,9 +36,9 @@ The Windows app updates from its channel's feed, as the Mac app does. The Sikemu
 
 ## Linux
 
-The AppImage updates like the Mac app: its core asks root for each signed release, which replaces the core and the app unpacked beside it together.
+The `.deb`, the Arch package and the AppImage update like the Mac app, with no `sudo` after the first install: the core hands each signed release to Sikemux's update service, `sikemux-update.socket`, which lays it out under `/usr/local/lib/sikemux` beside the one before and switches to it, the app and the core together. If the new release fails to start, both go back to the one before. A window left open when the core has moved on to a newer release asks you to restart it.
 
-The `.deb` adds Sikemux's apt repository for its channel, so it updates with the rest of the system. When a new release is out, **Settings → About** shows it with **Copy command**, which copies apt's line:
+An install without the update service, such as one from before it shipped, updates by hand. The `.deb` adds Sikemux's apt repository for its channel, so it updates with the rest of the system. When a new release is out, **Settings → About** shows it with **Copy command**, which copies apt's line:
 
 ```bash
 sudo apt update && sudo apt install --only-upgrade sikemux
@@ -52,7 +52,7 @@ curl -fsSL https://sikemux.com/install | sh -s -- --app
 
 On the nightly channel, the line sets `SIKEMUX_CHANNEL=nightly` before `sh`.
 
-On Arch Linux, pacman owns the app and Sikemux never replaces its files. On x86_64 the stable installer adds Sikemux's signed repository to `/etc/pacman.conf`, so `sudo pacman -Syu` brings each new stable release like any other package. When a repository pacman syncs from carries the package, the copied line is `sudo pacman -Syu`. Otherwise it is the installer line above, which updates `sikemux-bin` or `sikemux-nightly-bin` with `pacman -U`; the nightly package's line always sets `SIKEMUX_CHANNEL=nightly`.
+Without the update service, on Arch Linux, pacman owns the app and Sikemux never replaces its files. On x86_64 the stable installer adds Sikemux's signed repository to `/etc/pacman.conf`, so `sudo pacman -Syu` brings each new stable release like any other package. When a repository pacman syncs from carries the package, the copied line is `sudo pacman -Syu`. Otherwise it is the installer line above, which updates `sikemux-bin` or `sikemux-nightly-bin` with `pacman -U`; the nightly package's line always sets `SIKEMUX_CHANNEL=nightly`.
 
 ## On a server
 

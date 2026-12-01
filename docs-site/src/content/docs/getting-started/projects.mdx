@@ -3,7 +3,7 @@ title: Open a project
 description: "Projects, and the sikemux.json that adds actions and processes to one."
 ---
 
-A project is a folder: its editor, terminals, Git and search all work in that directory. Open one with `⌘O`, which lists your projects but not their Git worktrees, and where you can also type a folder's path such as `~/code/app`, or from a terminal with the `sikemux` CLI:
+A project is a folder: its editor, terminals and Git all work in that directory. Open one with `⌘O`, which lists your projects but not their Git worktrees, and where you can also type a folder's path such as `~/code/app`, or from a terminal with the `sikemux` CLI:
 
 ```bash
 sikemux .
@@ -62,11 +62,15 @@ A terminal shows the folder its shell is in and how its last command went (runni
 
 ## A folder with several repositories
 
-When the project folder is not a repository itself but holds several, such as `backend/` and `web/`, the Git pane lists them. Star one, or pick it on the Playbook's [Git page](#the-playbook), and it becomes the project's default: the Git pane opens it, the diff pane reviews it, and new agent worktrees are cut from it. When the folder holds only one repository, that one is used without asking. The choice stays on your Mac.
+When the project folder is not a repository itself but holds several, such as `backend/` and `web/`, pick one on the Playbook's [Git page](#the-playbook) and it becomes the project's default: the Git pane opens it, the diff pane reviews it, and new agent worktrees are cut from it. When the folder holds only one repository, that one is used without asking. The choice stays on your Mac.
 
 A project's checkout of its default branch, such as `main`, keeps up with the remote by itself: every ten minutes Sikemux fetches that branch and fast-forwards the checkout to it. It does so only when the checkout has no changes, no untracked files, no commits of its own and no merge or rebase under way, no agent is at work or waiting mid-turn in it, and no process started in Sikemux runs in it; otherwise it leaves the checkout as it is. Chats that are closed or asleep there don't hold it back. A checkout on any other branch, or one whose branch follows no remote, is never touched.
 
-The Git pane's fourth page, **Pull requests** (`4`), lists the repository's open pull requests. Each offers **review this** or **fix the comments**, which hands it to an agent in a checkout of its own.
+## The Git pane
+
+The Git pane is one view of a checkout's changes. Its bar holds the checkout switcher, which moves between the project's checkouts and worktrees; **Changes** with the count of changed files, which opens a list to jump to any of them; the commits not yet pushed; **Unified** and **Split** for how diffs are drawn; fold all; **Fetch**; then **Pull**, **Push** or **In sync**, and **Create PR** or the open pull request's number. Under it the diffs of every changed file follow one another as on a pull request, each under its file's name with **Ask**, which asks an agent about that file in place, and **Open**. Unchanged lines between changes fold away until you open them.
+
+In the side rail, a project's **Changes** row in its tree shows how many files changed and how far the branch is ahead or behind, with a quick sync. The project's own row keeps to its name, its agents' faces and their mark.
 
 ## Project config
 

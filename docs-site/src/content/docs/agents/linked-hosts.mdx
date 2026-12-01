@@ -9,6 +9,16 @@ A worker on another host runs there on that host's own sign-in for its CLI, in a
 
 On its lead's host a worker is a row like any other agent's, under its lead with the laptop mark every host wears beside its name, in its host's colour, that names its host when you point at it: its title, counts, turn and tags, and in the inbox what it waits on you for and how its turn went. Click the row to open its chat on its host. Its Close button and right-click menu work from there too: rename it, edit its title, tag, snooze, settle, sleep, resume or close it, and answer its permission requests. Its buddy, pin, project, worktree, permissions and sharing are changed on the host it runs on. While that host is out of reach the row dims, and the mark's tooltip says so. A worker that closed reopens on its host when its lead asks: tell the lead to reopen it, or write to it by name, and it takes up its session again in its checkout there.
 
+## Which host a worker goes to
+
+A lead names the host for a worker, or lets Sikemux pick: with `host: "auto"`, or by what the worker needs, such as `linux`, `macos`, `gpu`, `docker` or a tool it has to run, Sikemux places it on the host that fits and is least busy, and says why. `agent_list` shows each linked host with its memory and processor, how hard it is pressed, and the tools and agent CLIs it has. Point at another host's mark for what is pressing on it and when it was last heard from.
+
+A worker on another host keeps its own title on its lead's host, can be moved to another host, and lands its commits with `git_commit` and `land: true` without that host holding any of your Git credentials. It stays open until its lead has read its report.
+
+## Agents on another host
+
+An agent CLI another host lacks can be installed and signed in from here: in **Settings**, in the host's detail on the **Devices** page, or from the sign-in card an agent puts in its chat. The sign-in opens in your browser on this computer and is handed to the other host, or uses a device code when the agent signs in that way.
+
 ## The board across hosts
 
 A project's board is the same on every linked host that holds its repository. It is kept by the project's home, the host its chief runs on, which sends it to the others after each change. A change to the board made on another host goes to the home; while the home is out of reach, the change is refused and says which host is the home. The project's [rules and knowledge](/agents/memory/) are the same on every host that holds it too, and one added on a linked host is kept at the home.
