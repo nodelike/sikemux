@@ -60,6 +60,7 @@ struct NewChatScreen: View {
     var body: some View {
         HostScoped(core: activeCore) {
             NewChatContent(core: $activeCore, projectId: project, launcherId: launcher)
+                .environment(\.hostBackdrop, nil)
         }
         .watching(activeCore)
     }
@@ -121,6 +122,7 @@ private struct NewChatContent: View {
     @State private var smartPick: AccountMove?
     @StateObject private var focus = ComposerFocus()
     @State private var focused = false
+    @State private var keyboardOpen = false
 
     var body: some View {
         let live = Hub.shared.live(core)
@@ -169,14 +171,16 @@ private struct NewChatContent: View {
                 .onTapGesture(perform: Keyboard.dismiss)
             } else {
                 VStack(spacing: 10) {
-                    if noAgents {
-                        PromptGlyph(icon: Icons.agentLine, small: true)
-                    } else if live.isOpen, workspace != nil, project == nil {
-                        PromptGlyph(icon: Icons.folder, small: true)
-                    } else if let project {
-                        Welcome(project: project.name).padding(.bottom, 14)
-                    }
-                    if noAgents { Text("No agents on the host.").metaStyle(palette).multilineTextAlignment(.center) }
+                    Welcome(
+                        project: project,
+                        hostName: hostName,
+                        hostIcon: currentHostKind.icon,
+                        hostState: currentHostState(live),
+                        locked: started != nil,
+                        noAgents: noAgents,
+                        compact: keyboardOpen,
+                        onPickHost: canSwitchHost ? { sheet = .host } : nil,
+                        onPickProject: { sheet = .project })
                     if let problem {
                         Text(problem).font(Theme.ui(13.5)).foregroundStyle(palette.danger).multilineTextAlignment(
                             .center)
@@ -186,10 +190,9 @@ private struct NewChatContent: View {
                         SmartPick(move: smartPick, provider: launcher.provider)
                     }
                 }
-                .padding(.horizontal, 28)
-                .padding(.bottom, 28)
-                // Nothing floats mid-screen: the start sits just above the composer it leads into.
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                .padding(.horizontal, 20)
+                .padding(.bottom, 12)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
                 .contentShape(Rectangle())
                 .onTapGesture(perform: Keyboard.dismiss)
                 .gesture(
@@ -198,6 +201,12 @@ private struct NewChatContent: View {
                     })
             }
             composer(launcher: launcher, project: project, worktree: worktree, sendable: sendable, starting: starting)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
+            keyboardOpen = true
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
+            keyboardOpen = false
         }
         .sheet(shown: Binding(get: { sheet == .model }, set: { if !$0 { sheet = nil } }), scrolls: false) {
             if let launcher {
@@ -275,10 +284,21 @@ private struct NewChatContent: View {
             tall: (workspace?.projects.count ?? 0) > 6,
             scrolls: false
         ) {
-            ProjectSheet(projects: workspace?.projects ?? [], chosen: project?.id) {
-                if let next = $0 { projectId = next }
-                sheet = nil
-            }
+            ProjectSheet(
+                projects: workspace?.projects ?? [],
+                chosen: project?.id,
+                tail: { item in
+                    if let branch = item.git?.branch, !branch.isEmpty {
+                        Text(branch)
+                            .font(Theme.mono(11))
+                            .foregroundStyle(palette.tertiary)
+                            .lineLimit(1)
+                    }
+                },
+                onChoose: {
+                    if let next = $0 { projectId = next }
+                    sheet = nil
+                })
         }
         .sheet(shown: Binding(get: { sheet == .host }, set: { if !$0 { sheet = nil } })) {
             NewChatHostPicker(
@@ -325,7 +345,7 @@ private struct NewChatContent: View {
                 }
                 ComposerInput(
                     text: $draft, tokens: ImageTags.tokens(in: draft, count: attachments.count), placeholder: Self.idle,
-                    editable: !starting, focus: focus, focusOnShow: true, onFocus: { focused = $0 },
+                    editable: !starting, focus: focus, focusOnShow: false, onFocus: { focused = $0 },
                     attachments: attachments)
                 HStack(spacing: 4) {
                     Button {
@@ -390,17 +410,17 @@ private struct NewChatContent: View {
                 .padding(.top, 4)
             }
             .padding(8)
-            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(palette.composer))
+            .background(RoundedRectangle(cornerRadius: Radius.row, style: .continuous).fill(palette.composer))
             .overlay {
-                let box = RoundedRectangle(cornerRadius: 10, style: .continuous)
+                let box = RoundedRectangle(cornerRadius: Radius.row, style: .continuous)
                 if (chosenMode ?? launcher?.permissionMode) == .bypass {
                     box.strokeBorder(palette.accent.opacity(YoloToggle.edge), lineWidth: 1)
                 } else {
                     box.strokeBorder(focused ? palette.borderSelected : palette.border, lineWidth: 1)
                 }
             }
-            if project != nil || canSwitchHost {
-                place(project, worktree: worktree, starting: starting)
+            if let project, let git = project.git {
+                worktreeFooter(project: project, branch: git.branch, worktree: worktree, starting: starting)
             }
         }
         .padding(.horizontal, 10)
@@ -408,65 +428,33 @@ private struct NewChatContent: View {
         .padding(.bottom, 6)
     }
 
-    /// Where the chat will run, picked from the line under the box as on the Mac's new chat: the host, then the
-    /// project with its chevron, and the worktree switch at the right.
-    private func place(_ project: ProjectInfo?, worktree: Bool, starting: Bool) -> some View {
-        HStack(spacing: 4) {
-            if canSwitchHost {
-                Button {
-                    Haptics.select()
-                    sheet = .host
-                } label: {
-                    HStack(spacing: 6) {
-                        IconView(icon: currentHostKind.icon, size: 12).foregroundStyle(palette.host)
-                        Text(hostName).font(Theme.ui(12, .medium)).foregroundStyle(palette.ink).lineLimit(1)
-                        IconView(icon: Icons.chevron, size: 10).foregroundStyle(palette.inkFaint).rotationEffect(
-                            .degrees(90))
-                    }
-                    .padding(.horizontal, 4)
-                    .frame(minHeight: 32)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(PressFade())
-                .disabled(started != nil)
-                .accessibilityLabel("Host, \(hostName)")
-                .layoutPriority(-1)
-            } else {
-                HStack(spacing: 6) {
-                    IconView(icon: currentHostKind.icon, size: 12).foregroundStyle(palette.tertiary)
-                    Text(hostName).font(Theme.ui(12)).foregroundStyle(palette.tertiary).lineLimit(1)
-                }
-                .padding(.horizontal, 4)
-                .layoutPriority(-1)
-            }
-            if let project {
-                Text("/").font(Theme.ui(13)).foregroundStyle(palette.borderStrong).accessibilityHidden(true)
-                Button {
-                    sheet = .project
-                } label: {
-                    HStack(spacing: 6) {
-                        IconView(icon: Icons.folder, size: 12).foregroundStyle(palette.live)
-                        Text(project.name).font(Theme.ui(12, .medium)).foregroundStyle(palette.ink).lineLimit(1)
-                        IconView(icon: Icons.chevron, size: 10).foregroundStyle(palette.inkFaint).rotationEffect(
-                            .degrees(90))
-                    }
-                    .padding(.horizontal, 4)
-                    .frame(minHeight: 32)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(PressFade())
-                .disabled(started != nil)
-                .accessibilityLabel("Project, \(project.name)")
+    private func worktreeFooter(project: ProjectInfo, branch: String, worktree: Bool, starting: Bool) -> some View {
+        let active = worktree || inWorktree
+        let tint = active ? palette.accent : palette.tertiary
+        return HStack(spacing: 12) {
+            HStack(spacing: 5) {
+                IconView(icon: Icons.git, size: 12).foregroundStyle(tint)
+                Text(active ? String(localized: "new worktree from \(branch)") : branch)
+                    .font(Theme.mono(11))
+                    .foregroundStyle(tint)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
             }
             Spacer(minLength: 4)
-            if let project, project.git != nil {
-                WorktreeSwitch(on: worktree || inWorktree, disabled: starting || inWorktree) {
-                    flipWorktree(project, worktree)
-                }
+            WorktreeSwitch(on: active, disabled: starting || inWorktree) {
+                flipWorktree(project, worktree)
             }
         }
-        .padding(.top, 4)
-        .padding(.horizontal, 8)
+        .padding(.top, 6)
+        .padding(.horizontal, 6)
+    }
+
+    private func currentHostState(_ live: HostLive) -> NewChatHostState {
+        let device = Hub.shared.device(core)
+        let status = HostStatus(live, device: device)
+        if status.online || (status.stale && live.quietReconnect) { return .online }
+        if status.connecting && status.problem == nil { return .connecting }
+        return .offline
     }
 
     private var fullAccessDevices: [PairedDevice] {

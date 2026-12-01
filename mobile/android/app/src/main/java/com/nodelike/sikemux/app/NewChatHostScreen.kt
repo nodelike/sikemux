@@ -26,6 +26,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
@@ -63,6 +64,28 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 private const val NEW_CHAT_TOAST_MS = 5_000L
+
+private data class NewChatHostMeta(
+    val name: String,
+    val icon: ImageVector,
+    val online: Boolean,
+    val connecting: Boolean,
+)
+
+private fun resolveHostMeta(
+    core: String,
+    hostOptions: List<NewChatHostOption>,
+    snapshot: HostSnapshot,
+    container: AppContainer,
+): NewChatHostMeta {
+    val option = hostOptions.firstOrNull { it.core == core }
+    return NewChatHostMeta(
+        name = option?.name ?: container.hub.device(core)?.displayName ?: "Host",
+        icon = hostKindIcon(option?.hostKind ?: HostKind.LAPTOP),
+        online = option?.showOnline ?: snapshot.isOpen,
+        connecting = option?.connecting ?: false,
+    )
+}
 
 @Composable
 internal fun NewChatHostScreen(
@@ -135,9 +158,7 @@ private fun NewChatHostContent(
 
     val live = remember(container.hub, core) { container.hub.live(core) }
     val snapshot by live.state.collectAsState()
-    val currentOption = hostOptions.firstOrNull { it.core == core }
-    val hostName = currentOption?.name ?: container.hub.device(core)?.displayName ?: "Host"
-    val hostIcon = hostKindIcon(currentOption?.hostKind ?: HostKind.LAPTOP)
+    val hostMeta = resolveHostMeta(core, hostOptions, snapshot, container)
     val initialProjectId = if (core == route.core) route.projectId else null
     val state = rememberNewChatState(live = live, drafts = container.draftStore, projectId = initialProjectId)
 
@@ -173,14 +194,16 @@ private fun NewChatHostContent(
         }
     }
 
-    val parts = rememberNewChatParts(core, snapshot, hostName, container)
+    val parts = rememberNewChatParts(core, snapshot, hostMeta.name, container)
 
     HostScopedTheme(container, core) {
         Box {
             NewChatScreen(
                 live = live,
-                hostName = hostName,
-                hostIcon = hostIcon,
+                hostName = hostMeta.name,
+                hostIcon = hostMeta.icon,
+                hostOnline = hostMeta.online,
+                hostConnecting = hostMeta.connecting,
                 state = state,
                 parts = parts,
                 onSessionCreated = { hostId, sessionId, first ->
@@ -307,13 +330,6 @@ private fun rememberNewChatParts(
                     }
                     ActivityStatusLine(provider, false, DoingLine.of(step ?: "Starting chat"), sending.since)
                 }
-            },
-            welcome = { project ->
-                Text(
-                    "New chat in $project",
-                    style = SikemuxTheme.typography.meta,
-                    color = SikemuxTheme.palette.tertiary,
-                )
             },
             smartPick = { move, _ -> AccountMoveRow(move) },
         )

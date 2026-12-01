@@ -145,9 +145,9 @@ enum ContextFill {
     }
 }
 
-/// Whether the first message starts the chat in a new git worktree on its own branch, beside the project it works in.
 struct WorktreeSwitch: View {
     @Environment(\.palette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reducedMotion
     let on: Bool
     let disabled: Bool
     let onFlip: () -> Void
@@ -157,15 +157,28 @@ struct WorktreeSwitch: View {
             Haptics.select()
             onFlip()
         } label: {
-            HStack(spacing: 5) {
+            HStack(spacing: 6) {
                 IconView(icon: Icons.git, size: 12).foregroundStyle(on ? palette.accent : palette.tertiary)
-                Text("worktree").font(Theme.ui(12)).foregroundStyle(on ? palette.ink : palette.tertiary)
+                Text("Worktree")
+                    .font(Theme.ui(12, .medium))
+                    .foregroundStyle(on ? palette.ink : palette.tertiary)
+                ZStack(alignment: on ? .trailing : .leading) {
+                    Capsule()
+                        .fill(on ? palette.accent : palette.sunken)
+                        .overlay(Capsule().strokeBorder(on ? palette.accent : palette.borderStrong, lineWidth: 1))
+                        .frame(width: 34, height: 18)
+                    Circle()
+                        .fill(on ? palette.ground : palette.tertiary)
+                        .frame(width: 12, height: 12)
+                        .padding(3)
+                }
+                .animation(reducedMotion ? nil : .easeOut(duration: 0.16), value: on)
             }
-            .padding(.horizontal, 8)
-            .frame(height: 26)
-            .contentShape(Rectangle())
+            .padding(.horizontal, 4)
+            .frame(minHeight: 32)
+            .contentShape(Capsule())
         }
-        .buttonStyle(ActiveFill(radius: 13))
+        .buttonStyle(PressFade())
         .disabled(disabled)
         .opacity(disabled ? 0.55 : 1)
         .accessibilityLabel("Worktree")

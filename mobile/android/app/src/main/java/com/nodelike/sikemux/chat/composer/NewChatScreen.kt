@@ -29,8 +29,6 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.nodelike.sikemux.core.AccountMove
@@ -79,7 +77,6 @@ class NewChatParts(
     ) -> Unit,
     val modelSheet: @Composable (state: NewChatState, launcher: LauncherInfo, onDismiss: () -> Unit) -> Unit,
     val sending: @Composable (sending: NewChatSending, provider: String, step: String?) -> Unit,
-    val welcome: @Composable (project: String) -> Unit,
     val smartPick: @Composable (move: AccountMove, provider: String) -> Unit,
 )
 
@@ -113,10 +110,11 @@ fun NewChatScreen(
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
     hostIcon: ImageVector = PhoneIcons.Laptop,
+    hostOnline: Boolean = true,
+    hostConnecting: Boolean = false,
     onPickHost: (() -> Unit)? = null,
 ) {
     val palette = SikemuxTheme.palette
-    val typography = SikemuxTheme.typography
     val haptics = LocalHaptics.current
     val scope = rememberCoroutineScope()
     val snapshot by live.state.collectAsState()
@@ -154,16 +152,91 @@ fun NewChatScreen(
             .imePadding(),
     ) {
         NewChatHeader(state, launcher, accounts.size > 1, parts, onBack) { sheet = NewChatSheet.Account }
-        NewChatBody(state, workspace, launcher, project, blocked, parts, Modifier.weight(1f))
+        NewChatBody(
+            state = state,
+            workspace = workspace,
+            launcher = launcher,
+            project = project,
+            hostName = hostName,
+            hostIcon = hostIcon,
+            hostOnline = hostOnline,
+            hostConnecting = hostConnecting,
+            blocked = blocked,
+            parts = parts,
+            onPickHost = onPickHost,
+            onPickProject = { sheet = NewChatSheet.Project },
+            modifier = Modifier.weight(1f),
+        )
         NewChatBox(state, launcher, sendable, parts, onAttach, { sheet = NewChatSheet.Model }, ::start) {
             if (state.stashable) onStashPrompt(state.takeForStash())
         }
-        if (project != null || onPickHost != null) {
-            NewChatPlace(state, hostName, hostIcon, project, onPickHost) { sheet = NewChatSheet.Project }
-        }
+        NewChatFooter(project = project, state = state)
     }
 
     NewChatSheets(sheet, state, workspace, launcher, project, accounts, agentLabel.orEmpty(), parts) { sheet = null }
+}
+
+@Composable
+private fun NewChatBody(
+    state: NewChatState,
+    workspace: Workspace?,
+    launcher: LauncherInfo?,
+    project: ProjectInfo?,
+    hostName: String,
+    hostIcon: ImageVector,
+    hostOnline: Boolean,
+    hostConnecting: Boolean,
+    blocked: String?,
+    parts: NewChatParts,
+    onPickHost: (() -> Unit)?,
+    onPickProject: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val sending = state.sending
+    if (sending != null && launcher != null) {
+        Column(
+            verticalArrangement = Arrangement.spacedBy(SikemuxSpace.s3, Alignment.Bottom),
+            modifier = modifier.fillMaxWidth().padding(start = 18.dp, end = 18.dp, bottom = 28.dp),
+        ) {
+            parts.sending(sending, launcher.provider, state.step ?: "Starting")
+        }
+    } else {
+        NewChatHero(
+            project = project,
+            hostName = hostName,
+            hostIcon = hostIcon,
+            hostOnline = hostOnline,
+            hostConnecting = hostConnecting,
+            locked = state.started != null,
+            noAgents = workspace != null && workspace.launchers.isEmpty(),
+            problem = state.problem,
+            blocked = blocked,
+            smartPick = state.smartPick,
+            provider = launcher?.provider,
+            smartPickRow = parts.smartPick,
+            onPickHost = onPickHost,
+            onPickProject = onPickProject,
+            modifier = modifier,
+        )
+    }
+}
+
+@Composable
+private fun NewChatFooter(
+    project: ProjectInfo?,
+    state: NewChatState,
+) {
+    val git = project?.git
+    if (project != null && git != null) {
+        NewChatWorktreeFooter(
+            branch = git.branch,
+            checked = state.worktree(project) || state.inWorktree,
+            enabled = !state.starting && !state.inWorktree,
+            onToggle = { state.flipWorktree(project) },
+        )
+    } else {
+        Spacer(Modifier.size(8.dp))
+    }
 }
 
 private fun blockedBy(
@@ -242,64 +315,6 @@ private fun NewChatHeader(
             }
         } else {
             Spacer(Modifier.size(44.dp))
-        }
-    }
-}
-
-@Composable
-private fun NewChatBody(
-    state: NewChatState,
-    workspace: Workspace?,
-    launcher: LauncherInfo?,
-    project: ProjectInfo?,
-    blocked: String?,
-    parts: NewChatParts,
-    modifier: Modifier,
-) {
-    val palette = SikemuxTheme.palette
-    val typography = SikemuxTheme.typography
-    val sending = state.sending
-    if (sending != null && launcher != null) {
-        Column(
-            verticalArrangement = Arrangement.spacedBy(SikemuxSpace.s3, Alignment.Bottom),
-            modifier = modifier.fillMaxWidth().padding(start = 18.dp, end = 18.dp, bottom = 28.dp),
-        ) { parts.sending(sending, launcher.provider, state.step ?: "Starting") }
-    } else {
-        Column(
-            verticalArrangement = Arrangement.spacedBy(SikemuxSpace.s2h, Alignment.Bottom),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            modifier = modifier.fillMaxWidth().padding(start = 28.dp, end = 28.dp, bottom = 28.dp),
-        ) {
-            val noAgents = workspace != null && workspace.launchers.isEmpty()
-            if (noAgents) {
-                Text(
-                    "No agents on the host.",
-                    style = typography.meta,
-                    color = palette.tertiary,
-                    textAlign = TextAlign.Center,
-                )
-            } else if (project != null) {
-                parts.welcome(project.name)
-            }
-            state.problem?.let {
-                Text(
-                    it,
-                    style = typography.ui(13.5f),
-                    color = palette.danger,
-                    textAlign = TextAlign.Center,
-                )
-            }
-            val smart = state.smartPick
-            when {
-                blocked != null ->
-                    Text(
-                        blocked,
-                        style = typography.meta,
-                        color = palette.tertiary,
-                        textAlign = TextAlign.Center,
-                    )
-                smart != null && launcher != null -> parts.smartPick(smart, launcher.provider)
-            }
         }
     }
 }

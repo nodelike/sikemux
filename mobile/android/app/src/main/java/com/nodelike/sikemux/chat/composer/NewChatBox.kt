@@ -41,7 +41,7 @@ internal fun NewChatBox(
 ) {
     val palette = SikemuxTheme.palette
     val haptics = LocalHaptics.current
-    val shape = RoundedCornerShape(SikemuxRadius.control)
+    val shape = RoundedCornerShape(SikemuxRadius.row)
     val edge =
         when {
             state.mode(launcher) == PermissionMode.BYPASS -> palette.accent.copy(alpha = YOLO_EDGE_ALPHA)
