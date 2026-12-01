@@ -732,7 +732,7 @@ fn row_note(
 /// The host and how many hold `folded`, at the end of its row: the count of hosts when more than
 /// one holds it, the host's name when only another one does, else nothing. Two clones on one
 /// host count once.
-pub fn where_held(folded: &Folded, cx: &App) -> Option<AnyElement> {
+pub fn where_held(folded: &Folded, cx: &App) -> Option<(AnyElement, f32)> {
     let t = Tokens::get(cx);
     let mut hosts: Vec<&HostCopy> = Vec::new();
     for copy in &folded.copies {
@@ -746,7 +746,9 @@ pub fn where_held(folded: &Folded, cx: &App) -> Option<AnyElement> {
         [only] => only.host.clone(),
         hosts => hosts.len().to_string().into(),
     };
-    Some(
+    let text_width = (label.chars().count() as f32 * 6.5).min(56.);
+    let width = crate::theme::ROW_GLYPH + 3. + text_width;
+    Some((
         div()
             .flex()
             .flex_none()
@@ -754,9 +756,15 @@ pub fn where_held(folded: &Folded, cx: &App) -> Option<AnyElement> {
             .gap(px(3.))
             .text_color(t.host)
             .child(crate::rail::host_glyph(crate::theme::ROW_GLYPH, true, cx))
-            .child(ui::text(label, TEXT_2XS, gpui_kit::FontWeight::MEDIUM))
+            .child(
+                ui::text(label, TEXT_2XS, gpui_kit::FontWeight::MEDIUM)
+                    .max_w(px(56.))
+                    .overflow_hidden()
+                    .text_ellipsis(),
+            )
             .into_any_element(),
-    )
+        width,
+    ))
 }
 
 #[cfg(test)]

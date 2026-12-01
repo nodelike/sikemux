@@ -937,13 +937,17 @@ fn project_tree(
         Some(shared) => ui::org_mark(&shared.name, &shared.org, 14.).into_any_element(),
         None => project_glyph(13., cx).into_any_element(),
     };
-    let git_pill = (!active)
-        .then(|| {
-            let copy = front.as_ref()?;
-            let git = copy.git.as_ref()?;
-            project_git_pill(&key, copy, folded.identity.clone(), git, cx)
-        })
-        .flatten();
+    let status = rollup(bench, folded, cx);
+    let copy_note = crate::copies::copy_note(bench, folded, cx);
+    let clone_note = crate::copies::clone_note(bench, folded, cx);
+    let where_held = crate::copies::where_held(folded, cx);
+    let faces_budget = project_faces_budget(
+        bench.rail_width(Rail::Side),
+        status.is_some(),
+        copy_note.is_some(),
+        clone_note.is_some(),
+        where_held.as_ref().map_or(0., |(_, width)| *width),
+    );
     let go = {
         let (front, identity) = (front, folded.identity.clone());
         cx.listener(move |bench, _, _, cx| {
@@ -964,12 +968,11 @@ fn project_tree(
     .padding_right(4.)
     .when(close.is_some(), |row| row.hover_padding(PROJECT_ROW, 28.))
     .on_click(go)
-    .child(faces(&agents, cx))
-    .children(git_pill)
-    .children(crate::copies::copy_note(bench, folded, cx))
-    .children(crate::copies::clone_note(bench, folded, cx))
-    .children(crate::copies::where_held(folded, cx))
-    .status(rollup(bench, folded, cx))
+    .children(faces(&agents, faces_budget, cx))
+    .children(copy_note)
+    .children(clone_note)
+    .children(where_held.map(|(badge, _)| badge))
+    .status(status)
     .into_any_element();
     let row = crate::drag::project(
         row,
@@ -1125,39 +1128,123 @@ fn project_menu(
     }
 }
 
-/// Up to five agents' faces, each overlapping the one before by 6px, then how many more.
-fn faces(agents: &[AgentRow], cx: &App) -> impl IntoElement {
-    let shown = agents.len().min(5);
-    let more = agents.len() - shown;
+const FACE_SIZE: f32 = 20.;
+const FACE_STEP: f32 = 14.;
+const CHIEF_FACE_STEP: f32 = 18.;
+const MAX_PROJECT_FACES: usize = 5;
+const MIN_PROJECT_TITLE_WIDTH: f32 = 76.;
+
+fn face_step(prev_chief: bool, curr_chief: bool) -> f32 {
+    if prev_chief || curr_chief {
+        CHIEF_FACE_STEP
+    } else {
+        FACE_STEP
+    }
+}
+
+fn faces_stack_width(agents: &[AgentRow], shown: usize) -> f32 {
+    let mut prev_chief: Option<bool> = None;
+    let mut width = 0.;
+    for agent in agents.iter().take(shown) {
+        width = match prev_chief {
+            Some(prev) => width + face_step(prev, agent.chief),
+            None => FACE_SIZE,
+        };
+        prev_chief = Some(agent.chief);
+    }
+    width
+}
+
+fn faces_more_width(more: usize) -> f32 {
+    if more == 0 {
+        return 0.;
+    }
+    let digits = (more.checked_ilog10().unwrap_or(0) + 1) as f32;
+    3. + 6.5 * (1. + digits)
+}
+
+fn project_faces_budget(
+    rail_width: f32,
+    has_status: bool,
+    has_copy_note: bool,
+    has_clone_note: bool,
+    where_held_width: f32,
+) -> f32 {
+    let row_width = (rail_width - 20.).max(0.);
+    let left = 6. + 16. + 8.;
+    let right = if has_status { 28. } else { 4. };
+    let mut reserved = left + right + MIN_PROJECT_TITLE_WIDTH;
+    if has_copy_note {
+        reserved += 8. + 72.;
+    }
+    if has_clone_note {
+        reserved += 8. + 72.;
+    }
+    if where_held_width > 0. {
+        reserved += 8. + where_held_width;
+    }
+    (row_width - reserved - 8.).max(0.)
+}
+
+fn visible_faces(agents: &[AgentRow], max_width: f32) -> usize {
+    let cap = agents.len().min(MAX_PROJECT_FACES);
+    for shown in (1..=cap).rev() {
+        let width =
+            faces_stack_width(agents, shown) + faces_more_width(agents.len().saturating_sub(shown));
+        if width <= max_width {
+            return shown;
+        }
+    }
+    0
+}
+
+/// Up to five agents' faces, trimmed to keep the project name readable; `@Chief`'s bare mark
+/// stays clear of neighboring faces while other faces overlap by 6px.
+fn faces(agents: &[AgentRow], max_width: f32, cx: &App) -> Option<AnyElement> {
+    let shown = visible_faces(agents, max_width);
+    if shown == 0 {
+        return None;
+    }
+    let more = agents.len().saturating_sub(shown);
     let t = Tokens::get(cx);
-    div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap(px(3.))
-        .child(
-            div()
-                .relative()
-                .flex_none()
-                .h(px(20.))
-                .w(px(if shown == 0 {
-                    0.
-                } else {
-                    20. + 14. * (shown - 1) as f32
-                }))
-                .children(agents.iter().take(shown).enumerate().map(|(index, agent)| {
-                    ui::mark_box(20., agent.mark(20., cx))
-                        .absolute()
-                        .left(px(14. * index as f32))
-                })),
-        )
-        .when(more > 0, |faces| {
-            faces.child(
-                ui::text(format!("+{more}"), TEXT_3XS, FontWeight::MEDIUM)
-                    .font_features(crate::theme::tabular())
-                    .text_color(t.text_tertiary),
+    let mut x = 0.;
+    let mut prev_chief: Option<bool> = None;
+    let mut marks = Vec::with_capacity(shown);
+    for agent in agents.iter().take(shown) {
+        if let Some(prev) = prev_chief {
+            x += face_step(prev, agent.chief);
+        }
+        prev_chief = Some(agent.chief);
+        marks.push(
+            ui::mark_box(FACE_SIZE, agent.mark(FACE_SIZE, cx))
+                .absolute()
+                .top_0()
+                .left(px(x)),
+        );
+    }
+    Some(
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(3.))
+            .child(
+                div()
+                    .relative()
+                    .flex_none()
+                    .h(px(FACE_SIZE))
+                    .w(px(x + FACE_SIZE))
+                    .children(marks),
             )
-        })
+            .when(more > 0, |faces| {
+                faces.child(
+                    ui::text(format!("+{more}"), TEXT_3XS, FontWeight::MEDIUM)
+                        .font_features(crate::theme::tabular())
+                        .text_color(t.text_tertiary),
+                )
+            })
+            .into_any_element(),
+    )
 }
 
 /// How a project's open agents stand together on every host that holds it: amber while the core
@@ -1183,106 +1270,6 @@ fn rollup(bench: &Workbench, folded: &Folded, cx: &App) -> Option<gpui_kit::AnyE
         _ => return None,
     };
     ui::status_mark(&key, status, cx)
-}
-
-/// Compact sync/changes pill shown on folded (inactive) project headers in the rail.
-fn project_git_pill(
-    key: &str,
-    copy: &crate::copies::HostCopy,
-    identity: Option<String>,
-    git: &sikemux_view::workspace::ProjectGit,
-    cx: &Context<Workbench>,
-) -> Option<AnyElement> {
-    if git.ahead == 0 && git.behind == 0 && git.files == 0 && !git.dirty {
-        return None;
-    }
-    let t = Tokens::get(cx).clone();
-    let tip: SharedString = if git.ahead > 0 || git.behind > 0 {
-        let mut parts = Vec::new();
-        if git.ahead > 0 {
-            parts.push(if git.ahead == 1 {
-                t!("1 commit to push").to_owned()
-            } else {
-                t!("{n} commits to push", n = git.ahead)
-            });
-        }
-        if git.behind > 0 {
-            parts.push(if git.behind == 1 {
-                t!("1 commit to pull").to_owned()
-            } else {
-                t!("{n} commits to pull", n = git.behind)
-            });
-        }
-        format!("{} · {}", git.branch, parts.join(", ")).into()
-    } else if git.files == 1 {
-        t!("1 file changed").into()
-    } else if git.files > 1 {
-        t!("{n} files changed", n = git.files).into()
-    } else {
-        t!("Uncommitted changes").into()
-    };
-    let copy = copy.clone();
-    let mut pill = div()
-        .id(SharedString::from(format!("project-git-pill-{key}")))
-        .flex_none()
-        .h(px(16.))
-        .px(px(5.))
-        .rounded(radius_1())
-        .bg(t.surface_hover)
-        .hover(move |style| style.bg(t.surface_chosen).text_color(t.text_primary))
-        .flex()
-        .items_center()
-        .gap(px(4.))
-        .cursor_pointer()
-        .text_size(crate::theme::ui_text(TEXT_3XS))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(t.text_secondary)
-        .tooltip(ui::tooltip(tip))
-        .clicks(cx.listener(move |bench, _, _, cx| {
-            cx.stop_propagation();
-            bench.go_to_copy(&copy, identity.as_deref(), cx);
-            bench.open_git(cx);
-        }));
-    if git.ahead > 0 || git.behind > 0 {
-        if !git.branch.is_empty() {
-            pill = pill.child(
-                div()
-                    .max_w(px(64.))
-                    .truncate()
-                    .font_family(crate::theme::mono_font())
-                    .text_color(t.text_tertiary)
-                    .child(git.branch.clone()),
-            );
-        }
-        if git.ahead > 0 {
-            pill = pill.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .text_color(t.live)
-                    .child(ui::icon(Icon::ArrowUp, 9.).text_color(t.live))
-                    .child(git.ahead.to_string()),
-            );
-        }
-        if git.behind > 0 {
-            pill = pill.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .text_color(t.warn)
-                    .child(ui::icon(Icon::ArrowDown, 9.).text_color(t.warn))
-                    .child(git.behind.to_string()),
-            );
-        }
-    } else {
-        let label = match git.files {
-            0 => t!("dirty").to_owned(),
-            1 => t!("1 file").to_owned(),
-            n => t!("{n} files", n = n),
-        };
-        pill = pill.child(label);
-    }
-    Some(pill.into_any_element())
 }
 
 /// Quiet tail on the active project's Changes tree row (`5 ↑2 ↓1`), clicking syncs when ahead/behind.
