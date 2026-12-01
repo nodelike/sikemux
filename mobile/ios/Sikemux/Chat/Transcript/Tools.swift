@@ -216,7 +216,7 @@ private struct ToolRowView: View {
                 if opens { context.folds.set("\(group)/\(part.id)", !open) }
             } label: {
                 HStack(spacing: 8) {
-                    Rectangle().fill(palette.treeTick).frame(width: 10, height: 1).opacity(last && !open ? 0 : 1)
+                    Rectangle().fill(palette.treeTick).frame(width: 10, height: 1).opacity(last ? 0 : 1)
                     IconView(icon: icon, size: 12).foregroundStyle(color)
                     Text(ChatWords.toolKind(tool)).font(Theme.mono(11.5)).foregroundStyle(color).lineLimit(1)
                         .frame(minWidth: kindWidth, alignment: .leading)
@@ -258,7 +258,7 @@ private struct ToolRowView: View {
                     }
                 }
                 .frame(minHeight: 22)
-                .background(alignment: .leading) { Spine(last: last && !open) }
+                .background(alignment: .leading) { Spine(last: last) }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)

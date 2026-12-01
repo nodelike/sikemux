@@ -11,7 +11,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.unit.dp
 import com.nodelike.sikemux.core.ToolAction
@@ -155,3 +161,71 @@ fun AgentPillsRow(
         }
     }
 }
+
+private val TOOL_SPINE_STROKE = 1.dp
+private val TOOL_BRANCH_LENGTH = 10.dp
+private val TOOL_CORNER_RADIUS = 4.dp
+
+internal fun Modifier.toolRowSpine(
+    last: Boolean,
+    spineColor: Color,
+    tickColor: Color,
+): Modifier =
+    drawWithCache {
+        val strokePx = TOOL_SPINE_STROKE.toPx()
+        val x = strokePx / 2f
+        val midY = size.height / 2f
+        val branchPx = TOOL_BRANCH_LENGTH.toPx()
+        val stroke = Stroke(width = strokePx)
+        val cornerPath =
+            if (last && size.height > 0f) {
+                val radius = minOf(TOOL_CORNER_RADIUS.toPx(), branchPx - x, midY)
+                Path().apply {
+                    moveTo(x, 0f)
+                    lineTo(x, midY - radius)
+                    if (radius > 0f) {
+                        arcTo(
+                            rect = Rect(x, midY - radius * 2f, x + radius * 2f, midY),
+                            startAngleDegrees = 180f,
+                            sweepAngleDegrees = -90f,
+                            forceMoveTo = false,
+                        )
+                    }
+                    lineTo(branchPx, midY)
+                }
+            } else {
+                null
+            }
+        onDrawBehind {
+            if (size.height <= 0f) return@onDrawBehind
+            if (cornerPath != null) {
+                drawPath(path = cornerPath, color = spineColor, style = stroke)
+            } else {
+                drawLine(
+                    color = spineColor,
+                    start = Offset(x, 0f),
+                    end = Offset(x, size.height),
+                    strokeWidth = strokePx,
+                )
+                drawLine(
+                    color = tickColor,
+                    start = Offset(strokePx, midY),
+                    end = Offset(branchPx, midY),
+                    strokeWidth = strokePx,
+                )
+            }
+        }
+    }
+
+internal fun Modifier.toolDetailSpine(spineColor: Color): Modifier =
+    drawBehind {
+        if (size.height <= 0f) return@drawBehind
+        val strokePx = TOOL_SPINE_STROKE.toPx()
+        val x = strokePx / 2f
+        drawLine(
+            color = spineColor,
+            start = Offset(x, 0f),
+            end = Offset(x, size.height),
+            strokeWidth = strokePx,
+        )
+    }

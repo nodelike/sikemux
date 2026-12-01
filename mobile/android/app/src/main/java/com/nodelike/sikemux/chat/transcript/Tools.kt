@@ -1,14 +1,12 @@
 package com.nodelike.sikemux.chat.transcript
 
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.Text
@@ -179,6 +177,11 @@ private fun ToolRowItem(
                 Modifier
                     .fillMaxWidth()
                     .defaultMinSize(minHeight = 24.dp)
+                    .toolRowSpine(
+                        last = last,
+                        spineColor = palette.treeSpine,
+                        tickColor = palette.treeTick,
+                    )
                     .then(
                         if (canOpen) {
                             Modifier.clickable {
@@ -190,13 +193,7 @@ private fun ToolRowItem(
                         },
                     ),
         ) {
-            Box(
-                modifier =
-                    Modifier
-                        .width(10.dp)
-                        .height(1.dp)
-                        .background(if (last && !open) palette.treeSpine else palette.treeTick),
-            )
+            Spacer(modifier = Modifier.width(10.dp))
             BrandMark(vector = icon, size = 12.dp, tint = tint)
             Text(
                 text = ChatWords.toolKind(tool),
@@ -225,7 +222,10 @@ private fun ToolRowItem(
                 setFold = setFold,
                 loadDetail = loadDetail,
                 onOpenImage = onOpenImage,
-                modifier = Modifier.padding(start = 18.dp, top = 4.dp, bottom = 6.dp),
+                modifier =
+                    Modifier
+                        .then(if (!last) Modifier.toolDetailSpine(palette.treeSpine) else Modifier)
+                        .padding(start = 18.dp, top = 4.dp, bottom = 6.dp),
             )
         }
     }
