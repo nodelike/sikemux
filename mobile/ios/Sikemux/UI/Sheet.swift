@@ -63,9 +63,9 @@ struct SheetModifier<SheetContent: View>: ViewModifier {
                 VStack(spacing: 0) {
                     Capsule()
                         .fill(palette.borderStrong)
-                        .frame(width: 36, height: 5)
-                        .padding(.top, 8)
-                        .padding(.bottom, 12)
+                        .frame(width: 34, height: 4)
+                        .padding(.top, 10)
+                        .padding(.bottom, 10)
                     if scrolls {
                         SheetScrollBody { sheet }
                     } else {

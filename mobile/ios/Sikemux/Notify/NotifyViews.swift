@@ -9,7 +9,7 @@ struct NotificationsRow: View {
 
     var body: some View {
         SwitchRow(
-            icon: Icons.inbox, title: "Notifications", isOn: Binding(get: { notify.on }, set: { flip($0) }),
+            icon: Icons.bell, title: "Notifications", isOn: Binding(get: { notify.on }, set: { flip($0) }),
             disabled: busy
         ) {
             if notify.blocked {

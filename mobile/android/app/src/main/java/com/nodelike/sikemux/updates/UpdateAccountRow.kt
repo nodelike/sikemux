@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -12,10 +13,11 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.nodelike.sikemux.BuildConfig
 import com.nodelike.sikemux.design.BrandMark
-import com.nodelike.sikemux.design.ListRow
+import com.nodelike.sikemux.design.InsetActionRow
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxChip
 import com.nodelike.sikemux.design.SikemuxSpace
@@ -59,7 +61,12 @@ fun UpdateAccountRow(
         if (state is UpdateState.Downloading) {
             UpdateProgressBar(
                 progress = state.progress,
-                modifier = Modifier.padding(horizontal = SikemuxSpace.s2, vertical = SikemuxSpace.s1),
+                modifier =
+                    Modifier.padding(
+                        start = SikemuxSpace.s3h,
+                        end = SikemuxSpace.s3h,
+                        bottom = SikemuxSpace.s2h,
+                    ),
             )
         }
     }
@@ -75,18 +82,18 @@ private fun UpdateAccountRowContent(
     val currentVersion = "v${BuildConfig.VERSION_NAME}"
     when (state) {
         UpdateState.Idle ->
-            ListRow(
+            InsetActionRow(
                 title = "Check for updates",
-                detail = currentVersion,
+                detail = { UpdateMonoDetail(currentVersion) },
                 onClick = onCheckUpdates,
-                mark = { BrandMark(PhoneIcons.Refresh, tint = palette.secondary) },
+                icon = { BrandMark(PhoneIcons.Refresh, size = 18.dp, tint = palette.secondary) },
                 end = { BrandMark(PhoneIcons.Chevron, size = 14.dp, tint = palette.tertiary) },
             )
         is UpdateState.Checking ->
-            ListRow(
+            InsetActionRow(
                 title = "Checking for updates…",
-                detail = currentVersion,
-                mark = { BrandMark(PhoneIcons.Refresh, tint = palette.accent) },
+                detail = { UpdateMonoDetail(currentVersion) },
+                icon = { BrandMark(PhoneIcons.Refresh, size = 18.dp, tint = palette.accent) },
                 end = {
                     CircularProgressIndicator(
                         color = palette.accent,
@@ -96,21 +103,21 @@ private fun UpdateAccountRowContent(
                 },
             )
         is UpdateState.UpToDate ->
-            ListRow(
+            InsetActionRow(
                 title = "Up to date",
-                detail = "$currentVersion · Tap to check again",
+                detail = { UpdateDetail("$currentVersion · Tap to check again") },
                 onClick = onCheckUpdates,
-                mark = { BrandMark(PhoneIcons.CircleCheck, tint = palette.live) },
+                icon = { BrandMark(PhoneIcons.CircleCheck, size = 18.dp, tint = palette.live) },
             )
         is UpdateState.Available -> {
             val sizeText = formatUpdateBytesMb(state.sizeBytes)
             val detail =
                 if (sizeText.isNotEmpty()) "$currentVersion → v${state.version} · $sizeText" else currentVersion
-            ListRow(
+            InsetActionRow(
                 title = "Update to v${state.version}",
-                detail = detail,
+                detail = { UpdateDetail(detail) },
                 onClick = onAction,
-                mark = { BrandMark(PhoneIcons.Download, tint = palette.accent) },
+                icon = { BrandMark(PhoneIcons.Download, size = 18.dp, tint = palette.accent) },
                 end = { SikemuxChip(title = "Update", primary = true, onClick = onAction) },
             )
         }
@@ -123,29 +130,29 @@ private fun UpdateAccountRowContent(
                 } else {
                     "$pct%"
                 }
-            ListRow(
+            InsetActionRow(
                 title = "Downloading v${state.version}",
-                detail = detail,
-                mark = { BrandMark(PhoneIcons.Download, tint = palette.accent) },
+                detail = { UpdateMonoDetail(detail) },
+                icon = { BrandMark(PhoneIcons.Download, size = 18.dp, tint = palette.accent) },
             )
         }
         is UpdateState.ReadyToInstall -> {
             val play = state.source == UpdateChannelSource.PlayStore
             val title = if (play) "Restart to update" else "Install v${state.version}"
             val chipLabel = if (play) "Restart" else "Install"
-            ListRow(
+            InsetActionRow(
                 title = title,
-                detail = "Verified and ready",
+                detail = { UpdateDetail("Verified and ready") },
                 onClick = onAction,
-                mark = { BrandMark(PhoneIcons.CircleCheck, tint = palette.live) },
+                icon = { BrandMark(PhoneIcons.CircleCheck, size = 18.dp, tint = palette.live) },
                 end = { SikemuxChip(title = chipLabel, primary = true, onClick = onAction) },
             )
         }
         is UpdateState.Installing ->
-            ListRow(
+            InsetActionRow(
                 title = "Installing v${state.version}…",
-                detail = "Follow the Android prompt",
-                mark = { BrandMark(PhoneIcons.Download, tint = palette.accent) },
+                detail = { UpdateDetail("Follow the Android prompt") },
+                icon = { BrandMark(PhoneIcons.Download, size = 18.dp, tint = palette.accent) },
                 end = {
                     CircularProgressIndicator(
                         color = palette.accent,
@@ -155,21 +162,45 @@ private fun UpdateAccountRowContent(
                 },
             )
         is UpdateState.NeedsInstallPermission ->
-            ListRow(
+            InsetActionRow(
                 title = "Allow app installs",
-                detail = "Enable in Settings, then return here",
+                detail = { UpdateDetail("Enable in Settings, then return here") },
                 onClick = onAction,
-                mark = { BrandMark(PhoneIcons.Shield, tint = palette.warn) },
+                icon = { BrandMark(PhoneIcons.Shield, size = 18.dp, tint = palette.warn) },
                 end = { SikemuxChip(title = "Settings", primary = true, onClick = onAction) },
             )
         is UpdateState.Error ->
-            ListRow(
+            InsetActionRow(
                 title = "Update failed",
-                detail = state.message,
-                detailLines = 2,
+                detail = { UpdateDetail(state.message, maxLines = 2) },
                 onClick = onCheckUpdates,
-                mark = { BrandMark(PhoneIcons.CircleAlert, tint = palette.danger) },
+                icon = { BrandMark(PhoneIcons.CircleAlert, size = 18.dp, tint = palette.danger) },
                 end = { SikemuxChip(title = "Retry", onClick = onCheckUpdates) },
             )
     }
+}
+
+@Composable
+private fun UpdateDetail(
+    text: String,
+    maxLines: Int = 1,
+) {
+    Text(
+        text = text,
+        style = SikemuxTheme.typography.ui(12f),
+        color = SikemuxTheme.palette.tertiary,
+        maxLines = maxLines,
+        overflow = TextOverflow.Ellipsis,
+    )
+}
+
+@Composable
+private fun UpdateMonoDetail(text: String) {
+    Text(
+        text = text,
+        style = SikemuxTheme.typography.mono(11.5f),
+        color = SikemuxTheme.palette.tertiary,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+    )
 }

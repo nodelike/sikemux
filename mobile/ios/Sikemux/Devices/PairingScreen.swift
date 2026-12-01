@@ -246,7 +246,7 @@ private struct ApprovalRow: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             Toggle("Require approval for new devices", isOn: Binding(get: { on ?? false }, set: { flip($0) }))
                 .labelsHidden()
-                .tint(palette.live)
+                .toggleStyle(AuraSwitchStyle())
                 .disabled(on == nil)
         }
         .padding(.horizontal, 10)

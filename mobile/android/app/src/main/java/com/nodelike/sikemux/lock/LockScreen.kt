@@ -43,10 +43,10 @@ import androidx.fragment.app.FragmentActivity
 import com.nodelike.sikemux.design.ActionButton
 import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.ButtonKind
+import com.nodelike.sikemux.design.InsetSwitchRow
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
-import com.nodelike.sikemux.design.SwitchListRow
 import com.nodelike.sikemux.haptics.LocalHaptics
 import kotlinx.coroutines.delay
 
@@ -208,7 +208,7 @@ fun LockRow(
     val context = LocalContext.current
     var problem by remember { mutableStateOf<String?>(null) }
 
-    SwitchListRow(
+    InsetSwitchRow(
         title = "Lock Sikemux",
         checked = state.on,
         enabled = !state.asking,

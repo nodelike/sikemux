@@ -144,13 +144,18 @@ struct ConfigSheet: View {
                                         "Cache expired \(ago) · your next message re-reads all \(Format.tokens(expiredCache.tokens)) tokens"
                                     )
                                     .font(Theme.ui(12.5)).foregroundStyle(palette.secondary)
-                                    Toggle(
-                                        isOn: Binding(get: { expiredCache.summarise }, set: { onSummarise($0) })
-                                    ) {
+                                    HStack(spacing: 12) {
                                         Text("Summarise the chat before your next message")
-                                            .font(Theme.ui(15, .medium)).foregroundStyle(palette.ink)
+                                            .font(Theme.ui(15, .medium))
+                                            .foregroundStyle(palette.ink)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                        Toggle(
+                                            "Summarise the chat before your next message",
+                                            isOn: Binding(get: { expiredCache.summarise }, set: { onSummarise($0) })
+                                        )
+                                        .labelsHidden()
+                                        .toggleStyle(AuraSwitchStyle())
                                     }
-                                    .tint(palette.accent)
                                     .frame(minHeight: 48)
                                     .padding(.top, 8)
                                 }

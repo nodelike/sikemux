@@ -3,12 +3,12 @@ package com.nodelike.sikemux.settings
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -23,23 +23,21 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.nodelike.sikemux.BuildConfig
 import com.nodelike.sikemux.auth.AccountProfile
 import com.nodelike.sikemux.auth.Registration
-import com.nodelike.sikemux.design.AccountAvatar
-import com.nodelike.sikemux.design.ActionButton
 import com.nodelike.sikemux.design.BrandMark
-import com.nodelike.sikemux.design.ButtonKind
-import com.nodelike.sikemux.design.Hairline
-import com.nodelike.sikemux.design.ListRow
+import com.nodelike.sikemux.design.InsetActionRow
+import com.nodelike.sikemux.design.InsetCard
+import com.nodelike.sikemux.design.InsetDivider
+import com.nodelike.sikemux.design.InsetSectionLabel
+import com.nodelike.sikemux.design.InsetSwitchRow
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxChip
 import com.nodelike.sikemux.design.SikemuxSheet
 import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
-import com.nodelike.sikemux.design.SwitchListRow
 import com.nodelike.sikemux.haptics.LocalHaptics
 import com.nodelike.sikemux.lock.LockRow
 import com.nodelike.sikemux.lock.LockStore
@@ -58,7 +56,6 @@ private sealed interface Leaving {
     ) : Leaving
 }
 
-/** The account and this phone: who is signed in, the phone's settings, and signing out or deleting the account. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AccountSheet(
@@ -95,75 +92,90 @@ fun AccountSheet(
     SikemuxSheet(
         onDismissRequest = onClose,
         header = {
-            Header(profile)
-            Hairline()
+            AccountProfileHeader(
+                profile = profile,
+                phone = phone,
+                registration = registration,
+                onRetryRegistration = actions::retryRegistration,
+            )
         },
     ) {
         Column(modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
-            PhoneRow(phone, registration, actions::retryRegistration)
-            Hairline()
-            ListRow(
-                title = "Notifications",
-                onClick = {
-                    engine.tabSwitch()
-                    onNotifications()
-                },
-                mark = { BrandMark(PhoneIcons.Bell, tint = SikemuxTheme.palette.secondary) },
-                end = { BrandMark(PhoneIcons.Chevron, size = 14.dp, tint = SikemuxTheme.palette.tertiary) },
-            )
-            Hairline()
-            LockRow(store = lock)
-            Hairline()
-            SwitchListRow(
-                title = "Haptics",
-                checked = hapticsOn,
-                onCheckedChange = { next ->
-                    haptics.set(next)
-                    if (next) engine.askApprove()
-                },
-                icon = { BrandMark(PhoneIcons.Tap) },
-            )
-            if (crashReports.offered) {
-                Hairline()
-                SwitchListRow(
-                    title = "Send crash reports",
-                    checked = sharing,
-                    onCheckedChange = { next ->
-                        engine.select()
-                        crashReports.share(next)
+            InsetSectionLabel(text = "Preferences", first = true)
+            InsetCard {
+                InsetActionRow(
+                    title = "Notifications",
+                    onClick = {
+                        engine.tabSwitch()
+                        onNotifications()
                     },
-                    icon = { BrandMark(PhoneIcons.Shield) },
-                    detail = { Meta("What broke and on which phone; never your chats or name.") },
+                    icon = { BrandMark(PhoneIcons.Bell, size = 18.dp, tint = SikemuxTheme.palette.secondary) },
+                    end = { BrandMark(PhoneIcons.Chevron, size = 14.dp, tint = SikemuxTheme.palette.tertiary) },
+                )
+                InsetDivider()
+                LockRow(store = lock)
+                InsetDivider()
+                InsetSwitchRow(
+                    title = "Haptics",
+                    checked = hapticsOn,
+                    onCheckedChange = { next ->
+                        haptics.set(next)
+                        if (next) engine.askApprove()
+                    },
+                    icon = { BrandMark(PhoneIcons.Tap, size = 18.dp, tint = SikemuxTheme.palette.secondary) },
                 )
             }
-            Hairline()
-            UpdateAccountRow(
-                state = update,
-                onCheckUpdates = onCheckUpdates,
-                onAction = onUpdate,
-            )
-            Spacer(Modifier.height(SikemuxSpace.s4))
-            SignOut(
-                leaving = leaving,
-                signOut = {
-                    engine.askDeny()
-                    signOut()
-                },
-                anyway = {
-                    engine.askDeny()
-                    leaving = Leaving.Going
-                    scope.launch { actions.signOutAnyway() }
-                },
-            )
-            Spacer(Modifier.height(SikemuxSpace.s1))
-            ActionButton(
-                title = "Delete account…",
-                onClick = {
-                    engine.select()
-                    onDelete()
-                },
-                kind = ButtonKind.Text,
-            )
+
+            InsetSectionLabel(text = if (crashReports.offered) "Privacy & Updates" else "Updates")
+            InsetCard {
+                if (crashReports.offered) {
+                    InsetSwitchRow(
+                        title = "Send crash reports",
+                        checked = sharing,
+                        onCheckedChange = { next ->
+                            engine.select()
+                            crashReports.share(next)
+                        },
+                        icon = { BrandMark(PhoneIcons.Shield, size = 18.dp, tint = SikemuxTheme.palette.secondary) },
+                        detail = { Meta("What broke and on which phone; never your chats or name.") },
+                    )
+                    InsetDivider()
+                }
+                UpdateAccountRow(
+                    state = update,
+                    onCheckUpdates = onCheckUpdates,
+                    onAction = onUpdate,
+                )
+            }
+
+            InsetSectionLabel(text = "Account")
+            InsetCard {
+                SignOutRow(
+                    leaving = leaving,
+                    onSignOut = {
+                        engine.askDeny()
+                        signOut()
+                    },
+                    onSignOutAnyway = {
+                        engine.askDeny()
+                        leaving = Leaving.Going
+                        scope.launch { actions.signOutAnyway() }
+                    },
+                )
+                InsetDivider()
+                InsetActionRow(
+                    title = "Delete account…",
+                    titleColor = SikemuxTheme.palette.secondary,
+                    enabled = leaving != Leaving.Going,
+                    onClick = {
+                        engine.select()
+                        onDelete()
+                    },
+                    icon = { BrandMark(PhoneIcons.Trash, size = 18.dp, tint = SikemuxTheme.palette.tertiary) },
+                    end = { BrandMark(PhoneIcons.Chevron, size = 14.dp, tint = SikemuxTheme.palette.tertiary) },
+                )
+            }
+
             Footer(staff)
         }
     }
@@ -171,86 +183,73 @@ fun AccountSheet(
 }
 
 @Composable
-private fun Header(profile: AccountProfile) {
-    Row(
-        horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s3),
-        verticalAlignment = Alignment.CenterVertically,
-        modifier = Modifier.fillMaxWidth().padding(vertical = SikemuxSpace.s2),
-    ) {
-        AccountAvatar(name = profile.name, imageUrl = profile.imageUrl, size = 44.dp)
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = profile.name ?: "Your account",
-                style = SikemuxTheme.typography.heading,
-                color = SikemuxTheme.palette.ink,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Meta(profile.providerName?.let { "Signed in with $it" } ?: "Signed in with email")
-        }
-    }
-}
-
-@Composable
-private fun PhoneRow(
-    phone: ThisPhone?,
-    registration: Registration,
-    retry: () -> Unit,
-) {
-    val failed = registration as? Registration.Failed
-    ListRow(
-        title = phone?.name ?: "This phone",
-        detail = phone?.let { "This phone · ${it.shortKey}" } ?: "This phone",
-        mark = { BrandMark(PhoneIcons.Phone, tint = SikemuxTheme.palette.secondary) },
-        end = failed?.let { { SikemuxChip(title = "Try again", onClick = retry, busy = it.retrying) } },
-        after = failed?.let { { Meta("Not on your account yet: ${it.problem}", danger = true) } },
-    )
-}
-
-@Composable
-private fun SignOut(
+private fun SignOutRow(
     leaving: Leaving,
-    signOut: () -> Unit,
-    anyway: () -> Unit,
+    onSignOut: () -> Unit,
+    onSignOutAnyway: () -> Unit,
 ) {
+    val palette = SikemuxTheme.palette
+    val mutedRose = palette.danger.copy(alpha = 0.88f)
     if (leaving !is Leaving.Unconfirmed) {
-        ActionButton(
-            title = if (leaving == Leaving.Going) "Signing out…" else "Sign out",
-            onClick = signOut,
-            kind = ButtonKind.Danger,
-            busy = leaving == Leaving.Going,
-            leadingIcon = { BrandMark(PhoneIcons.LogOut) },
+        val busy = leaving == Leaving.Going
+        InsetActionRow(
+            title = if (busy) "Signing out…" else "Sign out",
+            titleColor = mutedRose,
+            enabled = !busy,
+            onClick = onSignOut,
+            icon = { BrandMark(PhoneIcons.LogOut, size = 18.dp, tint = mutedRose) },
+            end =
+                if (busy) {
+                    {
+                        CircularProgressIndicator(
+                            color = mutedRose,
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                } else {
+                    null
+                },
         )
         return
     }
-    Meta(leaving.problem, danger = true)
-    Meta("This phone stays on your account until removed at app.sikemux.com.")
-    Row(horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s2), verticalAlignment = Alignment.CenterVertically) {
-        ActionButton(title = "Try again", onClick = signOut, kind = ButtonKind.Neutral, modifier = Modifier.weight(1f))
-        ActionButton(
-            title = "Sign out anyway",
-            onClick = anyway,
-            kind = ButtonKind.Danger,
-            modifier = Modifier.weight(1f),
-        )
+    Column(
+        verticalArrangement = Arrangement.spacedBy(SikemuxSpace.s2),
+        modifier = Modifier.fillMaxWidth().padding(horizontal = SikemuxSpace.s3h, vertical = SikemuxSpace.s3),
+    ) {
+        Meta(text = leaving.problem, danger = true)
+        Meta(text = "This phone stays on your account until removed at app.sikemux.com.")
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s2),
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            SikemuxChip(title = "Try again", onClick = onSignOut)
+            SikemuxChip(title = "Sign out anyway", primary = true, onClick = onSignOutAnyway)
+        }
     }
 }
 
 @Composable
 private fun Footer(staff: Boolean) {
     val commit = BuildConfig.COMMIT.take(COMMIT_CHARS).ifEmpty { null }
+    val channel =
+        BuildConfig.CHANNEL.takeIf {
+            it.isNotEmpty() && !BuildConfig.VERSION_NAME.contains(it, ignoreCase = true)
+        }
     val words =
         listOfNotNull(
             "Sikemux ${BuildConfig.VERSION_NAME}",
             commit,
+            channel,
             "staff".takeIf { staff },
         ).joinToString(" · ")
     Text(
         text = words,
-        style = SikemuxTheme.typography.meta,
-        color = SikemuxTheme.palette.tertiary,
+        style = SikemuxTheme.typography.mono(10.5f),
+        color = SikemuxTheme.palette.inkFaint,
         textAlign = TextAlign.Center,
-        modifier = Modifier.fillMaxWidth().padding(vertical = SikemuxSpace.s2),
+        modifier = Modifier.fillMaxWidth().padding(top = 14.dp, bottom = 4.dp),
     )
 }
 
@@ -263,7 +262,7 @@ private fun Meta(
     val palette = SikemuxTheme.palette
     Text(
         text = text,
-        style = SikemuxTheme.typography.meta,
+        style = SikemuxTheme.typography.ui(12f),
         color = if (danger) palette.danger else palette.tertiary,
         modifier = modifier,
     )

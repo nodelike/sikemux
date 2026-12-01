@@ -34,7 +34,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -54,6 +60,7 @@ fun SikemuxSheet(
     val palette = SikemuxTheme.palette
     PauseBackdropEffect(active = true)
 
+    val sheetShape = RoundedCornerShape(topStart = SikemuxRadius.sheet, topEnd = SikemuxRadius.sheet)
     ModalBottomSheet(
         onDismissRequest = onDismissRequest,
         sheetState = sheetState,
@@ -62,20 +69,41 @@ fun SikemuxSheet(
                 .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top))
                 .padding(top = SHEET_TOP_GAP)
                 .then(modifier),
-        shape = RoundedCornerShape(topStart = SikemuxRadius.sheet, topEnd = SikemuxRadius.sheet),
+        shape = sheetShape,
         containerColor = palette.overlay,
         contentColor = palette.ink,
         scrimColor = Color(0x9E09090B),
         contentWindowInsets = { WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom) },
         dragHandle = {
             Box(
+                contentAlignment = Alignment.Center,
                 modifier =
                     Modifier
-                        .padding(top = SikemuxSpace.s2, bottom = SikemuxSpace.s3)
-                        .size(width = 36.dp, height = 5.dp)
-                        .clip(CircleShape)
-                        .background(palette.borderStrong),
-            )
+                        .fillMaxWidth()
+                        .drawWithContent {
+                            drawContent()
+                            val strokePx = 1.dp.toPx()
+                            val radiusPx = SikemuxRadius.sheet.toPx()
+                            clipRect(bottom = radiusPx) {
+                                drawRoundRect(
+                                    color = palette.border,
+                                    topLeft = Offset(strokePx / 2f, strokePx / 2f),
+                                    size = Size(size.width - strokePx, radiusPx * 2f),
+                                    cornerRadius = CornerRadius(radiusPx, radiusPx),
+                                    style = Stroke(width = strokePx),
+                                )
+                            }
+                        }
+                        .padding(top = 10.dp, bottom = 10.dp),
+            ) {
+                Box(
+                    modifier =
+                        Modifier
+                            .size(width = 34.dp, height = 4.dp)
+                            .clip(CircleShape)
+                            .background(palette.borderStrong),
+                )
+            }
         },
     ) {
         Column(

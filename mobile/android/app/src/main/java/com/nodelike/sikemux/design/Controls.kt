@@ -24,8 +24,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.LocalContentColor
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -253,31 +251,6 @@ fun SikemuxChip(
             overflow = TextOverflow.Ellipsis,
         )
     }
-}
-
-@Composable
-fun SikemuxSwitch(
-    checked: Boolean,
-    onCheckedChange: (Boolean) -> Unit,
-    modifier: Modifier = Modifier,
-    enabled: Boolean = true,
-) {
-    val palette = SikemuxTheme.palette
-    Switch(
-        checked = checked,
-        onCheckedChange = onCheckedChange,
-        enabled = enabled,
-        modifier = modifier,
-        colors =
-            SwitchDefaults.colors(
-                checkedThumbColor = palette.ground,
-                checkedTrackColor = palette.live,
-                checkedBorderColor = palette.live,
-                uncheckedThumbColor = palette.secondary,
-                uncheckedTrackColor = palette.sunken,
-                uncheckedBorderColor = palette.borderStrong,
-            ),
-    )
 }
 
 @Immutable

@@ -56,107 +56,218 @@ struct AccountSheet: View {
     @State private var leaving = false
     @State private var unconfirmed: String?
     @State private var staff = false
+    @State private var copied = false
+    @State private var copyReset: Task<Void, Never>?
     private let account = Account.shared
     private let session = AccountSession.shared
 
     var body: some View {
         VStack(spacing: 0) {
-            head
-            Hairline(color: palette.border)
-            phone
-            Hairline(color: palette.border)
-            NotificationsRow()
-            Hairline(color: palette.border)
-            LockRow()
-            Hairline(color: palette.border)
-            SwitchRow(icon: Icons.shield, title: "Share crash reports", isOn: Bindable(CrashReports.shared).on) {
-                Text(Self.crashReports).font(Theme.meta).foregroundStyle(palette.tertiary).lineLimit(1)
+            profileHeader
+            InsetSectionLabel("Preferences", first: true)
+            InsetCard {
+                NotificationsRow()
+                InsetDivider()
+                LockRow()
             }
-            if let unconfirmed {
+            InsetSectionLabel("Privacy")
+            InsetCard {
+                SwitchRow(icon: Icons.shield, title: "Send crash reports", isOn: Bindable(CrashReports.shared).on) {
+                    Text("What broke and on which phone; never your chats or name.")
+                        .font(Theme.ui(12))
+                        .foregroundStyle(palette.tertiary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            InsetSectionLabel("Account")
+            InsetCard {
+                signOutSection
+                InsetDivider()
+                InsetActionRow(
+                    icon: Icons.trash,
+                    title: "Delete account…",
+                    iconColor: palette.tertiary,
+                    titleColor: palette.secondary,
+                    disabled: leaving
+                ) {
+                    Haptics.select()
+                    shown = false
+                    Router.shared.push(.deleteAccount)
+                } end: {
+                    IconView(icon: Icons.chevron, size: 14).foregroundStyle(palette.tertiary)
+                }
+            }
+            Text(verbatim: footerStamp)
+                .font(Theme.mono(10.5))
+                .foregroundStyle(palette.inkFaint)
+                .multilineTextAlignment(.center)
+                .padding(.top, 14)
+                .padding(.bottom, 4)
+        }
+        .task(id: shown) {
+            guard shown, let account = try? await AccountCalls.standing() else { return }
+            staff = account.staff
+        }
+        .onChange(of: shown) { _, now in
+            if !now {
+                unconfirmed = nil
+                copyReset?.cancel()
+                copied = false
+            }
+        }
+    }
+
+    private var profileHeader: some View {
+        let user = account.user
+        let provider = account.signedInWith ?? user?.providerName
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 12) {
+                Avatar(size: 44)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(user?.name ?? String(localized: "Your account"))
+                        .font(Theme.ui(16, .semibold))
+                        .tracking(-0.3)
+                        .foregroundStyle(palette.ink)
+                        .lineLimit(1)
+                    HStack(spacing: 5) {
+                        if let icon = Self.providerIcon(for: provider) {
+                            IconView(icon: icon, size: 12)
+                                .foregroundStyle(palette.tertiary)
+                        }
+                        Text("Signed in with \(provider ?? String(localized: "email"))")
+                            .font(Theme.ui(12))
+                            .foregroundStyle(palette.tertiary)
+                            .lineLimit(1)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            deviceChip
+            if case .failed(let problem, _) = session.status {
+                HStack(spacing: 8) {
+                    Text("Not on your account yet: \(problem)")
+                        .font(Theme.ui(12))
+                        .foregroundStyle(palette.danger)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Button("Try again") { session.retryNow() }
+                        .font(Theme.ui(13, .medium))
+                        .foregroundStyle(palette.accent)
+                        .buttonStyle(PressFade())
+                }
+                .padding(.horizontal, 2)
+            }
+        }
+        .padding(.horizontal, 2)
+        .padding(.top, 2)
+        .padding(.bottom, 12)
+    }
+
+    private var deviceChip: some View {
+        let id = try? Identity.shared.deviceIdentity().id()
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        return Button {
+            guard let id else { return }
+            UIPasteboard.general.string = id
+            Haptics.select()
+            copyReset?.cancel()
+            copied = true
+            copyReset = Task {
+                try? await Task.sleep(for: .milliseconds(1500))
+                if !Task.isCancelled { copied = false }
+            }
+        } label: {
+            HStack(spacing: 6) {
+                IconView(icon: Icons.phone, size: 13).foregroundStyle(palette.secondary)
+                Text(UIDevice.current.name)
+                    .font(Theme.ui(12, .medium))
+                    .foregroundStyle(palette.secondary)
+                    .lineLimit(1)
+                if let id {
+                    Text("·")
+                        .font(Theme.ui(12))
+                        .foregroundStyle(palette.tertiary)
+                    if copied {
+                        Text("Copied")
+                            .font(Theme.ui(11.5, .medium))
+                            .foregroundStyle(palette.live)
+                            .lineLimit(1)
+                    } else {
+                        Text(String(id.prefix(8)))
+                            .font(Theme.mono(11))
+                            .foregroundStyle(palette.tertiary)
+                            .lineLimit(1)
+                    }
+                    IconView(icon: copied ? Icons.check : Icons.copy, size: 12)
+                        .foregroundStyle(copied ? palette.live : palette.inkFaint)
+                }
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .background(shape.fill(palette.sunken))
+            .overlay(shape.strokeBorder(copied ? palette.borderStrong : palette.border, lineWidth: 1))
+        }
+        .buttonStyle(PressFade())
+        .disabled(id == nil)
+    }
+
+    @ViewBuilder
+    private var signOutSection: some View {
+        let mutedRose = palette.danger.opacity(0.88)
+        if let unconfirmed {
+            VStack(alignment: .leading, spacing: 8) {
                 Text(unconfirmed)
-                    .font(Theme.ui(15, .semibold)).foregroundStyle(palette.ink)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 8).padding(.top, 12)
+                    .font(Theme.ui(12.5, .medium))
+                    .foregroundStyle(palette.danger)
                 Text("This phone stays on your account until removed at app.sikemux.com.")
-                    .font(Theme.meta).lineSpacing(5).foregroundStyle(palette.tertiary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 8).padding(.top, 4).padding(.bottom, 12)
-                VStack(spacing: 8) {
+                    .font(Theme.ui(12))
+                    .foregroundStyle(palette.tertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 8) {
                     ActionButton("Try again") { leave() }.disabled(leaving)
                     ActionButton(leaving ? "Signing out…" : "Sign out anyway", kind: .danger, icon: Icons.logOut) {
                         leave(anyway: true)
                     }
                     .disabled(leaving)
                 }
-            } else {
-                ActionButton(leaving ? "Signing out…" : "Sign out", kind: .danger, icon: Icons.logOut) { leave() }
-                    .disabled(leaving)
-                    .padding(.top, 16)
-            }
-            Button {
-                shown = false
-                Router.shared.push(.deleteAccount)
-            } label: {
-                Text("Delete account…")
-                    .font(Theme.ui(15, .medium)).foregroundStyle(palette.secondary)
-                    .frame(maxWidth: .infinity, minHeight: 44)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(PressFade())
-            .disabled(leaving)
-            .padding(.top, 4)
-            Text(verbatim: staff ? "Sikemux \(Self.version) · staff" : "Sikemux \(Self.version)")
-                .font(Theme.ui(12)).foregroundStyle(palette.tertiary)
-                .padding(.top, 14)
-        }
-        .task(id: shown) {
-            guard shown, let account = try? await AccountCalls.standing() else { return }
-            staff = account.staff
-        }
-        .onChange(of: shown) { _, now in if !now { unconfirmed = nil } }
-    }
-
-    private var head: some View {
-        let user = account.user
-        return HStack(spacing: 12) {
-            Avatar(size: 44)
-            VStack(alignment: .leading, spacing: 0) {
-                Text(user?.name ?? String(localized: "Your account"))
-                    .font(Theme.ui(16, .semibold)).tracking(-0.25).foregroundStyle(palette.ink).lineLimit(1)
-                Text("Signed in with \(account.signedInWith ?? user?.providerName ?? String(localized: "email"))")
-                    .metaStyle(palette)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .padding(.horizontal, 8)
-        .padding(.top, 6)
-        .padding(.bottom, 14)
-    }
-
-    private var phone: some View {
-        let id = try? Identity.shared.deviceIdentity().id()
-        return HStack(spacing: 12) {
-            IconView(icon: Icons.phone, size: 18).foregroundStyle(palette.secondary)
-            VStack(alignment: .leading, spacing: 0) {
-                Text(UIDevice.current.name).font(Theme.ui(15, .medium)).tracking(-0.15).foregroundStyle(palette.ink)
-                (id.map { Text("This phone · \(Text(String($0.prefix(8))).font(Theme.mono(12)))") }
-                    ?? Text("This phone"))
-                    .metaStyle(palette)
-                if case .failed(let problem, _) = session.status {
-                    Text("Not on your account yet: \(problem)").font(Theme.meta).foregroundStyle(palette.danger)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+        } else {
+            InsetActionRow(
+                icon: Icons.logOut,
+                title: leaving ? "Signing out…" : "Sign out",
+                iconColor: mutedRose,
+                titleColor: mutedRose,
+                disabled: leaving
+            ) {
+                Haptics.tap()
+                leave()
+            } end: {
+                if leaving {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(mutedRose)
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            if case .failed = session.status {
-                Button("Try again") { session.retryNow() }
-                    .font(Theme.ui(15, .medium))
-                    .foregroundStyle(palette.accent)
-                    .buttonStyle(PressFade())
-            }
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 8)
-        .frame(minHeight: 50)
+    }
+
+    private var footerStamp: String {
+        let installed = Versions.fromBuild(Config.build) ?? Config.version
+        let channel = installed.contains("-nightly.") ? nil : "stable"
+        let parts = ["Sikemux \(Self.version)", channel, staff ? "staff" : nil].compactMap { $0 }
+        return parts.joined(separator: " · ")
+    }
+
+    private static func providerIcon(for provider: String?) -> IconDef? {
+        switch provider?.lowercased() {
+        case "google": BrandMarks.google
+        case "github": BrandMarks.github
+        case "apple": BrandMarks.apple
+        case "microsoft": BrandMarks.microsoft
+        default: nil
+        }
     }
 
     /// Takes the phone off the account first, so hosts hear of it; when that fails, asks before leaving it there.
@@ -181,11 +292,6 @@ struct AccountSheet: View {
             shown = false
         }
     }
-
-    private static let crashReports = String(
-        localized:
-            "When the app crashes, hangs or hits an error, sends what went wrong and where in the code, with the app version, phone model and system version, and a hash of your account that we can match to it. Never your hosts, chats, prompts, files or projects."
-    )
 
     /// The installed release and the commit it was built from: `0.1.0-nightly.5 · cef3bae`.
     static let version: String = {

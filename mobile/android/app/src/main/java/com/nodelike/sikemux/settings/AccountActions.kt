@@ -13,6 +13,7 @@ import kotlinx.serialization.Serializable
 @Immutable
 data class ThisPhone(
     val name: String,
+    val deviceId: String,
     val shortKey: String,
 )
 
@@ -28,7 +29,10 @@ class AccountActions(
     private val identity: DeviceIdentityStore,
     private val pushTokens: PushTokens,
 ) {
-    suspend fun phone(): ThisPhone = ThisPhone(identity.deviceName(), CoreId(identity.deviceIdentity().id()).short)
+    suspend fun phone(): ThisPhone {
+        val id = identity.deviceIdentity().id()
+        return ThisPhone(identity.deviceName(), id, CoreId(id).short)
+    }
 
     suspend fun staff(): Boolean =
         try {
