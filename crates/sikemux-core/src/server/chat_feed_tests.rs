@@ -325,6 +325,7 @@ async fn end_turn_logs_live_model_and_strips_sikemux_routing_prefix() {
     use sikemux_workspace::server::workspace_state::WorkspaceParts;
     use std::time::Duration;
 
+    let first_day = (sikemux_process::clock::epoch_ms() as i64).div_euclid(86_400_000);
     let dir = tempfile::tempdir().unwrap();
     let core = crate::server::Core::new(Default::default(), Some(dir.path())).unwrap();
     let chat = idle(&core, "agent-1", "omp", "/repo");
@@ -363,12 +364,11 @@ async fn end_turn_logs_live_model_and_strips_sikemux_routing_prefix() {
         }),
     );
 
-    let today = (sikemux_process::clock::epoch_ms() as i64).div_euclid(86_400_000);
     let mut tokens: Vec<ReportedTokens> = Vec::new();
     for _ in 0..100 {
         tokens = core
             .activity_log()
-            .reported_days(today, today + 1)
+            .reported_days(first_day, first_day + 2)
             .into_iter()
             .flat_map(|day| day.tokens)
             .collect();
@@ -377,15 +377,16 @@ async fn end_turn_logs_live_model_and_strips_sikemux_routing_prefix() {
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    let models: Vec<(&str, i64, i64)> = tokens
+    let mut models: Vec<(&str, i64, i64)> = tokens
         .iter()
         .map(|entry| (entry.model.as_str(), entry.input, entry.output))
         .collect();
+    models.sort_unstable();
     assert_eq!(
         models,
         vec![
-            ("workbuddy/hy4flash-free", 100, 20),
             ("anthropic/claude-sonnet-4", 50, 10),
+            ("workbuddy/hy4flash-free", 100, 20),
         ]
     );
 }

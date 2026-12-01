@@ -1288,8 +1288,8 @@ mod tests {
         assert_eq!(
             rows,
             vec![
-                ("workbuddy/hy4flash-free", 30, 15),
                 ("anthropic/claude-sonnet-4", 30, 15),
+                ("workbuddy/hy4flash-free", 30, 15),
             ]
         );
     }

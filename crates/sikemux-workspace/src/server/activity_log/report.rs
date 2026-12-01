@@ -206,6 +206,8 @@ fn days_between(
     let mut days: Vec<ReportedDay> = days.into_values().collect();
     for day in &mut days {
         day.peak_agents = turns.get(&day.day).map_or(0, |turns| most_at_once(turns));
+        day.tokens
+            .sort_by(|a, b| (&a.agent, &a.model, &a.speed).cmp(&(&b.agent, &b.model, &b.speed)));
         for entry in &mut day.tokens {
             entry.cost_usd = prices.lookup(&entry.model).map(|rate| {
                 let rates = rate.at(&entry.speed);
