@@ -3559,4 +3559,60 @@ mod tests {
         );
         assert_eq!(crate::parse_www_authenticate("Basic"), ("basic", None));
     }
+
+    #[test]
+    fn recorder_skips_cross_origin_fetch_beacons_but_holds_real_writes() {
+        let rt = rquickjs::Runtime::new().unwrap();
+        let ctx = rquickjs::Context::full(&rt).unwrap();
+        let script = crate::recorder_script();
+        let token = serde_json::to_string(crate::gate_token()).unwrap();
+        let held_json: String = ctx.with(|ctx| {
+            let setup = r#"
+                globalThis.window = globalThis;
+                globalThis.console = {};
+                globalThis.location = { origin: "https://www.goindigo.in", href: "https://www.goindigo.in/" };
+                globalThis.document = { baseURI: "https://www.goindigo.in/" };
+                globalThis.performance = { now: () => 0 };
+                globalThis.setTimeout = () => 1;
+                globalThis.clearTimeout = () => {};
+                globalThis.addEventListener = () => {};
+                globalThis.URL = function(input) {
+                    const m = String(input).match(/^(https?:)\/\/([^/?#]+)([^?#]*)(\?[^#]*)?/);
+                    this.protocol = m[1];
+                    this.hostname = m[2].split(":")[0];
+                    this.origin = m[1] + "//" + m[2];
+                    this.pathname = m[3] || "/";
+                    this.search = m[4] || "";
+                };
+                globalThis.fetch = () => Promise.resolve({
+                    status: 200,
+                    statusText: "OK",
+                    headers: { get: () => "" },
+                    clone: () => ({ text: () => Promise.resolve("") }),
+                });
+            "#;
+            ctx.eval::<(), _>(setup).unwrap();
+            ctx.eval::<(), _>(script.as_str()).unwrap();
+            let run = format!(
+                r#"
+                window.__sikemuxNet.hold({token});
+                fetch("https://analytics.google.com/g/collect?v=2&ep.domain=goindigo.in", {{ method: "POST", keepalive: true }});
+                fetch("https://mpc2-prod-21-is5qnl632q-uc.a.run.app/events", {{ method: "POST", mode: "no-cors" }});
+                fetch("https://www.goindigo.in/api/save", {{ method: "POST", keepalive: true }});
+                fetch("https://api.cloudflare.com/client/v4/zones/1/dns_records", {{ method: "PUT" }});
+                JSON.stringify(window.__sikemuxNet.held({token}));
+                "#
+            );
+            ctx.eval::<String, _>(run.as_str()).unwrap()
+        });
+        let held: Vec<Value> = serde_json::from_str(&held_json).unwrap();
+        let urls: Vec<String> = held.iter().map(shown).collect();
+        assert_eq!(
+            urls,
+            vec![
+                "POST https://www.goindigo.in/api/save",
+                "PUT https://api.cloudflare.com/client/v4/zones/1/dns_records",
+            ]
+        );
+    }
 }

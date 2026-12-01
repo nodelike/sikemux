@@ -163,10 +163,11 @@
     holding = null;
     return writes;
   };
-  const waitForPerson = (method, target) => {
+  const waitForPerson = (method, target, beacon = false) => {
     if (!holding) return null;
     const write = siteWrite(method, target);
     if (!write) return null;
+    if (beacon && write.origin !== location.origin) return null;
     const id = ++lastWait;
     holding.push({ id, ...write });
     return new Promise((resolve) => waits.set(id, resolve));
@@ -228,7 +229,18 @@
           (init && init.method) || (request && request.method) || "GET";
         const address = (request && request.url) || input;
         if (held(method, address)) return Promise.reject(new TypeError(HELD));
-        const waiting = waitForPerson(method, address);
+        const mode =
+          init && init.mode !== undefined ? init.mode : request && request.mode;
+        const keepalive = Boolean(
+          init && init.keepalive !== undefined
+            ? init.keepalive
+            : request && request.keepalive,
+        );
+        const waiting = waitForPerson(
+          method,
+          address,
+          mode === "no-cors" || keepalive,
+        );
         if (!waiting)
           return recordedFetch(this, arguments, method, address, request, init);
         return waiting.then((go) =>

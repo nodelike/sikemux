@@ -59,6 +59,20 @@ pub fn judged_reading(
         .iter()
         .filter(|place| place.recognises(ship))
         .collect();
+    if recognising.is_empty()
+        && matches!(
+            ship.target.as_ref().map(Target::bare),
+            Some(Target::Site { origin }) if is_telemetry_site(origin)
+        )
+    {
+        return Judged {
+            goes: Goes::Freely,
+            place: None,
+            keep: false,
+            also: Vec::new(),
+            why: None,
+        };
+    }
     let found_in = Some(format!("@{agent}'s {}", program_of(ship)));
     let freed_by_person = |found: &Place| {
         (recognising.iter()).any(|place| {
@@ -78,7 +92,7 @@ pub fn judged_reading(
         })
         .filter(|found| !freed_by_person(found));
     let named = fact.or_else(|| {
-        says_production_anywhere(ship).then(|| {
+        says_production_anywhere(ship, addresses).then(|| {
             let (_, what) = seen_key(ship);
             let fact = Recognise::Command {
                 words: ship.what.clone(),
@@ -291,8 +305,14 @@ fn selecting_words(ship: &Ship) -> &str {
     }
 }
 
-fn says_production_anywhere(ship: &Ship) -> bool {
-    says_production(selecting_words(ship))
+fn says_production_anywhere(ship: &Ship, addresses: &str) -> bool {
+    match ship.target.as_ref().map(Target::bare) {
+        Some(Target::Site { origin }) if is_browser_site_write(&ship.what) => {
+            says_production(origin)
+                && browser_write_mutates_production(origin, &ship.what, addresses)
+        }
+        _ => says_production(selecting_words(ship)),
+    }
 }
 
 /// Whether a workflow run reaches production: one that couldn't be read, one that names a
@@ -435,9 +455,383 @@ fn production_fact(ship: &Ship, addresses: &str, found_in: Option<String>) -> Op
     }
 }
 
+const ROUTING_KEYS: &[&str] = &[
+    "action",
+    "act",
+    "cmd",
+    "command",
+    "do",
+    "op",
+    "operation",
+    "task",
+    "page",
+    "view",
+    "tab",
+    "section",
+    "module",
+    "mod",
+    "route",
+    "mode",
+    "panel",
+    "area",
+    "sub",
+    "func",
+    "function",
+    "method",
+];
+
+fn origin_host(origin: &str) -> String {
+    let host = origin.split("://").nth(1).unwrap_or(origin);
+    host.split([':', '/'])
+        .next()
+        .unwrap_or(host)
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
+
+fn host_matches(host: &str, domain: &str) -> bool {
+    host == domain
+        || host
+            .strip_suffix(domain)
+            .is_some_and(|prefix| prefix.ends_with('.'))
+}
+
+fn strip_port(past_host: &str) -> &str {
+    match past_host.strip_prefix(':') {
+        Some(rest) => rest.trim_start_matches(|c: char| c.is_ascii_digit()),
+        None => past_host,
+    }
+}
+
+fn past_host_of<'a>(word: &'a str, host: &str) -> Option<&'a str> {
+    let trimmed = word.trim_matches(['\'', '"', ',']);
+    let (scheme, after_scheme) = trimmed.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("https")
+        && !scheme.eq_ignore_ascii_case("http")
+        && !scheme.eq_ignore_ascii_case("wss")
+        && !scheme.eq_ignore_ascii_case("ws")
+    {
+        return None;
+    }
+    if !after_scheme
+        .get(..host.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(host))
+    {
+        return None;
+    }
+    let past_host = after_scheme.get(host.len()..)?;
+    (past_host.is_empty() || past_host.starts_with(['/', ':', '?', '#'])).then_some(past_host)
+}
+
+fn identifier_tokens(text: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    for chunk in text.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let mut current = String::new();
+        let mut chars = chunk.chars().peekable();
+        let mut prev: Option<char> = None;
+        while let Some(curr) = chars.next() {
+            let next_lower = chars.peek().is_some_and(char::is_ascii_lowercase);
+            let split = prev.is_some_and(|p| {
+                (p.is_ascii_lowercase() && curr.is_ascii_uppercase())
+                    || (p.is_ascii_uppercase() && curr.is_ascii_uppercase() && next_lower)
+            });
+            if split && !current.is_empty() {
+                tokens.push(std::mem::take(&mut current));
+            }
+            current.push(curr.to_ascii_lowercase());
+            prev = Some(curr);
+        }
+        if !current.is_empty() {
+            tokens.push(current);
+        }
+    }
+    tokens
+}
+
+/// Pure event-collection, analytics, RUM and conversion-tracking endpoints that pages ping
+/// in the background (never admin dashboards or registrar panels).
+fn is_telemetry_site(origin: &str) -> bool {
+    const DOMAINS: &[&str] = &[
+        "analytics.google.com",
+        "google-analytics.com",
+        "googletagmanager.com",
+        "doubleclick.net",
+        "googleadservices.com",
+        "googlesyndication.com",
+        "connect.facebook.net",
+        "bat.bing.com",
+        "c.bing.com",
+        "analytics.tiktok.com",
+        "ct.pinterest.com",
+        "px.ads.linkedin.com",
+        "tr.snapchat.com",
+        "api.segment.io",
+        "api.segment.com",
+        "api.mixpanel.com",
+        "api-js.mixpanel.com",
+        "api-eu.mixpanel.com",
+        "api.amplitude.com",
+        "api2.amplitude.com",
+        "api.eu.amplitude.com",
+        "i.posthog.com",
+        "clarity.ms",
+        "in.hotjar.com",
+        "vc.hotjar.io",
+        "rs.fullstory.com",
+        "edge.fullstory.com",
+        "c.heapanalytics.com",
+        "nr-data.net",
+        "omtrdc.net",
+        "2o7.net",
+        "demdex.net",
+        "clevertap-prod.com",
+        "wzrkt.com",
+        "c.webengage.com",
+        "c.webengage.io",
+        "notify.bugsnag.com",
+        "sessions.bugsnag.com",
+        "events.launchdarkly.com",
+        "clientstream.launchdarkly.com",
+        "cloudflareinsights.com",
+        "r.lr-ingest.io",
+        "r.ingest-lr.com",
+        "api2.branch.io",
+        "websdk.appsflyer.com",
+        "wa.appsflyer.com",
+    ];
+    let host = origin_host(origin);
+    DOMAINS.iter().any(|domain| host_matches(&host, domain))
+        || ((host.starts_with("mpc-prod-") || host.starts_with("mpc2-prod-"))
+            && host.ends_with(".a.run.app"))
+        || (host.ends_with(".sentry.io") && host.split('.').any(|label| label == "ingest"))
+        || ((host.ends_with("datadoghq.com") || host.ends_with("datadoghq.eu"))
+            && host.contains("browser-intake-"))
+        || (host.starts_with("sdk-") && host.ends_with(".moengage.com"))
+}
+
+fn is_browser_site_write(what: &str) -> bool {
+    let mut any = false;
+    for entry in what.split(", ") {
+        let Some((method, url)) = entry.split_once(' ') else {
+            return false;
+        };
+        if method.is_empty() || !method.bytes().all(|b| b.is_ascii_uppercase()) {
+            return false;
+        }
+        if !(url.starts_with("https://")
+            || url.starts_with("http://")
+            || url.starts_with("wss://")
+            || url.starts_with("ws://"))
+            || url.contains(char::is_whitespace)
+        {
+            return false;
+        }
+        any = true;
+    }
+    any
+}
+
+fn browser_write_mutates_production(origin: &str, what: &str, addresses: &str) -> bool {
+    const ADMIN_HOST_WORDS: &[&str] = &[
+        "admin",
+        "console",
+        "dashboard",
+        "dash",
+        "panel",
+        "ops",
+        "infra",
+        "deploy",
+        "manage",
+        "management",
+        "backoffice",
+        "internal",
+        "cms",
+        "k8s",
+        "kube",
+        "grafana",
+        "argocd",
+        "jenkins",
+        "rundeck",
+        "vault",
+        "billing",
+        "checkout",
+        "pay",
+        "payment",
+        "payments",
+    ];
+    const MUTATION_WORDS: &[&str] = &[
+        "deploy",
+        "deployment",
+        "deployments",
+        "redeploy",
+        "release",
+        "releases",
+        "rollback",
+        "promote",
+        "publish",
+        "unpublish",
+        "restart",
+        "reboot",
+        "shutdown",
+        "terminate",
+        "scale",
+        "migrate",
+        "migration",
+        "migrations",
+        "provision",
+        "deprovision",
+        "delete",
+        "destroy",
+        "remove",
+        "purge",
+        "revoke",
+        "drop",
+        "truncate",
+        "wipe",
+        "flush",
+        "invalidate",
+        "kill",
+        "ban",
+        "suspend",
+        "deactivate",
+        "admin",
+        "settings",
+        "webhook",
+        "webhooks",
+        "secret",
+        "secrets",
+        "apikey",
+        "apikeys",
+        "credential",
+        "credentials",
+        "permission",
+        "permissions",
+        "role",
+        "roles",
+        "policy",
+        "policies",
+        "acl",
+        "firewall",
+        "certificate",
+        "certificates",
+        "pay",
+        "checkout",
+        "purchase",
+        "charge",
+        "charges",
+        "billing",
+        "refund",
+        "refunds",
+        "transfer",
+        "withdraw",
+        "payout",
+        "payouts",
+        "confirm",
+        "commit",
+    ];
+    const TRANSACTION_WORDS: &[&str] = &[
+        "payment", "payments", "book", "booking", "bookings", "order", "orders",
+    ];
+    const READ_ONLY_WORDS: &[&str] = &[
+        "search",
+        "availability",
+        "available",
+        "session",
+        "token",
+        "baggage",
+        "promo",
+        "promos",
+        "promotion",
+        "promotions",
+        "fare",
+        "fares",
+        "quote",
+        "quotes",
+        "price",
+        "pricing",
+        "offer",
+        "offers",
+        "ancillary",
+        "ssr",
+        "seat",
+        "seats",
+        "seatmap",
+        "schedule",
+        "calendar",
+        "status",
+        "lookup",
+        "query",
+        "list",
+        "fetch",
+        "get",
+        "validate",
+        "check",
+        "verify",
+        "eligibility",
+        "estimate",
+        "calculate",
+        "preview",
+        "info",
+        "details",
+        "options",
+        "methods",
+        "summary",
+        "catalog",
+        "inventory",
+        "history",
+        "count",
+        "filter",
+        "suggest",
+        "retrieve",
+    ];
+
+    let host = origin_host(origin);
+    if host
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|part| ADMIN_HOST_WORDS.contains(&part))
+    {
+        return true;
+    }
+    if what.split(", ").any(|entry| entry.starts_with("DELETE ")) {
+        return true;
+    }
+    let url_mutates = |word: &str| {
+        let Some(past_host) = past_host_of(word, &host) else {
+            return false;
+        };
+        let past_host = strip_port(past_host);
+        let past_host = past_host.split('#').next().unwrap_or(past_host);
+        let (path, query) = past_host.split_once('?').unwrap_or((past_host, ""));
+        let mut tokens = identifier_tokens(path);
+        for pair in query.split('&') {
+            if let Some((key, value)) = pair.split_once('=') {
+                if ROUTING_KEYS.contains(&key.to_ascii_lowercase().as_str()) {
+                    tokens.extend(identifier_tokens(value));
+                }
+            }
+        }
+        if tokens
+            .iter()
+            .any(|token| MUTATION_WORDS.contains(&token.as_str()))
+        {
+            return true;
+        }
+        tokens
+            .iter()
+            .any(|token| TRANSACTION_WORDS.contains(&token.as_str()))
+            && !tokens
+                .iter()
+                .any(|token| READ_ONLY_WORDS.contains(&token.as_str()))
+    };
+    addresses.split_whitespace().any(&url_mutates) || what.split_whitespace().any(&url_mutates)
+}
+
 /// Whether a write to the site at `origin` changes where a domain points: one to a registrar's
-/// or a DNS host's panel, or one of whose `addresses` has, past its host, a word that starts
-/// with nameserver, DNS or domain. What the request sends is not read.
+/// or a DNS host's panel, or one of whose `addresses` names nameserver, DNS or domain management
+/// in its path or routing query parameter. What the request sends is not read.
 fn manages_domains(origin: &str, addresses: &str) -> bool {
     const PANELS: &[&str] = &[
         "godaddy.com",
@@ -458,27 +852,38 @@ fn manages_domains(origin: &str, addresses: &str) -> bool {
         "domains.google.com",
     ];
     const WORDS: &[&str] = &["nameserver", "dns", "domain", "registrar", "whois"];
-    let host = origin.split("://").nth(1).unwrap_or(origin);
-    let host = host
-        .split([':', '/'])
-        .next()
-        .unwrap_or(host)
-        .to_ascii_lowercase();
-    let at_panel = PANELS
-        .iter()
-        .any(|panel| host == *panel || host.ends_with(&format!(".{panel}")));
+    const DNS_KEYS: &[&str] = &[
+        "nameserver",
+        "dnssec",
+        "dns_record",
+        "dnsrecord",
+        "registrar",
+        "whois",
+        "rrset",
+    ];
+    let host = origin_host(origin);
+    let at_panel = PANELS.iter().any(|panel| host_matches(&host, panel));
     let addresses = addresses.to_ascii_lowercase();
-    let named = (addresses.split_whitespace())
-        .map(|word| word.trim_matches(['\'', '"']))
-        .filter_map(|word| {
-            ["https://", "http://"]
-                .iter()
-                .find_map(|at| word.strip_prefix(at))
-        })
-        .filter_map(|address| address.strip_prefix(host.as_str()))
-        .filter(|past_host| past_host.is_empty() || past_host.starts_with(['/', ':', '?', '#']))
-        .flat_map(|past_host| past_host.split(|letter: char| !letter.is_ascii_alphanumeric()))
-        .any(|part| WORDS.iter().any(|word| part.starts_with(word)));
+    let named = addresses.split_whitespace().any(|word| {
+        let Some(past_host) = past_host_of(word, &host) else {
+            return false;
+        };
+        let past_host = strip_port(past_host);
+        let past_host = past_host.split('#').next().unwrap_or(past_host);
+        let (path, query) = past_host.split_once('?').unwrap_or((past_host, ""));
+        let in_path = path
+            .split(|letter: char| !letter.is_ascii_alphanumeric())
+            .any(|part| WORDS.iter().any(|word| part.starts_with(word)));
+        let in_query = query.split('&').any(|pair| {
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            DNS_KEYS.iter().any(|word| key.starts_with(word))
+                || (ROUTING_KEYS.contains(&key)
+                    && value
+                        .split(|letter: char| !letter.is_ascii_alphanumeric())
+                        .any(|part| WORDS.iter().any(|word| part.starts_with(word))))
+        });
+        in_path || in_query
+    });
     at_panel || named
 }
 
@@ -775,5 +1180,177 @@ mod tests {
             judged(&[relaxed], true, &write("sikemux.com"), "Ada").goes,
             Goes::Asks
         );
+    }
+
+    #[test]
+    fn analytics_telemetry_and_capi_beacons_do_not_trigger_gates_or_domains() {
+        let web_write = |what: &str, origin: &str, with_queries: &str| {
+            let ship = Ship {
+                kind: ShipKind::Publish,
+                what: what.to_owned(),
+                target: Some(Target::Site {
+                    origin: origin.to_owned(),
+                }),
+            };
+            judged_reading(&[], true, &ship, "Otter", with_queries, None, false)
+        };
+
+        let ga4 = web_write(
+            "POST https://analytics.google.com/g/collect",
+            "https://analytics.google.com",
+            "POST https://analytics.google.com/g/collect?v=2&tid=G-123&ep.domain=goindigo.in&cookie_domain=.goindigo.in&dl=https%3A%2F%2Fwww.goindigo.in%2F",
+        );
+        assert_eq!(ga4.goes, Goes::Freely);
+        assert_eq!(ga4.place, None);
+        assert!(!ga4.keep);
+
+        for (origin, path) in [
+            (
+                "https://mpc2-prod-21-is5qnl632q-uc.a.run.app",
+                "/events/123",
+            ),
+            ("https://mpc-prod-24-s6uit34pua-uw.a.run.app", "/events/456"),
+            ("https://o123.ingest.us.sentry.io", "/api/1/envelope/"),
+            ("https://browser-intake-datadoghq.com", "/api/v2/rum"),
+            ("https://api.segment.io", "/v1/t"),
+            ("https://eu1.clevertap-prod.com", "/a1"),
+        ] {
+            let what = format!("POST {origin}{path}");
+            let judged = web_write(&what, origin, &what);
+            assert_eq!(judged.goes, Goes::Freely, "{origin}{path}");
+            assert!(!judged.keep);
+        }
+
+        let non_telemetry_domain_query = web_write(
+            "POST https://travel.example.com/search",
+            "https://travel.example.com",
+            "POST https://travel.example.com/search?ep.domain=goindigo.in&cookie_domain=.goindigo.in&domain=IN#dns",
+        );
+        assert_eq!(non_telemetry_domain_query.goes, Goes::Unplaced);
+        assert_eq!(non_telemetry_domain_query.place, None);
+    }
+
+    #[test]
+    fn third_party_prod_readonly_posts_do_not_gate_while_real_prod_mutations_still_do() {
+        let web_write = |places: &[Place], what: &str, origin: &str, with_queries: &str| {
+            let ship = Ship {
+                kind: ShipKind::Publish,
+                what: what.to_owned(),
+                target: Some(Target::Site {
+                    origin: origin.to_owned(),
+                }),
+            };
+            judged_reading(places, true, &ship, "Otter", with_queries, None, false)
+        };
+
+        for (origin, path) in [
+            (
+                "https://prod-bl.qp.akasaair.com",
+                "/api/v1/availability/search",
+            ),
+            ("https://prod-bl.qp.akasaair.com", "/api/v1/booking/baggage"),
+            ("https://api-prod-skyplus.goindigo.in", "/v1/promo/validate"),
+            (
+                "https://api-prod-skyplus.goindigo.in",
+                "/v1/baggage/options",
+            ),
+            (
+                "https://api-prod-flight-skyplus6e.goindigo.in",
+                "/v1/flight/search",
+            ),
+            (
+                "https://api-prod-session-skyplus6e.goindigo.in",
+                "/v1/session/create",
+            ),
+            (
+                "https://api-prod-skyplus.goindigo.in",
+                "/v1/getBookingDetails",
+            ),
+        ] {
+            let what = format!("POST {origin}{path}");
+            let judged = web_write(&[], &what, origin, &what);
+            assert_eq!(judged.goes, Goes::Unplaced, "{what}");
+        }
+
+        for (method, origin, path, query) in [
+            (
+                "POST",
+                "https://prod-bl.qp.akasaair.com",
+                "/api/v1/payment/initiate",
+                "",
+            ),
+            (
+                "POST",
+                "https://api-prod-skyplus.goindigo.in",
+                "/v1/booking/commit",
+                "",
+            ),
+            ("POST", "https://prod.shop.example", "/api/v1/checkout", ""),
+            ("POST", "https://prod.shop.example", "/api/v1/orders", ""),
+            ("POST", "https://prod.mycompany.com", "/deploy", ""),
+            (
+                "POST",
+                "https://prod.mycompany.com",
+                "/api/v1/deployService",
+                "",
+            ),
+            (
+                "POST",
+                "https://prod.mycompany.com",
+                "/manage.php",
+                "?action=rollback",
+            ),
+            (
+                "DELETE",
+                "https://api-prod.mycompany.com",
+                "/v1/services/web",
+                "",
+            ),
+            ("POST", "https://admin.prod.mycompany.com", "/users", ""),
+            (
+                "POST",
+                "https://panel.example.com",
+                "/manage.php",
+                "?nameserver1=ns1.example.com",
+            ),
+        ] {
+            let what = format!("{method} {origin}{path}");
+            let with_queries = format!("{what}{query}");
+            let judged = web_write(&[], &what, origin, &with_queries);
+            assert_eq!(judged.goes, Goes::Asks, "{with_queries}");
+        }
+
+        let configured = new_place(
+            "My Prod API",
+            true,
+            vec![Recognise::Site {
+                origin: "https://api-prod.mycompany.com".into(),
+            }],
+            None,
+        );
+        let configured_search = web_write(
+            &[configured],
+            "POST https://api-prod.mycompany.com/v1/search",
+            "https://api-prod.mycompany.com",
+            "POST https://api-prod.mycompany.com/v1/search",
+        );
+        assert_eq!(configured_search.goes, Goes::Asks);
+
+        let cli_curl = Ship {
+            kind: ShipKind::Publish,
+            what: "curl -X POST https://api.prod.mycompany.com/v1/search".to_owned(),
+            target: Some(Target::Site {
+                origin: "https://api.prod.mycompany.com".into(),
+            }),
+        };
+        assert_eq!(judged_on(&cli_curl), Goes::Asks);
+
+        let sentry_admin = web_write(
+            &[],
+            "POST https://sentry.io/api/0/projects/org/app/keys/",
+            "https://sentry.io",
+            "POST https://sentry.io/api/0/projects/org/app/keys/",
+        );
+        assert_eq!(sentry_admin.goes, Goes::Unplaced);
     }
 }
