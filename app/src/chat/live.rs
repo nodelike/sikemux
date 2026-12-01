@@ -13,7 +13,6 @@ use gpui_kit::{
 use sikemux_calls::call;
 use sikemux_calls::chat::QueuedParams;
 use sikemux_calls::share::GuestMessageParams;
-use sikemux_calls::triggers::TriggerParams;
 use sikemux_view::chat::{
     AgentLetter, AsyncTask, ChatTrigger, QueuedMessage, SubagentCard, SubagentState, TaskState,
     TriggerWhen, WorkflowAgent, WorkflowAgentState,
@@ -219,7 +218,6 @@ fn elapsed(task: &AsyncTask) -> Option<String> {
 const RUNNING: &str = "dock";
 const QUEUED: &str = "queued";
 const GUESTS: &str = "guests";
-const TRIGGERS: &str = "triggers";
 const HANDOFF: &str = "handoff";
 
 /// A group of the dock: what its header says, on its own or within the line the folded dock
@@ -233,8 +231,8 @@ struct Group {
 
 /// The sheet tucked under the composer's top edge, holding all that sits on the composer, a
 /// hairline between each part: what the agent asks of the person, the messages waiting their
-/// turn, what is running for it, and its triggers. Each group folds on its own; once all are
-/// folded they share one line.
+/// turn, and what is running for it. Each group folds on its own; once all are folded they
+/// share one line.
 pub fn dock(
     bench: &Workbench,
     agent: &AgentRow,
@@ -246,8 +244,7 @@ pub fn dock(
     let guests = guests(&agent.id, chat, cx);
     let queued = queued(bench, &agent.id, chat, cx);
     let running = running(agent, chat, cx);
-    let triggers = triggers(&agent.id, chat, cx);
-    let groups: Vec<Group> = [handoff, guests, queued, running, triggers]
+    let groups: Vec<Group> = [handoff, guests, queued, running]
         .into_iter()
         .flatten()
         .collect();
@@ -1247,7 +1244,7 @@ const WEEKDAYS: [&str; 7] = [
 ];
 
 /// How often a trigger fires, in a few words; none for one that fires once.
-fn repeats(when: &TriggerWhen) -> Option<String> {
+pub(crate) fn repeats(when: &TriggerWhen) -> Option<String> {
     match when {
         TriggerWhen::Once { .. }
         | TriggerWhen::Webhook { .. }
@@ -1290,66 +1287,6 @@ pub(crate) fn fires(trigger: &ChatTrigger) -> String {
         Some(repeats) => t!("{repeats} · next {next}", repeats = repeats, next = next),
         None => next,
     }
-}
-
-/// The triggers the agent set on its chat, each with when it next sends the chat its
-/// prompt, which the person can remove.
-fn triggers(agent: &str, chat: &Chat, cx: &mut Context<Workbench>) -> Option<Group> {
-    let set = &chat.state.as_ref()?.triggers;
-    if set.is_empty() {
-        return None;
-    }
-    let t = Tokens::get(cx).clone();
-    let clock = |size: f32| {
-        ui::icon(Icon::Timer, size)
-            .text_color(t.warn)
-            .into_any_element()
-    };
-    let words = vec![counted(
-        clock(11.),
-        match set.len() {
-            1 => t!("1 trigger").to_owned(),
-            count => t!("{count} triggers", count = count),
-        },
-        &t,
-    )];
-    let rows: Vec<AnyElement> = set
-        .iter()
-        .map(|trigger| {
-            let (agent, id) = (agent.to_owned(), trigger.id);
-            let (copy, remove) = trigger_buttons(
-                trigger,
-                &t,
-                cx.listener(move |bench, _, _, _| {
-                    bench
-                        .chat_target(&agent)
-                        .call_typed::<call::RemoveTrigger>(TriggerParams { trigger: id });
-                }),
-            );
-            let end = div()
-                .flex()
-                .items_center()
-                .gap(SPACE_1H)
-                .children(copy)
-                .child(remove)
-                .into_any_element();
-            work_row(
-                &t,
-                clock(12.),
-                trigger.title.clone(),
-                None,
-                Some(fires(trigger)),
-                Some(end),
-            )
-            .into_any_element()
-        })
-        .collect();
-    Some(Group {
-        key: TRIGGERS,
-        words,
-        action: None,
-        rows,
-    })
 }
 
 /// A trigger's buttons: one that copies a webhook's address, and one that removes it.

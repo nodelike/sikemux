@@ -206,6 +206,7 @@ impl Workbench {
             let _ = bench.update(cx, |bench, cx| {
                 bench.playbooks.insert(folder, Some(playbook));
                 bench.parts.redraw_stage(cx);
+                bench.redraw_composers(cx);
             });
         })
         .detach();

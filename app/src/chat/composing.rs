@@ -980,13 +980,16 @@ pub(super) fn strip(
         }),
         worktree,
         pull: crate::worktrees::head::pull_badge(bench, &agent.id, cx),
-        listening: project
-            .filter(|_| place == bench.place())
-            .and_then(|project| {
-                let own = head.map_or(&[][..], |head| head.triggers.as_slice());
-                let folder = project.path.to_string_lossy();
-                super::listening::item(bench, &project.id, &folder, own, cx)
-            }),
+        listening: {
+            let own = head.map_or(&[][..], |head| head.triggers.as_slice());
+            let local_project = project
+                .filter(|_| place == bench.place())
+                .map(|project| (project.id.as_str(), project.path.to_string_lossy()));
+            let project_ref = local_project
+                .as_ref()
+                .map(|(id, folder)| (*id, folder.as_ref()));
+            super::listening::item(bench, agent, own, project_ref, cx)
+        },
         account,
     }
 }
