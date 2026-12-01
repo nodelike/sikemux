@@ -278,6 +278,8 @@ enum CallWords {
     static let seen = String(localized: "Seen")
     /// What the composer asks for once Not doing is chosen on a do call.
     static let whyNotDoing = String(localized: "Say why you're not doing it…")
+    static let filesNeedChoiceOrWords = String(localized: "Pick a choice or write a line to go with the files.")
+    static let filesNeedWords = String(localized: "Write a line to go with the files.")
     static func waiting(_ count: Int) -> String { String(localized: "\(count) asks") }
     static func newest(_ question: String) -> String { String(localized: "Newest: \(question)") }
     /// The agent whose chat shows `call`.

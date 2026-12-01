@@ -8,7 +8,7 @@ struct AttachSheet: ViewModifier {
     /// How many more files the message takes.
     let room: Int
     let onAttach: ([Attachment]) -> Void
-    let onStash: ([StashItem]) -> Void
+    let onStash: (([StashItem]) -> Void)?
     /// Stashes what the composer holds as one prompt; absent while it holds nothing.
     let onStashPrompt: (() -> Void)?
     let onProblem: (String) -> Void
@@ -28,7 +28,7 @@ struct AttachSheet: ViewModifier {
     func body(content: Content) -> some View {
         content
             .liftedSheet(shown: $shown, tall: full || stashing, onDismiss: dismissed) {
-                if stashing {
+                if stashing, let onStash {
                     StashPicker(
                         chosen: stashChosen,
                         onToggle: toggleStash,
@@ -93,7 +93,7 @@ struct AttachSheet: ViewModifier {
                 .padding(.bottom, 6)
             } else {
                 tiles
-                stashActions
+                if onStash != nil { stashActions }
             }
             if library.access == .limited {
                 HStack {
@@ -401,7 +401,8 @@ extension View {
     /// The attach sheet over this view while `shown` holds.
     func attachSheet(
         shown: Binding<Bool>, room: Int, onAttach: @escaping ([Attachment]) -> Void,
-        onStash: @escaping ([StashItem]) -> Void, onStashPrompt: (() -> Void)?, onProblem: @escaping (String) -> Void
+        onStash: (([StashItem]) -> Void)? = nil, onStashPrompt: (() -> Void)? = nil,
+        onProblem: @escaping (String) -> Void
     ) -> some View {
         modifier(
             AttachSheet(

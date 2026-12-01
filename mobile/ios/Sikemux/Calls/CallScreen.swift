@@ -47,11 +47,15 @@ struct CallScreen: View {
                 }
                 .scrollDismissesKeyboard(.interactively)
                 .safeAreaInset(edge: .bottom, spacing: 0) {
-                    VStack(alignment: .leading, spacing: 0) {
-                        if let refused, !draft.sending {
-                            Text(refused).font(Theme.ui(12.5)).foregroundStyle(palette.danger).padding(.horizontal, 18)
-                        }
-                        CallComposer(core: core, call: call, draft: draft, canAnswer: canAnswer) { refused = $0 }
+                    if !watchOnly {
+                        CallComposer(
+                            core: core,
+                            call: call,
+                            draft: draft,
+                            canAnswer: canAnswer,
+                            problem: draft.sending ? nil : refused,
+                            report: { refused = $0 }
+                        )
                     }
                 }
             } else {
@@ -79,7 +83,8 @@ struct CallScreen: View {
         return call.snoozed ? .snoozed : .waiting
     }
 
-    private var canAnswer: Bool { Hub.shared.device(core)?.access != .watch && Hub.shared.live(core).isOpen }
+    private var watchOnly: Bool { Hub.shared.device(core)?.access == .watch }
+    private var canAnswer: Bool { !watchOnly && Hub.shared.live(core).isOpen }
 
     /// The call after `call` among those waiting, round to the first; none when it is the only one.
     private static func next(after call: PersonCall, in open: [PersonCall]) -> PersonCall? {
@@ -88,72 +93,65 @@ struct CallScreen: View {
     }
 }
 
-/// What a call is answered with at the bottom of its page: the chat's composer box, holding the note that goes with
-/// the choice made or, with none made, the person's own answer. A call for a secret takes it in a hidden field.
+/// What a call is answered with at the bottom of its page: the shared reply composer, holding the note and files
+/// that go with the choice made or, with none made, the person's own answer. A call for a secret takes it in a
+/// hidden field.
 struct CallComposer: View {
-    @Environment(\.palette) private var palette
     let core: String
     let call: PersonCall
     @Bindable var draft: CallDraft
     let canAnswer: Bool
-    let report: (String) -> Void
-    @State private var focused = false
+    var problem: String?
+    let report: (String?) -> Void
 
     private var calls: HostCalls { HostCalls.of(core) }
     private var seen: Bool { call.kind != .production || calls.seen.contains(call.id) }
     private var ready: Bool { CallBody.ready(call, draft, canAnswer: canAnswer, seen: seen) }
-
-    var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .bottom, spacing: 4) {
-                field
-                Button(action: send) { SendCircle(busy: draft.sending, dim: !ready) }
-                    .buttonStyle(PressFade())
-                    .disabled(!ready)
-                    .padding(.bottom, 2)
-                    .accessibilityLabel(String(localized: "Send"))
-            }
-            if call.secret == true, !draft.typed.isEmpty {
-                Text(CallWords.hidden(draft.typed)).font(Theme.ui(12.5)).foregroundStyle(palette.inkDim)
-                    .padding(.horizontal, 8).padding(.bottom, 4)
-            }
-        }
-        .padding(8)
-        .background(shape.fill(palette.composer))
-        .overlay(shape.strokeBorder(focused ? palette.borderSelected : palette.border, lineWidth: 1))
-        .padding(.horizontal, 10)
-        .padding(.top, 8)
-        .padding(.bottom, 6)
-        .disabled(!canAnswer)
+    private var hasInput: Bool {
+        !draft.typed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !draft.attachments.isEmpty
     }
 
-    @ViewBuilder
-    private var field: some View {
-        let hint = CallWords.composerHint(call, chosen: draft.chosen(in: call))
-        if call.secret == true {
-            SecretField(
-                text: $draft.typed, focused: $focused, accent: UIColor(palette.accent), dark: !palette.isLight,
-                onSubmit: send
-            )
-            .font(Theme.ui(14.5))
-            .frame(minHeight: ComposerInput.minHeight)
-            .padding(.horizontal, 8)
-            .overlay(alignment: .leading) {
-                if draft.typed.isEmpty {
-                    Text(hint).font(Theme.ui(14.5)).foregroundStyle(palette.inkFaint).padding(.horizontal, 8)
-                        .allowsHitTesting(false)
+    var body: some View {
+        let secret = call.secret == true
+        ReplyComposer(
+            text: Binding(
+                get: { draft.typed },
+                set: { next in
+                    draft.typed = next
+                    if problem != nil { report(nil) }
                 }
-            }
-        } else {
-            ComposerInput(text: $draft.typed, placeholder: hint, onFocus: { focused = $0 })
-        }
+            ),
+            hint: CallWords.composerHint(call, chosen: draft.chosen(in: call)),
+            canSend: ready && hasInput,
+            onSend: send,
+            attachments: draft.attachments,
+            onAttach: { picked in
+                draft.attachments.append(contentsOf: picked)
+                if problem != nil { report(nil) }
+            },
+            onRemoveAttachment: { id in
+                draft.attachments.removeAll { $0.id == id }
+                if problem != nil { report(nil) }
+            },
+            onProblem: { report($0) },
+            problem: problem ?? (canAnswer ? nil : CallWords.notConnected),
+            secret: secret,
+            secretFooter: secret && !draft.typed.isEmpty ? CallWords.hidden(draft.typed) : nil,
+            busy: draft.sending,
+            enabled: canAnswer,
+            allowSendTapWhenDim: !draft.attachments.isEmpty && !ready && canAnswer
+        )
     }
 
     private func send() {
-        guard ready, let params = draft.answer(call) else { return }
-        Haptics.tap()
-        Keyboard.dismiss()
-        calls.answer(call, params, report: report)
+        if ready, let params = draft.answer(call) {
+            report(nil)
+            Haptics.tap()
+            Keyboard.dismiss()
+            calls.answer(call, params, report: { report($0) })
+        } else if !draft.attachments.isEmpty && !draft.sending && canAnswer {
+            Haptics.failure()
+            report(call.options.isEmpty ? CallWords.filesNeedWords : CallWords.filesNeedChoiceOrWords)
+        }
     }
 }

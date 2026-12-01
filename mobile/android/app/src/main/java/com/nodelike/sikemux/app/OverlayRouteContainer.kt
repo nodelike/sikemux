@@ -188,6 +188,8 @@ internal fun OverlayRoute(
                     store = container.artifactStore,
                     item = resolveArtifactItem(container, currentRoute),
                     onBack = goBack,
+                    hub = container.hub,
+                    onOpenChat = { core, agentId -> container.router.push(Route.Chat(core, agentId)) },
                 )
             is Route.Pairing ->
                 PairingScreen(

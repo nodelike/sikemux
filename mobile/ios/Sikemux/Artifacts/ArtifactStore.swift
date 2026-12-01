@@ -23,23 +23,25 @@ struct ArtifactItem: Identifiable, Equatable, Sendable, Codable {
     let title: String
     let project: String?
     let agent: String?
+    let agentId: String?
     let shownAt: Int
     let versions: Int
     var life: ArtifactLife
     var shared: ArtifactShare?
 
     private enum CodingKeys: String, CodingKey {
-        case id, title, project, agent, shownAt, versions, life, at, shared
+        case id, title, project, agent, agentId, shownAt, versions, life, at, shared
     }
 
     init(
-        id: String, title: String, project: String?, agent: String?, shownAt: Int, versions: Int = 1,
-        life: ArtifactLife, shared: ArtifactShare? = nil
+        id: String, title: String, project: String?, agent: String?, agentId: String? = nil, shownAt: Int,
+        versions: Int = 1, life: ArtifactLife, shared: ArtifactShare? = nil
     ) {
         self.id = id
         self.title = title
         self.project = project?.isEmpty == false ? project : nil
         self.agent = agent?.isEmpty == false ? agent : nil
+        self.agentId = agentId?.isEmpty == false ? agentId : nil
         self.shownAt = shownAt
         self.versions = versions
         self.life = life
@@ -54,6 +56,8 @@ struct ArtifactItem: Identifiable, Equatable, Sendable, Codable {
         project = rawProject?.isEmpty == false ? rawProject : nil
         let rawAgent = try container.decodeIfPresent(String.self, forKey: .agent)
         agent = rawAgent?.isEmpty == false ? rawAgent : nil
+        let rawAgentId = try container.decodeIfPresent(String.self, forKey: .agentId)
+        agentId = rawAgentId?.isEmpty == false ? rawAgentId : nil
         shownAt = try container.decode(Int.self, forKey: .shownAt)
         versions = try container.decodeIfPresent(Int.self, forKey: .versions) ?? 1
         shared = try container.decodeIfPresent(ArtifactShare.self, forKey: .shared)
@@ -77,6 +81,7 @@ struct ArtifactItem: Identifiable, Equatable, Sendable, Codable {
         try container.encode(title, forKey: .title)
         try container.encodeIfPresent(project, forKey: .project)
         try container.encodeIfPresent(agent, forKey: .agent)
+        try container.encodeIfPresent(agentId, forKey: .agentId)
         try container.encode(shownAt, forKey: .shownAt)
         try container.encode(versions, forKey: .versions)
         try container.encodeIfPresent(shared, forKey: .shared)
@@ -116,12 +121,16 @@ struct CachedArtifactHtml: Codable, Equatable, Sendable {
     let versions: Int?
     let page: ArtifactItem?
     let lazyAssets: Bool?
+    var desk: String?
 
-    init(html: String, versions: Int?, page: ArtifactItem?, lazyAssets: Bool? = nil) {
+    init(
+        html: String, versions: Int?, page: ArtifactItem?, lazyAssets: Bool? = nil, desk: String? = nil
+    ) {
         self.html = html
         self.versions = versions
         self.page = page
         self.lazyAssets = lazyAssets
+        self.desk = desk
     }
 }
 
@@ -504,7 +513,7 @@ final class HostArtifacts {
         }
         if let doc = htmlCache[item.id] {
             let updated = CachedArtifactHtml(
-                html: doc.html, versions: item.versions, page: item, lazyAssets: doc.lazyAssets
+                html: doc.html, versions: item.versions, page: item, lazyAssets: doc.lazyAssets, desk: doc.desk
             )
             htmlCache[item.id] = updated
         }

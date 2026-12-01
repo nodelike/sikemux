@@ -26,6 +26,8 @@ object CallWords {
     const val BACK = "Back"
     const val SEND = "Send"
     const val NOT_CONNECTED = "The host is not connected."
+    const val FILES_NEED_CHOICE_OR_WORDS = "Pick a choice or write a line to go with the files."
+    const val FILES_NEED_WORDS = "Write a line to go with the files."
 
     const val DONE_ID = "done"
     const val NOT_DOING_ID = "notDoing"

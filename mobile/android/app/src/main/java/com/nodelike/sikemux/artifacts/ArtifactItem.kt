@@ -37,6 +37,7 @@ data class ArtifactItem(
     val versions: Long,
     val life: ArtifactLife,
     val shared: PageShare?,
+    val agentId: String? = null,
 ) {
     val key: String get() = "$core/$id"
 
@@ -63,6 +64,7 @@ data class ArtifactItem(
                 versions = page.versions,
                 life = ArtifactLife.of(page),
                 shared = page.shared,
+                agentId = page.agentId?.takeIf { it.isNotBlank() },
             )
     }
 }
@@ -98,6 +100,7 @@ sealed interface ArtifactPage {
         val html: String,
         val versions: Long,
         val lazyAssets: Boolean = false,
+        val desk: String? = null,
     ) : ArtifactPage {
         val htmlKey: Int = 31 * html.hashCode() + if (lazyAssets) 1 else 0
     }

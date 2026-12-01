@@ -20,6 +20,7 @@ private struct ArtifactViewer: View {
     @State private var html: String?
     @State private var lazyAssets = false
     @State private var item: ArtifactItem?
+    @State private var desk: String?
     @State private var fetching = false
     @State private var webFinished = false
     @State private var loadProblem: String?
@@ -59,7 +60,6 @@ private struct ArtifactViewer: View {
                             loadProblem = message
                         }
                     )
-                    .ignoresSafeArea(edges: .bottom)
                 }
 
                 if let loadProblem, html == nil {
@@ -75,6 +75,9 @@ private struct ArtifactViewer: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                ArtifactComposerBar(core: core, id: id, title: title, item: currentItem, desk: desk)
+            }
             .overlay(alignment: .top) {
                 if let note = toast.current {
                     Text(note)
@@ -124,6 +127,7 @@ private struct ArtifactViewer: View {
                     html = cached.html
                     lazyAssets = cached.lazyAssets == true
                     if item == nil, let page = cached.page { item = page }
+                    if desk == nil, let cachedDesk = cached.desk { desk = cachedDesk }
                     let expected = currentItem?.versions
                     if expected == nil || cached.versions == nil || cached.versions == expected {
                         fetching = false
@@ -202,6 +206,7 @@ private struct ArtifactViewer: View {
                 return
             }
             let document = try outcome.get()
+            desk = document.desk?.isEmpty == false ? document.desk : nil
             if let page = document.page {
                 item = page
                 store.record(page)
@@ -213,7 +218,8 @@ private struct ArtifactViewer: View {
                     html: document.html,
                     versions: document.page?.versions ?? currentItem?.versions,
                     page: document.page,
-                    lazyAssets: isLazy
+                    lazyAssets: isLazy,
+                    desk: desk
                 ))
             if html != document.html || lazyAssets != isLazy {
                 if !webFinished { webFinished = false }

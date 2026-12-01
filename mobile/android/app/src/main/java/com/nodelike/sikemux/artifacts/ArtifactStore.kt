@@ -26,6 +26,7 @@ private data class CachedHtml(
     val versions: Long,
     val html: String,
     val lazyAssets: Boolean = false,
+    val desk: String? = null,
 )
 
 @Stable
@@ -111,12 +112,13 @@ class ArtifactStore(
             return
         }
         val lazyAssets = doc.lazyAssets == true
-        val read = ArtifactPage.Ready(html, doc.page?.versions ?: versions ?: 0L, lazyAssets)
+        val desk = doc.desk?.takeIf { it.isNotBlank() }
+        val read = ArtifactPage.Ready(html, doc.page?.versions ?: versions ?: 0L, lazyAssets, desk)
         if (read != shown) {
             flow.value = read
             kept.saveCached(
                 htmlDiskKey(core, id),
-                CachedHtml(read.versions, html, lazyAssets),
+                CachedHtml(read.versions, html, lazyAssets, desk),
                 CachedHtml.serializer(),
                 HTML_MAX_BYTES,
             )
@@ -146,7 +148,7 @@ class ArtifactStore(
     ): ArtifactPage.Ready? {
         (flow.value as? ArtifactPage.Ready)?.let { return it }
         val cached = kept.loadCached(htmlDiskKey(core, id), CachedHtml.serializer()) ?: return null
-        return ArtifactPage.Ready(cached.html, cached.versions, cached.lazyAssets).also { flow.value = it }
+        return ArtifactPage.Ready(cached.html, cached.versions, cached.lazyAssets, cached.desk).also { flow.value = it }
     }
 
     fun keep(

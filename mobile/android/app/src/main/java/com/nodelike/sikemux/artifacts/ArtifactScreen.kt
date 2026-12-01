@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -32,6 +33,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.nodelike.sikemux.core.Hub
 import com.nodelike.sikemux.design.ActionButton
 import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.IconActionButton
@@ -50,6 +52,8 @@ fun ArtifactScreen(
     item: ArtifactItem,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
+    hub: Hub? = null,
+    onOpenChat: ((core: String, agentId: String) -> Unit)? = null,
 ) {
     val lists by store.lists.collectAsStateWithLifecycle()
     val live =
@@ -85,7 +89,8 @@ fun ArtifactScreen(
                 .fillMaxSize()
                 .background(palette.ground)
                 .statusBarsPadding()
-                .navigationBarsPadding(),
+                .navigationBarsPadding()
+                .imePadding(),
     ) {
         ArtifactHeader(store, shown, onBack, onShare = { sharing = true })
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
@@ -109,6 +114,14 @@ fun ArtifactScreen(
                     modifier = Modifier.align(Alignment.Center),
                 )
             }
+        }
+        if (hub != null) {
+            ArtifactComposerBar(
+                hub = hub,
+                item = shown,
+                desk = (page as? ArtifactPage.Ready)?.desk,
+                onOpenChat = onOpenChat,
+            )
         }
     }
     if (sharing) ArtifactShareSheet(store, shown, onDismiss = { sharing = false })

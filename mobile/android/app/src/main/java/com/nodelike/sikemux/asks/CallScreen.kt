@@ -113,15 +113,12 @@ fun CallScreen(
         if (call == null) return@Column
         val draft = drafts[call.id] ?: CallDraft()
         val canAnswer = store.canAnswer(core)
+        val watchOnly = store.isWatchOnly(core)
         val seen = call.kind != CallKind.PRODUCTION || call.id in seenIds
         val next = ask?.let(pending::after)
         val crew = remember(pending, core) { AskCrew.fromView(store.hostView(core)) }
-        val go = {
-            draft.answer(call)?.let { params ->
-                store.answer(core, call, params)
-            }
-            Unit
-        }
+        val ready = draft.ready(call, canAnswer, seen)
+        val go = { submitCallAnswer(store, core, call, draft, canAnswer, ready) }
         CallBody(
             core = core,
             call = call,
@@ -133,7 +130,7 @@ fun CallScreen(
             crew = crew,
             hostFiles = hostFiles,
             onDraft = { change -> store.edit(call.id, change) },
-            onGo = { if (draft.ready(call, canAnswer, seen)) go() },
+            onGo = { if (ready) go() },
             onNext = {
                 Haptics.tabSwitch()
                 next?.let { onOpenCall(it.core, it.call.id) }
@@ -148,24 +145,72 @@ fun CallScreen(
                     .verticalScroll(rememberScrollState())
                     .padding(horizontal = SikemuxSpace.s4, vertical = SikemuxSpace.s3),
         )
-        draft.problem?.let {
-            Text(
-                text = it,
-                style = SikemuxTheme.typography.meta,
-                color = palette.danger,
-                modifier = Modifier.padding(horizontal = SikemuxSpace.s4, vertical = SikemuxSpace.s1),
+        if (!watchOnly) {
+            CallBottomComposer(
+                store = store,
+                call = call,
+                draft = draft,
+                secret = secret,
+                canAnswer = canAnswer,
+                ready = ready,
+                onSend = go,
             )
         }
-        CallComposer(
-            text = draft.typed,
-            hint = CallWords.composerHint(call, draft.chosen(call)),
-            secret = secret,
-            canSend = draft.ready(call, canAnswer, seen) && draft.typed.isNotBlank(),
-            onText = { typed -> store.edit(call.id) { it.copy(typed = typed, problem = null) } },
-            onSend = go,
-            modifier = Modifier.padding(SikemuxSpace.s3),
-        )
     }
+}
+
+private fun submitCallAnswer(
+    store: CallStore,
+    core: String,
+    call: PersonCall,
+    draft: CallDraft,
+    canAnswer: Boolean,
+    ready: Boolean,
+) {
+    val params = draft.answer(call)
+    if (params != null && ready) {
+        store.answer(core, call, params, draft.attachments)
+    } else if (draft.attachments.isNotEmpty() && !draft.sending && canAnswer) {
+        val hint = if (call.options.isEmpty()) CallWords.FILES_NEED_WORDS else CallWords.FILES_NEED_CHOICE_OR_WORDS
+        store.edit(call.id) { it.copy(problem = hint) }
+        Haptics.errorReject()
+    }
+}
+
+@Composable
+private fun CallBottomComposer(
+    store: CallStore,
+    call: PersonCall,
+    draft: CallDraft,
+    secret: Boolean,
+    canAnswer: Boolean,
+    ready: Boolean,
+    onSend: () -> Unit,
+) {
+    val hasInput = draft.typed.isNotBlank() || draft.attachments.isNotEmpty()
+    CallComposer(
+        text = draft.typed,
+        hint = CallWords.composerHint(call, draft.chosen(call)),
+        secret = secret,
+        canSend = ready && hasInput,
+        onText = { typed -> store.edit(call.id) { it.copy(typed = typed, problem = null) } },
+        onSend = onSend,
+        attachments = draft.attachments,
+        onAttach = { picked ->
+            store.edit(call.id) { it.copy(attachments = it.attachments + picked, problem = null) }
+        },
+        onRemoveAttachment = { id ->
+            store.edit(call.id) {
+                it.copy(attachments = it.attachments.filterNot { file -> file.id == id }, problem = null)
+            }
+        },
+        onProblem = { message -> store.edit(call.id) { it.copy(problem = message) } },
+        problem = draft.problem ?: if (!canAnswer) CallWords.NOT_CONNECTED else null,
+        busy = draft.sending,
+        enabled = canAnswer,
+        allowSendTapWhenDim = draft.attachments.isNotEmpty() && !ready && canAnswer,
+        modifier = Modifier.padding(horizontal = SikemuxSpace.s3, vertical = SikemuxSpace.s2),
+    )
 }
 
 @Composable
