@@ -1018,6 +1018,14 @@ fn keep_press(_: &MouseDownEvent, _: &mut Window, cx: &mut App) {
     cx.stop_propagation();
 }
 
+fn top_inset() -> f32 {
+    if cfg!(target_os = "windows") {
+        crate::tabs::bar_height() + f32::from(theme::border())
+    } else {
+        0.
+    }
+}
+
 /// What differs between a roomy window and a small one.
 #[derive(Clone, Copy)]
 struct Room {
@@ -1029,7 +1037,8 @@ struct Room {
 impl Room {
     fn of(window: &Window) -> Self {
         let size = window.viewport_size();
-        let (width, height) = (f32::from(size.width), f32::from(size.height));
+        let width = f32::from(size.width);
+        let height = (f32::from(size.height) - top_inset()).max(0.);
         Self {
             compact: height < COMPACT_HEIGHT || width < COMPACT_WIDTH,
             width,
@@ -2431,6 +2440,7 @@ pub fn render(
         .absolute()
         .inset_0()
         .flex()
+        .flex_col()
         .overflow_hidden()
         .bg(t.surface_sunken)
         .occlude()
@@ -2439,14 +2449,34 @@ pub fn render(
         .on_key_down(move |event, window, cx| {
             keys.update(cx, |bench, cx| key_down(bench, event, window, cx))
         })
-        .child(poster(left, resolved, welcome, sharing, room, this, cx))
+        .when(cfg!(target_os = "windows"), |el| {
+            el.child(
+                div()
+                    .flex_none()
+                    .w_full()
+                    .h(px(crate::tabs::bar_height()))
+                    .bg(t.surface_sunken)
+                    .window_control_area(WindowControlArea::Drag),
+            )
+        })
         .child(
             div()
                 .flex_1()
-                .min_w_0()
-                .h_full()
-                .opacity(step_fade)
-                .child(pane),
+                .min_h_0()
+                .w_full()
+                .flex()
+                .when(cfg!(target_os = "windows"), |el| {
+                    el.border_t(theme::border()).border_color(t.border)
+                })
+                .child(poster(left, resolved, welcome, sharing, room, this, cx))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .opacity(step_fade)
+                        .child(pane),
+                ),
         )
         .into_any_element()
 }
