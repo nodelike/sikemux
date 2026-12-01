@@ -210,9 +210,12 @@ fn rollup<'a>(agents: impl IntoIterator<Item = &'a AgentShown>) -> Option<AgentR
             let group = rolled
                 .as_ref()
                 .map_or(agent.group, |rolled| rolled.group.min(agent.group));
+            let working = rolled.as_ref().is_some_and(|rolled| rolled.working)
+                || agent.group == AgentGroup::Working;
             Some(AgentRollup {
                 group,
                 label: display::group_label(group).to_owned(),
+                working,
                 subagents: rolled.as_ref().map_or(0, |rolled| rolled.subagents) + agent.subagents,
                 tasks: rolled.as_ref().map_or(0, |rolled| rolled.tasks) + agent.tasks,
             })

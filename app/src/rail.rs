@@ -1166,10 +1166,7 @@ fn rollup(bench: &Workbench, folded: &Folded, cx: &App) -> Option<gpui_kit::AnyE
     let key = format!("project:{}", folded.key());
     let working = (folded.copies.iter()).any(|copy| {
         bench.view_at(&copy.place).is_some_and(|view| {
-            (view.inbox.agents.iter()).any(|agent| {
-                agent.group == AgentGroup::Working
-                    && agent.project.as_deref() == Some(copy.project.as_str())
-            })
+            (view.inbox.projects.get(&copy.project)).is_some_and(|rolled| rolled.working)
         })
     });
     if working {
