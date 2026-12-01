@@ -509,7 +509,7 @@ pub(crate) fn rows(core: &Core, project: Option<&str>, caller: &str) -> Vec<Valu
     let turns = super::turn_state::all(core);
     agents
         .iter()
-        .filter(|agent| project.is_none_or(|project| agent.project == project))
+        .filter(|agent| project.is_none_or(|project| reaches(core, agent, project, caller)))
         .map(|agent| {
             let host = host_of(core, agent);
             let foreign = core.hosts().team.get(&agent.agent_id);
@@ -578,7 +578,7 @@ pub(crate) fn rows(core: &Core, project: Option<&str>, caller: &str) -> Vec<Valu
                 if let Some(host) = host {
                     fields.insert("host".into(), host.into());
                 }
-                if project.is_none() {
+                if project.is_none_or(|project| agent.project != project) {
                     fields.insert("project".into(), agent.project.clone().into());
                 }
             }
@@ -904,9 +904,167 @@ fn teammates_work(core: &Core, project: &str, wanted: &str) -> Option<String> {
 /// Whether a bare name from `caller` may mean `agent`: it works in the
 /// caller's project, or on the caller's team on any host.
 pub(crate) fn reaches(core: &Core, agent: &Listed, project: &str, caller: &str) -> bool {
+    if agent.project == project {
+        return true;
+    }
+    if caller.is_empty() {
+        return false;
+    }
     let top = match (&agent.reach, &agent.parent) {
         (Reach::Remote, Some(parent)) => core.names().team_of(parent),
         _ => core.names().team_of(&agent.agent_id),
     };
-    agent.project == project || top == core.names().team_of(caller)
+    top == core.names().team_of(caller) || started_by(core, &agent.agent_id, caller)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::ports::{self, ListeningPort, PortOwner};
+    use crate::server::workspace::{AddProjectParams, AddProjectParamsExt};
+    use crate::server::ServerCore;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn default_agent_list_and_project_ports_include_spawned_sub_repo_workers() {
+        let core = Core::new(Default::default(), None).unwrap();
+        let parent_dir = tempfile::tempdir().unwrap();
+        let sub_repo_dir = parent_dir.path().join("academy-mobile");
+        std::fs::create_dir_all(&sub_repo_dir).unwrap();
+        let other_dir = tempfile::tempdir().unwrap();
+
+        let parent_project = crate::server::workspace::add_project(
+            &core,
+            AddProjectParams::at(parent_dir.path().to_owned()),
+        )
+        .await
+        .unwrap();
+        let sub_project = crate::server::workspace::add_project(
+            &core,
+            AddProjectParams::at(sub_repo_dir.clone()),
+        )
+        .await
+        .unwrap();
+        let other_project = crate::server::workspace::add_project(
+            &core,
+            AddProjectParams::at(other_dir.path().to_owned()),
+        )
+        .await
+        .unwrap();
+
+        let parent_path = parent_project.path.to_string_lossy().into_owned();
+        let sub_path = sub_project.path.to_string_lossy().into_owned();
+        let other_path = other_project.path.to_string_lossy().into_owned();
+
+        let register = |id: &str,
+                        name: &str,
+                        project_id: &str,
+                        project_path: &str,
+                        cwd: &std::path::Path,
+                        parent: Option<&str>| {
+            let draft: serde_json::Map<String, Value> = serde_json::from_value(json!({
+                "id": id,
+                "provider": "antigravity",
+                "project": project_id,
+                "cwd": cwd,
+                "title": id,
+                "permissionMode": "auto",
+                "terminal": true,
+            }))
+            .unwrap();
+            core.workspaces().put_agent_draft(draft).unwrap();
+            core.names().adopt(
+                crate::server::names::Adopted {
+                    agent_id: id,
+                    name,
+                    project: project_path.to_owned(),
+                    parent,
+                    provider: "antigravity",
+                    reports: parent.is_some(),
+                    task: None,
+                },
+                [id.to_owned()].into(),
+            );
+        };
+
+        register(
+            "agent-chief",
+            "Chief",
+            &parent_project.id,
+            &parent_path,
+            &parent_project.path,
+            None,
+        );
+        register(
+            "agent-leafa",
+            "Leafa",
+            &sub_project.id,
+            &sub_path,
+            &sub_project.path,
+            Some("agent-chief"),
+        );
+        register(
+            "agent-other",
+            "Other",
+            &other_project.id,
+            &other_path,
+            &other_project.path,
+            None,
+        );
+
+        let listed = rows(&core, Some(&parent_path), "agent-chief");
+        let ids: Vec<&str> = listed
+            .iter()
+            .filter_map(|row| row["agentId"].as_str())
+            .collect();
+        assert!(ids.contains(&"agent-chief"), "chief missing: {listed:?}");
+        assert!(
+            ids.contains(&"agent-leafa"),
+            "spawned sub-repo worker missing from default agent_list: {listed:?}"
+        );
+        assert!(
+            !ids.contains(&"agent-other"),
+            "unrelated project agent leaked into agent_list: {listed:?}"
+        );
+
+        let leafa = listed
+            .iter()
+            .find(|row| row["agentId"] == "agent-leafa")
+            .unwrap();
+        assert_eq!(leafa["project"].as_str(), Some(sub_path.as_str()));
+        let chief = listed
+            .iter()
+            .find(|row| row["agentId"] == "agent-chief")
+            .unwrap();
+        assert!(chief.get("project").is_none());
+
+        let listening = vec![
+            ListeningPort {
+                port: 4100,
+                address: "127.0.0.1".into(),
+                pid: 100,
+                process: "agy".into(),
+                project: Some(sub_path.clone()),
+                owner: PortOwner::Agent {
+                    agent_id: "agent-leafa".into(),
+                    label: "Leafa".into(),
+                    session_id: None,
+                },
+            },
+            ListeningPort {
+                port: 4200,
+                address: "127.0.0.1".into(),
+                pid: 200,
+                process: "agy".into(),
+                project: Some(other_path),
+                owner: PortOwner::Agent {
+                    agent_id: "agent-other".into(),
+                    label: "Other".into(),
+                    session_id: None,
+                },
+            },
+        ];
+        let project_ports = ports::for_project(&core, listening, &parent_project.path);
+        let port_numbers: Vec<u16> = project_ports.iter().map(|p| p.listening.port).collect();
+        assert_eq!(port_numbers, vec![4100]);
+    }
 }
