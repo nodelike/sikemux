@@ -101,22 +101,21 @@ pub async fn open_with(
                     ));
                 }
             };
-            match status {
-                ZeroRttStatus::Accepted(connection) => {
-                    let opened = match early {
-                        Ok((send, recv)) => {
-                            CoreClient::finish_device_handshake(recv, send, sink).await
-                        }
-                        Err(_) => open_1rtt_streams(&connection, sink).await,
-                    };
-                    finish_open(connection, opened)
-                }
+            let (connection, early) = match status {
+                ZeroRttStatus::Accepted(connection) => (connection, early.ok()),
                 ZeroRttStatus::Rejected(connection) => {
-                    drop(early);
-                    let opened = open_1rtt_streams(&connection, sink).await;
-                    finish_open(connection, opened)
+                    // A stream opened after the 1-RTT handshake finished is already
+                    // live on `connection`; dropping it sends FIN and makes the core
+                    // close the connection before the fallback stream completes.
+                    let live = early.ok().filter(|(_, recv)| !recv.is_0rtt());
+                    (connection, live)
                 }
-            }
+            };
+            let opened = match early {
+                Some((send, recv)) => CoreClient::finish_device_handshake(recv, send, sink).await,
+                None => open_1rtt_streams(&connection, sink).await,
+            };
+            finish_open(connection, opened)
         }
         Err(connecting) => {
             let connection = connecting
