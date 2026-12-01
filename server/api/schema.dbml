@@ -893,6 +893,27 @@ Table org_vault_vouches {
   Note: 'host_key <> by_key'
 }
 
+Table page_uploads {
+  stored_as text [pk, note: 'stored_as ~ \'^[A-Za-z0-9_-]{22}$\'']
+  page_id text [not null, note: 'page_id ~ \'^[A-Za-z0-9_-]{22}$\'']
+  user_id text [not null]
+  stored_by text [not null]
+  viewer_check text [not null, note: 'viewer_check ~ \'^[0-9a-f]{64}$\'']
+  anyone boolean [not null]
+  title text
+  shared_by text
+  page_expires_at timestamptz [not null]
+  manifest_size bigint [not null, note: 'manifest_size > 0']
+  assets jsonb [not null]
+  expires_at timestamptz [not null]
+  created_at timestamptz [not null, default: `now()`]
+
+  indexes {
+    expires_at [name: 'page_uploads_expiry']
+    user_id [name: 'page_uploads_user']
+  }
+}
+
 Ref: devices.user_id > users.id [delete: cascade]
 Ref: update_channels.update_id > updates.id [delete: cascade]
 Ref: events.user_id > users.id [delete: cascade]
@@ -951,3 +972,4 @@ Ref: host_removal_sign_outs.user_id > users.id [delete: cascade]
 Ref: org_logos.org_id - orgs.id [delete: cascade]
 Ref: org_vault_vouches.host_key > devices.key [delete: cascade]
 Ref: org_vault_vouches.org_id > org_vaults.org_id [delete: cascade]
+Ref: page_uploads.user_id > users.id [delete: cascade]

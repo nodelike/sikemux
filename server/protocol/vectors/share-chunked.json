@@ -1,0 +1,9 @@
+{
+  "description": "Deterministic chunked-AEAD v2 ciphertext for 40 plaintext bytes across 3 chunks (chunkSize 16) under share q3Jx0vT9bW2kLmN8pQrS1A, link key 00..1f, asset a0.",
+  "share": "q3Jx0vT9bW2kLmN8pQrS1A",
+  "linkKey": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+  "assetId": "a0",
+  "chunkSize": 16,
+  "plainBase64Url": "MDEyMzQ1Njc4OWFiY2RlZkFCQ0RFRkdISUpLTE1OT1BxcnN0dXZ3eA",
+  "cipherBase64Url": "Qydvh4qmU2NYZgp2MEp5kXDHKKuQqaZjmCvCrBNqTPXiAfrZC9dTVQKrp0wUZGJXLUFH5hj27oHQIkdNBSfSJUkw9ICJUMI8n1ST-BJS_fhehwN0AN6upg"
+}

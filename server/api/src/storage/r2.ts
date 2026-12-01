@@ -47,6 +47,12 @@ export interface R2PresignOptions {
   responseContentDisposition?: string;
 }
 
+export interface R2PresignPutOptions {
+  expiresSeconds?: number;
+  contentLength?: number;
+  contentType?: string;
+}
+
 function sha256Hex(data: Uint8Array | string): string {
   return createHash("sha256").update(data).digest("hex");
 }
@@ -370,6 +376,56 @@ export class R2Client {
       query,
       `host:${this.endpoint.host}\n`,
       "host",
+      UNSIGNED_PAYLOAD,
+    ].join("\n");
+    const stringToSign = [
+      "AWS4-HMAC-SHA256",
+      amzDate,
+      scope,
+      sha256Hex(canonicalRequest),
+    ].join("\n");
+    const signature = createHmac(
+      "sha256",
+      signingKey(this.secretAccessKey, dateStamp),
+    )
+      .update(stringToSign)
+      .digest("hex");
+    return `${this.endpoint.origin}${uri}?${query}&X-Amz-Signature=${signature}`;
+  }
+
+  /** Synchronously signs a time-limited PUT URL pointing straight at R2. */
+  presignPut(key: string, options: R2PresignPutOptions = {}): string {
+    const expiresSeconds = Math.max(
+      1,
+      Math.min(604_800, Math.round(options.expiresSeconds ?? 900)),
+    );
+    const { amzDate, dateStamp } = amzTimestamps(this.now());
+    const scope = `${dateStamp}/${REGION}/${SERVICE}/aws4_request`;
+    const uri = this.canonicalUri(key);
+    const signed: Record<string, string> = { host: this.endpoint.host };
+    if (options.contentLength !== undefined)
+      signed["content-length"] = String(options.contentLength);
+    if (options.contentType)
+      signed["content-type"] = options.contentType.trim();
+    const sortedNames = Object.keys(signed).sort();
+    const canonicalHeaders = sortedNames
+      .map((name) => `${name}:${signed[name]}\n`)
+      .join("");
+    const signedHeaderList = sortedNames.join(";");
+    const params: Array<[string, string]> = [
+      ["X-Amz-Algorithm", "AWS4-HMAC-SHA256"],
+      ["X-Amz-Credential", `${this.accessKeyId}/${scope}`],
+      ["X-Amz-Date", amzDate],
+      ["X-Amz-Expires", String(expiresSeconds)],
+      ["X-Amz-SignedHeaders", signedHeaderList],
+    ];
+    const query = canonicalQuery(params);
+    const canonicalRequest = [
+      "PUT",
+      uri,
+      query,
+      canonicalHeaders,
+      signedHeaderList,
       UNSIGNED_PAYLOAD,
     ].join("\n");
     const stringToSign = [

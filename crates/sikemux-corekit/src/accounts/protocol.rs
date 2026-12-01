@@ -1579,6 +1579,18 @@ pub enum PaddleEnvironment {
     Unknown,
 }
 
+/// An opaque asset identifier inside a chunked shared page.
+pub type PageAssetId = String;
+
+/// A short-lived presigned R2 GET URL for a chunked-AEAD asset.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PageAssetUrl {
+    pub url: String,
+    /// When the presigned URL expires, in Unix milliseconds.
+    pub expires_at: i64,
+}
+
 /// A shared page's id: 16 random bytes the host picks, in unpadded base64url.
 pub type PageId = String;
 
@@ -1603,6 +1615,62 @@ pub struct PageShareState {
     pub views: i64,
     /// The host stopped sharing it. An expired page is not ended; its expiresAt is past.
     pub ended: bool,
+}
+
+/// A chunked-AEAD asset to upload directly to R2 for a shared page.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PageUploadAssetInput {
+    pub id: PageAssetId,
+    /// Encrypted ciphertext byte length of the asset.
+    pub size: i64,
+}
+
+/// A presigned R2 PUT URL for one chunked-AEAD asset.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PageUploadAssetTarget {
+    pub id: PageAssetId,
+    pub url: String,
+    pub content_type: String,
+}
+
+/// Presigned R2 PUT targets for a shared page manifest and its encrypted assets.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PageUploadSession {
+    pub revision: PageId,
+    /// When the presigned upload session expires, in Unix milliseconds.
+    pub expires_at: i64,
+    pub manifest: PageUploadTarget,
+    pub assets: Vec<PageUploadAssetTarget>,
+}
+
+/// Starts a direct-to-R2 upload session for a shared page and its chunked assets.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PageUploadStartRequest {
+    /// SHA-256 hex of the viewer proof derived from the link key.
+    pub viewer_check: String,
+    pub anyone: bool,
+    /// When the share link stops working, in Unix milliseconds.
+    pub expires_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shared_by: Option<String>,
+    /// Byte length of the sealed manifest text to upload directly to R2.
+    pub manifest_size: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assets: Option<Vec<PageUploadAssetInput>>,
+}
+
+/// A presigned R2 PUT URL for uploading a sealed object.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PageUploadTarget {
+    pub url: String,
+    pub content_type: String,
 }
 
 /// The card a payer pays with, as the provider shows it. Nothing more of a card is ever sent or kept.
@@ -2407,9 +2475,16 @@ pub(crate) fn round_trip(name: &str, json: &str) -> Option<super::RoundTrip> {
         "OrgTeamRename" => through::<OrgTeamRename>(json),
         "PaddleCheckout" => through::<PaddleCheckout>(json),
         "PaddleEnvironment" => through::<PaddleEnvironment>(json),
+        "PageAssetId" => through::<PageAssetId>(json),
+        "PageAssetUrl" => through::<PageAssetUrl>(json),
         "PageId" => through::<PageId>(json),
         "PageShare" => through::<PageShare>(json),
         "PageShareState" => through::<PageShareState>(json),
+        "PageUploadAssetInput" => through::<PageUploadAssetInput>(json),
+        "PageUploadAssetTarget" => through::<PageUploadAssetTarget>(json),
+        "PageUploadSession" => through::<PageUploadSession>(json),
+        "PageUploadStartRequest" => through::<PageUploadStartRequest>(json),
+        "PageUploadTarget" => through::<PageUploadTarget>(json),
         "PaymentCard" => through::<PaymentCard>(json),
         "PeerTicket" => through::<PeerTicket>(json),
         "PeerTicketRequest" => through::<PeerTicketRequest>(json),

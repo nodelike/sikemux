@@ -13,7 +13,7 @@ import type { ReadableStream as WebReadableStream } from "node:stream/web";
 
 import { ApiFailure } from "../http.ts";
 import type { Logger } from "../log.ts";
-import type { R2Client } from "../storage/r2.ts";
+import type { R2Client, R2Head } from "../storage/r2.ts";
 import { ITEM_ID } from "./items.ts";
 
 const VERSION = Buffer.from([1]);
@@ -50,8 +50,20 @@ export function stashObjectKey(id: string): string {
   return `${STASH_PREFIX}${assertItemId(id)}`;
 }
 
+export const PAGE_ASSET_ID = /^[A-Za-z0-9_-]{1,64}$/;
+
+function assertAssetId(assetId: string): string {
+  if (!PAGE_ASSET_ID.test(assetId))
+    throw new Error(`${assetId} is not a page asset id`);
+  return assetId;
+}
+
 export function pageObjectKey(id: string): string {
   return `${PAGES_PREFIX}${assertItemId(id)}`;
+}
+
+export function pageAssetObjectKey(id: string, assetId: string): string {
+  return `${PAGES_PREFIX}${assertItemId(id)}/${assertAssetId(assetId)}`;
 }
 
 function normalizeTarget(target: string | StashTarget): StashTarget {
@@ -312,6 +324,62 @@ export class StashFiles implements StashTarget {
     await this.discard(id);
   }
 
+  get hasR2(): boolean {
+    return this.r2 !== null;
+  }
+
+  presignPagePut(
+    id: string,
+    contentLength: number,
+    contentType: string,
+    expiresSeconds: number,
+  ): string | null {
+    assertItemId(id);
+    if (!this.r2) return null;
+    return this.r2.presignPut(pageObjectKey(id), {
+      expiresSeconds,
+      contentLength,
+      contentType,
+    });
+  }
+
+  presignPageAssetPut(
+    id: string,
+    assetId: string,
+    contentLength: number,
+    contentType: string,
+    expiresSeconds: number,
+  ): string | null {
+    if (!this.r2) return null;
+    return this.r2.presignPut(pageAssetObjectKey(id, assetId), {
+      expiresSeconds,
+      contentLength,
+      contentType,
+    });
+  }
+
+  presignPageAssetGet(
+    id: string,
+    assetId: string,
+    expiresSeconds = PAGE_PRESIGN_SECONDS,
+  ): string | null {
+    if (!this.r2) return null;
+    return this.r2.presignGet(pageAssetObjectKey(id, assetId), {
+      expiresSeconds,
+    });
+  }
+
+  async headPageObject(id: string): Promise<R2Head | null> {
+    assertItemId(id);
+    if (!this.r2) return null;
+    return this.r2.head(pageObjectKey(id));
+  }
+
+  async headPageAsset(id: string, assetId: string): Promise<R2Head | null> {
+    if (!this.r2) return null;
+    return this.r2.head(pageAssetObjectKey(id, assetId));
+  }
+
   /**
    * Returns a short-lived R2 presigned GET URL for a client-sealed page stored in R2, or null when
    * R2 is not configured or the page is a pre-migration encrypted copy still on local disk.
@@ -453,13 +521,20 @@ export async function removePageFiles(
   if (ids.length === 0) return;
   const { dir, r2 } = normalizeTarget(target);
   const valid = ids.map(assertItemId);
+  const r2Delete = async () => {
+    if (!r2) return;
+    const assetLists = await Promise.all(
+      valid.map((id) => r2.list(`${PAGES_PREFIX}${id}/`)),
+    );
+    const keys = [
+      ...valid.map(pageObjectKey),
+      ...valid.map(stashObjectKey),
+      ...assetLists.flatMap((list) => list.map((obj) => obj.key)),
+    ];
+    await r2.deleteMany(keys);
+  };
   await Promise.all([
-    r2
-      ? r2.deleteMany([
-          ...valid.map(pageObjectKey),
-          ...valid.map(stashObjectKey),
-        ])
-      : Promise.resolve(),
+    r2Delete(),
     dir
       ? Promise.all(valid.map((id) => rm(pathOf(dir, id), { force: true })))
       : Promise.resolve(),
@@ -511,14 +586,16 @@ export async function sweepStashFiles(
       const candidates: Array<{ id: string; key: string; mtime: number }> = [];
       for (const obj of listed) {
         if (!obj.key.startsWith(prefix)) continue;
-        const id = obj.key.slice(prefix.length);
+        const rest = obj.key.slice(prefix.length);
+        const id = prefix === PAGES_PREFIX ? (rest.split("/")[0] ?? "") : rest;
         if (ITEM_ID.test(id))
           candidates.push({ id, key: obj.key, mtime: obj.lastModifiedMs });
       }
       const staleKeys: string[] = [];
       for (let start = 0; start < candidates.length; start += 1_000) {
         const batch = candidates.slice(start, start + 1_000);
-        const kept = await held(batch.map((item) => item.id));
+        const uniqueIds = [...new Set(batch.map((item) => item.id))];
+        const kept = await held(uniqueIds);
         for (const item of batch) {
           if (!kept.has(item.id) && item.mtime < cutoff)
             staleKeys.push(item.key);

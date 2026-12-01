@@ -453,6 +453,21 @@ export interface Tables {
     created_at: CreatedAt;
     updated_at: ColumnType<Date, never, Date>;
   };
+  page_uploads: {
+    stored_as: string;
+    page_id: string;
+    user_id: string;
+    stored_by: string;
+    viewer_check: string;
+    anyone: boolean;
+    title: string | null;
+    shared_by: string | null;
+    page_expires_at: ColumnType<Date, Date, never>;
+    manifest_size: ColumnType<string, number, never>;
+    assets: ColumnType<Array<{ id: string; size: number }>, string, never>;
+    expires_at: ColumnType<Date, Date, never>;
+    created_at: CreatedAt;
+  };
   mod_documents: {
     user_id: string;
     mod_id: string;

@@ -1764,6 +1764,77 @@
       }
     },
     {
+      "method": "post",
+      "path": "/v1/pages/{id}/uploads",
+      "operationId": "startPageUpload",
+      "summary": "Start a direct-to-R2 upload session for a shared page manifest and its chunked-AEAD assets.",
+      "auth": "host",
+      "request": "PageUploadStartRequest",
+      "responses": {
+        "200": {
+          "description": "Presigned PUT targets for the manifest and assets.",
+          "body": "PageUploadSession"
+        },
+        "400": {
+          "description": "The page id, settings or asset declarations are invalid.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "The share has ended or expired.",
+          "body": "ApiError"
+        },
+        "409": {
+          "description": "Another account shares that id, or this account already shares 50 pages.",
+          "body": "ApiError"
+        },
+        "413": {
+          "description": "The manifest, an asset, asset count, or total page size exceeds bounds.",
+          "body": "ApiError"
+        },
+        "429": {
+          "description": "Too many page uploads in flight or rate limited.",
+          "body": "ApiError"
+        },
+        "503": {
+          "description": "Direct R2 uploads are not configured on this server.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "post",
+      "path": "/v1/pages/{id}/uploads/{revision}/commit",
+      "operationId": "commitPageUpload",
+      "summary": "Verify all uploaded manifest and asset objects in R2 and atomically publish the revision.",
+      "auth": "host",
+      "responses": {
+        "200": {
+          "description": "Published.",
+          "body": "PageShare"
+        },
+        "400": {
+          "description": "One or more declared objects are missing or do not match their declared size.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "The upload session or share is missing, ended, or expired.",
+          "body": "ApiError"
+        },
+        "409": {
+          "description": "Another account shares that id, or this account already shares 50 pages.",
+          "body": "ApiError"
+        },
+        "429": {
+          "description": "Too many page upload commits in the last minute.",
+          "body": "ApiError"
+        },
+        "503": {
+          "description": "Direct R2 uploads are not configured on this server.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
       "method": "get",
       "path": "/v1/pages/{id}/state",
       "operationId": "getPageState",
@@ -1776,6 +1847,35 @@
         },
         "404": {
           "description": "The account shares no page with that id.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "get",
+      "path": "/v1/pages/{id}/assets/{assetId}",
+      "operationId": "getPageAssetUrl",
+      "summary": "Presigned R2 GET URL for a chunked-AEAD asset belonging to a shared page; does not count a view.",
+      "auth": "none",
+      "responses": {
+        "200": {
+          "description": "A short-lived presigned GET URL for the encrypted asset object.",
+          "body": "PageAssetUrl"
+        },
+        "401": {
+          "description": "The page is only for people signed in to Sikemux.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "No live page matches the id and viewer proof, or the asset id is invalid.",
+          "body": "ApiError"
+        },
+        "429": {
+          "description": "Too many asset URL requests from this address.",
+          "body": "ApiError"
+        },
+        "503": {
+          "description": "The server keeps no files.",
           "body": "ApiError"
         }
       }

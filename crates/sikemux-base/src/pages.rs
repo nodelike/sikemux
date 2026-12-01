@@ -1068,6 +1068,264 @@ pub fn for_share(dir: &Path, id: &str, html: &str, max_bytes: usize) -> Result<S
     self_contain(dir, id, html, max_bytes, &SHARE_LIMIT)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShareAsset {
+    pub reference: String,
+    pub path: PathBuf,
+    pub mime: String,
+    pub size: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreparedShare {
+    pub html: String,
+    pub assets: Vec<ShareAsset>,
+}
+
+fn asset_mime(path: &Path) -> String {
+    let named = content_type(path);
+    if named == "application/octet-stream" {
+        crate::http::mime_of(path).unwrap_or(named).to_owned()
+    } else {
+        named.to_owned()
+    }
+}
+
+struct ShareAssetCollector {
+    assets: Vec<ShareAsset>,
+    by_path: HashMap<PathBuf, String>,
+    by_ref: HashSet<String>,
+}
+
+impl ShareAssetCollector {
+    fn new() -> Self {
+        Self {
+            assets: Vec::new(),
+            by_path: HashMap::new(),
+            by_ref: HashSet::new(),
+        }
+    }
+
+    fn contains_ref(&self, reference: &str) -> bool {
+        self.by_ref.contains(reference)
+    }
+
+    fn register(
+        &mut self,
+        reference: String,
+        path: PathBuf,
+        mime: String,
+        label: &str,
+    ) -> Result<String, String> {
+        if let Some(existing) = self.by_path.get(&path) {
+            return Ok(existing.clone());
+        }
+        let size = std::fs::metadata(&path)
+            .map_err(|_| format!("This artifact refers to {label}, which is no longer on disk."))?
+            .len();
+        self.by_path.insert(path.clone(), reference.clone());
+        self.by_ref.insert(reference.clone());
+        self.assets.push(ShareAsset {
+            reference: reference.clone(),
+            path,
+            mime,
+            size,
+        });
+        Ok(reference)
+    }
+}
+
+/// Prepares a kept page for chunked-AEAD sharing: rewrites dehydrated blobs and local media into
+/// relative asset references returned in `assets` (without base64-inlining media), inlines local
+/// scripts and styles, and refuses embedded local documents (`iframe`/`object`/`embed`).
+pub fn prepare_for_share(
+    dir: &Path,
+    id: &str,
+    max_html_bytes: usize,
+) -> Result<PreparedShare, String> {
+    if !is_page_id(id) {
+        return Err("that is not a page's id".into());
+    }
+    let page_path = page_file(dir, id).ok_or_else(|| "that page is gone".to_owned())?;
+    let raw = read_raw_html_file(&page_path).map_err(|_| "that page is gone".to_owned())?;
+
+    let mut collected = ShareAssetCollector::new();
+    let mut failure: Option<String> = None;
+
+    let blob_root = blobs_dir(dir);
+    let page = if raw.contains(BLOB_MARKER) {
+        DATA_BLOB
+            .replace_all(&raw, |found: &regex::Captures| {
+                if failure.is_some() {
+                    return found[0].to_owned();
+                }
+                let mime = found[1].to_owned();
+                let hash = &found[2];
+                let candidate = blob_root.join(hash);
+                let Ok(canon) = sikemux_process::files::real_path(&candidate) else {
+                    return found[0].to_owned();
+                };
+                if !canon.is_file() {
+                    return found[0].to_owned();
+                }
+                let reference = format!("{id}/{BLOBS_FOLDER}/{hash}");
+                match collected.register(reference, canon, mime, hash) {
+                    Ok(registered) => registered,
+                    Err(error) => {
+                        failure = Some(error);
+                        found[0].to_owned()
+                    }
+                }
+            })
+            .into_owned()
+    } else {
+        raw
+    };
+    if let Some(error) = failure {
+        return Err(error);
+    }
+
+    let prefix = format!("{id}/");
+    let blobs_prefix = format!("{id}/{BLOBS_FOLDER}/");
+    let media_dir = media_folder(dir, id);
+    let page = KEPT_MEDIA
+        .replace_all(&page, |found: &regex::Captures| {
+            if failure.is_some() {
+                return found[0].to_owned();
+            }
+            let (open, reference, close) = (&found[1], &found[2], &found[3]);
+            let paired = (open == "(" && close == ")") || (open != "(" && open == close);
+            let Some(rel) = reference.strip_prefix(&prefix).filter(|_| paired) else {
+                return found[0].to_owned();
+            };
+            if reference.starts_with(&blobs_prefix) && collected.contains_ref(reference) {
+                return found[0].to_owned();
+            }
+            let Some(path) = safe_under(&media_dir, rel) else {
+                failure = Some(format!(
+                    "This artifact refers to media ({rel}) that is no longer on disk."
+                ));
+                return found[0].to_owned();
+            };
+            let mime = asset_mime(&path);
+            match collected.register(reference.to_owned(), path, mime, rel) {
+                Ok(registered) => format!("{open}{registered}{close}"),
+                Err(error) => {
+                    failure = Some(error);
+                    found[0].to_owned()
+                }
+            }
+        })
+        .into_owned();
+    if let Some(error) = failure {
+        return Err(error);
+    }
+
+    if page.len() > max_html_bytes {
+        return Err(format!(
+            "This artifact is too large to {} (limit is {}).",
+            SHARE_LIMIT.action, SHARE_LIMIT.limit
+        ));
+    }
+
+    let page = if let Some(folder) = written_in(dir, id) {
+        let mut total = page.len();
+        let page = inline_local_scripts_and_styles(
+            &page,
+            &folder,
+            &mut total,
+            max_html_bytes,
+            &SHARE_LIMIT,
+        )?;
+        let mut local_index = 0usize;
+        let page = RESOURCE_TAG
+            .replace_all(&page, |found: &regex::Captures| {
+                if failure.is_some() {
+                    return found[0].to_owned();
+                }
+                let tag = found[1].to_ascii_lowercase();
+                let attrs = &found[2];
+                let unshareable = matches!(tag.as_str(), "iframe" | "object" | "embed");
+                let rewritten = ATTR.replace_all(attrs, |attr: &regex::Captures| {
+                    if failure.is_some() {
+                        return attr[0].to_owned();
+                    }
+                    let name = attr[1].to_ascii_lowercase();
+                    let wants = match unshareable {
+                        true => matches!(name.as_str(), "src" | "data"),
+                        false => matches!(name.as_str(), "src" | "poster"),
+                    };
+                    if !wants {
+                        return attr[0].to_owned();
+                    }
+                    let value = attr
+                        .get(2)
+                        .or_else(|| attr.get(3))
+                        .map_or("", |m| m.as_str());
+                    if collected.contains_ref(value) {
+                        return attr[0].to_owned();
+                    }
+                    let Some(path) = safe_under(&folder, value) else {
+                        return attr[0].to_owned();
+                    };
+                    if unshareable {
+                        failure = Some(format!(
+                            "This artifact loads local file {value}, which {}.",
+                            SHARE_LIMIT.embedded_error
+                        ));
+                        return attr[0].to_owned();
+                    }
+                    let file_name = path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .map(|name| {
+                            name.chars()
+                                .map(|ch| {
+                                    if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') {
+                                        ch
+                                    } else {
+                                        '_'
+                                    }
+                                })
+                                .collect::<String>()
+                        })
+                        .filter(|name| !name.is_empty())
+                        .unwrap_or_else(|| "asset".to_owned());
+                    let next_ref = format!("{id}/local/{local_index}-{file_name}");
+                    local_index += 1;
+                    let mime = asset_mime(&path);
+                    match collected.register(next_ref, path, mime, value) {
+                        Ok(registered) => format!("{}=\"{registered}\"", &attr[1]),
+                        Err(error) => {
+                            failure = Some(error);
+                            attr[0].to_owned()
+                        }
+                    }
+                });
+                format!("<{}{}>", &found[1], rewritten)
+            })
+            .into_owned();
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        page
+    } else {
+        page
+    };
+
+    if page.len() > max_html_bytes {
+        return Err(format!(
+            "This artifact is too large to {} (limit is {}).",
+            SHARE_LIMIT.action, SHARE_LIMIT.limit
+        ));
+    }
+
+    Ok(PreparedShare {
+        html: page,
+        assets: collected.assets,
+    })
+}
+
 /// Self-contains a kept page for a remote device's WebView within `max_bytes`.
 pub fn for_standalone(
     dir: &Path,

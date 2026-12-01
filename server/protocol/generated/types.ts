@@ -1639,6 +1639,16 @@ export const paddleEnvironmentValues: readonly PaddleEnvironment[] = [
   "production",
 ];
 
+/** An opaque asset identifier inside a chunked shared page. */
+export type PageAssetId = string;
+
+/** A short-lived presigned R2 GET URL for a chunked-AEAD asset. */
+export interface PageAssetUrl {
+  url: string;
+  /** When the presigned URL expires, in Unix milliseconds. */
+  expiresAt: number;
+}
+
 /** A shared page's id: 16 random bytes the host picks, in unpadded base64url. */
 export type PageId = string;
 
@@ -1659,6 +1669,49 @@ export interface PageShareState {
   views: number;
   /** The host stopped sharing it. An expired page is not ended; its expiresAt is past. */
   ended: boolean;
+}
+
+/** A chunked-AEAD asset to upload directly to R2 for a shared page. */
+export interface PageUploadAssetInput {
+  id: PageAssetId;
+  /** Encrypted ciphertext byte length of the asset. */
+  size: number;
+}
+
+/** A presigned R2 PUT URL for one chunked-AEAD asset. */
+export interface PageUploadAssetTarget {
+  id: PageAssetId;
+  url: string;
+  contentType: string;
+}
+
+/** Presigned R2 PUT targets for a shared page manifest and its encrypted assets. */
+export interface PageUploadSession {
+  revision: PageId;
+  /** When the presigned upload session expires, in Unix milliseconds. */
+  expiresAt: number;
+  manifest: PageUploadTarget;
+  assets: PageUploadAssetTarget[];
+}
+
+/** Starts a direct-to-R2 upload session for a shared page and its chunked assets. */
+export interface PageUploadStartRequest {
+  /** SHA-256 hex of the viewer proof derived from the link key. */
+  viewerCheck: string;
+  anyone: boolean;
+  /** When the share link stops working, in Unix milliseconds. */
+  expiresAt: number;
+  title?: string;
+  sharedBy?: string;
+  /** Byte length of the sealed manifest text to upload directly to R2. */
+  manifestSize: number;
+  assets?: PageUploadAssetInput[];
+}
+
+/** A presigned R2 PUT URL for uploading a sealed object. */
+export interface PageUploadTarget {
+  url: string;
+  contentType: string;
 }
 
 /** The card a payer pays with, as the provider shows it. Nothing more of a card is ever sent or kept. */
@@ -2754,9 +2807,16 @@ export interface Definitions {
   OrgWrappedKey: OrgWrappedKey;
   PaddleCheckout: PaddleCheckout;
   PaddleEnvironment: PaddleEnvironment;
+  PageAssetId: PageAssetId;
+  PageAssetUrl: PageAssetUrl;
   PageId: PageId;
   PageShare: PageShare;
   PageShareState: PageShareState;
+  PageUploadAssetInput: PageUploadAssetInput;
+  PageUploadAssetTarget: PageUploadAssetTarget;
+  PageUploadSession: PageUploadSession;
+  PageUploadStartRequest: PageUploadStartRequest;
+  PageUploadTarget: PageUploadTarget;
   PaymentCard: PaymentCard;
   PeerTicket: PeerTicket;
   PeerTicketRequest: PeerTicketRequest;

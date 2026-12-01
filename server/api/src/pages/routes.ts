@@ -3,18 +3,22 @@ import { Hono } from "hono";
 
 import type { Services } from "../app.ts";
 import { requireIdentity, type AuthEnv } from "../auth.ts";
-import { ApiFailure, badRequest, notFound } from "../http.ts";
+import { ApiFailure, badRequest, limitBody, notFound } from "../http.ts";
 import { clientAddress, limit, perUser } from "../limits.ts";
-import type { StashFiles } from "../stash/files.ts";
+import { PAGE_ASSET_ID, type StashFiles } from "../stash/files.ts";
 import { plainName, plainTitle } from "./preview/words.ts";
 import {
+  ASSET_GET_PRESIGN_SECONDS,
+  commitPageUpload,
   MAX_PAGE_DAYS,
   PageViewBatcher,
   pageState,
   putPage,
   shownPage,
+  startPageUpload,
   stopPage,
   type PageSettings,
+  type PageUploadAsset,
 } from "./store.ts";
 
 export const PAGE_ID = /^[A-Za-z0-9_-]{22}$/;
@@ -75,6 +79,95 @@ function readSettings(c: Context): PageSettings {
     expiresAt: new Date(expires),
     title: title && plainTitle(title),
     sharedBy: sharedBy && plainName(sharedBy),
+  };
+}
+
+function revisionId(c: Context): string {
+  const revision = c.req.param("revision") ?? "";
+  if (!PAGE_ID.test(revision))
+    throw notFound("That upload session is missing or expired.");
+  return revision;
+}
+
+function assetId(c: Context): string {
+  const id = c.req.param("assetId") ?? "";
+  if (!PAGE_ASSET_ID.test(id))
+    throw notFound("No page asset is shared under that link.");
+  return id;
+}
+
+interface StartUploadBody {
+  settings: PageSettings;
+  manifestSize: number;
+  assets: PageUploadAsset[];
+}
+
+async function readStartUploadBody(c: Context): Promise<StartUploadBody> {
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    throw badRequest("Request body must be valid JSON.");
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw))
+    throw badRequest("Request body must be a JSON object.");
+  const body = raw as Record<string, unknown>;
+  const viewerCheck =
+    typeof body.viewerCheck === "string" ? body.viewerCheck : "";
+  if (!HEX_64.test(viewerCheck))
+    throw badRequest(
+      "viewerCheck is the viewer proof's SHA-256, in lowercase hex.",
+    );
+  if (typeof body.anyone !== "boolean")
+    throw badRequest("anyone must be a boolean.");
+  const expires = typeof body.expiresAt === "number" ? body.expiresAt : NaN;
+  const now = Date.now();
+  if (
+    !Number.isSafeInteger(expires) ||
+    expires <= now ||
+    expires > now + MAX_PAGE_DAYS * 86_400_000 + CLOCK_SLACK_MS
+  )
+    throw badRequest(
+      `expiresAt is a time in Unix milliseconds, within ${MAX_PAGE_DAYS} days from now.`,
+    );
+  const title =
+    body.title === undefined || body.title === null
+      ? null
+      : typeof body.title === "string"
+        ? plainTitle(body.title)
+        : (() => {
+            throw badRequest("title must be a string.");
+          })();
+  const sharedBy =
+    body.sharedBy === undefined || body.sharedBy === null
+      ? null
+      : typeof body.sharedBy === "string"
+        ? plainName(body.sharedBy)
+        : (() => {
+            throw badRequest("sharedBy must be a string.");
+          })();
+  const manifestSize =
+    typeof body.manifestSize === "number" ? body.manifestSize : NaN;
+  const rawAssets = body.assets ?? [];
+  if (!Array.isArray(rawAssets)) throw badRequest("assets must be an array.");
+  const assets: PageUploadAsset[] = rawAssets.map((item) => {
+    if (!item || typeof item !== "object" || Array.isArray(item))
+      throw badRequest("Each asset must be an object with id and size.");
+    const entry = item as Record<string, unknown>;
+    if (typeof entry.id !== "string" || typeof entry.size !== "number")
+      throw badRequest("Each asset must have string id and integer size.");
+    return { id: entry.id, size: entry.size };
+  });
+  return {
+    settings: {
+      viewerCheck,
+      anyone: body.anyone,
+      expiresAt: new Date(expires),
+      title,
+      sharedBy,
+    },
+    manifestSize,
+    assets,
   };
 }
 
@@ -157,6 +250,45 @@ export function pageRoutes({
         ),
       ),
     )
+    .post(
+      "/:id/uploads",
+      limitBody(),
+      asHost,
+      limit<AuthEnv>(limiter, "pages-upload-start", 60, hostKey),
+      async (c) => {
+        const body = await readStartUploadBody(c);
+        return c.json(
+          await startPageUpload(
+            db,
+            stored(),
+            { userId: c.get("identity").userId, hostKey: hostKey(c) },
+            pageId(c),
+            body.settings,
+            body.manifestSize,
+            body.assets,
+          ),
+        );
+      },
+    )
+    .post(
+      "/:id/uploads/:revision/commit",
+      limitBody(),
+      asHost,
+      limit<AuthEnv>(limiter, "pages-upload-commit", 60, hostKey),
+      async (c) =>
+        c.json(
+          withPending(
+            await commitPageUpload(
+              db,
+              stored(),
+              { userId: c.get("identity").userId, hostKey: hostKey(c) },
+              pageId(c),
+              revisionId(c),
+              c.get("log"),
+            ),
+          ),
+        ),
+    )
     .get(
       "/:id/state",
       asHost,
@@ -165,6 +297,36 @@ export function pageRoutes({
         c.json(
           withPending(await pageState(db, c.get("identity").userId, pageId(c))),
         ),
+    )
+    .get(
+      "/:id/assets/:assetId",
+      limit(limiter, "pages-asset", 600, clientAddress),
+      async (c) => {
+        const id = pageId(c);
+        const asset = assetId(c);
+        const proof = c.req.header(PAGE_HEADERS.proof) ?? "";
+        if (!HEX_64.test(proof))
+          throw notFound("No page is shared under that link.");
+        const page = await shownPage(db, id, proof);
+        if (!page.anyone) await signedIn(c, async () => {});
+        const url = stored().presignPageAssetGet(
+          page.storedAs,
+          asset,
+          ASSET_GET_PRESIGN_SECONDS,
+        );
+        if (!url) throw notFound("No page asset is shared under that link.");
+        return c.json(
+          {
+            url,
+            expiresAt: Date.now() + ASSET_GET_PRESIGN_SECONDS * 1000,
+          },
+          200,
+          {
+            etag: `"${page.storedAs}"`,
+            "cache-control": "private, no-store",
+          },
+        );
+      },
     )
     .get(
       "/:id",

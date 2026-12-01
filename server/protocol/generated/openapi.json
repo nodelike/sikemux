@@ -4126,6 +4126,178 @@
         }
       }
     },
+    "/v1/pages/{id}/uploads": {
+      "post": {
+        "operationId": "startPageUpload",
+        "summary": "Start a direct-to-R2 upload session for a shared page manifest and its chunked-AEAD assets.",
+        "security": [{ "host": [] }],
+        "description": "Only a request signed by a host on the account.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PageUploadStartRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Presigned PUT targets for the manifest and assets.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/PageUploadSession" }
+              }
+            }
+          },
+          "400": {
+            "description": "The page id, settings or asset declarations are invalid.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "404": {
+            "description": "The share has ended or expired.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "409": {
+            "description": "Another account shares that id, or this account already shares 50 pages.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "413": {
+            "description": "The manifest, an asset, asset count, or total page size exceeds bounds.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many page uploads in flight or rate limited.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "503": {
+            "description": "Direct R2 uploads are not configured on this server.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "default": {
+            "description": "Something went wrong.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/pages/{id}/uploads/{revision}/commit": {
+      "post": {
+        "operationId": "commitPageUpload",
+        "summary": "Verify all uploaded manifest and asset objects in R2 and atomically publish the revision.",
+        "security": [{ "host": [] }],
+        "description": "Only a request signed by a host on the account.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "revision",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Published.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/PageShare" }
+              }
+            }
+          },
+          "400": {
+            "description": "One or more declared objects are missing or do not match their declared size.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "404": {
+            "description": "The upload session or share is missing, ended, or expired.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "409": {
+            "description": "Another account shares that id, or this account already shares 50 pages.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many page upload commits in the last minute.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "503": {
+            "description": "Direct R2 uploads are not configured on this server.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "default": {
+            "description": "Something went wrong.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/pages/{id}/state": {
       "get": {
         "operationId": "getPageState",
@@ -4151,6 +4323,77 @@
           },
           "404": {
             "description": "The account shares no page with that id.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "default": {
+            "description": "Something went wrong.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/pages/{id}/assets/{assetId}": {
+      "get": {
+        "operationId": "getPageAssetUrl",
+        "summary": "Presigned R2 GET URL for a chunked-AEAD asset belonging to a shared page; does not count a view.",
+        "security": [],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "assetId",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A short-lived presigned GET URL for the encrypted asset object.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/PageAssetUrl" }
+              }
+            }
+          },
+          "401": {
+            "description": "The page is only for people signed in to Sikemux.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "404": {
+            "description": "No live page matches the id and viewer proof, or the asset id is invalid.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many asset URL requests from this address.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "503": {
+            "description": "The server keeps no files.",
             "content": {
               "application/json": {
                 "schema": { "$ref": "#/components/schemas/ApiError" }
@@ -9947,6 +10190,25 @@
         "type": "string",
         "enum": ["sandbox", "production"]
       },
+      "PageAssetId": {
+        "description": "An opaque asset identifier inside a chunked shared page.",
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_-]{1,64}$"
+      },
+      "PageAssetUrl": {
+        "description": "A short-lived presigned R2 GET URL for a chunked-AEAD asset.",
+        "type": "object",
+        "properties": {
+          "url": { "type": "string" },
+          "expiresAt": {
+            "description": "When the presigned URL expires, in Unix milliseconds.",
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": ["url", "expiresAt"],
+        "additionalProperties": false
+      },
       "PageId": {
         "description": "A shared page's id: 16 random bytes the host picks, in unpadded base64url.",
         "type": "string",
@@ -9988,6 +10250,90 @@
           }
         },
         "required": ["id", "expiresAt", "views", "ended"],
+        "additionalProperties": false
+      },
+      "PageUploadAssetInput": {
+        "description": "A chunked-AEAD asset to upload directly to R2 for a shared page.",
+        "type": "object",
+        "properties": {
+          "id": { "$ref": "#/components/schemas/PageAssetId" },
+          "size": {
+            "description": "Encrypted ciphertext byte length of the asset.",
+            "type": "integer",
+            "minimum": 16
+          }
+        },
+        "required": ["id", "size"],
+        "additionalProperties": false
+      },
+      "PageUploadAssetTarget": {
+        "description": "A presigned R2 PUT URL for one chunked-AEAD asset.",
+        "type": "object",
+        "properties": {
+          "id": { "$ref": "#/components/schemas/PageAssetId" },
+          "url": { "type": "string" },
+          "contentType": { "type": "string" }
+        },
+        "required": ["id", "url", "contentType"],
+        "additionalProperties": false
+      },
+      "PageUploadSession": {
+        "description": "Presigned R2 PUT targets for a shared page manifest and its encrypted assets.",
+        "type": "object",
+        "properties": {
+          "revision": { "$ref": "#/components/schemas/PageId" },
+          "expiresAt": {
+            "description": "When the presigned upload session expires, in Unix milliseconds.",
+            "type": "integer",
+            "minimum": 0
+          },
+          "manifest": { "$ref": "#/components/schemas/PageUploadTarget" },
+          "assets": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/PageUploadAssetTarget" }
+          }
+        },
+        "required": ["revision", "expiresAt", "manifest", "assets"],
+        "additionalProperties": false
+      },
+      "PageUploadStartRequest": {
+        "description": "Starts a direct-to-R2 upload session for a shared page and its chunked assets.",
+        "type": "object",
+        "properties": {
+          "viewerCheck": {
+            "description": "SHA-256 hex of the viewer proof derived from the link key.",
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "anyone": { "type": "boolean" },
+          "expiresAt": {
+            "description": "When the share link stops working, in Unix milliseconds.",
+            "type": "integer",
+            "minimum": 0
+          },
+          "title": { "type": "string" },
+          "sharedBy": { "type": "string" },
+          "manifestSize": {
+            "description": "Byte length of the sealed manifest text to upload directly to R2.",
+            "type": "integer",
+            "minimum": 1
+          },
+          "assets": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/PageUploadAssetInput" }
+          }
+        },
+        "required": ["viewerCheck", "anyone", "expiresAt", "manifestSize"],
+        "additionalProperties": false
+      },
+      "PageUploadTarget": {
+        "description": "A presigned R2 PUT URL for uploading a sealed object.",
+        "type": "object",
+        "properties": {
+          "url": { "type": "string" },
+          "contentType": { "type": "string" }
+        },
+        "required": ["url", "contentType"],
         "additionalProperties": false
       },
       "PaymentCard": {

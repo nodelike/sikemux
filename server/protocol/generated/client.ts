@@ -86,7 +86,11 @@ import type {
   OrgVaultState,
   OrgVaultVouches,
   PaddleCheckout,
+  PageAssetUrl,
+  PageShare,
   PageShareState,
+  PageUploadSession,
+  PageUploadStartRequest,
   PeerTicket,
   PeerTicketRequest,
   PendingHost,
@@ -472,9 +476,28 @@ export function apiClient(send: Send) {
     /** Stop sharing a page; its sealed HTML is deleted at once. */
     stopPage: (id: string) =>
       send<PageShareState>("DELETE", `/v1/pages/${encodeURIComponent(id)}`),
+    /** Start a direct-to-R2 upload session for a shared page manifest and its chunked-AEAD assets.. */
+    startPageUpload: (id: string, body: PageUploadStartRequest) =>
+      send<PageUploadSession>(
+        "POST",
+        `/v1/pages/${encodeURIComponent(id)}/uploads`,
+        body,
+      ),
+    /** Verify all uploaded manifest and asset objects in R2 and atomically publish the revision.. */
+    commitPageUpload: (id: string, revision: string) =>
+      send<PageShare>(
+        "POST",
+        `/v1/pages/${encodeURIComponent(id)}/uploads/${encodeURIComponent(revision)}/commit`,
+      ),
     /** How a page the account shared stands: its views, expiry and whether it was stopped. */
     getPageState: (id: string) =>
       send<PageShareState>("GET", `/v1/pages/${encodeURIComponent(id)}/state`),
+    /** Presigned R2 GET URL for a chunked-AEAD asset belonging to a shared page; does not count a view.. */
+    getPageAssetUrl: (id: string, assetId: string) =>
+      send<PageAssetUrl>(
+        "GET",
+        `/v1/pages/${encodeURIComponent(id)}/assets/${encodeURIComponent(assetId)}`,
+      ),
     /** Stash a link, text or file on your account. */
     addStash: (body: StashAdd) => send<StashItem>("POST", `/v1/stash`, body),
     /** Your stash, newest first. */

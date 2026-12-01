@@ -444,14 +444,9 @@ pub(crate) async fn share_page(core: &Core, params: SharePageParams) -> CoreResu
     };
     let gate = core.harness().page_shares.cancel_and_gate(&link.id);
     let _busy = gate.busy.lock().await;
-    let (latest_id, title, html, seen_behind) =
-        read_latest(index.clone(), dir.clone(), params.id.clone()).await?;
-    let html = blocking(move || {
-        crate::pages::for_share(&dir, &latest_id, &html, crate::pages::MAX_SHARED_HTML_BYTES)
-            .map_err(CoreError::from)
-    })
-    .await?;
-    if let Err(error) = upload(core, &link, &title, &html).await {
+    let (latest_id, title, prepared, seen_behind) =
+        prepare_latest(index.clone(), dir.clone(), params.id.clone()).await?;
+    if let Err(error) = upload_prepared(core, &dir, &latest_id, &link, &title, &prepared).await {
         if let PutError::Transient {
             ref message,
             unreachable: true,
@@ -536,11 +531,11 @@ async fn read_shared(
     .await
 }
 
-async fn read_latest(
+async fn prepare_latest(
     index: Arc<page_index::PageIndex>,
     dir: PathBuf,
     id: String,
-) -> CoreResult<(String, String, String, Option<i64>)> {
+) -> CoreResult<(String, String, crate::pages::PreparedShare, Option<i64>)> {
     blocking(move || {
         let (latest_id, title, behind) = match index.latest_for_page(&id)? {
             Some((latest_id, title, behind)) => (latest_id, title, behind),
@@ -552,28 +547,64 @@ async fn read_latest(
                 (id, title, None)
             }
         };
-        let html = crate::pages::read_html(&dir, &latest_id)
-            .map_err(|_| CoreError::from("that page is gone"))?;
-        Ok((latest_id, title, html, behind))
+        let prepared =
+            crate::pages::prepare_for_share(&dir, &latest_id, crate::pages::MAX_SHARED_HTML_BYTES)
+                .map_err(CoreError::from)?;
+        Ok((latest_id, title, prepared, behind))
     })
     .await
 }
 
-/// Puts a page's latest version behind its link, with nothing it may fetch from the network.
-async fn upload(
+/// Puts a page's latest version behind its link, streaming chunked-AEAD assets directly to R2 when
+/// present and falling back to single-blob upload when the server has no direct R2 uploads.
+async fn upload_prepared(
     core: &Core,
+    dir: &Path,
+    page_id: &str,
     link: &page_index::Link,
     title: &str,
-    html: &str,
+    prepared: &crate::pages::PreparedShare,
 ) -> Result<(), PutError> {
-    let html = crate::pages::network_closed(&crate::pages::prepare(html), &[]);
+    let html = crate::pages::network_closed(&crate::pages::prepare(&prepared.html), &[]);
     let at = (link.id.as_str(), link.key.as_str());
     let sharing = Sharing {
         anyone: link.anyone,
         expires_at: link.expires,
         told: link.told,
     };
-    crate::server::share::page::put(core, at, title, &html, sharing).await
+    if prepared.assets.is_empty() {
+        return crate::server::share::page::put(core, at, title, &html, sharing).await;
+    }
+    match crate::server::share::page::put_chunked(
+        core,
+        at,
+        title,
+        &html,
+        &prepared.assets,
+        Sharing {
+            anyone: sharing.anyone,
+            expires_at: sharing.expires_at,
+            told: sharing.told,
+        },
+    )
+    .await
+    {
+        Err(PutError::DirectUnavailable) => {
+            let dir = dir.to_path_buf();
+            let page_id = page_id.to_owned();
+            let inlined = blocking(move || {
+                let raw = crate::pages::read_html(&dir, &page_id)
+                    .map_err(|_| CoreError::from("that page is gone"))?;
+                crate::pages::for_share(&dir, &page_id, &raw, crate::pages::MAX_SHARED_HTML_BYTES)
+                    .map_err(CoreError::from)
+            })
+            .await
+            .map_err(|error| PutError::Refused(error.message))?;
+            let inlined = crate::pages::network_closed(&crate::pages::prepare(&inlined), &[]);
+            crate::server::share::page::put(core, at, title, &inlined, sharing).await
+        }
+        other => other,
+    }
 }
 
 enum SyncOutcome {
@@ -700,15 +731,18 @@ async fn sync_pending(core: &Arc<Core>, data_dir: &Path, failures: u32) -> SyncO
         let prepared = match share.page_id.clone() {
             Some(page_id) => {
                 let dir = pages_folder.clone();
+                let page_id_clone = page_id.clone();
                 blocking(move || {
-                    let Ok(html) = crate::pages::read_html(&dir, &page_id) else {
+                    if crate::pages::page_file(&dir, &page_id_clone).is_none() {
                         return Ok(None);
-                    };
-                    Ok(Some(crate::pages::for_share(
-                        &dir,
-                        &page_id,
-                        &html,
-                        crate::pages::MAX_SHARED_HTML_BYTES,
+                    }
+                    Ok(Some((
+                        page_id_clone.clone(),
+                        crate::pages::prepare_for_share(
+                            &dir,
+                            &page_id_clone,
+                            crate::pages::MAX_SHARED_HTML_BYTES,
+                        ),
                     )))
                 })
                 .await
@@ -717,7 +751,7 @@ async fn sync_pending(core: &Arc<Core>, data_dir: &Path, failures: u32) -> SyncO
             }
             None => None,
         };
-        let Some(prepared) = prepared else {
+        let Some((page_id, prepared)) = prepared else {
             let (index_drop, id) = (index.clone(), link_id.clone());
             if matches!(
                 blocking(move || index_drop.drop_share(&id).map_err(CoreError::from)).await,
@@ -729,14 +763,21 @@ async fn sync_pending(core: &Arc<Core>, data_dir: &Path, failures: u32) -> SyncO
             continue;
         };
         let outcome = match prepared {
-            Ok(html) => {
+            Ok(prepared) => {
                 tokio::select! {
                     biased;
                     _ = cancelled.changed() => {
                         more = true;
                         continue;
                     }
-                    outcome = upload(core, &share.link, &share.title, &html) => outcome,
+                    outcome = upload_prepared(
+                        core,
+                        &pages_folder,
+                        &page_id,
+                        &share.link,
+                        &share.title,
+                        &prepared,
+                    ) => outcome,
                 }
             }
             Err(message) => Err(PutError::Refused(message)),
@@ -776,7 +817,8 @@ async fn sync_pending(core: &Arc<Core>, data_dir: &Path, failures: u32) -> SyncO
                     core.changed(What::Read(Topic::Pages));
                 }
             }
-            Err(PutError::Refused(message)) => {
+            Err(error @ (PutError::Refused(_) | PutError::DirectUnavailable)) => {
+                let message = error.to_string();
                 eprintln!("sikemux core: shared page {link_id} was refused: {message}");
                 let (index_prob, id, behind) = (index.clone(), link_id.clone(), share.behind);
                 if matches!(

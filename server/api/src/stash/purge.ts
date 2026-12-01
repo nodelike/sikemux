@@ -99,6 +99,13 @@ export async function purgeStash(
                 .where("stored_as", "in", ids)
                 .$narrowType<{ id: string }>(),
             )
+            .union(
+              db
+                .selectFrom("page_uploads")
+                .select("stored_as as id")
+                .where("stored_as", "in", ids)
+                .where("expires_at", ">", new Date()),
+            )
             .execute()
         ).map((row) => row.id),
       ),

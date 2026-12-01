@@ -5,6 +5,14 @@ import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 
 import { config } from "../config.ts";
 import { DEFAULT_PALETTE, wearPicked } from "../chat/themes/bus.ts";
+import {
+  ASSET_MSG,
+  assetBridgeScript,
+  ChunkedAssetLoader,
+  parseSealedPage,
+  rewriteAssetAttributes,
+  type SealedPage,
+} from "./chunkedAssets.ts";
 import { ReaderBar } from "./ReaderBar.tsx";
 import { homeAction, ShareGate } from "./ShareGate.tsx";
 import "../chat/styles.css";
@@ -13,12 +21,6 @@ import "../chat/styles/share.css";
 const ShareSignIn = lazy(() => import("./ShareSignIn.tsx"));
 const SCROLL_MESSAGE = "sikemux-page-scroll";
 
-/** What the host seals: the page's title and its whole HTML, pictures inlined. */
-interface Sealed {
-  title: string;
-  html: string;
-}
-
 interface ScrollPos {
   x: number;
   y: number;
@@ -26,14 +28,14 @@ interface ScrollPos {
 
 type Loaded =
   | { kind: "loading" }
-  | { kind: "page"; page: Sealed; srcDoc: string }
+  | { kind: "page"; page: SealedPage; proof: string; srcDoc: string }
   | { kind: "signIn" }
   | { kind: "gone" }
   | { kind: "failed" };
 
 type FetchResult =
   | { kind: "unchanged" }
-  | { kind: "page"; page: Sealed; etag: string | null }
+  | { kind: "page"; page: SealedPage; proof: string; etag: string | null }
   | { kind: "signIn" }
   | { kind: "gone" }
   | { kind: "failed" };
@@ -57,7 +59,12 @@ function scrollBridge(scroll: ScrollPos): string {
   return `<script>(function(){var sx=${x},sy=${y},moved=false,raf=0;function send(){raf=0;try{parent.postMessage({type:"${SCROLL_MESSAGE}",x:Math.round(scrollX),y:Math.round(scrollY)},"*")}catch(e){}}addEventListener("scroll",function(){moved=true;if(!raf)raf=requestAnimationFrame(send)},{passive:true});if(sx||sy){function restore(){if(!moved)scrollTo(sx,sy)}addEventListener("DOMContentLoaded",restore,{once:true});addEventListener("load",restore,{once:true})}})();</script>`;
 }
 
-function framed(html: string, scroll: ScrollPos): string {
+function framed(page: SealedPage, scroll: ScrollPos): string {
+  const hasAssets = page.version === 2 && Object.keys(page.assets).length > 0;
+  const html = hasAssets
+    ? rewriteAssetAttributes(page.html, page.assets)
+    : page.html;
+  const bridge = hasAssets ? assetBridgeScript(page.assets) : "";
   const doctype = /^\s*<!doctype[^>]*>/i.exec(html)?.[0] ?? "";
   const viewport = hasViewportMeta(html) ? "" : FALLBACK_VIEWPORT;
   return (
@@ -65,6 +72,7 @@ function framed(html: string, scroll: ScrollPos): string {
     FRAME_POLICY +
     viewport +
     scrollBridge(scroll) +
+    bridge +
     html.slice(doctype.length)
   );
 }
@@ -73,11 +81,6 @@ function hex(bytes: Uint8Array): string {
   return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join(
     "",
   );
-}
-
-function isSealed(value: unknown): value is Sealed {
-  const page = value as Partial<Sealed> | null;
-  return typeof page?.title === "string" && typeof page.html === "string";
 }
 
 async function fetchPage(
@@ -119,8 +122,10 @@ async function fetchPage(
   const text = await cipher.open(sealed);
   if (text === null) return { kind: "gone" };
   try {
-    const page: unknown = JSON.parse(text);
-    return isSealed(page) ? { kind: "page", page, etag } : { kind: "gone" };
+    const parsed = parseSealedPage(JSON.parse(text));
+    return parsed
+      ? { kind: "page", page: parsed, proof, etag }
+      : { kind: "gone" };
   } catch {
     return { kind: "gone" };
   }
@@ -170,6 +175,113 @@ export default function SharedPage() {
   }, []);
 
   useEffect(() => {
+    if (!link || loaded.kind !== "page" || loaded.page.version !== 2) return;
+    if (Object.keys(loaded.page.assets).length === 0) return;
+    const loader = new ChunkedAssetLoader(
+      link,
+      loaded.proof,
+      () => getToken(),
+      loaded.page,
+    );
+    const abort = new AbortController();
+
+    function onAssetMessage(event: MessageEvent) {
+      const target = iframeRef.current?.contentWindow;
+      if (!target || event.source !== target) return;
+      const data = event.data as {
+        type?: unknown;
+        reqId?: unknown;
+        ref?: unknown;
+        start?: unknown;
+        end?: unknown;
+      } | null;
+      if (
+        !data ||
+        typeof data.reqId !== "number" ||
+        typeof data.ref !== "string"
+      )
+        return;
+
+      if (data.type === ASSET_MSG.stream) {
+        const reqId = data.reqId;
+        const ref = data.ref;
+        void loader
+          .streamAsset(
+            ref,
+            (chunkIndex, totalChunks, bytes) => {
+              if (abort.signal.aborted) return;
+              target.postMessage(
+                {
+                  type: ASSET_MSG.chunk,
+                  reqId,
+                  chunkIndex,
+                  totalChunks,
+                  bytes: bytes.buffer,
+                },
+                "*",
+                [bytes.buffer],
+              );
+            },
+            abort.signal,
+          )
+          .then(() => {
+            if (!abort.signal.aborted)
+              target.postMessage({ type: ASSET_MSG.done, reqId }, "*");
+          })
+          .catch((error: unknown) => {
+            if (!abort.signal.aborted)
+              target.postMessage(
+                {
+                  type: ASSET_MSG.error,
+                  reqId,
+                  message:
+                    error instanceof Error ? error.message : "asset failed",
+                },
+                "*",
+              );
+          });
+      } else if (
+        data.type === ASSET_MSG.range &&
+        typeof data.start === "number" &&
+        typeof data.end === "number"
+      ) {
+        const reqId = data.reqId;
+        const ref = data.ref;
+        const start = data.start;
+        const end = data.end;
+        void loader
+          .readRange(ref, start, end, abort.signal)
+          .then((bytes) => {
+            if (abort.signal.aborted) return;
+            target.postMessage(
+              { type: ASSET_MSG.rangeOk, reqId, bytes: bytes.buffer },
+              "*",
+              [bytes.buffer],
+            );
+          })
+          .catch((error: unknown) => {
+            if (!abort.signal.aborted)
+              target.postMessage(
+                {
+                  type: ASSET_MSG.error,
+                  reqId,
+                  message:
+                    error instanceof Error ? error.message : "range failed",
+                },
+                "*",
+              );
+          });
+      }
+    }
+
+    window.addEventListener("message", onAssetMessage);
+    return () => {
+      abort.abort();
+      window.removeEventListener("message", onAssetMessage);
+    };
+  }, [link, loaded, getToken]);
+
+  useEffect(() => {
     if (!link || !isLoaded) return;
     let current = true;
     etagRef.current = null;
@@ -184,7 +296,8 @@ export default function SharedPage() {
           setLoaded({
             kind: "page",
             page: result.page,
-            srcDoc: framed(result.page.html, { x: 0, y: 0 }),
+            proof: result.proof,
+            srcDoc: framed(result.page, { x: 0, y: 0 }),
           });
         } else if (result.kind !== "unchanged") {
           setLoaded(result);
@@ -217,7 +330,8 @@ export default function SharedPage() {
             setLoaded({
               kind: "page",
               page: result.page,
-              srcDoc: framed(result.page.html, scrollRef.current),
+              proof: result.proof,
+              srcDoc: framed(result.page, scrollRef.current),
             });
           } else if (result.kind === "gone" || result.kind === "signIn") {
             etagRef.current = null;

@@ -1,0 +1,13 @@
+{
+  "viewerCheck": "567f43cc92b9dff1a8f6ec8a2450f29eb9555b00821999057f83893f4796f57f",
+  "anyone": true,
+  "expiresAt": 1765000000000,
+  "title": "Ad deck",
+  "manifestSize": 4096,
+  "assets": [
+    {
+      "id": "a0",
+      "size": 1048592
+    }
+  ]
+}
