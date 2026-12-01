@@ -400,6 +400,8 @@ pub struct InLine {
 pub struct AgentRollup {
     pub group: AgentGroup,
     pub label: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub working: bool,
     pub subagents: u32,
     pub tasks: u32,
 }
