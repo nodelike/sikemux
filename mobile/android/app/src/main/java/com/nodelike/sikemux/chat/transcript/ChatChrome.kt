@@ -238,7 +238,7 @@ internal fun ChatBottomDock(
     onCloseFind: () -> Unit,
     onOpenLiveSheet: () -> Unit,
     permissionDockSlot: @Composable (ChatSessionState) -> Unit,
-    composerSlot: @Composable (ChatSessionState, Boolean) -> Unit,
+    composerSlot: @Composable (ChatSessionState, Boolean, (@Composable () -> Unit)?) -> Unit,
 ) {
     if (showOffline) {
         OfflineBanner(
@@ -261,10 +261,13 @@ internal fun ChatBottomDock(
         )
     } else {
         permissionDockSlot(state)
-        if (liveWork.any) {
-            LiveStripBar(work = liveWork, provider = provider, onOpen = onOpenLiveSheet)
-        }
-        composerSlot(state, showOffline)
+        val liveStrip: (@Composable () -> Unit)? =
+            if (liveWork.any) {
+                { LiveStripBar(work = liveWork, provider = provider, onOpen = onOpenLiveSheet) }
+            } else {
+                null
+            }
+        composerSlot(state, showOffline, liveStrip)
     }
 }
 

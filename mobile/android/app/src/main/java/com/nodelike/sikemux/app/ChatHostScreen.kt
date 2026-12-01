@@ -31,6 +31,7 @@ import com.nodelike.sikemux.chat.transcript.DiskKeptChat
 import com.nodelike.sikemux.chat.transcript.NoOpKeptChat
 import com.nodelike.sikemux.chat.transcript.UnsentStatus
 import com.nodelike.sikemux.chat.transcript.recentPrompts
+import com.nodelike.sikemux.core.AgentFace
 import com.nodelike.sikemux.core.DeviceAccess
 import com.nodelike.sikemux.core.HostLive
 import com.nodelike.sikemux.home.AwayToastController
@@ -121,7 +122,18 @@ internal fun ChatHostScreen(
     val shownAgent = remember(view, agentId) { view?.inbox?.agents?.firstOrNull { it.agentId == agentId } }
     val openCalls =
         remember(view, agentId) {
-            view?.calls.orEmpty().filter { it.waiting && it.asker.agentId == agentId }
+            view?.calls.orEmpty()
+                .filter { call ->
+                    call.waiting && (call.shownIn?.contains(agentId) ?: (call.asker.agentId == agentId))
+                }
+                .sortedByDescending { it.raisedAt }
+        }
+    val askerFaceOf: (String) -> AgentFace? =
+        remember(view) {
+            val workspaceFaces = view?.workspace?.agents.orEmpty().associate { it.id to it.face }
+            val inboxFaces = view?.inbox?.agents.orEmpty().associate { it.agentId to it.face }
+            val lookup: (String) -> AgentFace? = { id -> workspaceFaces[id] ?: inboxFaces[id] }
+            lookup
         }
     val device = container.hub.device(core)
     val provider = info?.provider ?: shownAgent?.cli ?: "agent"
@@ -167,7 +179,7 @@ internal fun ChatHostScreen(
         initialFindQuery = initialFindQuery,
         scrollToLatestTick = scrollToLatestTick,
         openRecentTick = openRecentTick,
-        composerSlot = { _, _ ->
+        composerSlot = { _, _, liveStrip ->
             val hasRecent = chatSession.recentPrompts().isNotEmpty()
             ChatComposerArea(
                 core = core,
@@ -179,6 +191,8 @@ internal fun ChatHostScreen(
                 focus = focus,
                 stash = stash,
                 openCalls = openCalls,
+                askerFaceOf = askerFaceOf,
+                liveStrip = liveStrip,
                 stashedPromptId = stashedPromptId,
                 onClearStashed = { stashedPromptId = null },
                 onOpenStashPicker = { stashPickerOpen = true },

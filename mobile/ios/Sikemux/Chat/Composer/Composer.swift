@@ -41,7 +41,12 @@ struct Composer: View {
     var body: some View {
         VStack(spacing: 0) {
             if watchOnly {
-                dock ?? strip
+                if let permissionDock {
+                    permissionDock
+                } else {
+                    callsDock
+                    strip
+                }
                 HStack(spacing: 10) {
                     IconView(icon: Icons.eye, size: 17).foregroundStyle(palette.inkDim)
                     Text("Watching").font(Theme.ui(13.5)).foregroundStyle(palette.inkDim).frame(
@@ -63,25 +68,26 @@ struct Composer: View {
 
     private var composerShape: RoundedRectangle { RoundedRectangle(cornerRadius: 10, style: .continuous) }
 
-    private var dock: AnyView? {
+    private var permissionDock: AnyView? {
         let requests = session.permissions
-        if !requests.isEmpty {
-            return AnyView(
-                PermissionDock(
-                    requests: requests, provider: provider, answering: session.answering, onAnswer: session.answer))
-        }
+        guard !requests.isEmpty else { return nil }
+        return AnyView(
+            PermissionDock(
+                requests: requests, provider: provider, answering: session.answering, onAnswer: session.answer))
+    }
+
+    private var callsDock: AnyView? {
         let calls = HostCalls.of(core)
         let queue = calls.queue(for: session.agentId)
         guard !queue.isEmpty else { return nil }
+        let card = RoundedRectangle(cornerRadius: Radius.card, style: .continuous)
         return AnyView(
             CallRows(calls: queue, counted: CallWords.waiting, opens: true) { call in
                 Router.shared.push(.call(core: core, call: call.id))
             }
-            .padding(.horizontal, 12)
-            .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(palette.overlay))
-            .overlay(
-                RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(palette.borderStrong, lineWidth: 1)
-            )
+            .background(card.fill(palette.raised))
+            .clipShape(card)
+            .overlay(card.strokeBorder(palette.border, lineWidth: 1))
             .padding(.bottom, 8))
     }
 
@@ -93,7 +99,7 @@ struct Composer: View {
         let matches = Self.matching(rows.commands, text)
         let stashQuery = matches.isEmpty ? StashWords.query(in: text) : nil
         let typed = Mentions.typed(text, draft.tokens)
-        let dock = dock
+        let permissionDock = permissionDock
         let attachments = draft.attachments
         let chips = draft.chips
         let uploading = draft.uploading
@@ -101,7 +107,11 @@ struct Composer: View {
         let written = !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let sendable = written || !attachments.isEmpty || !chips.isEmpty
 
-        dock
+        if let permissionDock {
+            permissionDock
+        } else {
+            callsDock
+        }
         if !matches.isEmpty { commands(matches) }
         if let stashQuery {
             StashMenu(query: stashQuery) { item in fromStash([item], base: StashWords.withoutQuery(text)) }
@@ -120,7 +130,7 @@ struct Composer: View {
                 prompt.undo({ id in try await session.unstashPrompt(id) }, report: session.report)
             }
         }
-        if dock == nil && matches.isEmpty && stashQuery == nil && typed == nil { strip }
+        if permissionDock == nil && matches.isEmpty && stashQuery == nil && typed == nil { strip }
         VStack(spacing: 0) {
             if !attachments.isEmpty || !chips.isEmpty {
                 ComposerAttachments(

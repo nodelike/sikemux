@@ -89,7 +89,10 @@ fun Composer(
 ) {
     Column(modifier.fillMaxWidth().padding(start = 10.dp, end = 10.dp, top = SikemuxSpace.s2, bottom = 6.dp)) {
         if (chat.watchOnly) {
-            if (!Docked(session, chat, slots)) slots.strip?.invoke()
+            if (!PermissionBanner(session, chat)) {
+                slots.calls?.invoke()
+                slots.strip?.invoke()
+            }
             Watching()
         } else {
             Writing(session, mentions, chat, focus, onSent, slots, hostFiles)
@@ -98,26 +101,20 @@ fun Composer(
     }
 }
 
-// Draws the permission the agent waits on, else the chat's calls, answering whether there was any.
 @Composable
-private fun Docked(
+private fun PermissionBanner(
     session: ComposerSession,
     chat: ComposerChat,
-    slots: ComposerSlots,
 ): Boolean {
     val requests = session.permissions
-    if (requests.isNotEmpty()) {
-        PermissionDock(
-            requests = requests,
-            agentLabel = AgentLooks.label(chat.catalog, chat.provider),
-            answering = session.answering,
-            onAnswer = { requestId, optionId -> session.answer(requestId, optionId) },
-            modifier = Modifier.padding(bottom = SikemuxSpace.s2),
-        )
-        return true
-    }
-    val calls = slots.calls ?: return false
-    calls()
+    if (requests.isEmpty()) return false
+    PermissionDock(
+        requests = requests,
+        agentLabel = AgentLooks.label(chat.catalog, chat.provider),
+        answering = session.answering,
+        onAnswer = { requestId, optionId -> session.answer(requestId, optionId) },
+        modifier = Modifier.padding(bottom = SikemuxSpace.s2),
+    )
     return true
 }
 
@@ -165,10 +162,11 @@ private fun Writing(
     val sendable by remember(sender) { derivedStateOf { sender.sendable } }
     val empty by remember(draft) { derivedStateOf { draft.text.isEmpty() } }
 
+    val hasPermissions = PermissionBanner(session, chat)
+    if (!hasPermissions) slots.calls?.invoke()
     val menus = Menus(session, mentions)
-    val docked = Docked(session, chat, slots)
     session.notice?.let { Notice(it) }
-    if (!docked && !menus) slots.strip?.invoke()
+    if (!hasPermissions && !menus) slots.strip?.invoke()
 
     val shape = RoundedCornerShape(SikemuxRadius.control)
     val edge =

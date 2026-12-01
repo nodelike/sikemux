@@ -1,7 +1,6 @@
 package com.nodelike.sikemux.chat.transcript
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -25,7 +24,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.nodelike.sikemux.design.BrandMark
@@ -61,6 +64,7 @@ fun LiveStripBar(
     }
 
     val shape = RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp)
+    val borderColor = palette.border
     Row(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -71,7 +75,35 @@ fun LiveStripBar(
                 .height(34.dp)
                 .clip(shape)
                 .background(palette.composer)
-                .border(1.dp, palette.border, shape)
+                .drawWithCache {
+                    val strokePx = 1.dp.toPx()
+                    val half = strokePx / 2f
+                    val r = 12.dp.toPx() - half
+                    val stroke = Stroke(width = strokePx)
+                    val borderPath =
+                        Path().apply {
+                            moveTo(half, size.height)
+                            lineTo(half, half + r)
+                            arcTo(
+                                rect = Rect(half, half, half + 2f * r, half + 2f * r),
+                                startAngleDegrees = 180f,
+                                sweepAngleDegrees = 90f,
+                                forceMoveTo = false,
+                            )
+                            lineTo(size.width - half - r, half)
+                            arcTo(
+                                rect = Rect(size.width - half - 2f * r, half, size.width - half, half + 2f * r),
+                                startAngleDegrees = 270f,
+                                sweepAngleDegrees = 90f,
+                                forceMoveTo = false,
+                            )
+                            lineTo(size.width - half, size.height)
+                        }
+                    onDrawWithContent {
+                        drawContent()
+                        drawPath(borderPath, color = borderColor, style = stroke)
+                    }
+                }
                 .clickable {
                     Haptics.tabSwitch()
                     onOpen()

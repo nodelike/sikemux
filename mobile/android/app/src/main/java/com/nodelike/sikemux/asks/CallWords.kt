@@ -28,6 +28,10 @@ object CallWords {
     const val NOT_DOING_ID = "notDoing"
     const val SEEN_ID = "seen"
 
+    fun waiting(count: Int): String = "$count asks"
+
+    fun newest(question: String): String = "Newest: $question"
+
     fun headline(call: PersonCall): String =
         call.headline?.takeIf { it.isNotEmpty() } ?: stripCallMarkdown(call.question)
 

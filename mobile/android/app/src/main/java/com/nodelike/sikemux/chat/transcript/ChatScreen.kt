@@ -77,7 +77,7 @@ fun ChatScreen(
     navigation: ChatScreenNavigation = ChatScreenNavigation(),
     outbox: ChatOutboxOverlay = ChatOutboxOverlay(),
     permissionDockSlot: @Composable (ChatSessionState) -> Unit = {},
-    composerSlot: @Composable (ChatSessionState, Boolean) -> Unit = { _, _ -> },
+    composerSlot: @Composable (ChatSessionState, Boolean, (@Composable () -> Unit)?) -> Unit = { _, _, _ -> },
     initialFindQuery: String? = null,
     scrollToLatestTick: Int = 0,
     openRecentTick: Int = 0,

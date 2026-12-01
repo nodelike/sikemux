@@ -1,16 +1,9 @@
 package com.nodelike.sikemux.app
 
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -18,10 +11,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.nodelike.sikemux.asks.CallWords
+import com.nodelike.sikemux.asks.CallRows
 import com.nodelike.sikemux.chat.composer.Composer
 import com.nodelike.sikemux.chat.composer.ComposerChat
 import com.nodelike.sikemux.chat.composer.ComposerDraft
@@ -29,14 +20,11 @@ import com.nodelike.sikemux.chat.composer.ComposerFocus
 import com.nodelike.sikemux.chat.composer.ComposerSession
 import com.nodelike.sikemux.chat.composer.ComposerSlots
 import com.nodelike.sikemux.chat.composer.MentionSearch
+import com.nodelike.sikemux.core.AgentFace
 import com.nodelike.sikemux.core.AgentShown
 import com.nodelike.sikemux.core.PersonCall
 import com.nodelike.sikemux.core.problemOf
-import com.nodelike.sikemux.design.BrandMark
-import com.nodelike.sikemux.design.PhoneIcons
-import com.nodelike.sikemux.design.SikemuxRadius
 import com.nodelike.sikemux.design.SikemuxSpace
-import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.home.AwaySheet
 import com.nodelike.sikemux.home.AwayToastController
 import com.nodelike.sikemux.stash.Stash
@@ -56,6 +44,8 @@ internal fun ChatComposerArea(
     focus: ComposerFocus,
     stash: Stash,
     openCalls: List<PersonCall>,
+    askerFaceOf: (String) -> AgentFace?,
+    liveStrip: (@Composable () -> Unit)?,
     stashedPromptId: String?,
     onClearStashed: () -> Unit,
     onOpenStashPicker: () -> Unit,
@@ -102,10 +92,18 @@ internal fun ChatComposerArea(
                 ComposerSlots(
                     calls =
                         if (openCalls.isNotEmpty()) {
-                            { OpenCallsDock(openCalls) { callId -> container.router.push(Route.Call(core, callId)) } }
+                            {
+                                CallRows(
+                                    calls = openCalls,
+                                    onOpen = { call -> container.router.push(Route.Call(core, call.id)) },
+                                    modifier = Modifier.padding(bottom = SikemuxSpace.s2),
+                                    faceOf = askerFaceOf,
+                                )
+                            }
                         } else {
                             null
                         },
+                    strip = liveStrip,
                     onRecent = onRecent,
                     onPickFromStash = onOpenStashPicker,
                     onStashed = onStashed,
@@ -160,40 +158,6 @@ internal fun ChatHostOverlays(
     }
     if (awaySheetOpen && shownAgent != null) {
         AwaySheet(core, shownAgent, container.hub, awayToast, onDismiss = onDismissAway)
-    }
-}
-
-@Composable
-private fun OpenCallsDock(
-    calls: List<PersonCall>,
-    onOpen: (String) -> Unit,
-) {
-    val palette = SikemuxTheme.palette
-    val first = calls.first()
-    val shape = RoundedCornerShape(SikemuxRadius.control)
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s2),
-        modifier =
-            Modifier
-                .fillMaxWidth()
-                .padding(bottom = SikemuxSpace.s2)
-                .clip(shape)
-                .background(palette.warn.copy(alpha = 0.14f))
-                .border(1.dp, palette.warn.copy(alpha = 0.4f), shape)
-                .clickable { onOpen(first.id) }
-                .padding(horizontal = SikemuxSpace.s3, vertical = SikemuxSpace.s2),
-    ) {
-        BrandMark(PhoneIcons.Message, size = 15.dp, tint = palette.warn)
-        Text(
-            text = CallWords.headline(first),
-            style = SikemuxTheme.typography.ui(13.5f),
-            color = palette.ink,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f),
-        )
-        if (calls.size > 1) Text("+${calls.size - 1}", style = SikemuxTheme.typography.meta, color = palette.warn)
     }
 }
 
