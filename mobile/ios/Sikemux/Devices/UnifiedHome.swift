@@ -150,8 +150,7 @@ struct UnifiedHome: View {
             .padding(.bottom, bottomGap + 24)
         }
         .refreshable {
-            for device in devices { Hub.shared.retry(device.core) }
-            AccountHosts.shared.retry()
+            retryAllHosts()
             if isArtifacts {
                 for host in hosts where host.live.isOpen {
                     await HostArtifacts.of(host.core).refresh()
@@ -159,6 +158,15 @@ struct UnifiedHome: View {
             }
             await Hub.shared.reloadDevices()
         }
+    }
+
+    private func retryAllHosts() {
+        for device in devices { Hub.shared.retry(device.core) }
+        for host in unpaired {
+            if case .joining = HostJoins.shared.states[host.key] { continue }
+            HostJoins.shared.retry(host)
+        }
+        AccountHosts.shared.retry()
     }
 
     @ViewBuilder
@@ -172,13 +180,14 @@ struct UnifiedHome: View {
         let away = AgentTree.tree(data.snoozed, id: \.id, lead: \.lead, root: 0, folded: [])
         let shownRecent = showAllRecent ? data.recent : Array(data.recent.prefix(Self.recentShown))
         let hasTeams = teams.contains { $0.project != nil || !$0.items.isEmpty }
-
-        if !unpaired.isEmpty {
-            VStack(spacing: 10) {
-                ForEach(unpaired, id: \.key) { AccountHostCard(host: $0) }
-            }
-            .padding(.top, 6)
+        let noHostViews = hosts.allSatisfy { $0.view == nil }
+        let anyJoining = unpaired.contains {
+            if case .joining = HostJoins.shared.states[$0.key] { return true }
+            return false
         }
+        let anyConnecting = hosts.contains(where: \.connecting) || anyJoining
+        let allOffline = hosts.allSatisfy { !$0.online && !$0.connecting } && !anyJoining
+
         AwayNoteView()
 
         if hasTeams {
@@ -286,35 +295,32 @@ struct UnifiedHome: View {
             }
         }
 
-        ForEach(data.uncached) { host in
-            Button {
-                Haptics.tap()
-                if !host.connecting { Hub.shared.retry(host.core) }
-            } label: {
-                HStack(spacing: 9) {
-                    if host.connecting {
-                        Working()
-                    } else {
-                        Dot(color: palette.rest, size: 7, hollow: true)
+        if !hasTeams && away.isEmpty && data.recent.isEmpty {
+            if noHostViews && allOffline {
+                Prompt(
+                    icon: Icons.laptop,
+                    title: String(localized: "Can't reach your hosts"),
+                    detail: String(localized: "They may be asleep, offline, or have remote access turned off."),
+                    fill: false
+                ) {
+                    ActionButton("Try again") {
+                        Haptics.tap()
+                        retryAllHosts()
+                        Task { await Hub.shared.reloadDevices() }
                     }
-                    Text(
-                        host.connecting
-                            ? String(localized: "Reaching \(host.name)…")
-                            : "\(host.name) · \(host.statusLine)"
-                    )
-                    .metaStyle(palette)
-                    .lineLimit(1)
-                    Spacer(minLength: 0)
+                    .padding(.top, 20)
                 }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 12)
-                .contentShape(Rectangle())
+                .padding(.top, 60)
+            } else if noHostViews && anyConnecting {
+                HStack(spacing: 10) {
+                    Working()
+                    Text("Reaching your hosts…").metaStyle(palette)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.top, 120)
+            } else {
+                EmptyState(icon: Icons.agentLine, text: String(localized: "No agents running."))
             }
-            .buttonStyle(.plain)
-        }
-
-        if !hasTeams && away.isEmpty && data.recent.isEmpty && data.uncached.isEmpty {
-            EmptyState(icon: Icons.agentLine, text: String(localized: "No agents running."))
         }
     }
 
@@ -435,7 +441,7 @@ struct UnifiedHome: View {
 
     private func collectAgents(hosts: [HostData]) -> (
         teams: [UnifiedTeam], snoozed: [UnifiedItem], names: [String: String],
-        needingAbove: Set<String>, recent: [HostRecentItem], uncached: [HostData]
+        needingAbove: Set<String>, recent: [HostRecentItem]
     ) {
         struct Copy {
             let host: HostData
@@ -455,13 +461,9 @@ struct UnifiedHome: View {
         var names: [String: String] = [:]
         var openProjectsByHost: [String: Set<String>] = [:]
         var recent: [HostRecentItem] = []
-        var uncached: [HostData] = []
 
         for host in hosts {
-            guard let view = host.view else {
-                uncached.append(host)
-                continue
-            }
+            guard let view = host.view else { continue }
             var openProjects = Set<String>()
             for agent in view.inbox.agents {
                 if let name = agent.name { names[agent.agentId] = name }
@@ -634,7 +636,7 @@ struct UnifiedHome: View {
         }
 
         recent.sort { $0.chat.activeAt > $1.chat.activeAt }
-        return (teams, snoozed, names, needingAbove, recent, uncached)
+        return (teams, snoozed, names, needingAbove, recent)
     }
 
     private func resumeRecent(host: HostData, chat: RecentInfo) {

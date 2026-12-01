@@ -22,6 +22,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -35,6 +36,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.nodelike.sikemux.core.HostJoinState
 import com.nodelike.sikemux.core.PairedDevice
 import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.PhoneIcons
@@ -46,18 +48,33 @@ import com.nodelike.sikemux.haptics.LocalHaptics
 
 private val HOST_PILL_SHAPE = RoundedCornerShape(SikemuxRadius.rowPress)
 
+@Immutable
+private data class HostSwitcherItem(
+    val core: String,
+    val label: String,
+    val dotState: HostDotState,
+    val workingCount: Int,
+    val device: PairedDevice?,
+)
+
 @Composable
 fun HostSwitcher(
     hosts: List<UnifiedHostEntry>,
+    unpaired: List<AccountHostInfo>,
+    joinStates: Map<String, HostJoinState>,
     selectedCore: String?,
     onSelect: (core: String?) -> Unit,
     onOpenHosts: () -> Unit,
     onManageHost: (PairedDevice) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    if (hosts.size < 2) return
+    if (hosts.size + unpaired.size < 2) return
     val palette = SikemuxTheme.palette
     val haptics = LocalHaptics.current
+    val pillItems =
+        remember(hosts, unpaired, joinStates) {
+            buildHostSwitcherItems(hosts, unpaired, joinStates)
+        }
 
     Row(
         verticalAlignment = Alignment.CenterVertically,
@@ -73,7 +90,7 @@ fun HostSwitcher(
                     label = "All",
                     selected = selectedCore == null,
                     statusDot = null,
-                    counts = null,
+                    workingCount = 0,
                     onClick = {
                         if (selectedCore != null) haptics.hostPill()
                         onSelect(null)
@@ -81,26 +98,23 @@ fun HostSwitcher(
                     onLongClick = null,
                 )
             }
-            items(items = hosts, key = { it.core }, contentType = { "host" }) { entry ->
-                val counts = remember(entry.view) { hostActivityCounts(entry.view) }
-                val dotState =
-                    when {
-                        entry.showOnline -> HostDotState.Online
-                        entry.connecting -> HostDotState.Connecting
-                        else -> HostDotState.Offline
-                    }
+            items(items = pillItems, key = { it.core }, contentType = { "host" }) { item ->
                 HostSwitcherPill(
-                    label = entry.name,
-                    selected = selectedCore == entry.core,
-                    statusDot = dotState,
-                    counts = counts,
+                    label = item.label,
+                    selected = selectedCore == item.core,
+                    statusDot = item.dotState,
+                    workingCount = item.workingCount,
                     onClick = {
-                        if (selectedCore != entry.core) haptics.hostPill()
-                        onSelect(entry.core)
+                        if (selectedCore != item.core) haptics.hostPill()
+                        onSelect(item.core)
                     },
                     onLongClick = {
                         haptics.longPressMenu()
-                        onManageHost(entry.device)
+                        if (item.device != null) {
+                            onManageHost(item.device)
+                        } else {
+                            onOpenHosts()
+                        }
                     },
                 )
             }
@@ -129,10 +143,54 @@ fun HostSwitcher(
     }
 }
 
-private enum class HostDotState {
-    Online,
-    Connecting,
-    Offline,
+private enum class HostDotState(val rank: Int) {
+    Online(0),
+    Connecting(1),
+    Offline(2),
+}
+
+private fun buildHostSwitcherItems(
+    hosts: List<UnifiedHostEntry>,
+    unpaired: List<AccountHostInfo>,
+    joinStates: Map<String, HostJoinState>,
+): List<HostSwitcherItem> {
+    val items = ArrayList<HostSwitcherItem>(hosts.size + unpaired.size)
+    hosts.forEach { entry ->
+        val dotState =
+            when {
+                entry.showOnline -> HostDotState.Online
+                entry.connecting -> HostDotState.Connecting
+                else -> HostDotState.Offline
+            }
+        val working = if (entry.showOnline) hostActivityCounts(entry.view).working else 0
+        items.add(
+            HostSwitcherItem(
+                core = entry.core,
+                label = entry.name,
+                dotState = dotState,
+                workingCount = working,
+                device = entry.device,
+            ),
+        )
+    }
+    unpaired.forEach { host ->
+        val dotState =
+            if (joinStates[host.key] is HostJoinState.Joining) {
+                HostDotState.Connecting
+            } else {
+                HostDotState.Offline
+            }
+        items.add(
+            HostSwitcherItem(
+                core = host.key,
+                label = host.name,
+                dotState = dotState,
+                workingCount = 0,
+                device = null,
+            ),
+        )
+    }
+    return items.sortedBy { it.dotState.rank }
 }
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -141,7 +199,7 @@ private fun HostSwitcherPill(
     label: String,
     selected: Boolean,
     statusDot: HostDotState?,
-    counts: HostActivityCounts?,
+    workingCount: Int,
     onClick: () -> Unit,
     onLongClick: (() -> Unit)?,
 ) {
@@ -182,11 +240,13 @@ private fun HostSwitcherPill(
                 .semantics { this.selected = selected },
     ) {
         if (statusDot != null) {
-            when (statusDot) {
-                HostDotState.Online -> StatusDot(color = palette.live, size = 7.dp)
-                HostDotState.Connecting -> StatusDot(color = palette.warn, size = 7.dp)
-                HostDotState.Offline -> StatusDot(color = palette.rest, size = 7.dp, hollow = true)
-            }
+            val dotColor =
+                when (statusDot) {
+                    HostDotState.Online -> palette.live
+                    HostDotState.Connecting -> palette.warn
+                    HostDotState.Offline -> palette.danger
+                }
+            StatusDot(color = dotColor, size = 7.dp)
         }
         Text(
             text = label,
@@ -196,23 +256,13 @@ private fun HostSwitcherPill(
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.widthIn(max = 140.dp),
         )
-        if (counts != null) {
-            when {
-                counts.asks > 0 ->
-                    Text(
-                        text = counts.asks.toString(),
-                        style = typography.ui(11f, FontWeight.SemiBold).copy(fontFeatureSettings = "tnum"),
-                        color = palette.warn,
-                        maxLines = 1,
-                    )
-                counts.working > 0 ->
-                    Text(
-                        text = counts.working.toString(),
-                        style = typography.ui(11f, FontWeight.SemiBold).copy(fontFeatureSettings = "tnum"),
-                        color = palette.live,
-                        maxLines = 1,
-                    )
-            }
+        if (workingCount > 0) {
+            Text(
+                text = workingCount.toString(),
+                style = typography.ui(11f, FontWeight.SemiBold).copy(fontFeatureSettings = "tnum"),
+                color = palette.live,
+                maxLines = 1,
+            )
         }
     }
 }

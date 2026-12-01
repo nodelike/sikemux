@@ -17,6 +17,7 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
+import com.nodelike.sikemux.core.HostJoinState
 import com.nodelike.sikemux.core.HostJoins
 import com.nodelike.sikemux.core.Hub
 import com.nodelike.sikemux.core.ProjectInfo
@@ -33,7 +34,7 @@ internal fun HomeTopBar(
     singleHost: Boolean,
     activeEntry: UnifiedHostEntry?,
     searching: Boolean,
-    fullAccessHosts: List<UnifiedHostEntry>,
+    showNewChatAll: Boolean,
     onSearch: () -> Unit,
     onNewChatSingle: (UnifiedHostEntry) -> Unit,
     onNewChatAll: () -> Unit,
@@ -70,9 +71,13 @@ internal fun HomeTopBar(
                     overflow = TextOverflow.Ellipsis,
                 )
                 StatusDot(
-                    color = if (activeEntry.showOnline) palette.live else palette.rest,
+                    color =
+                        when {
+                            activeEntry.showOnline -> palette.live
+                            activeEntry.connecting -> palette.warn
+                            else -> palette.danger
+                        },
                     size = 7.dp,
-                    hollow = !activeEntry.showOnline,
                 )
             }
         } else {
@@ -116,7 +121,7 @@ internal fun HomeTopBar(
                     BrandMark(vector = PhoneIcons.More, size = 19.dp, tint = palette.tertiary)
                 }
             }
-        } else if (fullAccessHosts.isNotEmpty()) {
+        } else if (showNewChatAll) {
             IconActionButton(
                 onClick = {
                     haptics.tabSwitch()
@@ -137,8 +142,10 @@ internal fun HomeTopBar(
 internal fun HomePanesContainer(
     hostEntries: List<UnifiedHostEntry>,
     selectedCore: String?,
+    selectedUnpaired: AccountHostInfo?,
     keptCores: List<String>,
     unpaired: List<AccountHostInfo>,
+    joinStates: Map<String, HostJoinState>,
     searchingCore: String?,
     hub: Hub,
     hostJoins: HostJoins?,
@@ -158,7 +165,7 @@ internal fun HomePanesContainer(
     val singleArtifactsSlot: (@Composable (String, ProjectInfo?) -> Unit)? =
         artifactsTabContent?.let { slot -> { core, scope -> slot(hostEntries, core, scope) } }
 
-    if (hostEntries.size == 1) {
+    if (hostEntries.size == 1 && unpaired.isEmpty()) {
         val only = hostEntries.first()
         HostBody(
             entry = only,
@@ -182,6 +189,7 @@ internal fun HomePanesContainer(
             UnifiedHome(
                 hosts = hostEntries,
                 unpaired = unpaired,
+                joinStates = joinStates,
                 hub = hub,
                 hostJoins = hostJoins,
                 foldedStore = foldedStore,
@@ -212,6 +220,12 @@ internal fun HomePanesContainer(
                 )
             }
         }
+
+        if (selectedUnpaired != null) {
+            KeptPaneSlot(active = true) {
+                UnpairedAccountHostBody(host = selectedUnpaired, hostJoins = hostJoins)
+            }
+        }
     }
 }
 
@@ -237,5 +251,45 @@ private fun KeptPaneSlot(
         CompositionLocalProvider(LocalAnimationsActive provides (parentActive && active)) {
             content()
         }
+    }
+}
+
+@Composable
+internal fun HomePairedSheets(
+    hostsSheetOpen: Boolean,
+    newChatPickerOpen: Boolean,
+    hostEntries: List<UnifiedHostEntry>,
+    fullAccessHosts: List<UnifiedHostEntry>,
+    accountState: AccountHostsState,
+    selectedCore: String?,
+    manageHostCore: String?,
+    hub: Hub,
+    hostJoins: HostJoins?,
+    callbacks: HomeCallbacks,
+    onSelectHost: (String?) -> Unit,
+    onDismissHosts: () -> Unit,
+    onDismissNewChat: () -> Unit,
+) {
+    if (hostsSheetOpen) {
+        HostsSheet(
+            hosts = hostEntries,
+            accountState = accountState,
+            selectedCore = selectedCore,
+            initialManageCore = manageHostCore,
+            hub = hub,
+            hostJoins = hostJoins,
+            onSelect = onSelectHost,
+            onOpenPairing = callbacks.onOpenPairing,
+            onOpenHostSignIn = callbacks.onOpenHostSignIn,
+            onDismiss = onDismissHosts,
+        )
+    }
+
+    if (newChatPickerOpen) {
+        NewChatHostSheet(
+            hosts = fullAccessHosts,
+            onPick = { core -> callbacks.onOpenNewChat(core, null) },
+            onDismiss = onDismissNewChat,
+        )
     }
 }

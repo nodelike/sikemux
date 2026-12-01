@@ -29,12 +29,16 @@ struct HomeScreen: View {
             EmptyHome(unpaired: accountHosts.hosts, loaded: accountHosts.loaded, problem: accountHosts.problem)
         } else {
             let devices = hub.devices
-            let activeCore: String? =
-                devices.count == 1
-                ? devices[0].core
-                : selectedCore.flatMap { core in devices.contains { $0.core == core } ? core : nil }
-            let fullAccess = devices.filter { $0.access == .full }
             let unpaired = accountHosts.hosts.filter { host in !devices.contains { $0.core == host.key } }
+            let singleHost = devices.count == 1 && unpaired.isEmpty
+            let activeCore: String? =
+                singleHost
+                ? devices[0].core
+                : selectedCore.flatMap { core in
+                    (devices.contains { $0.core == core } || unpaired.contains { $0.key == core }) ? core : nil
+                }
+            let selectedUnpaired = activeCore.flatMap { core in unpaired.first { $0.key == core } }
+            let fullAccess = devices.filter { $0.access == .full }
             let validCores = Set(devices.map(\.core))
             let keptCores: [String] = {
                 var list = visitedCores.filter { validCores.contains($0) }
@@ -45,11 +49,11 @@ struct HomeScreen: View {
             }()
 
             Group {
-                if devices.count == 1, let onlyCore = activeCore {
+                if singleHost, let onlyCore = activeCore {
                     HostScoped(core: onlyCore) {
                         ScopedHostHome(
                             core: onlyCore, devices: devices, accountHosts: accountHosts.hosts,
-                            selectedCore: onlyCore,
+                            unpaired: unpaired, selectedCore: onlyCore,
                             onSelect: selectCore,
                             onOpenHosts: {
                                 manageHost = nil
@@ -75,7 +79,7 @@ struct HomeScreen: View {
                             HostScoped(core: core) {
                                 ScopedHostHome(
                                     core: core, devices: devices, accountHosts: accountHosts.hosts,
-                                    selectedCore: activeCore,
+                                    unpaired: unpaired, selectedCore: activeCore,
                                     onSelect: selectCore,
                                     onOpenHosts: {
                                         manageHost = nil
@@ -91,6 +95,24 @@ struct HomeScreen: View {
                             .allowsHitTesting(isThis)
                             .accessibilityHidden(!isThis)
                             .zIndex(isThis ? 1 : 0)
+                        }
+
+                        if let selectedUnpaired {
+                            UnpairedHostHome(
+                                host: selectedUnpaired, devices: devices, accountHosts: accountHosts.hosts,
+                                unpaired: unpaired, selectedCore: activeCore,
+                                onSelect: selectCore,
+                                onOpenHosts: {
+                                    manageHost = nil
+                                    hostsShown = true
+                                },
+                                onManageHost: { device in
+                                    manageHost = device
+                                    hostsShown = true
+                                },
+                                onOpenAccount: { accountShown = true }
+                            )
+                            .zIndex(2)
                         }
                     }
                 }
@@ -151,7 +173,7 @@ struct HomeScreen: View {
             .frame(height: 54)
 
             HostSwitcher(
-                devices: devices, accountHosts: accountHosts.hosts, selectedCore: nil,
+                devices: devices, accountHosts: accountHosts.hosts, unpaired: unpaired, selectedCore: nil,
                 onSelect: selectCore,
                 onOpenHosts: {
                     manageHost = nil
@@ -187,6 +209,7 @@ private struct ScopedHostHome: View {
     let core: String
     let devices: [PairedDevice]
     let accountHosts: [WireDevice]
+    let unpaired: [WireDevice]
     let selectedCore: String?
     let onSelect: (String?) -> Void
     let onOpenHosts: () -> Void
@@ -205,11 +228,12 @@ private struct ScopedHostHome: View {
         let onAccount = accountHosts.first { $0.key == core }
         let status = HostStatus(live, device: device)
         let showOnline = status.online || (status.stale && live.quietReconnect)
+        let connecting = !showOnline && status.connecting && status.problem == nil
         let view = live.view
         let scope = view?.project(id: device?.project)
         let hostName =
             onAccount.map(\.name).flatMap { $0.isEmpty ? nil : $0 } ?? device?.displayName ?? String(localized: "Host")
-        let many = devices.count > 1
+        let many = devices.count + unpaired.count > 1
 
         Screen {
             HStack(spacing: 6) {
@@ -228,7 +252,7 @@ private struct ScopedHostHome: View {
                             .foregroundStyle(palette.ink)
                             .lineLimit(1)
                             .accessibilityAddTraits(.isHeader)
-                        OnlineDot(online: showOnline)
+                        OnlineDot(online: showOnline, connecting: connecting)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -272,7 +296,7 @@ private struct ScopedHostHome: View {
 
             if many {
                 HostSwitcher(
-                    devices: devices, accountHosts: accountHosts, selectedCore: selectedCore,
+                    devices: devices, accountHosts: accountHosts, unpaired: unpaired, selectedCore: selectedCore,
                     onSelect: onSelect, onOpenHosts: onOpenHosts, onManageHost: onManageHost)
             }
 
@@ -286,6 +310,87 @@ private struct ScopedHostHome: View {
             searching = false
             picking = false
             scrolled = 0
+        }
+    }
+}
+
+private struct UnpairedHostHome: View {
+    @Environment(\.palette) private var palette
+    let host: WireDevice
+    let devices: [PairedDevice]
+    let accountHosts: [WireDevice]
+    let unpaired: [WireDevice]
+    let selectedCore: String?
+    let onSelect: (String?) -> Void
+    let onOpenHosts: () -> Void
+    let onManageHost: (PairedDevice) -> Void
+    let onOpenAccount: () -> Void
+    @State private var asking = false
+
+    var body: some View {
+        let state = HostJoins.shared.states[host.key]
+        let isJoining: Bool =
+            if case .joining = state { true } else { false }
+        let since: Date? =
+            if case .joining(let date) = state { date } else { nil }
+        let failure: JoinFailure? =
+            if case .stopped(let error) = state { error } else { nil }
+
+        Screen {
+            HStack(spacing: 6) {
+                Text("Home")
+                    .font(Theme.ui(26, .semibold))
+                    .tracking(-0.7)
+                    .foregroundStyle(palette.ink)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityAddTraits(.isHeader)
+                Button(action: onOpenAccount) {
+                    Avatar(size: 28).frame(width: 42, height: 44)
+                }
+                .buttonStyle(PressFade())
+                .accessibilityLabel("Account")
+            }
+            .padding(.leading, 16)
+            .padding(.trailing, 8)
+            .frame(height: 54)
+
+            HostSwitcher(
+                devices: devices, accountHosts: accountHosts, unpaired: unpaired, selectedCore: selectedCore,
+                onSelect: onSelect, onOpenHosts: onOpenHosts, onManageHost: onManageHost)
+
+            if isJoining {
+                HStack(spacing: 10) {
+                    Working()
+                    Text(
+                        asking
+                            ? String(localized: "Waiting for \(host.name) to allow this phone")
+                            : String(localized: "Reaching \(host.name)…")
+                    )
+                    .metaStyle(palette)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .padding(.bottom, 120)
+            } else {
+                Prompt(
+                    icon: Icons.laptop,
+                    title: failure?.title ?? String(localized: "Can't reach \(host.name)"),
+                    detail: failure?.detail
+                        ?? String(localized: "It may be asleep, offline, or have remote access turned off."),
+                    fill: true
+                ) {
+                    ActionButton("Try again") {
+                        Haptics.tap()
+                        HostJoins.shared.retry(host)
+                    }
+                    .padding(.top, 24)
+                }
+            }
+        }
+        .task(id: since) {
+            asking = false
+            guard let since else { return }
+            try? await Task.sleep(for: .seconds(max(0, HostJoins.askingAfter + since.timeIntervalSinceNow)))
+            if !Task.isCancelled { asking = true }
         }
     }
 }

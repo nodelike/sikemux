@@ -10,14 +10,22 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.nodelike.sikemux.core.AccountHostDescriptor
 import com.nodelike.sikemux.core.DeviceView
+import com.nodelike.sikemux.core.HostJoinState
+import com.nodelike.sikemux.core.HostJoins
 import com.nodelike.sikemux.core.Hub
 import com.nodelike.sikemux.core.OutdatedSide
 import com.nodelike.sikemux.core.ProjectInfo
@@ -30,6 +38,7 @@ import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.design.WorkingSquares
 import com.nodelike.sikemux.haptics.LocalHaptics
+import kotlinx.coroutines.delay
 
 @Composable
 internal fun ProjectHeader(
@@ -105,7 +114,7 @@ internal fun HostWithoutSnapshot(
         when (outdated) {
             OutdatedSide.Host -> "This host needs a newer Sikemux" to null
             OutdatedSide.Phone -> "Update this app" to "This host runs a newer Sikemux."
-            null -> "Can't reach this host" to "It may be asleep, offline, or have remote access turned off."
+            null -> "Can't reach ${entry.name}" to "It may be asleep, offline, or have remote access turned off."
         }
     HomePromptState(icon = PhoneIcons.Laptop, title = title, body = body, modifier = modifier.fillMaxSize()) {
         if (outdated == null) {
@@ -117,6 +126,61 @@ internal fun HostWithoutSnapshot(
                 },
             )
         }
+    }
+}
+
+@Composable
+internal fun UnpairedAccountHostBody(
+    host: AccountHostInfo,
+    hostJoins: HostJoins?,
+    modifier: Modifier = Modifier,
+) {
+    val palette = SikemuxTheme.palette
+    val typography = SikemuxTheme.typography
+    val haptics = LocalHaptics.current
+    val joinStates by (hostJoins?.states?.collectAsState() ?: remember { mutableStateOf(emptyMap()) })
+    val join = joinStates[host.key]
+    val joining = join as? HostJoinState.Joining
+    val failure = (join as? HostJoinState.Stopped)?.failure
+    var asking by remember(joining?.dialingSinceMs) { mutableStateOf(false) }
+
+    LaunchedEffect(joining?.dialingSinceMs) {
+        val sinceMs = joining?.dialingSinceMs ?: return@LaunchedEffect
+        val waitMs = (sinceMs + HostJoins.ASKING_AFTER_MS - System.currentTimeMillis()).coerceAtLeast(0L)
+        if (waitMs > 0L) delay(waitMs)
+        asking = true
+    }
+
+    if (joining != null) {
+        Box(contentAlignment = Alignment.Center, modifier = modifier.fillMaxSize()) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s2h),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                WorkingSquares()
+                Text(
+                    text = if (asking) "Waiting for ${host.name} to allow this phone" else "Reaching ${host.name}…",
+                    style = typography.meta,
+                    color = palette.tertiary,
+                )
+            }
+        }
+        return
+    }
+
+    HomePromptState(
+        icon = PhoneIcons.Laptop,
+        title = failure?.title ?: "Can't reach ${host.name}",
+        body = failure?.detail ?: "It may be asleep, offline, or have remote access turned off.",
+        modifier = modifier.fillMaxSize(),
+    ) {
+        ActionButton(
+            title = "Try again",
+            onClick = {
+                haptics.tabSwitch()
+                hostJoins?.retry(AccountHostDescriptor(key = host.key, name = host.name))
+            },
+        )
     }
 }
 

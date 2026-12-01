@@ -27,6 +27,7 @@ private struct DeviceStandalone: View {
         let device = hub.device(core)
         let status = HostStatus(live, device: device)
         let showOnline = status.online || (status.stale && live.quietReconnect)
+        let connecting = !showOnline && status.connecting && status.problem == nil
         let view = live.view
         let hostName = device?.displayName ?? String(localized: "Host")
         let titleShown = Double(min(1, max(0, (scrolled - (headHeight - 48)) / 36)))
@@ -35,7 +36,7 @@ private struct DeviceStandalone: View {
             Nav(
                 title: {
                     HostTitle(
-                        name: hostName, online: showOnline,
+                        name: hostName, online: showOnline, connecting: connecting,
                         project: view.map { DeviceBody.projectLabel($0, device: device) }, shown: titleShown,
                         onPick: view.flatMap { DeviceBody.pickable($0, device: device) ? { picking = true } : nil })
                 },
@@ -110,7 +111,11 @@ struct DeviceBody: View {
         }()
 
         Group {
-            if view == nil || status.unpaired { HostHead(name: hostName, line: status.line, online: status.online) }
+            if view == nil || status.unpaired {
+                HostHead(
+                    name: hostName, line: status.line, online: status.online,
+                    connecting: !status.online && status.connecting && status.problem == nil)
+            }
             if let view, searching, !status.unpaired {
                 ChatSearch(
                     core: core, view: view, scope: view.project(id: device?.project), full: device?.access == .full,
@@ -144,23 +149,19 @@ struct DeviceBody: View {
 
     @ViewBuilder
     private func unreachable(_ status: HostStatus, _ device: PairedDevice?) -> some View {
+        let hostName = device?.displayName ?? String(localized: "this host")
         let words: (String, String?) =
             switch status.outdated {
             case .host: ("This host needs a newer Sikemux", nil)
             case .phone: ("Update this app", "This host runs a newer Sikemux.")
-            case nil: ("Can't reach this host", "It may be asleep, offline, or have remote access turned off.")
+            case nil: ("Can't reach \(hostName)", "It may be asleep, offline, or have remote access turned off.")
             }
         Prompt(
             icon: status.outdated != nil ? Icons.download : (device?.kind ?? .laptop).icon, title: words.0,
             detail: words.1, fill: true
         ) {
             if status.outdated == nil {
-                HStack(spacing: 10) {
-                    Working()
-                    Text("Trying again").metaStyle(palette)
-                }
-                .padding(.top, 16)
-                ActionButton("Try now") {
+                ActionButton("Try again") {
                     Haptics.tap()
                     hub.retry(core)
                 }
@@ -416,6 +417,7 @@ private struct HostTitle: View {
     @Environment(\.palette) private var palette
     let name: String
     let online: Bool
+    var connecting: Bool = false
     let project: String?
     let shown: Double
     let onPick: (() -> Void)?
@@ -428,7 +430,7 @@ private struct HostTitle: View {
                 .foregroundStyle(palette.ink)
                 .lineLimit(1)
                 .layoutPriority(1)
-            OnlineDot(online: online)
+            OnlineDot(online: online, connecting: connecting)
             if let project, shown > 0 {
                 Button {
                     onPick?()
@@ -456,16 +458,19 @@ private struct HostTitle: View {
 struct OnlineDot: View {
     @Environment(\.palette) private var palette
     let online: Bool
+    var connecting: Bool = false
 
     var body: some View {
         Group {
             if online {
                 Circle().fill(palette.live).frame(width: 7, height: 7).shadow(color: palette.live, radius: 2.5)
+            } else if connecting {
+                Circle().fill(palette.warn).frame(width: 7, height: 7)
             } else {
-                Circle().strokeBorder(palette.rest, lineWidth: 1.5).frame(width: 7, height: 7)
+                Circle().fill(palette.danger).frame(width: 7, height: 7)
             }
         }
-        .accessibilityLabel(online ? "Online" : "Offline")
+        .accessibilityLabel(online ? "Online" : connecting ? "Connecting" : "Offline")
     }
 }
 
@@ -522,14 +527,17 @@ private struct HostHead: View {
     let name: String
     let line: String
     let online: Bool
+    var connecting: Bool = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 8) {
                 if online {
                     Circle().fill(palette.live).frame(width: 7, height: 7).shadow(color: palette.live, radius: 2.5)
+                } else if connecting {
+                    Circle().fill(palette.warn).frame(width: 7, height: 7)
                 } else {
-                    Circle().strokeBorder(palette.rest, lineWidth: 1.5).frame(width: 7, height: 7)
+                    Circle().fill(palette.danger).frame(width: 7, height: 7)
                 }
                 Text(line).font(Theme.ui(13)).foregroundStyle(palette.ink.opacity(0.72)).lineLimit(1)
             }

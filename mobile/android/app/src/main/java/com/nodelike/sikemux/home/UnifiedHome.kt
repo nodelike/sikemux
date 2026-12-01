@@ -1,6 +1,9 @@
 package com.nodelike.sikemux.home
 
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -14,17 +17,23 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import com.nodelike.sikemux.core.AccountHostDescriptor
+import com.nodelike.sikemux.core.HostJoinState
 import com.nodelike.sikemux.core.HostJoins
 import com.nodelike.sikemux.core.Hub
 import com.nodelike.sikemux.core.formatAgeShort
+import com.nodelike.sikemux.design.ActionButton
 import com.nodelike.sikemux.design.ListRow
 import com.nodelike.sikemux.design.LocalAnimationsActive
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxMotion
 import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
+import com.nodelike.sikemux.design.WorkingSquares
+import com.nodelike.sikemux.haptics.LocalHaptics
 import com.nodelike.sikemux.terminals.TerminalHostInput
 import com.nodelike.sikemux.terminals.UnifiedTerminalsTab
 import kotlinx.coroutines.launch
@@ -33,6 +42,7 @@ import kotlinx.coroutines.launch
 fun UnifiedHome(
     hosts: List<UnifiedHostEntry>,
     unpaired: List<AccountHostInfo>,
+    joinStates: Map<String, HostJoinState>,
     hub: Hub,
     hostJoins: HostJoins?,
     foldedStore: FoldedGroupsStore,
@@ -69,8 +79,8 @@ fun UnifiedHome(
     val showHostTags = hosts.size > 1
     val totalOpenAsks = remember(hosts) { hosts.sumOf { openCallsOf(it.view).size } }
     val treeResult = remember(hosts) { buildUnifiedTeams(hosts) }
-
-    val recentAndUncached = remember(hosts) { collectUnifiedRecentAndUncached(hosts) }
+    val recentItems = remember(hosts) { collectUnifiedRecent(hosts) }
+    val reachState = remember(hosts, unpaired, joinStates) { resolveUnifiedReachState(hosts, unpaired, joinStates) }
 
     val terminalInputs =
         remember(hosts) {
@@ -79,7 +89,7 @@ fun UnifiedHome(
 
     fun triggerRefresh() {
         refreshing = true
-        hosts.forEach { hub.retry(it.core) }
+        retryAllHosts(hosts, unpaired, joinStates, hub, hostJoins)
         callbacks.onRetryAccountHosts()
         scope.launch {
             hub.reloadDevices()
@@ -114,26 +124,23 @@ fun UnifiedHome(
             val pageActive = parentActive && (pagerState.currentPage == page || pagerState.isScrollInProgress)
             CompositionLocalProvider(LocalAnimationsActive provides pageActive) {
                 when (HomeTab.entries[page]) {
-                    HomeTab.Agents -> {
-                        AgentFeedList(
+                    HomeTab.Agents ->
+                        UnifiedAgentsPage(
+                            reachState = reachState,
                             treeResult = treeResult,
                             hostCount = hosts.size,
-                            mixedProjects = true,
-                            unpaired = unpaired,
-                            recentItems = recentAndUncached.first,
-                            uncachedHosts = recentAndUncached.second,
-                            emptyText = "No agents running.",
+                            recentItems = recentItems,
                             hub = hub,
-                            hostJoins = hostJoins,
                             foldedStore = foldedStore,
                             toast = toast,
                             nowMs = nowMs,
                             refreshing = refreshing,
                             onRefresh = ::triggerRefresh,
                             onOpenChat = { c, a -> callbacks.onOpenChat(c, a, null) },
-                            onOpenTerminals = { scope.launch { pagerState.scrollToPage(HomeTab.Terminals.ordinal) } },
+                            onOpenTerminals = {
+                                scope.launch { pagerState.scrollToPage(HomeTab.Terminals.ordinal) }
+                            },
                         )
-                    }
                     HomeTab.Terminals -> {
                         UnifiedTerminalsTab(
                             hosts = terminalInputs,
@@ -164,6 +171,110 @@ fun UnifiedHome(
                 }
             }
         }
+    }
+}
+
+private enum class UnifiedReachState {
+    Ready,
+    AllOffline,
+    Connecting,
+}
+
+private fun resolveUnifiedReachState(
+    hosts: List<UnifiedHostEntry>,
+    unpaired: List<AccountHostInfo>,
+    joinStates: Map<String, HostJoinState>,
+): UnifiedReachState {
+    if (hosts.any { it.view != null }) return UnifiedReachState.Ready
+    val anyConnecting =
+        hosts.any { it.connecting } || unpaired.any { joinStates[it.key] is HostJoinState.Joining }
+    val allOffline =
+        hosts.all { !it.showOnline && !it.connecting } &&
+            unpaired.none { joinStates[it.key] is HostJoinState.Joining }
+    return when {
+        allOffline -> UnifiedReachState.AllOffline
+        anyConnecting -> UnifiedReachState.Connecting
+        else -> UnifiedReachState.Ready
+    }
+}
+
+private fun retryAllHosts(
+    hosts: List<UnifiedHostEntry>,
+    unpaired: List<AccountHostInfo>,
+    joinStates: Map<String, HostJoinState>,
+    hub: Hub,
+    hostJoins: HostJoins?,
+) {
+    hosts.forEach { hub.retry(it.core) }
+    unpaired.forEach { host ->
+        if (joinStates[host.key] !is HostJoinState.Joining) {
+            hostJoins?.retry(AccountHostDescriptor(key = host.key, name = host.name))
+        }
+    }
+}
+
+@Composable
+private fun UnifiedAgentsPage(
+    reachState: UnifiedReachState,
+    treeResult: UnifiedTreeResult,
+    hostCount: Int,
+    recentItems: List<RecentFeedItem>,
+    hub: Hub,
+    foldedStore: FoldedGroupsStore,
+    toast: AwayToastController,
+    nowMs: Long,
+    refreshing: Boolean,
+    onRefresh: () -> Unit,
+    onOpenChat: (core: String, agentId: String) -> Unit,
+    onOpenTerminals: () -> Unit,
+) {
+    val haptics = LocalHaptics.current
+    when (reachState) {
+        UnifiedReachState.AllOffline ->
+            HomePromptState(
+                icon = PhoneIcons.Laptop,
+                title = "Can't reach your hosts",
+                body = "They may be asleep, offline, or have remote access turned off.",
+                modifier = Modifier.fillMaxSize(),
+            ) {
+                ActionButton(
+                    title = "Try again",
+                    onClick = {
+                        haptics.tabSwitch()
+                        onRefresh()
+                    },
+                )
+            }
+        UnifiedReachState.Connecting ->
+            Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s2h),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    WorkingSquares()
+                    Text(
+                        text = "Reaching your hosts…",
+                        style = SikemuxTheme.typography.meta,
+                        color = SikemuxTheme.palette.tertiary,
+                    )
+                }
+            }
+        UnifiedReachState.Ready ->
+            AgentFeedList(
+                treeResult = treeResult,
+                hostCount = hostCount,
+                mixedProjects = true,
+                recentItems = recentItems,
+                emptyText = "No agents running.",
+                hub = hub,
+                foldedStore = foldedStore,
+                toast = toast,
+                nowMs = nowMs,
+                refreshing = refreshing,
+                onRefresh = onRefresh,
+                onOpenChat = onOpenChat,
+                onOpenTerminals = onOpenTerminals,
+            )
     }
 }
 
@@ -219,17 +330,10 @@ private fun DefaultUnifiedAsksTab(
     }
 }
 
-private fun collectUnifiedRecentAndUncached(
-    hosts: List<UnifiedHostEntry>,
-): Pair<List<RecentFeedItem>, List<UnifiedHostEntry>> {
+private fun collectUnifiedRecent(hosts: List<UnifiedHostEntry>): List<RecentFeedItem> {
     val recent = mutableListOf<RecentFeedItem>()
-    val uncached = mutableListOf<UnifiedHostEntry>()
     for (host in hosts) {
-        val view = host.view
-        if (view == null) {
-            uncached.add(host)
-            continue
-        }
+        val view = host.view ?: continue
         val projectById = view.workspace.projects.associate { it.id to it.name }
         for (chat in view.recent) {
             if (chat.agentId != null) continue
@@ -244,5 +348,5 @@ private fun collectUnifiedRecentAndUncached(
         }
     }
     recent.sortByDescending { it.chat.activeAt }
-    return recent to uncached
+    return recent
 }

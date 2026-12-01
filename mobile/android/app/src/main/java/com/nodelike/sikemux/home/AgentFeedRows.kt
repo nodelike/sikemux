@@ -22,11 +22,6 @@ internal sealed interface AgentFeedRow {
     val key: String
     val contentType: String
 
-    data class Unpaired(val host: AccountHostInfo) : AgentFeedRow {
-        override val key: String = "unpaired:${host.key}"
-        override val contentType: String = "unpaired"
-    }
-
     data object AwayBanner : AgentFeedRow {
         override val key: String = "away-note"
         override val contentType: String = "awayNote"
@@ -83,11 +78,6 @@ internal sealed interface AgentFeedRow {
         override val contentType: String = "resumeNote"
     }
 
-    data class UncachedHost(val host: UnifiedHostEntry) : AgentFeedRow {
-        override val key: String = "uncached:${host.core}"
-        override val contentType: String = "uncached"
-    }
-
     data class Empty(val text: String) : AgentFeedRow {
         override val key: String = "empty"
         override val contentType: String = "empty"
@@ -101,17 +91,14 @@ internal data class FeedBuildInput(
     val teamFolded: Set<String>,
     val snoozedFolded: Boolean,
     val mixedProjects: Boolean,
-    val unpaired: List<AccountHostInfo>,
     val recentItems: List<RecentFeedItem>,
     val showAllRecent: Boolean,
     val resumeNote: Pair<String, Boolean>?,
-    val uncachedHosts: List<UnifiedHostEntry>,
     val emptyText: String,
 )
 
 internal fun buildFeedRows(input: FeedBuildInput): List<AgentFeedRow> {
     val rows = mutableListOf<AgentFeedRow>()
-    input.unpaired.forEach { rows.add(AgentFeedRow.Unpaired(it)) }
     rows.add(AgentFeedRow.AwayBanner)
 
     val hasTeams = input.teams.any { it.project != null || it.items.isNotEmpty() }
@@ -123,9 +110,8 @@ internal fun buildFeedRows(input: FeedBuildInput): List<AgentFeedRow> {
 
     val hasAway = appendSnoozedRows(rows, input.snoozed, input.snoozedFolded)
     appendRecentRows(rows, input.recentItems, input.showAllRecent, input.resumeNote)
-    input.uncachedHosts.forEach { rows.add(AgentFeedRow.UncachedHost(it)) }
     val noAgents = !hasTeams && !hasAway
-    if (noAgents && input.recentItems.isEmpty() && input.uncachedHosts.isEmpty()) {
+    if (noAgents && input.recentItems.isEmpty()) {
         rows.add(AgentFeedRow.Empty(input.emptyText))
     }
     return rows

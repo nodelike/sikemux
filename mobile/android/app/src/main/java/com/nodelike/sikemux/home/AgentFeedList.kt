@@ -22,7 +22,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import com.nodelike.sikemux.core.AgentShown
-import com.nodelike.sikemux.core.HostJoins
 import com.nodelike.sikemux.core.Hub
 import com.nodelike.sikemux.core.problemOf
 import com.nodelike.sikemux.design.PauseBackdropEffect
@@ -36,12 +35,9 @@ internal fun AgentFeedList(
     treeResult: UnifiedTreeResult,
     hostCount: Int,
     mixedProjects: Boolean,
-    unpaired: List<AccountHostInfo>,
     recentItems: List<RecentFeedItem>,
-    uncachedHosts: List<UnifiedHostEntry>,
     emptyText: String,
     hub: Hub,
-    hostJoins: HostJoins?,
     foldedStore: FoldedGroupsStore,
     toast: AwayToastController,
     nowMs: Long,
@@ -74,7 +70,6 @@ internal fun AgentFeedList(
         }
     val rows =
         remember(
-            unpaired,
             stableTeams,
             treeResult.snoozed,
             treeResult.needingAbove,
@@ -83,7 +78,6 @@ internal fun AgentFeedList(
             recentItems,
             showAllRecent,
             resumeNote,
-            uncachedHosts,
             mixedProjects,
             emptyText,
         ) {
@@ -95,11 +89,9 @@ internal fun AgentFeedList(
                     teamFolded = teamFolded,
                     snoozedFolded = snoozedFolded,
                     mixedProjects = mixedProjects,
-                    unpaired = unpaired,
                     recentItems = recentItems,
                     showAllRecent = showAllRecent,
                     resumeNote = resumeNote,
-                    uncachedHosts = uncachedHosts,
                     emptyText = emptyText,
                 ),
             )
@@ -170,7 +162,6 @@ internal fun AgentFeedList(
                         needingAbove = treeResult.needingAbove,
                         resumingKey = resumingKey,
                         hub = hub,
-                        hostJoins = hostJoins,
                         foldedStore = foldedStore,
                         toast = toast,
                         nowMs = nowMs,

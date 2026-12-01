@@ -14,29 +14,39 @@ func hostActivityCounts(_ view: DeviceView?) -> (asks: Int, working: Int) {
     return (openCalls.count + blocked, view.inbox.working)
 }
 
-/// Horizontal strip of 1-tap host switcher pills rendered directly under the Home header when 2+ hosts are paired:
-/// All (unified view) + one pill per host with status dot and live asks/working badge, plus a pinned hosts button.
+/// Horizontal strip of 1-tap host switcher pills rendered directly under the Home header when 2+ hosts exist:
+/// All (unified view) + one pill per host (paired or unpaired) with status dot, plus a pinned hosts button.
 struct HostSwitcher: View {
     @Environment(\.palette) private var palette
     let devices: [PairedDevice]
     let accountHosts: [WireDevice]
+    let unpaired: [WireDevice]
     let selectedCore: String?
     let onSelect: (String?) -> Void
     let onOpenHosts: () -> Void
     let onManageHost: (PairedDevice) -> Void
 
     var body: some View {
-        if devices.count >= 2 {
+        if devices.count + unpaired.count >= 2 {
+            let entries = buildEntries()
             HStack(spacing: 0) {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
                         allPill
-                        ForEach(devices) { device in
-                            let onAccount = accountHosts.first { $0.key == device.core }
-                            let label = onAccount.map(\.name).flatMap { $0.isEmpty ? nil : $0 } ?? device.displayName
+                        ForEach(entries) { entry in
                             HostPill(
-                                device: device, label: label, selected: selectedCore == device.core,
-                                onSelect: { onSelect(device.core) }, onManage: { onManageHost(device) })
+                                label: entry.label,
+                                dotState: entry.dotState,
+                                workingCount: entry.workingCount,
+                                selected: selectedCore == entry.core,
+                                onSelect: { onSelect(entry.core) },
+                                onManage: {
+                                    if let device = entry.device {
+                                        onManageHost(device)
+                                    } else {
+                                        onOpenHosts()
+                                    }
+                                })
                         }
                     }
                     .padding(.leading, 16)
@@ -67,6 +77,34 @@ struct HostSwitcher: View {
         }
     }
 
+    private func buildEntries() -> [HostPillEntry] {
+        var entries: [HostPillEntry] = []
+        entries.reserveCapacity(devices.count + unpaired.count)
+        for device in devices {
+            let live = Hub.shared.live(device.core)
+            let status = HostStatus(live, device: device)
+            let showOnline = status.online || (status.stale && live.quietReconnect)
+            let connecting = !showOnline && status.connecting && status.problem == nil
+            let dotState: HostDotState = showOnline ? .online : connecting ? .connecting : .offline
+            let onAccount = accountHosts.first { $0.key == device.core }
+            let label = onAccount.map(\.name).flatMap { $0.isEmpty ? nil : $0 } ?? device.displayName
+            let working = showOnline ? hostActivityCounts(live.view).working : 0
+            entries.append(
+                HostPillEntry(
+                    core: device.core, label: label, dotState: dotState, workingCount: working,
+                    device: device, order: entries.count))
+        }
+        for host in unpaired {
+            let isJoining: Bool =
+                if case .joining = HostJoins.shared.states[host.key] { true } else { false }
+            entries.append(
+                HostPillEntry(
+                    core: host.key, label: host.name, dotState: isJoining ? .connecting : .offline,
+                    workingCount: 0, device: nil, order: entries.count))
+        }
+        return entries.sorted { ($0.dotState.rawValue, $0.order) < ($1.dotState.rawValue, $1.order) }
+    }
+
     private var allPill: some View {
         let on = selectedCore == nil
         return Button {
@@ -93,22 +131,34 @@ struct HostSwitcher: View {
     }
 }
 
+private enum HostDotState: Int {
+    case online = 0
+    case connecting = 1
+    case offline = 2
+}
+
+private struct HostPillEntry: Identifiable {
+    let core: String
+    let label: String
+    let dotState: HostDotState
+    let workingCount: Int
+    let device: PairedDevice?
+    let order: Int
+
+    var id: String { core }
+}
+
 private struct HostPill: View {
     @Environment(\.palette) private var palette
-    let device: PairedDevice
     let label: String
+    let dotState: HostDotState
+    let workingCount: Int
     let selected: Bool
     let onSelect: () -> Void
     let onManage: () -> Void
     @State private var held = false
 
     var body: some View {
-        let live = Hub.shared.live(device.core)
-        let status = HostStatus(live, device: device)
-        let showOnline = status.online || (status.stale && live.quietReconnect)
-        let connecting = !showOnline && status.connecting && status.problem == nil
-        let counts = hostActivityCounts(live.view)
-
         Button {
             if held {
                 held = false
@@ -118,19 +168,14 @@ private struct HostPill: View {
             }
         } label: {
             HStack(spacing: 6) {
-                pillDot(online: showOnline, connecting: connecting)
+                Circle().fill(dotColor).frame(width: 7, height: 7)
                 Text(label)
                     .font(Theme.ui(13, .medium))
                     .foregroundStyle(selected ? palette.ink : palette.secondary)
                     .lineLimit(1)
                     .frame(maxWidth: 140)
-                if counts.asks > 0 {
-                    Text("\(counts.asks)")
-                        .font(Theme.ui(11, .semibold))
-                        .monospacedDigit()
-                        .foregroundStyle(palette.warn)
-                } else if counts.working > 0 {
-                    Text("\(counts.working)")
+                if workingCount > 0 {
+                    Text("\(workingCount)")
                         .font(Theme.ui(11, .semibold))
                         .monospacedDigit()
                         .foregroundStyle(palette.live)
@@ -160,14 +205,11 @@ private struct HostPill: View {
         .accessibilityAddTraits(selected ? [.isSelected, .isButton] : .isButton)
     }
 
-    @ViewBuilder
-    private func pillDot(online: Bool, connecting: Bool) -> some View {
-        if online {
-            Circle().fill(palette.live).frame(width: 7, height: 7)
-        } else if connecting {
-            Circle().fill(palette.warn).frame(width: 7, height: 7)
-        } else {
-            Circle().strokeBorder(palette.rest, lineWidth: 1.5).frame(width: 7, height: 7)
+    private var dotColor: Color {
+        switch dotState {
+        case .online: palette.live
+        case .connecting: palette.warn
+        case .offline: palette.danger
         }
     }
 }

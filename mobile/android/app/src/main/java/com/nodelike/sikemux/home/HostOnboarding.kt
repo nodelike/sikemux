@@ -119,8 +119,8 @@ fun AccountHostCard(
                             .align(Alignment.BottomEnd)
                             .size(10.dp)
                             .clip(CircleShape)
-                            .background(if (failure != null) palette.ground else palette.warn)
-                            .border(2.dp, if (failure != null) palette.rest else palette.raised, CircleShape),
+                            .background(if (failure != null) palette.danger else palette.warn)
+                            .border(2.dp, if (failure != null) palette.ground else palette.raised, CircleShape),
                 )
             }
             Column(modifier = Modifier.weight(1f)) {

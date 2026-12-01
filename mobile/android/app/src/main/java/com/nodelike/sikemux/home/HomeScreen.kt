@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
@@ -143,10 +144,14 @@ private fun HomePairedContent(
     )?,
     modifier: Modifier = Modifier,
 ) {
-    val selectedCore = resolveSelectedCore(hostEntries, selection)
-    val visitedCores = remember { mutableStateListOf<String>() }
-    if (selectedCore != null && selectedCore !in visitedCores) visitedCores.add(selectedCore)
-    val keptCores = visitedCores.filter { c -> hostEntries.any { it.core == c } }
+    val joinStates by (hostJoins?.states?.collectAsState() ?: remember { mutableStateOf(emptyMap()) })
+    var selectedUnpairedKey by remember { mutableStateOf<String?>(null) }
+    PromotePairedSelection(selectedUnpairedKey, hostEntries, hub) { selectedUnpairedKey = null }
+
+    val singleHost = hostEntries.size == 1 && unpaired.isEmpty()
+    val selectedCore = resolveSelectedCore(hostEntries, unpaired, selection, selectedUnpairedKey)
+    val selectedUnpaired = selectedCore?.let { key -> unpaired.firstOrNull { it.key == key } }
+    val keptCores = rememberKeptCores(selectedCore, selectedUnpaired == null, hostEntries)
 
     var searchingCore by remember { mutableStateOf<String?>(null) }
     var hostsSheetOpen by remember { mutableStateOf(false) }
@@ -154,18 +159,14 @@ private fun HomePairedContent(
     var newChatPickerOpen by remember { mutableStateOf(false) }
 
     val activeEntry = selectedCore?.let { c -> hostEntries.firstOrNull { it.core == c } }
-    val activePalette =
-        remember(activeEntry?.device?.palette, activeEntry?.view?.workspace?.palette) {
-            SikemuxPalette.fromPublished(activeEntry?.view?.workspace?.palette ?: activeEntry?.device?.palette)
-        }
+    val activePalette = rememberActiveHostPalette(activeEntry)
     val activeBackdrop = activeEntry?.device?.backdrop
     val activeBackdropLook = remember(activeBackdrop?.look) { resolveBackdropLook(activeBackdrop?.look) }
     val fullAccessHosts = remember(hostEntries) { hostEntries.filter { it.device.access == DeviceAccess.FULL } }
 
     fun selectHostCore(nextCore: String?) {
         searchingCore = null
-        val target = if (nextCore == null) ActiveHostSelection.All else ActiveHostSelection.Single(nextCore)
-        hub.selectHost(target)
+        selectedUnpairedKey = applyHostSelection(nextCore, unpaired, hub)
     }
 
     SikemuxTheme(palette = activePalette) {
@@ -176,10 +177,10 @@ private fun HomePairedContent(
 
             Column(modifier = Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
                 HomeTopBar(
-                    singleHost = hostEntries.size == 1,
+                    singleHost = singleHost,
                     activeEntry = activeEntry,
                     searching = searchingCore != null && searchingCore == selectedCore,
-                    fullAccessHosts = fullAccessHosts,
+                    showNewChatAll = selectedCore == null && fullAccessHosts.isNotEmpty(),
                     onSearch = { if (selectedCore != null) searchingCore = selectedCore },
                     onNewChatSingle = { entry -> callbacks.onOpenNewChat(entry.core, entry.device.project) },
                     onNewChatAll = {
@@ -197,9 +198,11 @@ private fun HomePairedContent(
                     accountButton = accountButton,
                 )
 
-                if (hostEntries.size > 1) {
+                if (!singleHost) {
                     HostSwitcher(
                         hosts = hostEntries,
+                        unpaired = unpaired,
+                        joinStates = joinStates,
                         selectedCore = selectedCore,
                         onSelect = ::selectHostCore,
                         onOpenHosts = {
@@ -227,8 +230,10 @@ private fun HomePairedContent(
                 HomePanesContainer(
                     hostEntries = hostEntries,
                     selectedCore = selectedCore,
+                    selectedUnpaired = selectedUnpaired,
                     keptCores = keptCores,
                     unpaired = unpaired,
+                    joinStates = joinStates,
                     searchingCore = searchingCore,
                     hub = hub,
                     hostJoins = hostJoins,
@@ -244,33 +249,76 @@ private fun HomePairedContent(
             }
         }
 
-        if (hostsSheetOpen) {
-            HostsSheet(
-                hosts = hostEntries,
-                accountState = accountState,
-                selectedCore = selectedCore,
-                initialManageCore = manageHostCore,
-                hub = hub,
-                hostJoins = hostJoins,
-                onSelect = ::selectHostCore,
-                onOpenPairing = callbacks.onOpenPairing,
-                onOpenHostSignIn = callbacks.onOpenHostSignIn,
-                onDismiss = {
-                    hostsSheetOpen = false
-                    manageHostCore = null
-                },
-            )
-        }
+        HomePairedSheets(
+            hostsSheetOpen = hostsSheetOpen,
+            newChatPickerOpen = newChatPickerOpen,
+            hostEntries = hostEntries,
+            fullAccessHosts = fullAccessHosts,
+            accountState = accountState,
+            selectedCore = selectedCore,
+            manageHostCore = manageHostCore,
+            hub = hub,
+            hostJoins = hostJoins,
+            callbacks = callbacks,
+            onSelectHost = ::selectHostCore,
+            onDismissHosts = {
+                hostsSheetOpen = false
+                manageHostCore = null
+            },
+            onDismissNewChat = { newChatPickerOpen = false },
+        )
+    }
+}
 
-        if (newChatPickerOpen) {
-            NewChatHostSheet(
-                hosts = fullAccessHosts,
-                onPick = { core -> callbacks.onOpenNewChat(core, null) },
-                onDismiss = { newChatPickerOpen = false },
-            )
+@Composable
+private fun PromotePairedSelection(
+    selectedUnpairedKey: String?,
+    hostEntries: List<UnifiedHostEntry>,
+    hub: Hub,
+    onClear: () -> Unit,
+) {
+    LaunchedEffect(selectedUnpairedKey, hostEntries) {
+        val pending = selectedUnpairedKey ?: return@LaunchedEffect
+        if (hostEntries.any { it.core == pending }) {
+            onClear()
+            hub.selectHost(ActiveHostSelection.Single(pending))
         }
     }
 }
+
+@Composable
+private fun rememberKeptCores(
+    selectedCore: String?,
+    isPaired: Boolean,
+    hostEntries: List<UnifiedHostEntry>,
+): List<String> {
+    val visited = remember { mutableStateListOf<String>() }
+    if (selectedCore != null && isPaired && selectedCore !in visited) visited.add(selectedCore)
+    return visited.filter { c -> hostEntries.any { it.core == c } }
+}
+
+@Composable
+private fun rememberActiveHostPalette(activeEntry: UnifiedHostEntry?): SikemuxPalette =
+    remember(activeEntry?.device?.palette, activeEntry?.view?.workspace?.palette) {
+        SikemuxPalette.fromPublished(activeEntry?.view?.workspace?.palette ?: activeEntry?.device?.palette)
+    }
+
+private fun applyHostSelection(
+    nextCore: String?,
+    unpaired: List<AccountHostInfo>,
+    hub: Hub,
+): String? =
+    when {
+        nextCore == null -> {
+            hub.selectHost(ActiveHostSelection.All)
+            null
+        }
+        unpaired.any { it.key == nextCore } -> nextCore
+        else -> {
+            hub.selectHost(ActiveHostSelection.Single(nextCore))
+            null
+        }
+    }
 
 private fun buildHostEntries(
     devices: List<PairedDevice>,
@@ -290,10 +338,13 @@ private fun buildHostEntries(
 
 private fun resolveSelectedCore(
     hostEntries: List<UnifiedHostEntry>,
+    unpaired: List<AccountHostInfo>,
     selection: ActiveHostSelection,
+    selectedUnpairedKey: String?,
 ): String? =
     when {
-        hostEntries.size == 1 -> hostEntries.first().core
+        hostEntries.size == 1 && unpaired.isEmpty() -> hostEntries.first().core
+        selectedUnpairedKey != null && unpaired.any { it.key == selectedUnpairedKey } -> selectedUnpairedKey
         selection is ActiveHostSelection.Single ->
             selection.core.takeIf { core -> hostEntries.any { it.core == core } }
         else -> null

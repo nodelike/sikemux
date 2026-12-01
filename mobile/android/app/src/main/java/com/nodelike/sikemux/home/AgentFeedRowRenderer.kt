@@ -2,9 +2,7 @@ package com.nodelike.sikemux.home
 
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -18,10 +16,8 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.nodelike.sikemux.core.AgentShown
-import com.nodelike.sikemux.core.HostJoins
 import com.nodelike.sikemux.core.Hub
 import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.PhoneIcons
@@ -30,7 +26,6 @@ import com.nodelike.sikemux.design.SikemuxMotion
 import com.nodelike.sikemux.design.SikemuxRadius
 import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
-import com.nodelike.sikemux.design.WorkingSquares
 import com.nodelike.sikemux.haptics.LocalHaptics
 
 @Composable
@@ -42,7 +37,6 @@ internal fun RenderFeedRow(
     needingAbove: Set<String>,
     resumingKey: String?,
     hub: Hub,
-    hostJoins: HostJoins?,
     foldedStore: FoldedGroupsStore,
     toast: AwayToastController,
     nowMs: Long,
@@ -53,11 +47,6 @@ internal fun RenderFeedRow(
     onShowMoreRecent: () -> Unit,
 ) {
     when (row) {
-        is AgentFeedRow.Unpaired -> {
-            Box(modifier = Modifier.padding(bottom = SikemuxSpace.s2)) {
-                AccountHostCard(host = row.host, hostJoins = hostJoins)
-            }
-        }
         AgentFeedRow.AwayBanner -> AwayNoteBanner(controller = toast)
         is AgentFeedRow.ChiefHeader ->
             ChiefFeedRow(row, hostCount, hub, foldedStore, nowMs, onOpenChat)
@@ -98,7 +87,6 @@ internal fun RenderFeedRow(
                 modifier = Modifier.padding(horizontal = SikemuxSpace.s2, vertical = SikemuxSpace.s2),
             )
         }
-        is AgentFeedRow.UncachedHost -> UncachedHostRow(row.host, hub)
         is AgentFeedRow.Empty -> HomeEmptyState(icon = PhoneIcons.Agent, text = row.text)
     }
 }
@@ -266,40 +254,5 @@ private fun MoreRecentRow(
                 .padding(start = 38.dp, end = SikemuxSpace.s2),
     ) {
         Text(text = "Show $remaining more", style = SikemuxTheme.typography.meta, color = SikemuxTheme.palette.tertiary)
-    }
-}
-
-@Composable
-private fun UncachedHostRow(
-    host: UnifiedHostEntry,
-    hub: Hub,
-) {
-    val palette = SikemuxTheme.palette
-    val haptics = LocalHaptics.current
-    Row(
-        horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s2),
-        verticalAlignment = Alignment.CenterVertically,
-        modifier =
-            Modifier
-                .fillMaxWidth()
-                .defaultMinSize(minHeight = 42.dp)
-                .clip(RoundedCornerShape(SikemuxRadius.rowPress))
-                .clickable(
-                    role = Role.Button,
-                    onClick = {
-                        haptics.tabSwitch()
-                        if (!host.connecting) hub.retry(host.core)
-                    },
-                )
-                .padding(horizontal = SikemuxSpace.s2),
-    ) {
-        if (host.connecting) WorkingSquares() else StatusDot(color = palette.rest, size = 7.dp, hollow = true)
-        Text(
-            text = if (host.connecting) "Reaching ${host.name}…" else "${host.name} · ${host.status.line}",
-            style = SikemuxTheme.typography.meta,
-            color = palette.tertiary,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
     }
 }

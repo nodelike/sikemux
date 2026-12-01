@@ -61,7 +61,7 @@ struct HostsSheet: View {
                 VStack(spacing: 0) {
                     ForEach(Array(devices.enumerated()), id: \.element.core) { index, device in
                         let onAccount = hosts.first { $0.key == device.core }
-                        let selected = devices.count > 1 && selectedCore == device.core
+                        let selected = devices.count + unpaired.count > 1 && selectedCore == device.core
                         HostSheetRow(
                             device: device,
                             accountName: onAccount?.name,
@@ -70,7 +70,7 @@ struct HostsSheet: View {
                             divided: index > 0,
                             onSelect: {
                                 Haptics.select()
-                                if devices.count > 1 {
+                                if devices.count + unpaired.count > 1 {
                                     onSelect(device.core)
                                     onClose()
                                 } else {
@@ -179,10 +179,9 @@ private struct HostSheetRow: View {
                         .frame(width: 28, height: 28)
                         .overlay(alignment: .bottomTrailing) {
                             Circle()
-                                .fill(showOnline ? palette.live : connecting ? palette.warn : palette.ground)
+                                .fill(showOnline ? palette.live : connecting ? palette.warn : palette.danger)
                                 .overlay(
-                                    Circle().strokeBorder(
-                                        showOnline || connecting ? palette.raised : palette.rest, lineWidth: 2)
+                                    Circle().strokeBorder(palette.raised, lineWidth: 2)
                                 )
                                 .frame(width: 9, height: 9)
                                 .offset(x: 2, y: 0)
@@ -348,7 +347,7 @@ private struct NewChatHostRow: View {
                 if showOnline {
                     Circle().fill(palette.live).frame(width: 8, height: 8)
                 } else {
-                    Circle().strokeBorder(palette.rest, lineWidth: 1.5).frame(width: 8, height: 8)
+                    Circle().fill(palette.danger).frame(width: 8, height: 8)
                 }
                 VStack(alignment: .leading, spacing: 2) {
                     Text(label).font(Theme.ui(15, .semibold)).foregroundStyle(palette.ink).lineLimit(1)

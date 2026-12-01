@@ -126,7 +126,7 @@ fun HostsSheet(
                     selectedCore = selectedCore,
                     hostJoins = hostJoins,
                     onSelectHost = { core ->
-                        if (hosts.size > 1) {
+                        if (hosts.size + unpaired.size > 1) {
                             onSelect(core)
                             onDismiss()
                         } else {
@@ -188,7 +188,7 @@ private fun HostsListBody(
                     HostSheetRow(
                         entry = entry,
                         offAccount = listed && entry.core !in accountKeys,
-                        selected = hosts.size > 1 && selectedCore == entry.core,
+                        selected = hosts.size + unpaired.size > 1 && selectedCore == entry.core,
                         onSelect = {
                             haptics.hostPill()
                             onSelectHost(entry.core)
@@ -310,10 +310,10 @@ private fun HostSheetAvatar(entry: UnifiedHostEntry) {
                         when {
                             entry.showOnline -> palette.live
                             entry.connecting -> palette.warn
-                            else -> palette.ground
+                            else -> palette.danger
                         },
                     )
-                    .border(2.dp, if (active) palette.raised else palette.rest, CircleShape),
+                    .border(2.dp, palette.raised, CircleShape),
         )
     }
 }

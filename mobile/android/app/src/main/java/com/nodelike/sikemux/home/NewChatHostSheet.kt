@@ -217,9 +217,8 @@ fun NewChatHostSheet(
                                 .padding(horizontal = SikemuxSpace.s3h, vertical = SikemuxSpace.s2),
                     ) {
                         StatusDot(
-                            color = if (entry.showOnline) palette.live else palette.rest,
+                            color = if (entry.showOnline) palette.live else palette.danger,
                             size = 8.dp,
-                            hollow = !entry.showOnline,
                         )
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
