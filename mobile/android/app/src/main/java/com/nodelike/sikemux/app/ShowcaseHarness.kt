@@ -97,9 +97,11 @@ internal object ShowcaseHarness {
                     "pages" to ShowcaseFixtures.pagesJson(now),
                     "page" to ShowcaseFixtures.pageHtmlJson(now),
                     "answerCall" to "null",
+                    "askSnoozePresets" to ShowcaseFixtures.snoozePresetsJson(now),
                     "callSeen" to "null",
                     "keepPage" to "null",
                     "steerQueued" to "null",
+                    "snoozeCall" to "null",
                     "snoozePresets" to ShowcaseFixtures.snoozePresetsJson(now),
                 ),
         )

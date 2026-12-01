@@ -145,6 +145,7 @@ crate::calls! {
     "setSpaces" SetSpaces (crate::workspace::SpacesParams) -> ();
     "pinChat" PinChat (crate::workspace::PinChatParams) -> ();
     "snoozePresets" SnoozePresets (crate::params::NoParams) -> Vec<crate::settling::SnoozePreset>;
+    "askSnoozePresets" AskSnoozePresets (crate::params::NoParams) -> Vec<crate::settling::SnoozePreset>;
     "setAgentDefaults" SetAgentDefaults (crate::workspace::DefaultsParams) -> ();
     "closeAgents" CloseAgents (crate::workspace::CloseAgentsParams) -> ();
     "closeChat" CloseChat (crate::params::AgentParams) -> ();

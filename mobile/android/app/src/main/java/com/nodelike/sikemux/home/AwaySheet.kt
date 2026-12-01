@@ -267,30 +267,7 @@ private fun SnoozePresetsBlock(
     val palette = SikemuxTheme.palette
     val typography = SikemuxTheme.typography
     Column(modifier = Modifier.padding(top = SikemuxSpace.s1)) {
-        presets.forEach { preset ->
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier =
-                    Modifier
-                        .fillMaxWidth()
-                        .defaultMinSize(minHeight = 48.dp)
-                        .clip(RoundedCornerShape(SikemuxRadius.rowPress))
-                        .clickable(role = Role.Button, onClick = { onPickPreset(preset.until) })
-                        .padding(horizontal = SikemuxSpace.s2h),
-            ) {
-                Text(
-                    text = preset.label,
-                    style = typography.ui(15f),
-                    color = palette.inkDim,
-                    modifier = Modifier.weight(1f),
-                )
-                Text(
-                    text = formatClockShort(preset.until),
-                    style = typography.meta.copy(fontFeatureSettings = "tnum"),
-                    color = palette.tertiary,
-                )
-            }
-        }
+        SnoozePresetRows(presets = presets, onPick = onPickPreset)
         val fieldShape = RoundedCornerShape(SikemuxRadius.row)
         Box(
             contentAlignment = Alignment.CenterStart,
@@ -320,6 +297,40 @@ private fun SnoozePresetsBlock(
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
                 keyboardActions = KeyboardActions(onDone = { onSubmitTyped() }),
                 modifier = Modifier.fillMaxWidth(),
+            )
+        }
+    }
+}
+
+/** The host's snooze times, each a row with its label and the clock time it ends. */
+@Composable
+fun SnoozePresetRows(
+    presets: List<SnoozePreset>,
+    onPick: (Long) -> Unit,
+) {
+    val palette = SikemuxTheme.palette
+    val typography = SikemuxTheme.typography
+    presets.forEach { preset ->
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier =
+                Modifier
+                    .fillMaxWidth()
+                    .defaultMinSize(minHeight = 48.dp)
+                    .clip(RoundedCornerShape(SikemuxRadius.rowPress))
+                    .clickable(role = Role.Button, onClick = { onPick(preset.until) })
+                    .padding(horizontal = SikemuxSpace.s2h),
+        ) {
+            Text(
+                text = preset.label,
+                style = typography.ui(15f),
+                color = palette.inkDim,
+                modifier = Modifier.weight(1f),
+            )
+            Text(
+                text = formatClockShort(preset.until),
+                style = typography.meta.copy(fontFeatureSettings = "tnum"),
+                color = palette.tertiary,
             )
         }
     }

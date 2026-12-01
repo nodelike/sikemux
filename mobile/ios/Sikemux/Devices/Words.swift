@@ -35,6 +35,7 @@ func listed(_ scope: ProjectInfo?, _ provider: String?, project: String?, type: 
 final class Folded {
     enum Group: String {
         case snoozed
+        case snoozedAsks
     }
 
     static let shared = Folded()

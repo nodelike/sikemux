@@ -8,12 +8,18 @@ import com.nodelike.sikemux.core.CallParams
 import com.nodelike.sikemux.core.CallState
 import com.nodelike.sikemux.core.DeviceAccess
 import com.nodelike.sikemux.core.DeviceView
+import com.nodelike.sikemux.core.HostCalls
 import com.nodelike.sikemux.core.Hub
 import com.nodelike.sikemux.core.PersonCall
 import com.nodelike.sikemux.core.PhoneCall
+import com.nodelike.sikemux.core.SnoozeCallParams
+import com.nodelike.sikemux.core.SnoozePreset
 import com.nodelike.sikemux.core.call
 import com.nodelike.sikemux.core.problemOf
 import com.nodelike.sikemux.haptics.Haptics
+import com.nodelike.sikemux.home.AwayNoteState
+import com.nodelike.sikemux.home.AwayToastController
+import com.nodelike.sikemux.home.formatClockShort
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -100,11 +106,13 @@ class CallStore(
     val seen: StateFlow<Set<String>> = _seen.asStateFlow()
     private val seeing = Collections.synchronizedSet(HashSet<String>())
 
+    val note = AwayToastController(scope)
+
     val asks: StateFlow<PendingAsks> =
         combine(hub.paired, hub.selection, hub.snapshots) { paired, selection, snapshots ->
             pendingAsks(snapshots, paired.devices, selection).copy(loaded = paired.loaded)
         }.flowOn(defaultDispatcher)
-            .onEach { pending -> pruneDrafts(pending.asks.mapTo(HashSet()) { it.call.id }) }
+            .onEach { pending -> pruneDrafts((pending.asks + pending.snoozed).mapTo(HashSet()) { it.call.id }) }
             .stateIn(scope, SharingStarted.Eagerly, currentAsks())
 
     fun watchHosts(): Closeable {
@@ -197,6 +205,46 @@ class CallStore(
         }
     }
 
+    fun snooze(
+        core: String,
+        call: PersonCall,
+        until: Long?,
+    ) {
+        val connection = hub.live(core).connection
+        if (connection == null) {
+            Haptics.errorReject()
+            return
+        }
+        Haptics.tabSwitch()
+        val overlay = hub.applyOverlay(core) { view -> view.snoozed(call.id, until) }
+        if (until != null) {
+            note.show(
+                AwayNoteState(
+                    text = "Snoozed until ${formatClockShort(until)}",
+                    onUndo = { snooze(core, call, null) },
+                ),
+            )
+        }
+        scope.launch {
+            try {
+                HostCalls.invoke(connection, PhoneCall.SnoozeCall, SnoozeCallParams(call.id, until))
+                overlay.settle()
+            } catch (cancelled: CancellationException) {
+                overlay.rollback()
+                throw cancelled
+            } catch (error: Exception) {
+                overlay.rollback()
+                note.show(AwayNoteState(text = problemOf(error), failed = true))
+                Haptics.errorReject()
+            }
+        }
+    }
+
+    suspend fun askSnoozePresets(core: String): List<SnoozePreset> {
+        val connection = hub.live(core).connection ?: throw IllegalStateException(CallWords.NOT_CONNECTED)
+        return HostCalls.invoke(connection, PhoneCall.AskSnoozePresets)
+    }
+
     private fun currentAsks(): PendingAsks =
         pendingAsks(hub.snapshots.value, hub.paired.value.devices, hub.selection.value)
             .copy(loaded = hub.paired.value.loaded)
@@ -224,3 +272,31 @@ private fun DeviceView.answered(call: PersonCall): DeviceView =
                     },
             ),
     )
+
+private fun DeviceView.snoozed(
+    id: String,
+    until: Long?,
+): DeviceView {
+    val before = calls?.firstOrNull { it.id == id && it.state == CallState.OPEN } ?: return this
+    val after = before.copy(snoozedUntil = until)
+    val step =
+        when {
+            before.waiting == after.waiting -> 0L
+            before.waiting -> -1L
+            else -> 1L
+        }
+    return copy(
+        calls = calls?.map { if (it.id == id) after else it },
+        workspace =
+            workspace.copy(
+                projects =
+                    workspace.projects.map { project ->
+                        if (step != 0L && project.path == before.project) {
+                            project.copy(calls = maxOf(0L, (project.calls ?: 0L) + step))
+                        } else {
+                            project
+                        }
+                    },
+            ),
+    )
+}

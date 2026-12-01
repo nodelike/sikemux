@@ -199,21 +199,28 @@ private fun SnoozedHeaderRow(
     foldedStore: FoldedGroupsStore,
 ) {
     val haptics = LocalHaptics.current
+    SnoozedFoldHeader(
+        count = row.count,
+        folded = row.folded,
+        onToggle = { haptics.treeFold(foldedStore.toggle(SNOOZED_FOLD_KEY)) },
+    )
+}
+
+@Composable
+fun SnoozedFoldHeader(
+    count: Int,
+    folded: Boolean,
+    onToggle: () -> Unit,
+) {
     val rotation by animateFloatAsState(
-        targetValue = if (row.folded) 0f else 90f,
+        targetValue = if (folded) 0f else 90f,
         animationSpec = SikemuxMotion.snappy(SikemuxTheme.reducedMotion),
         label = "snoozedChevron",
     )
-    Box(
-        modifier =
-            Modifier.clickable(
-                role = Role.Button,
-                onClick = { haptics.treeFold(foldedStore.toggle(SNOOZED_FOLD_KEY)) },
-            ),
-    ) {
+    Box(modifier = Modifier.clickable(role = Role.Button, onClick = onToggle)) {
         SectionLabel(
             text = "Snoozed",
-            count = row.count,
+            count = count,
             action = {
                 BrandMark(
                     vector = PhoneIcons.Chevron,

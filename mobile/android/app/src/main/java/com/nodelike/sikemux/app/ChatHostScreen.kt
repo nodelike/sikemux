@@ -11,6 +11,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
+import com.nodelike.sikemux.asks.waiting
 import com.nodelike.sikemux.chat.composer.ComposerChat
 import com.nodelike.sikemux.chat.composer.ComposerChatState
 import com.nodelike.sikemux.chat.composer.ComposerDraft
@@ -30,7 +31,6 @@ import com.nodelike.sikemux.chat.transcript.DiskKeptChat
 import com.nodelike.sikemux.chat.transcript.NoOpKeptChat
 import com.nodelike.sikemux.chat.transcript.UnsentStatus
 import com.nodelike.sikemux.chat.transcript.recentPrompts
-import com.nodelike.sikemux.core.CallState
 import com.nodelike.sikemux.core.DeviceAccess
 import com.nodelike.sikemux.core.HostLive
 import com.nodelike.sikemux.home.AwayToastController
@@ -121,7 +121,7 @@ internal fun ChatHostScreen(
     val shownAgent = remember(view, agentId) { view?.inbox?.agents?.firstOrNull { it.agentId == agentId } }
     val openCalls =
         remember(view, agentId) {
-            view?.calls.orEmpty().filter { it.state == CallState.OPEN && it.asker.agentId == agentId }
+            view?.calls.orEmpty().filter { it.waiting && it.asker.agentId == agentId }
         }
     val device = container.hub.device(core)
     val provider = info?.provider ?: shownAgent?.cli ?: "agent"

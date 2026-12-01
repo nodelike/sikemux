@@ -9,6 +9,10 @@ import com.nodelike.sikemux.core.PairedDevice
 import com.nodelike.sikemux.core.PersonCall
 import com.nodelike.sikemux.design.BuddyArt
 
+val PersonCall.waiting: Boolean get() = state == CallState.OPEN && snoozedUntil == null
+
+val PersonCall.snoozed: Boolean get() = state == CallState.OPEN && snoozedUntil != null
+
 @Immutable
 data class PendingAsk(
     val core: String,
@@ -24,6 +28,7 @@ data class PendingAsk(
 @Immutable
 data class PendingAsks(
     val asks: List<PendingAsk> = emptyList(),
+    val snoozed: List<PendingAsk> = emptyList(),
     val showsHost: Boolean = false,
     val loaded: Boolean = false,
 ) {
@@ -31,6 +36,11 @@ data class PendingAsks(
         core: String,
         callId: String,
     ): PendingAsk? = asks.firstOrNull { it.core == core && it.call.id == callId }
+
+    fun findSnoozed(
+        core: String,
+        callId: String,
+    ): PendingAsk? = snoozed.firstOrNull { it.core == core && it.call.id == callId }
 
     fun after(ask: PendingAsk): PendingAsk? {
         if (asks.size < 2) return null
@@ -56,7 +66,7 @@ fun pendingAsks(
 ): PendingAsks {
     val hosts = hostsInScope(devices, selection)
     val showsHost = hosts.size > 1
-    val asks =
+    val open =
         hosts.flatMap { device ->
             val view = snapshots[device.core]?.view ?: return@flatMap emptyList()
             val projectNames = view.workspace.projects.associate { it.path to it.name }
@@ -89,7 +99,16 @@ fun pendingAsks(
         }
     val loaded = hosts.isEmpty() || hosts.any { snapshots[it.core]?.view != null }
     return PendingAsks(
-        asks = asks.sortedWith(compareByDescending<PendingAsk> { it.call.raisedAt }.thenBy { it.key }),
+        asks =
+            open.filter { it.call.waiting }
+                .sortedWith(compareByDescending<PendingAsk> { it.call.raisedAt }.thenBy { it.key }),
+        snoozed =
+            open.filter { it.call.snoozed }
+                .sortedWith(
+                    compareBy<PendingAsk> { it.call.snoozedUntil }
+                        .thenByDescending { it.call.raisedAt }
+                        .thenBy { it.key },
+                ),
         showsHost = showsHost,
         loaded = loaded,
     )

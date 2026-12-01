@@ -1,7 +1,7 @@
 package com.nodelike.sikemux.notify
 
 import android.content.Context
-import com.nodelike.sikemux.core.CallState
+import com.nodelike.sikemux.asks.waiting
 import com.nodelike.sikemux.core.DeviceView
 import com.nodelike.sikemux.core.HubHooks
 import kotlinx.coroutines.CoroutineScope
@@ -44,7 +44,7 @@ class NotifyHooks(
         fresh: Boolean,
     ) {
         val pending = view.attentions.map { it.id }.toSet()
-        val openCalls = view.calls.orEmpty().filter { it.state == CallState.OPEN }.map { it.id }.toSet()
+        val openCalls = view.calls.orEmpty().filter { it.waiting }.map { it.id }.toSet()
         val unchanged =
             synchronized(this) {
                 val before = pendingSeen.put(core, pending) to openCallsSeen.put(core, openCalls)

@@ -27,7 +27,7 @@ enum Cards {
     /// cards that arrived while the phone was away.
     static func reconcile(host: String, view: DeviceView, fresh: Bool) {
         let pending = Set(view.attentions.map(\.id))
-        let openCalls = Set((view.calls ?? []).filter { $0.state == .open }.map(\.id))
+        let openCalls = Set((view.calls ?? []).filter(\.waiting).map(\.id))
         let beforePending = pendingSeen[host]
         let beforeCalls = openCallsSeen[host]
         pendingSeen[host] = pending

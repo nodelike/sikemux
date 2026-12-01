@@ -79,7 +79,7 @@ struct UnifiedHome: View {
 
     var body: some View {
         let hosts = buildHosts()
-        let openCallsTotal = hosts.reduce(0) { $0 + ($1.view?.calls ?? []).filter { $0.state == .open }.count }
+        let openCallsTotal = hosts.reduce(0) { $0 + ($1.view?.calls ?? []).filter(\.waiting).count }
         let facesByCore = Dictionary(uniqueKeysWithValues: hosts.map { ($0.core, Faces($0.view)) })
         let crewByCore = Dictionary(uniqueKeysWithValues: hosts.map { ($0.core, Crew($0.view)) })
 

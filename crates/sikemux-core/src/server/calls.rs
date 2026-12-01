@@ -280,6 +280,7 @@ calls! { core, client, method, params;
     "pinChat" = PinChat: Owner, counted => workspace::pin_chat(&core, params)?,
     "snoozeAgents" = SnoozeAgents: Full, counted => super::settling::snooze(&core, params)?,
     "snoozePresets" = SnoozePresets: Full => super::settling::presets(),
+    "askSnoozePresets" = AskSnoozePresets: Full => super::settling::ask_presets(),
     "settleAgents" = SettleAgents: Full, counted => super::settling::settle(&core, params)?,
     "recentChats" = RecentChats: Watch => super::chat_search::recent_chats(&core, params).await?,
     "setAgentDefaults" = SetAgentDefaults: Owner => workspace::set_defaults(&core, params).await?,

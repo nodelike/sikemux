@@ -1,6 +1,13 @@
 import Foundation
 import Observation
 
+extension PersonCall {
+    /// Open and waiting on the person now, not snoozed out of the asks.
+    var waiting: Bool { state == .open && snoozedUntil == nil }
+    /// Open but snoozed out of the asks until a time.
+    var snoozed: Bool { state == .open && snoozedUntil != nil }
+}
+
 /// What the person has done on a call's card while it waits: the options chosen, the note or their own words, and
 /// whether what runs shows.
 @MainActor @Observable
@@ -61,8 +68,15 @@ final class HostCalls {
     /// The calls waiting on the person, newest first, in `project` or in every project.
     func open(in project: ProjectInfo?) -> [PersonCall] {
         (view?.calls ?? [])
-            .filter { $0.state == .open && (project == nil || $0.project == project?.path) }
+            .filter { $0.waiting && (project == nil || $0.project == project?.path) }
             .sorted { $0.raisedAt > $1.raisedAt }
+    }
+
+    /// The calls snoozed out of the asks, soonest back first, in `project` or in every project.
+    func snoozed(in project: ProjectInfo?) -> [PersonCall] {
+        (view?.calls ?? [])
+            .filter { $0.snoozed && (project == nil || $0.project == project?.path) }
+            .sorted { ($0.snoozedUntil ?? 0, -$0.raisedAt) < ($1.snoozedUntil ?? 0, -$1.raisedAt) }
     }
 
     /// The calls answered or closed lately, newest first, in `project` or in every project.
@@ -75,7 +89,7 @@ final class HostCalls {
     /// Every open call agent `agentId`'s chat lists, oldest first.
     func queue(for agentId: String) -> [PersonCall] {
         (view?.calls ?? [])
-            .filter { $0.state == .open && ($0.shownIn ?? []).contains(agentId) }
+            .filter { $0.waiting && ($0.shownIn ?? []).contains(agentId) }
             .sorted { $0.raisedAt < $1.raisedAt }
     }
 
@@ -151,6 +165,47 @@ final class HostCalls {
                 report(message)
             }
         }
+    }
+
+    /// Snoozes `call` out of the asks until `until`, or brings it back now with none, with a note to take it back.
+    func snooze(_ call: PersonCall, until: Int?) {
+        guard let connection = Hub.shared.live(core).connection else {
+            Haptics.failure()
+            return
+        }
+        Haptics.tap()
+        let overlay = Hub.shared.applyOverlay(core: core) { Self.patch($0, call.id, until: until) }
+        if let until {
+            AwayNote.shown.offer(
+                AwayNote(text: String(localized: "Snoozed until \(AwaySheet.clock(Format.date(millis: until)))")) {
+                    [weak self] in self?.snooze(call, until: nil)
+                })
+        }
+        Task {
+            do {
+                _ = try await connection.call(PhoneCall.SnoozeCall.self, SnoozeCallParams(id: call.id, until: until))
+                overlay.settle()
+            } catch {
+                overlay.rollback()
+                AwayNote.shown.clear()
+                Haptics.failure()
+                print("sikemux: could not snooze the ask: \(error)")
+            }
+        }
+    }
+
+    private static func patch(_ view: DeviceView, _ id: String, until: Int?) -> DeviceView {
+        var next = view
+        guard var calls = next.calls, let index = calls.firstIndex(where: { $0.id == id && $0.state == .open })
+        else { return view }
+        let was = calls[index].waiting
+        calls[index].snoozedUntil = until
+        next.calls = calls
+        let step = was == calls[index].waiting ? 0 : (was ? -1 : 1)
+        if step != 0, let projectIndex = next.workspace.projects.firstIndex(where: { $0.path == calls[index].project }) {
+            next.workspace.projects[projectIndex].calls = max(0, (next.workspace.projects[projectIndex].calls ?? 0) + step)
+        }
+        return next
     }
 
     /// An answer from a notification did not go: its card says so, and why, until it is answered.

@@ -3,7 +3,7 @@ import SwiftUI
 /// Counts pending asks (open calls + blocked agents without a duplicate call) and working agents for a host view.
 func hostActivityCounts(_ view: DeviceView?) -> (asks: Int, working: Int) {
     guard let view else { return (0, 0) }
-    let openCalls = (view.calls ?? []).filter { $0.state == .open }
+    let openCalls = (view.calls ?? []).filter(\.waiting)
     let callAgents = Set(openCalls.map(\.asker.agentId))
     let blocked = view.inbox.agents.filter { agent in
         agent.snoozedUntil == nil && agent.settledAt == nil

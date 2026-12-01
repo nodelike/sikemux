@@ -10,13 +10,29 @@ struct CallScreen: View {
     let id: String
     @State private var refused: String?
     @State private var shown: PersonCall?
+    @State private var snoozing = false
 
     var body: some View {
         let calls = HostCalls.of(core)
         let open = calls.open(in: nil)
-        let call = open.first { $0.id == id } ?? shown
+        let held = open + calls.snoozed(in: nil)
+        let call = held.first { $0.id == id } ?? shown
         Screen {
-            Nav(call.map(CallWords.pageTitle) ?? CallWords.calls)
+            Nav(call.map(CallWords.pageTitle) ?? CallWords.calls) {
+                if let call, canAnswer {
+                    if call.snoozed {
+                        Button {
+                            calls.snooze(call, until: nil)
+                        } label: {
+                            Text("Unsnooze").font(Theme.ui(14, .medium)).foregroundStyle(palette.secondary)
+                                .padding(.horizontal, 12).frame(height: 40).contentShape(Rectangle())
+                        }
+                        .buttonStyle(PressFade())
+                    } else {
+                        IconButton(icon: Icons.clock, label: "Snooze") { snoozing = true }
+                    }
+                }
+            }
             if let call {
                 let draft = calls.draft(call)
                 ScrollView {
@@ -43,13 +59,24 @@ struct CallScreen: View {
                     .frame(maxWidth: .infinity).padding(.vertical, 24)
             }
         }
-        .onChange(of: open.contains { $0.id == id }, initial: true) { _, waiting in
-            if waiting {
-                shown = open.first { $0.id == id }
+        .onChange(of: Self.standing(held.first { $0.id == id }), initial: true) { before, now in
+            if now != .gone && !(before == .waiting && now == .snoozed) {
+                shown = held.first { $0.id == id }
             } else if shown != nil {
                 dismiss()
             }
         }
+        .sheet(shown: $snoozing) {
+            if let call { AskSnoozeSheet(core: core, call: call) { snoozing = false } }
+        }
+    }
+
+    private enum Standing { case waiting, snoozed, gone }
+
+    /// Whether the call waits, is snoozed or is gone: snoozing or answering it takes the page back to the list.
+    private static func standing(_ call: PersonCall?) -> Standing {
+        guard let call else { return .gone }
+        return call.snoozed ? .snoozed : .waiting
     }
 
     private var canAnswer: Bool { Hub.shared.device(core)?.access != .watch && Hub.shared.live(core).isOpen }

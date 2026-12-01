@@ -1,8 +1,8 @@
 package com.nodelike.sikemux.home
 
 import androidx.compose.runtime.Immutable
+import com.nodelike.sikemux.asks.waiting
 import com.nodelike.sikemux.core.BuildChannel
-import com.nodelike.sikemux.core.CallState
 import com.nodelike.sikemux.core.DeviceView
 import com.nodelike.sikemux.core.FoundLine
 import com.nodelike.sikemux.core.HostSnapshot
@@ -95,7 +95,7 @@ data class HostActivityCounts(
     val working: Int = 0,
 )
 
-fun openCallsOf(view: DeviceView?): List<PersonCall> = view?.calls?.filter { it.state == CallState.OPEN }.orEmpty()
+fun openCallsOf(view: DeviceView?): List<PersonCall> = view?.calls?.filter { it.waiting }.orEmpty()
 
 fun summarizeHostView(view: DeviceView): String {
     val agents = view.chats.size
