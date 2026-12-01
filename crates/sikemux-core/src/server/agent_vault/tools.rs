@@ -19,8 +19,8 @@ use crate::server::workspace_state::WorkspaceParts;
 use crate::server::Core;
 
 use super::crypto::{normalize_domain, parse_vault_ref};
-use super::flow::{OpenRequest, RequestResolution};
-use super::store::{guess_mime_type, sanitize_filename, MAX_DOCUMENT_BYTES};
+use super::flow::{targets_document_file, OpenRequest, RequestResolution};
+use super::store::{guess_mime_type, sanitize_filename, StoredEntry, MAX_DOCUMENT_BYTES};
 
 const DEFAULT_REQUEST_WAIT_MS: u64 = 50_000;
 const MAX_REQUEST_WAIT_MS: u64 = 55_000;
@@ -272,6 +272,18 @@ pub(crate) async fn tool_request(
     }
 }
 
+pub(crate) fn fill_browser_method(entry: &StoredEntry, field_key: Option<&str>) -> &'static str {
+    if field_key.is_none() && entry.category == VaultCategory::Secrets {
+        "browser.dialog"
+    } else if targets_document_file(entry, field_key)
+        || (field_key.is_none() && entry.document.is_some())
+    {
+        "browser.upload"
+    } else {
+        "browser.type"
+    }
+}
+
 /// Blind-fills a Vault reference (`vault:<id>.<field>` for text inputs or `vault:<id>` for file uploads)
 /// into the active/target browser tab strictly inside the host without exposing plaintext to the agent.
 pub(crate) async fn tool_fill(core: &Arc<Core>, request: HarnessRequest) -> Result<Value, String> {
@@ -312,9 +324,6 @@ pub(crate) async fn tool_fill(core: &Arc<Core>, request: HarnessRequest) -> Resu
         .entry(&parsed.entry_id)?
         .ok_or_else(|| format!("vault entry '{}' was not found", parsed.entry_id))?;
 
-    let is_auth_entry = parsed.field_key.is_none() && entry.category == VaultCategory::Secrets;
-    let is_upload = !is_auth_entry
-        && (parsed.field_key.is_none() || entry.category == VaultCategory::Documents);
     let mut forwarded_params = serde_json::Map::new();
     for passthrough in [
         "tabId", "index", "selector", "field", "replace", "submit", "report",
@@ -324,20 +333,22 @@ pub(crate) async fn tool_fill(core: &Arc<Core>, request: HarnessRequest) -> Resu
         }
     }
 
-    let browser_method = if is_auth_entry {
-        forwarded_params.insert("accept".to_owned(), json!(true));
-        forwarded_params.insert("text".to_owned(), json!(reference));
-        "browser.dialog"
-    } else if is_upload {
-        forwarded_params.insert("paths".to_owned(), json!([reference]));
-        "browser.upload"
-    } else {
-        if !forwarded_params.contains_key("replace") {
-            forwarded_params.insert("replace".to_owned(), json!(true));
+    let browser_method = fill_browser_method(&entry, parsed.field_key.as_deref());
+    match browser_method {
+        "browser.dialog" => {
+            forwarded_params.insert("accept".to_owned(), json!(true));
+            forwarded_params.insert("text".to_owned(), json!(reference));
         }
-        forwarded_params.insert("text".to_owned(), json!(reference));
-        "browser.type"
-    };
+        "browser.upload" => {
+            forwarded_params.insert("paths".to_owned(), json!([reference]));
+        }
+        _ => {
+            if !forwarded_params.contains_key("replace") {
+                forwarded_params.insert("replace".to_owned(), json!(true));
+            }
+            forwarded_params.insert("text".to_owned(), json!(reference));
+        }
+    }
 
     let browser_request = HarnessRequest {
         id: request.id,

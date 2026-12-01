@@ -706,7 +706,8 @@ impl<'a> DriveBackend for LiveBackend<'a> {
             }
             let outcome = match method.as_str() {
                 "browser.select" => {
-                    select_option(self.manager, self.agent_id, self.check, &params).await
+                    select_option(self.manager, self.agent_id, self.check, self.vault, &params)
+                        .await
                 }
                 "browser.download" => download_asset(self.manager, self.agent_id, &params).await,
                 _ => {

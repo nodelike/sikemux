@@ -991,16 +991,24 @@ async fn run(
                     false,
                 )
                 .await?;
-                let VaultResolved::Text {
-                    value,
-                    masked_label,
-                    redaction_tokens,
-                    sensitive,
-                } = resolved
-                else {
-                    return Err(format!(
-                        "{raw_text} is a Vault document; use browser_upload or vault_fill on a file input"
-                    ));
+                let (value, masked_label, redaction_tokens, sensitive) = match resolved {
+                    VaultResolved::Text {
+                        value,
+                        masked_label,
+                        redaction_tokens,
+                        sensitive,
+                    } => (value, masked_label, redaction_tokens, sensitive),
+                    VaultResolved::File { staged_path, .. } => {
+                        let _ = std::fs::remove_file(staged_path);
+                        return Err(format!(
+                            "{raw_text} is a Vault document; use browser_upload or vault_fill on a file input"
+                        ));
+                    }
+                    VaultResolved::Credentials { .. } => {
+                        return Err(format!(
+                            "{raw_text} is a Vault credentials entry; specify a field like {raw_text}.username or {raw_text}.password for page inputs"
+                        ));
+                    }
                 };
                 if sensitive {
                     manager.record_blind_secrets(&tab_id, &redaction_tokens);
@@ -1045,7 +1053,8 @@ async fn run(
                 if let Some(report) = params.get("report") {
                     put(&mut select_params, "report", report.clone());
                 }
-                let mut selected = select_option(manager, agent_id, check, &select_params).await?;
+                let mut selected =
+                    select_option(manager, agent_id, check, None, &select_params).await?;
                 if blind_sensitive {
                     put(
                         &mut selected,
@@ -1256,6 +1265,9 @@ async fn run(
                             ..
                         } = resolved
                         else {
+                            if let VaultResolved::File { staged_path, .. } = resolved {
+                                let _ = std::fs::remove_file(staged_path);
+                            }
                             return Err(format!(
                                 "{vref} is not a Vault secrets entry; pass vault:<id> for a Secrets entry or username/password with vault:<id>.<field>"
                             ));
@@ -1282,6 +1294,9 @@ async fn run(
                                     ..
                                 } = resolved
                                 else {
+                                    if let VaultResolved::File { staged_path, .. } = resolved {
+                                        let _ = std::fs::remove_file(staged_path);
+                                    }
                                     return Err(format!(
                                         "{raw} must resolve to a single Vault field (vault:<id>.username), or pass text: \"vault:<id>\""
                                     ));
@@ -1312,6 +1327,9 @@ async fn run(
                                     ..
                                 } = resolved
                                 else {
+                                    if let VaultResolved::File { staged_path, .. } = resolved {
+                                        let _ = std::fs::remove_file(staged_path);
+                                    }
                                     return Err(format!(
                                         "{raw} must resolve to a single Vault field (vault:<id>.password), or pass text: \"vault:<id>\""
                                     ));
@@ -1865,16 +1883,63 @@ pub(super) async fn select_option(
     manager: &BrowserManager,
     agent_id: &str,
     check: &CheckWrite,
+    vault: Option<&ResolveVault>,
     params: &Value,
 ) -> Result<Value, String> {
     let req_tab = requested_tab(params);
     let (tab_id, view) = target_tab(manager, agent_id, req_tab)?;
-    let value = params
+    let raw_value = params
         .get("value")
         .or_else(|| params.get("option"))
         .cloned()
         .filter(|v| !v.is_null())
         .ok_or("value is required")?;
+    let (value, blind_ref, blind_masked, blind_sensitive) = if let Some(raw_str) =
+        raw_value.as_str().filter(|s| is_vault_ref(s))
+    {
+        let resolver = vault.ok_or("Vault blind-fill is unavailable on this host")?;
+        let page_url = manager
+            .page(agent_id, &tab_id)
+            .map(|page| page.url)
+            .unwrap_or_default();
+        let resolved = resolver(
+            raw_str.trim().to_owned(),
+            page_url,
+            "browser.select".to_owned(),
+            false,
+        )
+        .await?;
+        let (resolved_value, masked_label, redaction_tokens, sensitive) = match resolved {
+            VaultResolved::Text {
+                value,
+                masked_label,
+                redaction_tokens,
+                sensitive,
+            } => (value, masked_label, redaction_tokens, sensitive),
+            VaultResolved::File { staged_path, .. } => {
+                let _ = std::fs::remove_file(staged_path);
+                return Err(format!(
+                        "{raw_str} is a Vault document; use browser_upload or vault_fill on a file input"
+                    ));
+            }
+            VaultResolved::Credentials { .. } => {
+                return Err(format!(
+                        "{raw_str} is a Vault credentials entry; specify a field like {raw_str}.username"
+                    ));
+            }
+        };
+        if sensitive {
+            manager.record_blind_secrets(&tab_id, &redaction_tokens);
+        }
+        (
+            json!(resolved_value),
+            Some(raw_str.trim().to_owned()),
+            Some(masked_label),
+            sensitive,
+        )
+    } else {
+        (raw_value, None, None, false)
+    };
     let mut at = serde_json::Map::new();
     if let Some(index) = params.get("index").and_then(Value::as_u64) {
         at.insert("index".into(), json!(index));
@@ -1899,6 +1964,17 @@ pub(super) async fn select_option(
     })
     .await?;
     put(&mut picked, "tabId", json!(tab_id));
+    if let Some(ref vref) = blind_ref {
+        put(&mut picked, "blindFilled", json!(true));
+        put(&mut picked, "vaultRef", json!(vref));
+        if blind_sensitive {
+            put(
+                &mut picked,
+                "value",
+                json!(blind_masked.as_deref().unwrap_or("••••••••")),
+            );
+        }
+    }
     merge(
         picked,
         report(manager, agent_id, &tab_id, params, false).await?,

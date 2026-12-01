@@ -366,7 +366,9 @@ pub(crate) async fn answer_approval(
             &open.view.agent_name,
             Some(open.view.domain.clone()),
             "vault.approval",
-            if open.view.category == VaultCategory::Documents {
+            if open.view.category == VaultCategory::Documents
+                && open.view.field_keys.as_slice() == ["document"]
+            {
                 VaultDeliveryMode::PrivateTempFile
             } else {
                 VaultDeliveryMode::BlindFill
@@ -412,10 +414,31 @@ pub(crate) async fn answer_approval(
     Ok(())
 }
 
+pub(crate) fn targets_document_file(entry: &StoredEntry, field_key: Option<&str>) -> bool {
+    match field_key {
+        None => entry.category == VaultCategory::Documents,
+        Some(key) => {
+            if let Some(field) = entry.fields.iter().find(|f| f.key == key) {
+                field.kind == VaultFieldKind::Document
+                    && field.value.is_none()
+                    && field.op_ref.is_none()
+            } else {
+                entry.category == VaultCategory::Documents
+                    && entry.document.is_some()
+                    && matches!(
+                        key.to_ascii_lowercase().as_str(),
+                        "document" | "file" | "attachment"
+                    )
+            }
+        }
+    }
+}
+
 pub(crate) fn needs_approval(
     entry: &StoredEntry,
     field_sensitive: bool,
     domain: &str,
+    is_upload: bool,
 ) -> Option<(bool, String)> {
     let norm = normalize_domain(domain);
     match entry.category {
@@ -463,14 +486,19 @@ pub(crate) fn needs_approval(
                     .iter()
                     .any(|d| domain_matches(d, &norm));
             if entry.require_approval || !domain_approved {
-                Some((
-                    false,
+                let target = if norm.is_empty() { "this page" } else { &norm };
+                let reason = if is_upload {
                     format!(
-                        "Approve uploading encrypted document '{}' to {}",
-                        entry.title,
-                        if norm.is_empty() { "this page" } else { &norm }
-                    ),
-                ))
+                        "Approve uploading encrypted document '{}' to {target}",
+                        entry.title
+                    )
+                } else {
+                    format!(
+                        "Approve filling fields from document '{}' on {target}",
+                        entry.title
+                    )
+                };
+                Some((false, reason))
             } else {
                 None
             }
@@ -529,7 +557,37 @@ pub(crate) async fn resolve_for_browser(
         .unwrap_or_else(|| params.agent_id.clone());
     let norm_domain = normalize_domain(&params.domain);
 
-    if params.for_upload || entry.category == VaultCategory::Documents {
+    let is_doc_file = targets_document_file(&entry, parsed.field_key.as_deref());
+    if params.for_upload || is_doc_file {
+        if !params.for_upload {
+            let text_keys: Vec<&str> = entry
+                .fields
+                .iter()
+                .filter(|f| {
+                    f.kind != VaultFieldKind::Document && (f.value.is_some() || f.op_ref.is_some())
+                })
+                .map(|f| f.key.as_str())
+                .collect();
+            let hint = if text_keys.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "; or pass a text field like vault:{}.<field> (available fields: [{}])",
+                    entry.id,
+                    text_keys.join(", ")
+                )
+            };
+            return Err(CoreError::from(format!(
+                "{} is a Vault document; use browser_upload or vault_fill on a file input{hint}",
+                params.reference
+            )));
+        }
+        if parsed.field_key.is_some() && !is_doc_file {
+            return Err(CoreError::from(format!(
+                "{} is a Vault text field, not a document file; pass vault:{} to upload the document, or use vault_fill / browser_type to fill the field",
+                params.reference, entry.id
+            )));
+        }
         if entry.document.is_none() {
             return Err(CoreError::from(format!(
                 "vault entry '{}' has no document attached",
@@ -543,6 +601,7 @@ pub(crate) async fn resolve_for_browser(
             &actor,
             &norm_domain,
             vec!["document".to_owned()],
+            true,
             true,
         )
         .await?;
@@ -620,6 +679,15 @@ pub(crate) async fn resolve_for_browser(
             ))
         })?;
 
+    let is_sensitive = field.sensitive
+        || field.kind.is_inherently_sensitive()
+        || entry.category == VaultCategory::Documents;
+    let delivery_mode = if entry.category == VaultCategory::Documents {
+        VaultDeliveryMode::BlindFill
+    } else {
+        entry.delivery_mode
+    };
+
     let ephemeral = gate_fill(
         core,
         &entry,
@@ -627,7 +695,8 @@ pub(crate) async fn resolve_for_browser(
         &actor,
         &norm_domain,
         vec![field.key.clone()],
-        field.sensitive,
+        is_sensitive,
+        false,
     )
     .await?;
 
@@ -646,9 +715,9 @@ pub(crate) async fn resolve_for_browser(
     let masked_label = if field.kind == VaultFieldKind::Totp {
         "•••••• (2FA)".to_owned()
     } else {
-        mask_value(field.kind, field.sensitive, &final_value)
+        mask_value(field.kind, is_sensitive, &final_value)
     };
-    let tokens = if field.sensitive || field.kind.is_inherently_sensitive() {
+    let tokens = if is_sensitive {
         redaction_tokens(&final_value, field.kind)
     } else {
         Vec::new()
@@ -665,7 +734,7 @@ pub(crate) async fn resolve_for_browser(
             &actor,
             Some(norm_domain),
             &params.tool,
-            entry.delivery_mode,
+            delivery_mode,
             VaultAuditStatus::Filled,
         );
     }
@@ -675,8 +744,8 @@ pub(crate) async fn resolve_for_browser(
         value: final_value,
         masked_label,
         redaction_tokens: tokens,
-        sensitive: field.sensitive || field.kind.is_inherently_sensitive(),
-        delivery_mode: entry.delivery_mode,
+        sensitive: is_sensitive,
+        delivery_mode,
     })
 }
 
@@ -789,6 +858,7 @@ async fn resolve_credentials_for_browser(
         norm_domain,
         field_keys.clone(),
         true,
+        false,
     )
     .await?;
 
@@ -864,6 +934,7 @@ async fn resolve_credentials_for_browser(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn gate_fill(
     core: &Arc<Core>,
     entry: &StoredEntry,
@@ -872,8 +943,10 @@ async fn gate_fill(
     norm_domain: &str,
     field_keys: Vec<String>,
     field_sensitive: bool,
+    is_upload: bool,
 ) -> CoreResult<BTreeMap<String, String>> {
-    let Some((requires_biometric, reason)) = needs_approval(entry, field_sensitive, norm_domain)
+    let Some((requires_biometric, reason)) =
+        needs_approval(entry, field_sensitive, norm_domain, is_upload)
     else {
         return Ok(BTreeMap::new());
     };

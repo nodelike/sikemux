@@ -21,6 +21,7 @@ use super::crypto::{
     ParsedVaultRef,
 };
 use super::store::VaultStore;
+use super::tools::fill_browser_method;
 use super::{
     answer_approval, approvals, audit_log, cancel_request, delete, get, list, requests,
     resolve_for_browser, submit_request, tool_list, tool_request, upsert,
@@ -1464,4 +1465,279 @@ async fn whole_entry_secrets_credentials_enforce_domain_gate_and_include_basic_r
     .await
     .expect("decline unapproved domain");
     assert!(other_task.await.expect("join").is_err());
+}
+
+#[tokio::test]
+async fn document_entry_text_fields_blind_fill_and_bare_ref_uploads() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let core = test_core(Some(dir.path()));
+
+    let passport_bytes = b"%PDF-1.7\nPASSPORT-SCAN-PAYLOAD\n%%EOF";
+    let passport = upsert(
+        &core,
+        VaultUpsertParams {
+            id: None,
+            title: "Indian Passport".into(),
+            category: VaultCategory::Documents,
+            scope: VaultScope::Personal,
+            source: VaultSource::Sikemux,
+            delivery_mode: None,
+            domains: vec![],
+            require_approval: false,
+            fields: vec![
+                VaultFieldInput {
+                    key: "given_name".into(),
+                    label: "Given name".into(),
+                    kind: VaultFieldKind::Text,
+                    sensitive: false,
+                    value: Some("Kishore".into()),
+                    op_ref: None,
+                },
+                VaultFieldInput {
+                    key: "document_number".into(),
+                    label: "Document number".into(),
+                    kind: VaultFieldKind::TaxId,
+                    sensitive: true,
+                    value: Some("Z9876543".into()),
+                    op_ref: None,
+                },
+            ],
+            document: Some(VaultDocumentInput {
+                filename: "passport.pdf".into(),
+                mime_type: Some("application/pdf".into()),
+                source_path: None,
+                data_base64: Some(BASE64_STANDARD.encode(passport_bytes)),
+            }),
+            subtitle: None,
+        },
+    )
+    .expect("upsert passport");
+
+    // 1. vault_fill routes text fields on Documents to browser.type and bare/file refs to browser.upload.
+    let stored = core
+        .agent_vault()
+        .store
+        .locked()
+        .entry(&passport.id)
+        .expect("read entry")
+        .expect("passport stored");
+    assert_eq!(
+        fill_browser_method(&stored, Some("given_name")),
+        "browser.type"
+    );
+    assert_eq!(
+        fill_browser_method(&stored, Some("document_number")),
+        "browser.type"
+    );
+    assert_eq!(fill_browser_method(&stored, None), "browser.upload");
+    assert_eq!(
+        fill_browser_method(&stored, Some("document")),
+        "browser.upload"
+    );
+    assert_eq!(fill_browser_method(&stored, Some("file")), "browser.upload");
+    assert_eq!(
+        fill_browser_method(&stored, Some("attachment")),
+        "browser.upload"
+    );
+    assert_eq!(
+        fill_browser_method(&stored, Some("nonexistent")),
+        "browser.type"
+    );
+
+    // 2. First-time blind-fill of a document text field gates on domain approval and never leaks plaintext.
+    let core_fill = Arc::clone(&core);
+    let given_ref = format!("vault:{}.given_name", passport.id);
+    let fill_task = tokio::spawn(async move {
+        resolve_for_browser(
+            &core_fill,
+            VaultResolveBrowserParams {
+                agent_id: "agent-ixigo".into(),
+                reference: given_ref,
+                domain: "https://www.ixigo.com/flights".into(),
+                tool: "browser.type".into(),
+                for_upload: false,
+            },
+        )
+        .await
+    });
+
+    let pending = loop {
+        let open = approvals(
+            &core,
+            VaultApprovalsParams {
+                agent_id: Some("agent-ixigo".into()),
+            },
+        );
+        if let Some(first) = open.into_iter().next() {
+            break first;
+        }
+        if fill_task.is_finished() {
+            panic!("fill_task exited before approval: {:?}", fill_task.await);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    };
+    assert_eq!(pending.domain, "www.ixigo.com");
+    assert_eq!(pending.field_keys, vec!["given_name".to_owned()]);
+    assert!(
+        pending.reason.contains("filling fields from document"),
+        "unexpected reason: {}",
+        pending.reason
+    );
+
+    answer_approval(
+        &core,
+        &Peer::App,
+        VaultApprovalAnswerParams {
+            id: pending.id,
+            approved: true,
+            remember_domain: true,
+            ephemeral_values: BTreeMap::new(),
+        },
+    )
+    .await
+    .expect("approve ixigo");
+
+    match fill_task.await.expect("join").expect("resolved given_name") {
+        VaultResolvedBrowser::Text {
+            value,
+            masked_label,
+            redaction_tokens,
+            sensitive,
+            delivery_mode,
+        } => {
+            assert_eq!(value, "Kishore");
+            assert!(sensitive);
+            assert!(!masked_label.contains("Kishore"));
+            assert!(masked_label.contains('•'));
+            assert!(redaction_tokens.contains(&"Kishore".to_owned()));
+            assert_eq!(delivery_mode, VaultDeliveryMode::BlindFill);
+        }
+        other => panic!("expected Text payload for document field, got {other:?}"),
+    }
+
+    // 3. Subsequent text field fill on the approved domain resolves immediately without re-prompting.
+    match resolve_for_browser(
+        &core,
+        VaultResolveBrowserParams {
+            agent_id: "agent-ixigo".into(),
+            reference: format!("vault:{}.document_number", passport.id),
+            domain: "www.ixigo.com".into(),
+            tool: "browser.type".into(),
+            for_upload: false,
+        },
+    )
+    .await
+    .expect("resolve document_number on approved domain")
+    {
+        VaultResolvedBrowser::Text {
+            value,
+            masked_label,
+            redaction_tokens,
+            sensitive,
+            delivery_mode,
+        } => {
+            assert_eq!(value, "Z9876543");
+            assert!(sensitive);
+            assert!(!masked_label.contains("Z9876543"));
+            assert!(redaction_tokens.contains(&"Z9876543".to_owned()));
+            assert_eq!(delivery_mode, VaultDeliveryMode::BlindFill);
+        }
+        other => panic!("expected Text payload, got {other:?}"),
+    }
+
+    // 4. Bare vault:<id> for text fill is rejected cleanly without staging or recording an upload.
+    let bare_text_err = resolve_for_browser(
+        &core,
+        VaultResolveBrowserParams {
+            agent_id: "agent-ixigo".into(),
+            reference: format!("vault:{}", passport.id),
+            domain: "www.ixigo.com".into(),
+            tool: "browser.type".into(),
+            for_upload: false,
+        },
+    )
+    .await
+    .expect_err("bare document ref must not fill text input");
+    assert!(bare_text_err.to_string().contains("is a Vault document"));
+    assert!(bare_text_err.to_string().contains("given_name"));
+    assert!(
+        !audit_log(
+            &core,
+            VaultAuditLogParams {
+                entry_id: Some(passport.id.clone()),
+                limit: Some(20),
+            }
+        )
+        .expect("audit")
+        .iter()
+        .any(|row| row.status == VaultAuditStatus::Uploaded),
+        "rejected bare text fill must not record an upload"
+    );
+
+    // 5. Bare vault:<id> and explicit vault:<id>.document upload still stage the encrypted document.
+    for upload_ref in [
+        format!("vault:{}", passport.id),
+        format!("vault:{}.document", passport.id),
+    ] {
+        match resolve_for_browser(
+            &core,
+            VaultResolveBrowserParams {
+                agent_id: "agent-ixigo".into(),
+                reference: upload_ref,
+                domain: "www.ixigo.com".into(),
+                tool: "browser.upload".into(),
+                for_upload: true,
+            },
+        )
+        .await
+        .expect("upload document file")
+        {
+            VaultResolvedBrowser::File {
+                staged_path,
+                display_name,
+                delivery_mode,
+            } => {
+                assert_eq!(display_name, "passport.pdf");
+                assert_eq!(delivery_mode, VaultDeliveryMode::PrivateTempFile);
+                let staged_bytes = std::fs::read(&staged_path).expect("read staged file");
+                assert_eq!(staged_bytes, passport_bytes);
+                let _ = std::fs::remove_file(&staged_path);
+            }
+            other => panic!("expected File payload for upload, got {other:?}"),
+        }
+    }
+
+    // 6. Text field ref passed to browser_upload is rejected instead of silently uploading the PDF.
+    let field_upload_err = resolve_for_browser(
+        &core,
+        VaultResolveBrowserParams {
+            agent_id: "agent-ixigo".into(),
+            reference: format!("vault:{}.given_name", passport.id),
+            domain: "www.ixigo.com".into(),
+            tool: "browser.upload".into(),
+            for_upload: true,
+        },
+    )
+    .await
+    .expect_err("text field ref must not silently upload document");
+    assert!(field_upload_err.to_string().contains("Vault text field"));
+
+    // 7. Unknown field on a Documents entry reports available fields without leaking values.
+    let unknown_err = resolve_for_browser(
+        &core,
+        VaultResolveBrowserParams {
+            agent_id: "agent-ixigo".into(),
+            reference: format!("vault:{}.unknown_field", passport.id),
+            domain: "www.ixigo.com".into(),
+            tool: "browser.type".into(),
+            for_upload: false,
+        },
+    )
+    .await
+    .expect_err("unknown document field must error");
+    let msg = unknown_err.to_string();
+    assert!(msg.contains("has no field 'unknown_field'"));
+    assert!(msg.contains("given_name"));
+    assert!(!msg.contains("Kishore"));
+    assert!(!msg.contains("Z9876543"));
 }

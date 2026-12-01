@@ -525,10 +525,15 @@ impl Workbench {
                                 "Vault credential bundles are only for browser HTTP auth challenges; pass vault:<id>.<field> for desktop text fields"
                                     .into(),
                             ),
-                            sikemux_calls::vault::VaultResolvedBrowser::File { .. } => Err(
-                                "Vault document entries cannot be typed into desktop text fields"
-                                    .into(),
-                            ),
+                            sikemux_calls::vault::VaultResolvedBrowser::File {
+                                staged_path, ..
+                            } => {
+                                let _ = std::fs::remove_file(staged_path);
+                                Err(
+                                    "Vault document entries cannot be typed into desktop text fields"
+                                        .into(),
+                                )
+                            }
                         }
                     })
                         as Pin<
