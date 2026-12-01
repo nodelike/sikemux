@@ -2918,6 +2918,67 @@ done
         )
         .unwrap_err()
         .contains("inside the project"));
+
+        let temp_sub = outside.path().join("nested/temp-shot.png");
+        let saved_temp = run_now(
+            &manager,
+            "agent-shot",
+            project_str,
+            "sim.screenshot",
+            &json!({ "path": temp_sub.to_str().unwrap() }),
+        )
+        .expect("save inside temp dir");
+        assert_eq!(saved_temp["mimeType"], json!("image/png"));
+        assert!(std::path::Path::new(saved_temp["path"].as_str().unwrap()).is_file());
+
+        let temp_name = outside.path().file_name().unwrap().to_str().unwrap();
+        let double_slash_temp = format!(
+            "{}//{temp_name}/double-slash.png",
+            std::env::temp_dir().display()
+        );
+        let saved_double_slash = run_now(
+            &manager,
+            "agent-shot",
+            project_str,
+            "sim.screenshot",
+            &json!({ "path": double_slash_temp }),
+        )
+        .expect("save with $TMPDIR double slash");
+        assert!(std::path::Path::new(saved_double_slash["path"].as_str().unwrap()).is_file());
+
+        let temp_traversal = format!("{}/../outside.png", outside.path().display());
+        assert!(run_now(
+            &manager,
+            "agent-shot",
+            project_str,
+            "sim.screenshot",
+            &json!({ "path": temp_traversal }),
+        )
+        .unwrap_err()
+        .contains("inside the project or temp folder"));
+
+        let real_temp = sikemux_process::files::real_path(std::env::temp_dir()).unwrap();
+        let host_outside = real_temp.parent().unwrap();
+        assert!(run_now(
+            &manager,
+            "agent-shot",
+            project_str,
+            "sim.screenshot",
+            &json!({ "path": host_outside.join("outside.png").to_str().unwrap() }),
+        )
+        .unwrap_err()
+        .contains("inside the project or temp folder"));
+
+        std::os::unix::fs::symlink(host_outside, outside.path().join("host-escape")).unwrap();
+        assert!(run_now(
+            &manager,
+            "agent-shot",
+            project_str,
+            "sim.screenshot",
+            &json!({ "path": outside.path().join("host-escape/outside.png").to_str().unwrap() }),
+        )
+        .unwrap_err()
+        .contains("inside the project or temp folder"));
     }
 
     #[test]
