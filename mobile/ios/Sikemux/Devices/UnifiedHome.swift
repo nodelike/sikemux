@@ -67,6 +67,7 @@ struct UnifiedHome: View {
     let devices: [PairedDevice]
     let accountHosts: [WireDevice]
     let unpaired: [WireDevice]
+    var onNewChat: (() -> Void)? = nil
 
     @State private var tab: Route.DeviceTab = .agents
     @State private var showAllRecent = false
@@ -86,6 +87,7 @@ struct UnifiedHome: View {
             HomeTabDeck(
                 tab: $tab,
                 openAsksCount: openCallsTotal,
+                onNewChat: onNewChat,
                 agents: { _ in
                     tabScroll(hosts: hosts, isArtifacts: false) {
                         agentsTab(

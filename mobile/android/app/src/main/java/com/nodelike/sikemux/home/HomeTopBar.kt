@@ -34,10 +34,7 @@ internal fun HomeTopBar(
     singleHost: Boolean,
     activeEntry: UnifiedHostEntry?,
     searching: Boolean,
-    showNewChatAll: Boolean,
     onSearch: () -> Unit,
-    onNewChatSingle: (UnifiedHostEntry) -> Unit,
-    onNewChatAll: () -> Unit,
     onOpenHosts: () -> Unit,
     accountButton: @Composable () -> Unit,
 ) {
@@ -97,18 +94,6 @@ internal fun HomeTopBar(
                     BrandMark(vector = PhoneIcons.Search, size = 19.dp, tint = palette.tertiary)
                 }
             }
-            if (activeEntry.view != null && activeEntry.full && activeEntry.status.online) {
-                IconActionButton(
-                    onClick = {
-                        haptics.tabSwitch()
-                        onNewChatSingle(activeEntry)
-                    },
-                    contentDescription = "New chat",
-                    tint = palette.ink,
-                ) {
-                    BrandMark(vector = PhoneIcons.Plus, size = 20.dp, tint = palette.ink)
-                }
-            }
             if (singleHost) {
                 IconActionButton(
                     onClick = {
@@ -120,17 +105,6 @@ internal fun HomeTopBar(
                 ) {
                     BrandMark(vector = PhoneIcons.More, size = 19.dp, tint = palette.tertiary)
                 }
-            }
-        } else if (showNewChatAll) {
-            IconActionButton(
-                onClick = {
-                    haptics.tabSwitch()
-                    onNewChatAll()
-                },
-                contentDescription = "New chat",
-                tint = palette.ink,
-            ) {
-                BrandMark(vector = PhoneIcons.Plus, size = 20.dp, tint = palette.ink)
             }
         }
 
@@ -154,6 +128,7 @@ internal fun HomePanesContainer(
     initialTab: HomeTab,
     backEnabled: Boolean,
     callbacks: HomeCallbacks,
+    onNewChatAll: (() -> Unit)?,
     onCloseSearch: () -> Unit,
     asksTabContent: (@Composable (hosts: List<UnifiedHostEntry>, singleCore: String?, scope: ProjectInfo?) -> Unit)?,
     artifactsTabContent: (
@@ -199,6 +174,7 @@ internal fun HomePanesContainer(
                 callbacks = callbacks,
                 initialTab = initialTab,
                 backEnabled = backEnabled && selectedCore == null,
+                onNewChat = onNewChatAll,
                 asksTabContent = asksTabContent?.let { slot -> { list -> slot(list, null, null) } },
                 artifactsTabContent = artifactsTabContent?.let { slot -> { list -> slot(list, null, null) } },
             )
@@ -261,9 +237,7 @@ private fun KeptPaneSlot(
 @Composable
 internal fun HomePairedSheets(
     hostsSheetOpen: Boolean,
-    newChatPickerOpen: Boolean,
     hostEntries: List<UnifiedHostEntry>,
-    fullAccessHosts: List<UnifiedHostEntry>,
     accountState: AccountHostsState,
     selectedCore: String?,
     manageHostCore: String?,
@@ -272,7 +246,6 @@ internal fun HomePairedSheets(
     callbacks: HomeCallbacks,
     onSelectHost: (String?) -> Unit,
     onDismissHosts: () -> Unit,
-    onDismissNewChat: () -> Unit,
 ) {
     if (hostsSheetOpen) {
         HostsSheet(
@@ -286,14 +259,6 @@ internal fun HomePairedSheets(
             onOpenPairing = callbacks.onOpenPairing,
             onOpenHostSignIn = callbacks.onOpenHostSignIn,
             onDismiss = onDismissHosts,
-        )
-    }
-
-    if (newChatPickerOpen) {
-        NewChatHostSheet(
-            hosts = fullAccessHosts,
-            onPick = { core -> callbacks.onOpenNewChat(core, null) },
-            onDismiss = onDismissNewChat,
         )
     }
 }

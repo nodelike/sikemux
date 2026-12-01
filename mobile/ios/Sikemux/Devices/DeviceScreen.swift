@@ -41,26 +41,12 @@ private struct DeviceStandalone: View {
                         onPick: view.flatMap { DeviceBody.pickable($0, device: device) ? { picking = true } : nil })
                 },
                 end: {
-                    if let view, !status.unpaired {
-                        let scope = view.project(id: device?.project)
+                    if view != nil, !status.unpaired {
                         if status.online && !searching && tab != .artifacts {
                             IconButton(icon: Icons.search, label: "Search chats") {
                                 Haptics.tap()
                                 searching = true
                             }
-                        }
-                        if device?.access == .full && status.online {
-                            Button {
-                                Haptics.tap()
-                                Router.shared.push(.newChat(core: core, project: scope?.id))
-                            } label: {
-                                IconView(icon: Icons.plus, size: 20)
-                                    .foregroundStyle(palette.ink)
-                                    .frame(width: 44, height: 44)
-                                    .contentShape(Circle())
-                            }
-                            .buttonStyle(PressFade())
-                            .accessibilityLabel("New chat")
                         }
                     }
                     if device != nil { IconButton(icon: Icons.more, label: "Options") { options = true } }
@@ -177,6 +163,7 @@ struct DeviceBody: View {
         HomeTabDeck(
             tab: $tab,
             openAsksCount: calling,
+            onNewChat: device?.access == .full ? { Router.shared.push(.newChat(core: core, project: scope?.id)) } : nil,
             agents: { isAgents in
                 ScrollView(showsIndicators: false) {
                     VStack(spacing: 0) {

@@ -160,7 +160,6 @@ internal fun OverlayRoute(
     val hostCore =
         when (currentRoute) {
             is Route.Chat -> currentRoute.core
-            is Route.NewChat -> currentRoute.core
             is Route.Call -> currentRoute.core
             is Route.Artifact -> currentRoute.core
             is Route.Pairing -> currentRoute.core

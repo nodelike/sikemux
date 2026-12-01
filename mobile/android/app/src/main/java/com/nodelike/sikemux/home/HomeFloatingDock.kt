@@ -1,6 +1,9 @@
 package com.nodelike.sikemux.home
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -10,6 +13,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -27,6 +31,7 @@ import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.pager.HorizontalPager
@@ -35,6 +40,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -46,6 +52,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -57,11 +64,13 @@ import com.nodelike.sikemux.design.LocalBottomBarClearance
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxMotion
 import com.nodelike.sikemux.design.SikemuxTheme
+import com.nodelike.sikemux.design.mixedWith
 import com.nodelike.sikemux.haptics.LocalHaptics
 
 private val DOCK_HEIGHT = 60.dp
+private val DOCK_ORB_GAP = 10.dp
 private val DOCK_MAX_WIDTH = 360.dp
-private val DOCK_HORIZONTAL_INSET = 20.dp
+private val DOCK_HORIZONTAL_INSET = 16.dp
 private val DOCK_BOTTOM_MARGIN = 8.dp
 private val DOCK_SCRIM_TOP_FADE = 24.dp
 private val DOCK_INNER_PADDING = 5.dp
@@ -73,6 +82,7 @@ internal fun HomeTabDeck(
     openAsksCount: Int,
     onSelectTab: (HomeTab) -> Unit,
     modifier: Modifier = Modifier,
+    onNewChat: (() -> Unit)? = null,
     pageContent: @Composable (HomeTab) -> Unit,
 ) {
     val density = LocalDensity.current
@@ -112,6 +122,7 @@ internal fun HomeTabDeck(
                 openAsksCount = openAsksCount,
                 indicatorPosition = { pagerState.currentPage + pagerState.currentPageOffsetFraction },
                 onSelect = onSelectTab,
+                onNewChat = onNewChat,
             )
         }
     }
@@ -124,6 +135,7 @@ fun HomeFloatingDock(
     indicatorPosition: () -> Float,
     onSelect: (HomeTab) -> Unit,
     modifier: Modifier = Modifier,
+    onNewChat: (() -> Unit)? = null,
 ) {
     val palette = SikemuxTheme.palette
     val haptics = LocalHaptics.current
@@ -153,54 +165,142 @@ fun HomeFloatingDock(
                     bottom = DOCK_BOTTOM_MARGIN,
                 ),
     ) {
-        BoxWithConstraints(
-            modifier =
-                Modifier
-                    .widthIn(max = DOCK_MAX_WIDTH)
-                    .fillMaxWidth()
-                    .height(DOCK_HEIGHT)
-                    .shadow(
-                        elevation = 14.dp,
-                        shape = CircleShape,
-                        ambientColor = Color.Black.copy(alpha = 0.45f),
-                        spotColor = Color.Black.copy(alpha = 0.65f),
-                    )
-                    .clip(CircleShape)
-                    .background(pillSurface)
-                    .border(1.dp, pillBorder, CircleShape)
-                    .padding(DOCK_INNER_PADDING),
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(DOCK_ORB_GAP),
+            modifier = Modifier.widthIn(max = DOCK_MAX_WIDTH).fillMaxWidth(),
         ) {
-            val segmentWidth = maxWidth / tabCount
-            Box(
+            BoxWithConstraints(
                 modifier =
                     Modifier
-                        .graphicsLayer {
-                            val clamped = indicatorPosition().coerceIn(0f, (tabCount - 1).toFloat())
-                            translationX = clamped * segmentWidth.toPx()
-                        }
-                        .width(segmentWidth)
-                        .fillMaxHeight()
+                        .weight(1f)
+                        .height(DOCK_HEIGHT)
+                        .shadow(
+                            elevation = 14.dp,
+                            shape = CircleShape,
+                            ambientColor = Color.Black.copy(alpha = if (palette.isLight) 0.16f else 0.45f),
+                            spotColor = Color.Black.copy(alpha = if (palette.isLight) 0.22f else 0.65f),
+                        )
                         .clip(CircleShape)
-                        .background(palette.active),
-            )
+                        .background(pillSurface)
+                        .border(1.dp, pillBorder, CircleShape)
+                        .padding(DOCK_INNER_PADDING),
+            ) {
+                val segmentWidth = maxWidth / tabCount
+                Box(
+                    modifier =
+                        Modifier
+                            .graphicsLayer {
+                                val clamped = indicatorPosition().coerceIn(0f, (tabCount - 1).toFloat())
+                                translationX = clamped * segmentWidth.toPx()
+                            }
+                            .width(segmentWidth)
+                            .fillMaxHeight()
+                            .clip(CircleShape)
+                            .background(palette.active),
+                )
 
-            Row(modifier = Modifier.fillMaxSize()) {
-                HomeTab.entries.forEach { tab ->
-                    val isSelected = tab == selectedTab
-                    DockTabItem(
-                        tab = tab,
-                        selected = isSelected,
-                        badgeCount = if (tab == HomeTab.Asks) openAsksCount else 0,
-                        badgeRingColor = palette.raised,
-                        onClick = {
-                            if (!isSelected) haptics.tabSwitch()
-                            onSelect(tab)
-                        },
-                        modifier = Modifier.weight(1f).fillMaxHeight(),
-                    )
+                Row(modifier = Modifier.fillMaxSize()) {
+                    HomeTab.entries.forEach { tab ->
+                        val isSelected = tab == selectedTab
+                        DockTabItem(
+                            tab = tab,
+                            selected = isSelected,
+                            badgeCount = if (tab == HomeTab.Asks) openAsksCount else 0,
+                            badgeRingColor = palette.raised,
+                            onClick = {
+                                if (!isSelected) haptics.tabSwitch()
+                                onSelect(tab)
+                            },
+                            modifier = Modifier.weight(1f).fillMaxHeight(),
+                        )
+                    }
                 }
             }
+
+            if (onNewChat != null) {
+                NewChatOrb(
+                    onClick = {
+                        haptics.select()
+                        onNewChat()
+                    },
+                )
+            }
         }
+    }
+}
+
+@Composable
+private fun NewChatOrb(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val palette = SikemuxTheme.palette
+    val reduced = SikemuxTheme.reducedMotion
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (pressed && !reduced) 0.92f else 1f,
+        animationSpec = if (reduced) snap() else spring(dampingRatio = 0.72f, stiffness = 700f),
+        label = "new-chat-orb-scale",
+    )
+    val pressAlpha by animateFloatAsState(
+        targetValue = if (pressed) 0.84f else 1f,
+        animationSpec = tween(if (reduced) 0 else 110),
+        label = "new-chat-orb-alpha",
+    )
+    val orbBrush =
+        remember(palette.isLight, palette.raised, palette.ground, palette.ink) {
+            if (palette.isLight) {
+                Brush.verticalGradient(
+                    listOf(
+                        palette.raised.copy(alpha = 0.98f),
+                        palette.raised.mixedWith(palette.ground, 0.7f).copy(alpha = 0.96f),
+                    ),
+                )
+            } else {
+                Brush.verticalGradient(
+                    listOf(
+                        palette.raised.mixedWith(palette.ink, 0.92f).copy(alpha = 0.96f),
+                        palette.raised.copy(alpha = 0.94f),
+                    ),
+                )
+            }
+        }
+    val orbBorder = if (palette.isLight) palette.borderStrong else Color.White.copy(alpha = 0.16f)
+
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier =
+            modifier
+                .size(DOCK_HEIGHT)
+                .graphicsLayer {
+                    scaleX = scale
+                    scaleY = scale
+                    alpha = pressAlpha
+                }
+                .shadow(
+                    elevation = 14.dp,
+                    shape = CircleShape,
+                    ambientColor = Color.Black.copy(alpha = if (palette.isLight) 0.16f else 0.45f),
+                    spotColor = Color.Black.copy(alpha = if (palette.isLight) 0.22f else 0.65f),
+                )
+                .clip(CircleShape)
+                .background(orbBrush)
+                .border(1.dp, orbBorder, CircleShape)
+                .clickable(
+                    role = Role.Button,
+                    interactionSource = interactionSource,
+                    indication = null,
+                    onClick = onClick,
+                )
+                .semantics { contentDescription = "New chat" },
+    ) {
+        BrandMark(
+            vector = PhoneIcons.Plus,
+            size = 22.dp,
+            tint = palette.ink,
+        )
     }
 }
 
@@ -215,6 +315,7 @@ private fun DockTabItem(
 ) {
     val palette = SikemuxTheme.palette
     val typography = SikemuxTheme.typography
+    val itemColor = if (selected) palette.accent else palette.tertiary
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically),
@@ -233,7 +334,7 @@ private fun DockTabItem(
             BrandMark(
                 vector = tab.icon(),
                 size = 19.dp,
-                tint = if (selected) palette.ink else palette.tertiary,
+                tint = itemColor,
             )
             if (badgeCount > 0) {
                 AsksCountBadge(
@@ -246,7 +347,7 @@ private fun DockTabItem(
         Text(
             text = tab.label,
             style = typography.ui(10f, if (selected) FontWeight.SemiBold else FontWeight.Medium),
-            color = if (selected) palette.ink else palette.tertiary,
+            color = itemColor,
             maxLines = 1,
             softWrap = false,
             overflow = TextOverflow.Ellipsis,

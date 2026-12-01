@@ -7,19 +7,66 @@ import SwiftUI
     return launcher.label.hasPrefix(prefix) ? String(launcher.label.dropFirst(prefix.count)) : launcher.label
 }
 
+/// Persists the last host used for New Chat so 1-tap launch from Home opens directly on it.
+enum LastNewChatHost {
+    private static let key = "lastNewChatHostCore"
+
+    static var current: String? {
+        guard let stored = UserDefaults.standard.string(forKey: key), !stored.isEmpty else { return nil }
+        return stored
+    }
+
+    static func remember(_ core: String) {
+        guard !core.isEmpty else { return }
+        UserDefaults.standard.set(core, forKey: key)
+    }
+
+    @MainActor static func resolve(selectedCore: String?, devices: [PairedDevice]) -> String? {
+        let full = devices.filter { $0.access == .full }
+        guard !full.isEmpty else { return nil }
+        if let selectedCore, full.contains(where: { $0.core == selectedCore }) {
+            return selectedCore
+        }
+        let isOnline: (PairedDevice) -> Bool = { device in
+            let live = Hub.shared.live(device.core)
+            let status = HostStatus(live, device: device)
+            return status.online || (status.stale && live.quietReconnect)
+        }
+        if let last = current, let match = full.first(where: { $0.core == last && isOnline($0) }) {
+            return match.core
+        }
+        if let online = full.first(where: isOnline) {
+            return online.core
+        }
+        return full[0].core
+    }
+}
+
 /// A new chat: the agent and project it starts with, and its first message.
 struct NewChatScreen: View {
     let core: String
     var project: String?
     var launcher: String?
 
+    @State private var activeCore: String
+
+    init(core: String, project: String? = nil, launcher: String? = nil) {
+        self.core = core
+        self.project = project
+        self.launcher = launcher
+        _activeCore = State(initialValue: core)
+    }
+
     var body: some View {
-        NewChatContent(core: core, projectId: project, launcherId: launcher).watching(core)
+        HostScoped(core: activeCore) {
+            NewChatContent(core: $activeCore, projectId: project, launcherId: launcher)
+        }
+        .watching(activeCore)
     }
 }
 
 private struct NewChatContent: View {
-    enum SheetShown { case model, project, settings, attach }
+    enum SheetShown { case model, project, host, settings, attach }
 
     /// What the screen held when it was left, so coming back to it finds it as it was.
     struct Kept: Codable {
@@ -42,7 +89,7 @@ private struct NewChatContent: View {
     private static let idle = String(localized: "Ask about this project, / for commands, $ for skills")
 
     @Environment(\.palette) private var palette
-    let core: String
+    @Binding var core: String
     @State var projectId: String?
     @State var launcherId: String?
     @State private var chosenMode: PermissionMode?
@@ -188,7 +235,7 @@ private struct NewChatContent: View {
             }
         }
         .onAppear(perform: restore)
-        .task(id: [launcher?.id, project?.id, live.isOpen ? "open" : nil]) {
+        .task(id: [core, launcher?.id, project?.id, live.isOpen ? "open" : nil]) {
             smartPick = nil
             guard let launcher, let project, let connection = live.connection else { return }
             do {
@@ -198,7 +245,7 @@ private struct NewChatContent: View {
                 print("sikemux: could not read the smart pick: \(Sikemux.problem(error))")
             }
         }
-        .task(id: [launcher?.provider, project?.id, live.isOpen ? "open" : nil]) {
+        .task(id: [core, launcher?.provider, project?.id, live.isOpen ? "open" : nil]) {
             routes = []
             guard let launcher, let project, let connection = live.connection else { return }
             do {
@@ -233,6 +280,15 @@ private struct NewChatContent: View {
                 sheet = nil
             }
         }
+        .sheet(shown: Binding(get: { sheet == .host }, set: { if !$0 { sheet = nil } })) {
+            NewChatHostPicker(
+                devices: fullAccessDevices, accountHosts: AccountHosts.shared.hosts, selectedCore: core
+            ) { nextCore in
+                switchHost(to: nextCore)
+                sheet = nil
+            }
+        }
+        .watchingHosts(sheet == .host ? fullAccessDevices.map(\.core) : [])
     }
 
     @ViewBuilder
@@ -343,7 +399,9 @@ private struct NewChatContent: View {
                     box.strokeBorder(focused ? palette.borderSelected : palette.border, lineWidth: 1)
                 }
             }
-            if let project { place(project, worktree: worktree, starting: starting) }
+            if project != nil || canSwitchHost {
+                place(project, worktree: worktree, starting: starting)
+            }
         }
         .padding(.horizontal, 10)
         .padding(.top, 8)
@@ -352,33 +410,56 @@ private struct NewChatContent: View {
 
     /// Where the chat will run, picked from the line under the box as on the Mac's new chat: the host, then the
     /// project with its chevron, and the worktree switch at the right.
-    private func place(_ project: ProjectInfo, worktree: Bool, starting: Bool) -> some View {
+    private func place(_ project: ProjectInfo?, worktree: Bool, starting: Bool) -> some View {
         HStack(spacing: 4) {
-            HStack(spacing: 6) {
-                IconView(icon: Icons.laptop, size: 12).foregroundStyle(palette.tertiary)
-                Text(hostName).font(Theme.ui(12)).foregroundStyle(palette.tertiary).lineLimit(1)
-            }
-            .padding(.horizontal, 4)
-            .layoutPriority(-1)
-            Text("/").font(Theme.ui(13)).foregroundStyle(palette.borderStrong).accessibilityHidden(true)
-            Button {
-                sheet = .project
-            } label: {
+            if canSwitchHost {
+                Button {
+                    Haptics.select()
+                    sheet = .host
+                } label: {
+                    HStack(spacing: 6) {
+                        IconView(icon: currentHostKind.icon, size: 12).foregroundStyle(palette.host)
+                        Text(hostName).font(Theme.ui(12, .medium)).foregroundStyle(palette.ink).lineLimit(1)
+                        IconView(icon: Icons.chevron, size: 10).foregroundStyle(palette.inkFaint).rotationEffect(
+                            .degrees(90))
+                    }
+                    .padding(.horizontal, 4)
+                    .frame(minHeight: 32)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(PressFade())
+                .disabled(started != nil)
+                .accessibilityLabel("Host, \(hostName)")
+                .layoutPriority(-1)
+            } else {
                 HStack(spacing: 6) {
-                    IconView(icon: Icons.folder, size: 12).foregroundStyle(palette.live)
-                    Text(project.name).font(Theme.ui(12, .medium)).foregroundStyle(palette.ink).lineLimit(1)
-                    IconView(icon: Icons.chevron, size: 10).foregroundStyle(palette.inkFaint).rotationEffect(
-                        .degrees(90))
+                    IconView(icon: currentHostKind.icon, size: 12).foregroundStyle(palette.tertiary)
+                    Text(hostName).font(Theme.ui(12)).foregroundStyle(palette.tertiary).lineLimit(1)
                 }
                 .padding(.horizontal, 4)
-                .frame(minHeight: 32)
-                .contentShape(Rectangle())
+                .layoutPriority(-1)
             }
-            .buttonStyle(PressFade())
-            .disabled(started != nil)
-            .accessibilityLabel("Project, \(project.name)")
+            if let project {
+                Text("/").font(Theme.ui(13)).foregroundStyle(palette.borderStrong).accessibilityHidden(true)
+                Button {
+                    sheet = .project
+                } label: {
+                    HStack(spacing: 6) {
+                        IconView(icon: Icons.folder, size: 12).foregroundStyle(palette.live)
+                        Text(project.name).font(Theme.ui(12, .medium)).foregroundStyle(palette.ink).lineLimit(1)
+                        IconView(icon: Icons.chevron, size: 10).foregroundStyle(palette.inkFaint).rotationEffect(
+                            .degrees(90))
+                    }
+                    .padding(.horizontal, 4)
+                    .frame(minHeight: 32)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(PressFade())
+                .disabled(started != nil)
+                .accessibilityLabel("Project, \(project.name)")
+            }
             Spacer(minLength: 4)
-            if project.git != nil {
+            if let project, project.git != nil {
                 WorktreeSwitch(on: worktree || inWorktree, disabled: starting || inWorktree) {
                     flipWorktree(project, worktree)
                 }
@@ -388,7 +469,42 @@ private struct NewChatContent: View {
         .padding(.horizontal, 8)
     }
 
-    private var hostName: String { Hub.shared.device(core)?.displayName ?? String(localized: "the host") }
+    private var fullAccessDevices: [PairedDevice] {
+        Hub.shared.devices.filter { $0.access == .full }
+    }
+
+    private var canSwitchHost: Bool {
+        fullAccessDevices.count > 1
+    }
+
+    private var hostName: String {
+        if let onAccount = AccountHosts.shared.hosts.first(where: { $0.key == core }), !onAccount.name.isEmpty {
+            return onAccount.name
+        }
+        return Hub.shared.device(core)?.displayName ?? String(localized: "the host")
+    }
+
+    private var currentHostKind: HostKind {
+        let live = Hub.shared.live(core)
+        let device = Hub.shared.device(core)
+        return resolveHostKind(viewKind: live.view?.hostKind, infoKind: live.host?.kind, savedKind: device?.hostKind)
+    }
+
+    private func switchHost(to nextCore: String) {
+        guard nextCore != core else { return }
+        if written { DraftStore.clear(keptKey) }
+        LastNewChatHost.remember(nextCore)
+        projectId = nil
+        launcherId = nil
+        chosenMode = nil
+        chosenConfig = [:]
+        routes = []
+        routed = nil
+        flipped = nil
+        smartPick = nil
+        problem = nil
+        core = nextCore
+    }
 
     private var written: Bool {
         !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty || !chips.isEmpty
@@ -579,6 +695,7 @@ private struct NewChatContent: View {
                     return
                 }
                 ChatSession.of(core: core, agentId: agentId).sendWhenAttached(text, sent)
+                LastNewChatHost.remember(core)
                 let taken = sent.compactMap(\.stashId) + chips.map(\.id)
                 if !taken.isEmpty { Task { await StashStore.shared.take(taken) } }
                 chips = []
@@ -644,6 +761,85 @@ private struct AccountPicker: View {
             .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(palette.raised))
             .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(palette.border, lineWidth: 1))
+        }
+    }
+}
+
+private struct NewChatHostPicker: View {
+    @Environment(\.palette) private var palette
+    let devices: [PairedDevice]
+    let accountHosts: [WireDevice]
+    let selectedCore: String
+    let onPick: (String) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            SheetLabel("Host")
+            VStack(spacing: 0) {
+                ForEach(Array(devices.enumerated()), id: \.element.core) { index, device in
+                    let onAccount = accountHosts.first { $0.key == device.core }
+                    let label = onAccount.map(\.name).flatMap { $0.isEmpty ? nil : $0 } ?? device.displayName
+                    let live = Hub.shared.live(device.core)
+                    let status = HostStatus(live, device: device)
+                    let showOnline = status.online || (status.stale && live.quietReconnect)
+                    let connecting = !showOnline && status.connecting && status.problem == nil
+                    let active = showOnline || connecting
+                    let selected = device.core == selectedCore
+                    let hostKind = resolveHostKind(
+                        viewKind: live.view?.hostKind, infoKind: live.host?.kind, savedKind: device.hostKind)
+                    let sub =
+                        showOnline
+                        ? (status.facts.isEmpty ? String(localized: "Online") : status.facts) : status.line
+
+                    Button {
+                        Haptics.select()
+                        onPick(device.core)
+                    } label: {
+                        HStack(spacing: 12) {
+                            IconView(icon: hostKind.icon, size: 21)
+                                .foregroundStyle(active ? palette.host : palette.tertiary)
+                                .frame(width: 28, height: 28)
+                                .overlay(alignment: .bottomTrailing) {
+                                    Circle()
+                                        .fill(showOnline ? palette.live : connecting ? palette.warn : palette.danger)
+                                        .overlay(Circle().strokeBorder(palette.raised, lineWidth: 2))
+                                        .frame(width: 9, height: 9)
+                                        .offset(x: 2, y: 0)
+                                }
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(label)
+                                    .font(Theme.ui(15.5, .medium))
+                                    .foregroundStyle(active || selected ? palette.ink : palette.tertiary)
+                                    .lineLimit(1)
+                                Text(sub)
+                                    .font(Theme.ui(12))
+                                    .foregroundStyle(palette.tertiary)
+                                    .lineLimit(1)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            if selected {
+                                IconView(icon: Icons.check, size: 17).foregroundStyle(palette.accent)
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .frame(minHeight: 56)
+                        .background(selected ? palette.active : .clear)
+                        .opacity(active || selected ? 1 : 0.65)
+                        .overlay(alignment: .top) {
+                            if index > 0 { Rectangle().fill(palette.border).frame(height: 1) }
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(PressFade())
+                    .accessibilityAddTraits(selected ? [.isSelected, .isButton] : .isButton)
+                }
+            }
+            .background(RoundedRectangle(cornerRadius: Radius.card, style: .continuous).fill(palette.raised))
+            .clipShape(RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: Radius.card, style: .continuous).strokeBorder(
+                    palette.border, lineWidth: 1))
         }
     }
 }

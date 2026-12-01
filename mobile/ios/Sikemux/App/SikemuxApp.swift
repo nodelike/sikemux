@@ -135,7 +135,7 @@ struct ScreenFor: View {
         case .artifact(let core, let id, let title):
             HostScoped(core: core) { ArtifactScreen(core: core, id: id, initialTitle: title) }
         case .newChat(let core, let project, let launcher):
-            HostScoped(core: core) { NewChatScreen(core: core, project: project, launcher: launcher) }
+            NewChatScreen(core: core, project: project, launcher: launcher)
         case .pairing(let core): HostScoped(core: core) { PairingScreen(core: core) }
         case .hostSignIn: HostSignInScreen()
         case .deleteAccount: DeleteAccountScreen()

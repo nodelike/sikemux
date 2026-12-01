@@ -24,9 +24,12 @@ import com.nodelike.sikemux.core.DeviceAccess
 import com.nodelike.sikemux.core.HostJoins
 import com.nodelike.sikemux.core.HostSnapshot
 import com.nodelike.sikemux.core.Hub
+import com.nodelike.sikemux.core.LastNewChatHostStore
+import com.nodelike.sikemux.core.NewChatHostCandidate
 import com.nodelike.sikemux.core.PairedBackdrop
 import com.nodelike.sikemux.core.PairedDevice
 import com.nodelike.sikemux.core.ProjectInfo
+import com.nodelike.sikemux.core.resolveDefaultNewChatCore
 import com.nodelike.sikemux.core.summarizeHostStatus
 import com.nodelike.sikemux.design.PaneBackdrop
 import com.nodelike.sikemux.design.SikemuxPalette
@@ -60,6 +63,7 @@ fun HomeScreen(
     val snapshots by hub.snapshots.collectAsState()
 
     val foldedStore = remember(context) { FoldedGroupsStore.create(context) }
+    val lastHostStore = remember(context) { LastNewChatHostStore(context) }
     val toast = remember(scope) { AwayToastController(scope) }
 
     val devices = pairedState.devices
@@ -111,6 +115,7 @@ fun HomeScreen(
         hub = hub,
         hostJoins = hostJoins,
         foldedStore = foldedStore,
+        lastHostStore = lastHostStore,
         toast = toast,
         updateState = updateState,
         dismissedUpdateVersionCode = dismissedUpdateVersionCode,
@@ -133,6 +138,7 @@ private fun HomePairedContent(
     hub: Hub,
     hostJoins: HostJoins?,
     foldedStore: FoldedGroupsStore,
+    lastHostStore: LastNewChatHostStore,
     toast: AwayToastController,
     updateState: UpdateState,
     dismissedUpdateVersionCode: Int,
@@ -158,7 +164,6 @@ private fun HomePairedContent(
     var searchingCore by remember { mutableStateOf<String?>(null) }
     var hostsSheetOpen by remember { mutableStateOf(false) }
     var manageHostCore by remember { mutableStateOf<String?>(null) }
-    var newChatPickerOpen by remember { mutableStateOf(false) }
 
     val activeEntry = selectedCore?.let { c -> hostEntries.firstOrNull { it.core == c } }
     val activePalette = rememberActiveHostPalette(activeEntry)
@@ -182,17 +187,7 @@ private fun HomePairedContent(
                     singleHost = singleHost,
                     activeEntry = activeEntry,
                     searching = searchingCore != null && searchingCore == selectedCore,
-                    showNewChatAll = selectedCore == null && fullAccessHosts.isNotEmpty(),
                     onSearch = { if (selectedCore != null) searchingCore = selectedCore },
-                    onNewChatSingle = { entry -> callbacks.onOpenNewChat(entry.core, entry.device.project) },
-                    onNewChatAll = {
-                        val directCore = pickDirectNewChatCore(fullAccessHosts)
-                        if (directCore != null) {
-                            callbacks.onOpenNewChat(directCore, null)
-                        } else {
-                            newChatPickerOpen = true
-                        }
-                    },
                     onOpenHosts = {
                         manageHostCore = null
                         hostsSheetOpen = true
@@ -229,6 +224,30 @@ private fun HomePairedContent(
                             .padding(horizontal = SikemuxSpace.s4, vertical = SikemuxSpace.s1),
                 )
 
+                val onNewChatAll: (() -> Unit)? =
+                    if (fullAccessHosts.isNotEmpty()) {
+                        {
+                            val targetCore =
+                                resolveDefaultNewChatCore(
+                                    selectedCore = null,
+                                    lastUsedCore = lastHostStore.get(),
+                                    hosts =
+                                        fullAccessHosts.map {
+                                            NewChatHostCandidate(
+                                                core = it.core,
+                                                fullAccess = true,
+                                                online = it.showOnline,
+                                            )
+                                        },
+                                )
+                            if (targetCore != null) {
+                                callbacks.onOpenNewChat(targetCore, null)
+                            }
+                        }
+                    } else {
+                        null
+                    }
+
                 HomePanesContainer(
                     hostEntries = hostEntries,
                     selectedCore = selectedCore,
@@ -242,8 +261,9 @@ private fun HomePairedContent(
                     foldedStore = foldedStore,
                     toast = toast,
                     initialTab = initialTab,
-                    backEnabled = backEnabled && !hostsSheetOpen && !newChatPickerOpen,
+                    backEnabled = backEnabled && !hostsSheetOpen,
                     callbacks = callbacks,
+                    onNewChatAll = onNewChatAll,
                     onCloseSearch = { searchingCore = null },
                     asksTabContent = asksTabContent,
                     artifactsTabContent = artifactsTabContent,
@@ -254,9 +274,7 @@ private fun HomePairedContent(
 
         HomePairedSheets(
             hostsSheetOpen = hostsSheetOpen,
-            newChatPickerOpen = newChatPickerOpen,
             hostEntries = hostEntries,
-            fullAccessHosts = fullAccessHosts,
             accountState = accountState,
             selectedCore = selectedCore,
             manageHostCore = manageHostCore,
@@ -268,7 +286,6 @@ private fun HomePairedContent(
                 hostsSheetOpen = false
                 manageHostCore = null
             },
-            onDismissNewChat = { newChatPickerOpen = false },
         )
     }
 }
@@ -366,13 +383,4 @@ private fun shouldRenderBackdrop(
 ): Boolean {
     if (activeEntry == null) return false
     return backdrop == null || backdrop.texture || backdrop.image != null
-}
-
-private fun pickDirectNewChatCore(fullAccessHosts: List<UnifiedHostEntry>): String? {
-    val onlineFull = fullAccessHosts.filter { it.showOnline }
-    return when {
-        onlineFull.size == 1 -> onlineFull.first().core
-        fullAccessHosts.size == 1 -> fullAccessHosts.first().core
-        else -> null
-    }
 }

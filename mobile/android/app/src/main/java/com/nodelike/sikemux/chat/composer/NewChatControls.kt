@@ -34,6 +34,7 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -238,12 +239,30 @@ internal fun NewChatStartButton(
 internal fun NewChatPlace(
     state: NewChatState,
     hostName: String,
-    project: ProjectInfo,
+    hostIcon: ImageVector,
+    project: ProjectInfo?,
+    onHost: (() -> Unit)?,
     onProject: () -> Unit,
 ) {
     val palette = SikemuxTheme.palette
     val typography = SikemuxTheme.typography
     val haptics = LocalHaptics.current
+    val hostTapModifier =
+        if (onHost != null) {
+            Modifier
+                .heightIn(min = 32.dp)
+                .combinedClickable(
+                    enabled = state.started == null,
+                    role = Role.Button,
+                    onClick = {
+                        haptics.select()
+                        onHost()
+                    },
+                )
+                .semantics { contentDescription = "Host, $hostName" }
+        } else {
+            Modifier
+        }
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s1),
@@ -252,47 +271,52 @@ internal fun NewChatPlace(
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s1h),
-            modifier = Modifier.weight(1f, fill = false).padding(horizontal = SikemuxSpace.s1),
+            modifier = Modifier.weight(1f, fill = false).then(hostTapModifier).padding(horizontal = SikemuxSpace.s1),
         ) {
-            BrandMark(PhoneIcons.Laptop, size = 12.dp, tint = palette.tertiary)
+            BrandMark(hostIcon, size = 12.dp, tint = if (onHost != null) palette.host else palette.tertiary)
             Text(
                 hostName,
-                style = typography.ui(12f),
-                color = palette.tertiary,
+                style = if (onHost != null) typography.ui(12f, FontWeight.Medium) else typography.ui(12f),
+                color = if (onHost != null) palette.ink else palette.tertiary,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
+            if (onHost != null) {
+                BrandMark(PhoneIcons.Chevron, size = 10.dp, tint = palette.inkFaint, modifier = Modifier.rotate(90f))
+            }
         }
-        Text("/", style = typography.ui(13f), color = palette.borderStrong)
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s1h),
-            modifier =
-                Modifier
-                    .heightIn(min = 32.dp)
-                    .combinedClickable(
-                        enabled = state.started == null,
-                        role = Role.Button,
-                        onClick = {
-                            haptics.select()
-                            onProject()
-                        },
-                    )
-                    .semantics { contentDescription = "Project, ${project.name}" }
-                    .padding(horizontal = SikemuxSpace.s1),
-        ) {
-            BrandMark(PhoneIcons.Folder, size = 12.dp, tint = palette.live)
-            Text(
-                project.name,
-                style = typography.ui(12f, FontWeight.Medium),
-                color = palette.ink,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            BrandMark(PhoneIcons.Chevron, size = 10.dp, tint = palette.inkFaint, modifier = Modifier.rotate(90f))
+        if (project != null) {
+            Text("/", style = typography.ui(13f), color = palette.borderStrong)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s1h),
+                modifier =
+                    Modifier
+                        .heightIn(min = 32.dp)
+                        .combinedClickable(
+                            enabled = state.started == null,
+                            role = Role.Button,
+                            onClick = {
+                                haptics.select()
+                                onProject()
+                            },
+                        )
+                        .semantics { contentDescription = "Project, ${project.name}" }
+                        .padding(horizontal = SikemuxSpace.s1),
+            ) {
+                BrandMark(PhoneIcons.Folder, size = 12.dp, tint = palette.live)
+                Text(
+                    project.name,
+                    style = typography.ui(12f, FontWeight.Medium),
+                    color = palette.ink,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                BrandMark(PhoneIcons.Chevron, size = 10.dp, tint = palette.inkFaint, modifier = Modifier.rotate(90f))
+            }
         }
         Spacer(Modifier.weight(1f))
-        if (project.git != null) {
+        if (project?.git != null) {
             Text("Worktree", style = typography.ui(12f), color = palette.tertiary)
             SikemuxSwitch(
                 checked = state.worktree(project) || state.inWorktree,

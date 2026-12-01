@@ -11,7 +11,6 @@ struct HomeScreen: View {
     @State private var hostsShown = false
     @State private var manageHost: PairedDevice?
     @State private var accountShown = false
-    @State private var newChatPickShown = false
 
     private func selectCore(_ core: String?) {
         selectedCore = core
@@ -127,12 +126,6 @@ struct HomeScreen: View {
                         manageHost = nil
                     })
             }
-            .sheet(shown: $newChatPickShown) {
-                NewChatHostSheet(
-                    devices: fullAccess, accountHosts: accountHosts.hosts,
-                    onPick: { Router.shared.push(.newChat(core: $0)) },
-                    onClose: { newChatPickShown = false })
-            }
             .accountSheet(shown: $accountShown)
         }
     }
@@ -148,18 +141,6 @@ struct HomeScreen: View {
                     .foregroundStyle(palette.ink)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .accessibilityAddTraits(.isHeader)
-                if !fullAccess.isEmpty {
-                    Button {
-                        startNewChatInAll(fullAccess)
-                    } label: {
-                        IconView(icon: Icons.plus, size: 20)
-                            .foregroundStyle(palette.ink)
-                            .frame(width: 42, height: 44)
-                            .contentShape(Circle())
-                    }
-                    .buttonStyle(PressFade())
-                    .accessibilityLabel("New chat")
-                }
                 Button {
                     accountShown = true
                 } label: {
@@ -185,22 +166,15 @@ struct HomeScreen: View {
                 })
 
             UnifiedHome(
-                devices: devices, accountHosts: accountHosts.hosts, unpaired: unpaired)
+                devices: devices, accountHosts: accountHosts.hosts, unpaired: unpaired,
+                onNewChat: fullAccess.isEmpty ? nil : { startNewChatInAll(fullAccess) })
         }
     }
 
     private func startNewChatInAll(_ fullAccess: [PairedDevice]) {
-        Haptics.tap()
-        let onlineFull = fullAccess.filter { Hub.shared.live($0.core).isOpen }
-        if onlineFull.count == 1 {
-            Router.shared.push(.newChat(core: onlineFull[0].core))
-            return
+        if let target = LastNewChatHost.resolve(selectedCore: nil, devices: fullAccess) {
+            Router.shared.push(.newChat(core: target))
         }
-        if fullAccess.count == 1 {
-            Router.shared.push(.newChat(core: fullAccess[0].core))
-            return
-        }
-        newChatPickShown = true
     }
 }
 
@@ -230,7 +204,6 @@ private struct ScopedHostHome: View {
         let showOnline = status.online || (status.stale && live.quietReconnect)
         let connecting = !showOnline && status.connecting && status.problem == nil
         let view = live.view
-        let scope = view?.project(id: device?.project)
         let hostName =
             onAccount.map(\.name).flatMap { $0.isEmpty ? nil : $0 } ?? device?.displayName ?? String(localized: "Host")
         let many = devices.count + unpaired.count > 1
@@ -263,19 +236,6 @@ private struct ScopedHostHome: View {
                             Haptics.tap()
                             searching = true
                         }
-                    }
-                    if view != nil && device?.access == .full && status.online {
-                        Button {
-                            Haptics.tap()
-                            Router.shared.push(.newChat(core: core, project: scope?.id))
-                        } label: {
-                            IconView(icon: Icons.plus, size: 20)
-                                .foregroundStyle(palette.ink)
-                                .frame(width: 42, height: 44)
-                                .contentShape(Circle())
-                        }
-                        .buttonStyle(PressFade())
-                        .accessibilityLabel("New chat")
                     }
                     if !many {
                         IconButton(icon: Icons.more, label: "Manage hosts") {

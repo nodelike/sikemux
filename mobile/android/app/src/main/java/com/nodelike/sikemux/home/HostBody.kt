@@ -258,10 +258,17 @@ private fun HostBodyPager(
     modifier: Modifier = Modifier,
 ) {
     val emptyAgents = if (projectScope != null) "No agents in ${projectScope.name}." else "No agents running."
+    val onNewChat: (() -> Unit)? =
+        if (entry.full) {
+            { callbacks.onOpenNewChat(entry.core, entry.device.project) }
+        } else {
+            null
+        }
     HomeTabDeck(
         pagerState = pagerState,
         openAsksCount = openAsksCount,
         onSelectTab = onSelectTab,
+        onNewChat = onNewChat,
         modifier = modifier,
     ) { tab ->
         when (tab) {

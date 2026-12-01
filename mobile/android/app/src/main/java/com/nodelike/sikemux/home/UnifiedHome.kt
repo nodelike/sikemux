@@ -50,6 +50,7 @@ fun UnifiedHome(
     modifier: Modifier = Modifier,
     initialTab: HomeTab = HomeTab.Agents,
     backEnabled: Boolean = true,
+    onNewChat: (() -> Unit)? = null,
     asksTabContent: (@Composable (hosts: List<UnifiedHostEntry>) -> Unit)? = null,
     artifactsTabContent: (@Composable (hosts: List<UnifiedHostEntry>) -> Unit)? = null,
 ) {
@@ -112,6 +113,7 @@ fun UnifiedHome(
         pagerState = pagerState,
         openAsksCount = totalOpenAsks,
         onSelectTab = ::selectTab,
+        onNewChat = onNewChat,
         modifier = modifier,
     ) { tab ->
         when (tab) {

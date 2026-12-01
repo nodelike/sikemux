@@ -47,6 +47,7 @@ struct HomeTabDeck<Agents: View, Calls: View, Artifacts: View>: View {
     @Environment(\.accessibilityReduceMotion) private var still
     @Binding var tab: Route.DeviceTab
     let openAsksCount: Int
+    var onNewChat: (() -> Void)? = nil
     @ViewBuilder let agents: (_ active: Bool) -> Agents
     @ViewBuilder let calls: (_ active: Bool) -> Calls
     @ViewBuilder let artifacts: (_ active: Bool) -> Artifacts
@@ -94,7 +95,8 @@ struct HomeTabDeck<Agents: View, Calls: View, Artifacts: View>: View {
             HomeFloatingDock(
                 progress: progress,
                 openAsksCount: openAsksCount,
-                onSelect: selectDockTab
+                onSelect: selectDockTab,
+                onNewChat: onNewChat
             )
             .opacity(keyboardVisible ? 0 : 1)
             .offset(y: keyboardVisible && !still ? 24 : 0)
@@ -155,9 +157,11 @@ struct HomeTabDeck<Agents: View, Calls: View, Artifacts: View>: View {
 
 struct HomeFloatingDock: View {
     @Environment(\.palette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var still
     let progress: CGFloat
     let openAsksCount: Int
     let onSelect: (HomeDockTab) -> Void
+    var onNewChat: (() -> Void)? = nil
 
     private var activeIndex: Int {
         min(max(Int(progress.rounded()), 0), HomeDockTab.allCases.count - 1)
@@ -178,9 +182,15 @@ struct HomeFloatingDock: View {
             .ignoresSafeArea(.container, edges: .bottom)
             .allowsHitTesting(false)
 
-            pill
-                .padding(.horizontal, 20)
-                .padding(.bottom, 6)
+            HStack(spacing: 10) {
+                pill
+                if let onNewChat {
+                    newChatOrb(action: onNewChat)
+                }
+            }
+            .frame(maxWidth: 360)
+            .padding(.horizontal, 16)
+            .padding(.bottom, 6)
         }
     }
 
@@ -206,7 +216,7 @@ struct HomeFloatingDock: View {
             }
         }
         .padding(5)
-        .frame(maxWidth: 360)
+        .frame(maxWidth: .infinity)
         .frame(height: 60)
         .background {
             ZStack {
@@ -219,6 +229,41 @@ struct HomeFloatingDock: View {
         .shadow(color: Color.black.opacity(palette.isLight ? 0.14 : 0.45), radius: 18, y: 8)
     }
 
+    private func newChatOrb(action: @escaping () -> Void) -> some View {
+        let border = palette.isLight ? palette.borderStrong : Color.white.opacity(0.16)
+        let tint = palette.isLight ? palette.raised.opacity(0.82) : palette.active.opacity(0.84)
+        let sheen = LinearGradient(
+            colors: [
+                Color.white.opacity(palette.isLight ? 0.35 : 0.09),
+                Color.clear,
+            ],
+            startPoint: .top,
+            endPoint: .bottom
+        )
+
+        return Button {
+            Haptics.tap()
+            action()
+        } label: {
+            IconView(icon: Icons.plus, size: 22)
+                .foregroundStyle(palette.ink)
+                .frame(width: 60, height: 60)
+                .background {
+                    ZStack {
+                        Circle().fill(.ultraThinMaterial)
+                        Circle().fill(tint)
+                        Circle().fill(sheen)
+                    }
+                    .environment(\.colorScheme, palette.isLight ? .light : .dark)
+                }
+                .overlay(Circle().strokeBorder(border, lineWidth: 1))
+                .shadow(color: Color.black.opacity(palette.isLight ? 0.14 : 0.48), radius: 18, y: 8)
+                .contentShape(Circle())
+        }
+        .buttonStyle(OrbPressStyle(reducedMotion: still))
+        .accessibilityLabel("New chat")
+    }
+
     private func dockItem(_ item: HomeDockTab, selected: Bool) -> some View {
         Button {
             onSelect(item)
@@ -226,7 +271,7 @@ struct HomeFloatingDock: View {
             VStack(spacing: 2.5) {
                 ZStack(alignment: .topTrailing) {
                     IconView(icon: item.icon, size: 19)
-                        .foregroundStyle(selected ? palette.ink : palette.tertiary)
+                        .foregroundStyle(selected ? palette.accent : palette.tertiary)
                         .frame(width: 20, height: 20)
                     if item == .calls && openAsksCount > 0 {
                         asksBadge(openAsksCount)
@@ -236,7 +281,7 @@ struct HomeFloatingDock: View {
                 Text(item.title)
                     .font(Theme.ui(10, selected ? .semibold : .medium))
                     .tracking(0.05)
-                    .foregroundStyle(selected ? palette.ink : palette.tertiary)
+                    .foregroundStyle(selected ? palette.accent : palette.tertiary)
                     .lineLimit(1)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -257,5 +302,16 @@ struct HomeFloatingDock: View {
             .frame(minWidth: 16, minHeight: 15)
             .background(Capsule().fill(palette.warn))
             .overlay(Capsule().strokeBorder(palette.raised, lineWidth: 1.5))
+    }
+}
+
+private struct OrbPressStyle: ButtonStyle {
+    let reducedMotion: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed && !reducedMotion ? 0.92 : 1)
+            .opacity(configuration.isPressed && reducedMotion ? 0.72 : 1)
+            .animation(reducedMotion ? nil : .snappy(duration: 0.16, extraBounce: 0), value: configuration.isPressed)
     }
 }

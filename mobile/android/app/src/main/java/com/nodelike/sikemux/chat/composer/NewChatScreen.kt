@@ -28,6 +28,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
@@ -111,6 +112,8 @@ fun NewChatScreen(
     onStashPrompt: (NewChatKept) -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
+    hostIcon: ImageVector = PhoneIcons.Laptop,
+    onPickHost: (() -> Unit)? = null,
 ) {
     val palette = SikemuxTheme.palette
     val typography = SikemuxTheme.typography
@@ -155,7 +158,9 @@ fun NewChatScreen(
         NewChatBox(state, launcher, sendable, parts, onAttach, { sheet = NewChatSheet.Model }, ::start) {
             if (state.stashable) onStashPrompt(state.takeForStash())
         }
-        if (project != null) NewChatPlace(state, hostName, project) { sheet = NewChatSheet.Project }
+        if (project != null || onPickHost != null) {
+            NewChatPlace(state, hostName, hostIcon, project, onPickHost) { sheet = NewChatSheet.Project }
+        }
     }
 
     NewChatSheets(sheet, state, workspace, launcher, project, accounts, agentLabel.orEmpty(), parts) { sheet = null }
