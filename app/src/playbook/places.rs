@@ -8,9 +8,7 @@ use sikemux_calls::call;
 use sikemux_calls::places::{
     AddPlaceParams, PlaceLevelParams, PlacesParams, RevokeTargetParams, SeenParams, TrustAllParams,
 };
-use sikemux_view::places::{
-    AllowedTarget, Level, Place, PlaceKind, PlaceStats, Recognise, Seen,
-};
+use sikemux_view::places::{AllowedTarget, Level, Place, PlaceKind, PlaceStats, Recognise, Seen};
 use sikemux_view::playbook::Playbook;
 
 use super::said::{self, Action, Moment};
@@ -172,7 +170,8 @@ pub(super) fn page(
         );
     }
 
-    let show_trust_all = query.is_empty() || "trust all places in this project yolo".contains(query);
+    let show_trust_all =
+        query.is_empty() || "trust all places in this project yolo".contains(query);
     let show_prod =
         query.is_empty() || show_trust_all || !production.is_empty() || settings.adding.is_some();
     if show_prod {
@@ -1043,12 +1042,7 @@ fn add_place(bench: &mut Workbench, folder: &str, cx: &mut Context<Workbench>) {
     );
 }
 
-fn trust_all_row(
-    trust_all: bool,
-    folder: &str,
-    this: &Entity<Workbench>,
-    cx: &App,
-) -> AnyElement {
+fn trust_all_row(trust_all: bool, folder: &str, this: &Entity<Workbench>, cx: &App) -> AnyElement {
     let t = Tokens::get(cx).clone();
     let (this, folder) = (this.clone(), folder.to_owned());
     div()
