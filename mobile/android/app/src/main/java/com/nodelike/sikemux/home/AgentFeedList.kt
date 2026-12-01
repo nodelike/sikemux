@@ -68,6 +68,7 @@ internal fun AgentFeedList(
         rememberTouchStabilizedTeams(treeResult.teams, rawIds, touching, heldOrder) { nextHeld, _ ->
             heldOrder = nextHeld
         }
+    val showProjectLabels = mixedProjects && treeResult.multiProject
     val rows =
         remember(
             stableTeams,
@@ -78,7 +79,7 @@ internal fun AgentFeedList(
             recentItems,
             showAllRecent,
             resumeNote,
-            mixedProjects,
+            showProjectLabels,
             emptyText,
         ) {
             buildFeedRows(
@@ -88,7 +89,7 @@ internal fun AgentFeedList(
                     needingAbove = treeResult.needingAbove,
                     teamFolded = teamFolded,
                     snoozedFolded = snoozedFolded,
-                    mixedProjects = mixedProjects,
+                    mixedProjects = showProjectLabels,
                     recentItems = recentItems,
                     showAllRecent = showAllRecent,
                     resumeNote = resumeNote,

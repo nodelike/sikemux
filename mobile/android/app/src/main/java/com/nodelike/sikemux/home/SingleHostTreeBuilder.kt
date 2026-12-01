@@ -30,6 +30,22 @@ fun buildSingleHostTeams(
     val blockedIds = main.filter { it.agent?.group == AgentGroup.BLOCKED }.mapTo(HashSet()) { it.id }
     val needingAbove = ancestorsAbove(main.map { it.asLeaf() }, blockedIds)
     val teams = buildScopedTeams(host, view, main, scope, provider)
+    val multiProject =
+        if (scope != null) {
+            false
+        } else {
+            val distinctProjects = HashSet<String>()
+            view.workspace.projects.forEach { project ->
+                if (project.chief != null || project.chiefHome != null || (project.agents ?: 0L) > 0L) {
+                    distinctProjects.add(project.id)
+                }
+            }
+            main.forEach { item ->
+                val key = item.project ?: item.projectName
+                if (!key.isNullOrBlank()) distinctProjects.add(key)
+            }
+            distinctProjects.size > 1
+        }
 
     return UnifiedTreeResult(
         teams = teams,
@@ -37,6 +53,7 @@ fun buildSingleHostTeams(
         names = names,
         needingAbove = needingAbove,
         needsYouAgentIds = blockedIds,
+        multiProject = multiProject,
     )
 }
 
@@ -62,41 +79,10 @@ private fun collectSingleHostItems(
     flat: Boolean,
     chiefs: Set<String>,
 ): List<UnifiedItem> {
-    fun leadOf(raw: String?): String? = if (flat || raw == null || raw in chiefs) null else raw
-
-    val here =
-        view.inbox.agents
-            .filter { listedInScope(scope, provider, it.project, it.cli) && (flat || it.chief != true) }
-            .map { shown ->
-                UnifiedItem(
-                    id = shown.agentId,
-                    host = host,
-                    lead = leadOf(shown.lead),
-                    project = shown.project,
-                    snoozed = shown.snoozedUntil != null,
-                    away = shown.snoozedUntil != null || shown.settledAt != null,
-                    chiefLed = !flat && shown.lead != null && shown.lead in chiefs,
-                    startedAt = shown.startedAt,
-                    agent = shown,
-                )
-            }
+    val projectNames = view.workspace.projects.associate { it.id to it.name }
+    val here = collectLocalHostItems(host, view, scope, provider, flat, chiefs, projectNames)
     val seen = here.mapTo(HashSet()) { it.id }
-    val workers =
-        view.inbox.remoteAgents
-            .filter { it.agentId !in seen && listedInScope(null, provider, null, it.cli) }
-            .map { worker ->
-                UnifiedItem(
-                    id = worker.agentId,
-                    host = host,
-                    lead = leadOf(worker.lead),
-                    project = worker.project,
-                    snoozed = worker.snoozedUntil != null,
-                    away = worker.snoozedUntil != null || worker.settledAt != null,
-                    chiefLed = !flat && worker.lead != null && worker.lead in chiefs,
-                    startedAt = worker.startedAt,
-                    worker = worker,
-                )
-            }
+    val workers = collectRemoteHostItems(host, view, provider, flat, chiefs, projectNames, seen)
     val combined = here + workers
     if (scope == null) return combined
     val tops = topOfTree(combined.map { it.asLeaf() })
@@ -105,6 +91,58 @@ private fun collectSingleHostItems(
     }
 }
 
+private fun collectLocalHostItems(
+    host: UnifiedHostEntry,
+    view: DeviceView,
+    scope: ProjectInfo?,
+    provider: String,
+    flat: Boolean,
+    chiefs: Set<String>,
+    projectNames: Map<String, String>,
+): List<UnifiedItem> =
+    view.inbox.agents
+        .filter { listedInScope(scope, provider, it.project, it.cli) && (flat || it.chief != true) }
+        .map { shown ->
+            UnifiedItem(
+                id = shown.agentId,
+                host = host,
+                lead = if (flat) null else shown.lead?.takeIf { it !in chiefs },
+                project = shown.project,
+                projectName = shown.project?.let(projectNames::get) ?: shown.projectName,
+                snoozed = shown.snoozedUntil != null,
+                away = shown.snoozedUntil != null || shown.settledAt != null,
+                chiefLed = !flat && shown.lead != null && shown.lead in chiefs,
+                startedAt = shown.startedAt,
+                agent = shown,
+            )
+        }
+
+private fun collectRemoteHostItems(
+    host: UnifiedHostEntry,
+    view: DeviceView,
+    provider: String,
+    flat: Boolean,
+    chiefs: Set<String>,
+    projectNames: Map<String, String>,
+    seen: Set<String>,
+): List<UnifiedItem> =
+    view.inbox.remoteAgents
+        .filter { it.agentId !in seen && listedInScope(null, provider, null, it.cli) }
+        .map { worker ->
+            UnifiedItem(
+                id = worker.agentId,
+                host = host,
+                lead = if (flat) null else worker.lead?.takeIf { it !in chiefs },
+                project = worker.project,
+                projectName = worker.project?.let(projectNames::get) ?: worker.projectName,
+                snoozed = worker.snoozedUntil != null,
+                away = worker.snoozedUntil != null || worker.settledAt != null,
+                chiefLed = !flat && worker.lead != null && worker.lead in chiefs,
+                startedAt = worker.startedAt,
+                worker = worker,
+            )
+        }
+
 private fun buildScopedTeams(
     host: UnifiedHostEntry,
     view: DeviceView,
@@ -112,41 +150,27 @@ private fun buildScopedTeams(
     scope: ProjectInfo?,
     provider: String,
 ): List<UnifiedTeam> {
-    if (provider != "all") return listOf(UnifiedTeam(id = "", items = open))
+    if (provider != "all") return listOf(UnifiedTeam(id = "", items = sortTreeItems(open)))
     if (scope != null) {
         val chief = view.inbox.agents.firstOrNull { it.chief == true && it.project == scope.id }
-        return listOf(UnifiedTeam(id = scope.id, host = host, project = scope, chief = chief, items = open))
+        val split = byStarter(open)
+        val sorted = sortTreeItems(split.led) + sortTreeItems(split.own)
+        return listOf(UnifiedTeam(id = scope.id, host = host, project = scope, chief = chief, items = sorted))
     }
     val shownProjects =
         view.workspace.projects.filter { project ->
             project.chief != null || project.chiefHome != null || (project.agents ?: 0L) > 0L
         }
-    val ranked =
-        shownProjects
-            .withIndex()
-            .sortedWith(compareBy({ projectStandingRank(it.value) }, { it.index }))
-            .map { it.value }
-    val byId = open.associateBy { it.id }
-    val tops = topOfTree(open.map { it.asLeaf() })
-    val placed = shownProjects.mapTo(HashSet()) { it.id }
-
-    val teams =
-        ranked.map { project ->
+    val chiefInputs =
+        shownProjects.map { project ->
             val chief = view.inbox.agents.firstOrNull { it.chief == true && it.project == project.id }
-            UnifiedTeam(
+            ChiefTreeInput(
                 id = project.id,
                 host = host,
                 project = project,
                 chief = chief,
-                items = open.filter { byId[tops[it.id]]?.project == project.id },
+                projectKey = project.id,
             )
-        }.toMutableList()
-
-    val loose =
-        open.filter { item ->
-            val project = byId[tops[item.id]]?.project
-            project == null || project !in placed
         }
-    if (loose.isNotEmpty()) teams.add(UnifiedTeam(id = "", items = loose))
-    return teams
+    return buildGlobalTeams(chiefInputs, open)
 }

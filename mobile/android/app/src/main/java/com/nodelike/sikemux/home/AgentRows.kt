@@ -30,6 +30,8 @@ import androidx.compose.ui.unit.dp
 import com.nodelike.sikemux.core.AgentShown
 import com.nodelike.sikemux.core.RemoteAgent
 import com.nodelike.sikemux.core.TurnPhase
+import com.nodelike.sikemux.design.BrandMark
+import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.ShimmerText
 import com.nodelike.sikemux.design.SikemuxRadius
 import com.nodelike.sikemux.design.SikemuxSpace
@@ -44,6 +46,7 @@ fun ChatAgentRow(
     modifier: Modifier = Modifier,
     onHold: (() -> Unit)? = null,
     leadName: String? = null,
+    projectTag: String? = null,
     hostTag: String? = null,
     foldCount: Int? = null,
     foldOpen: Boolean = true,
@@ -60,6 +63,7 @@ fun ChatAgentRow(
         title = shown.title,
         agentName = if (snoozed) null else shown.name,
         leadName = leadName,
+        place = projectTag,
         working = working,
         dim = snoozed || settled,
         onClick = {
@@ -118,6 +122,7 @@ fun TerminalAgentRow(
     modifier: Modifier = Modifier,
     onHold: (() -> Unit)? = null,
     leadName: String? = null,
+    projectTag: String? = null,
     hostTag: String? = null,
     foldCount: Int? = null,
     foldOpen: Boolean = true,
@@ -134,6 +139,7 @@ fun TerminalAgentRow(
         title = shown.title,
         agentName = if (snoozed) null else shown.name,
         leadName = leadName,
+        place = projectTag,
         working = working,
         dim = snoozed || settled,
         onClick = {
@@ -182,6 +188,7 @@ fun WorkerAgentRow(
     onOpenChat: (core: String, agentId: String) -> Unit,
     modifier: Modifier = Modifier,
     leadName: String? = null,
+    projectTag: String? = null,
     foldCount: Int? = null,
     foldOpen: Boolean = true,
     onToggleFold: (() -> Unit)? = null,
@@ -201,6 +208,7 @@ fun WorkerAgentRow(
             title = if (worker.titled == true) worker.title else null,
             agentName = worker.name,
             leadName = leadName,
+            place = projectTag,
             subtitle = if (showHostTag) hostNote else null,
             working = working,
             dim = !worker.reachable,
@@ -258,6 +266,7 @@ private fun AgentRowFrame(
     mark: @Composable () -> Unit,
     end: @Composable () -> Unit,
     modifier: Modifier = Modifier,
+    place: String? = null,
     subtitle: String? = null,
     after: (@Composable () -> Unit)? = null,
 ) {
@@ -281,7 +290,7 @@ private fun AgentRowFrame(
             modifier =
                 Modifier
                     .weight(1f)
-                    .defaultMinSize(minHeight = if (subtitle == null) 38.dp else 48.dp)
+                    .defaultMinSize(minHeight = if (subtitle == null && place == null) 38.dp else 44.dp)
                     .clip(shape)
                     .background(if (pressed) palette.active else Color.Transparent)
                     .combinedClickable(
@@ -315,7 +324,21 @@ private fun AgentRowFrame(
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-                if (subtitle != null) {
+                if (place != null) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        BrandMark(vector = PhoneIcons.Folder, size = 11.dp, tint = palette.live)
+                        Text(
+                            text = if (subtitle != null) "$place · $subtitle" else place,
+                            style = typography.ui(11.5f),
+                            color = palette.tertiary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                } else if (subtitle != null) {
                     Text(
                         text = subtitle,
                         style = typography.ui(12f),

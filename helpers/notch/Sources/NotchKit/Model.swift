@@ -216,15 +216,10 @@ extension DeviceView {
                 teamNeedsYou: needsTeam
             )
         }
-        return byProject(entries)
+        return inGlobalTrees(entries)
     }
 
-    /// The entries project by project, each project's @Chief first and its agents after it in
-    /// lead-tree order, projects in the order of how the core says they stand: needs you, then at
-    /// work, then the rest, each in the order the core lists them. Entries of no listed project
-    /// follow, as they were.
-    func byProject(_ entries: [Entry]) -> [Entry] {
-        let projects = workspace.projects
+    func inGlobalTrees(_ entries: [Entry]) -> [Entry] {
         let namesById = Dictionary(
             entries.compactMap { entry -> (String, String)? in
                 guard let id = entry.agentId, let name = entry.name else { return nil }
@@ -232,31 +227,35 @@ extension DeviceView {
             },
             uniquingKeysWith: { first, _ in first }
         )
-        func belongs(_ entry: Entry, _ project: ProjectInfo) -> Bool { entry.projectId == project.id }
-        func rank(_ project: ProjectInfo) -> Int {
-            switch project.standing {
-            case .needsYou: 0
-            case .atWork: 1
-            default: 2
-            }
-        }
-        let ranked = projects.enumerated()
-            .filter { _, project in entries.contains { belongs($0, project) } }
-            .sorted { (rank($0.element), $0.offset) < (rank($1.element), $1.offset) }
-            .map(\.element)
-        var ordered: [Entry] = []
-        for project in ranked {
-            let mine = entries.filter { belongs($0, project) }
-            let chiefs = mine.filter(\.isChief)
-            let workers = Self.withHierarchy(mine.filter { !$0.isChief }, rootDepth: chiefs.isEmpty ? 0 : 1, namesById: namesById)
-            ordered += chiefs + workers
-        }
-        let placed = Set(ordered.map(\.id))
-        let loose = Self.withHierarchy(entries.filter { !placed.contains($0.id) }, rootDepth: 0, namesById: namesById)
-        return ordered + loose
+        return Self.withHierarchy(entries, rootDepth: 0, namesById: namesById)
     }
 
     private static let maxDepth = 3
+
+    private static func urgencyRank(_ entry: Entry) -> Int {
+        if let agent = entry.agent {
+            if agent.group == .blocked || agent.turn?.state == .needsYou { return 0 }
+            if agent.group == .working || agent.turn?.state == .working || agent.turn?.state == .waiting { return 1 }
+            if agent.group == .done
+                || agent.failed
+                || (agent.turn?.state == .done && agent.turn?.seen != true)
+                || agent.turn?.state == .failed
+            {
+                return 2
+            }
+            return 3
+        }
+        return switch entry.item?.tier {
+        case .needs: 0
+        case .progress: 1
+        case .review, .finished: 2
+        case .unknown, nil: 3
+        }
+    }
+
+    private static func activityAt(_ entry: Entry) -> Int {
+        max(entry.agent?.turn?.since ?? 0, entry.item?.at ?? 0)
+    }
 
     private static func withHierarchy(_ rows: [Entry], rootDepth: Int, namesById: [String: String]) -> [Entry] {
         let indexById = Dictionary(
@@ -271,6 +270,38 @@ extension DeviceView {
         for (ix, lead) in parent.enumerated() {
             if let lead { children[lead].append(ix) }
         }
+        var rollups: [(Int, Int)?] = Array(repeating: nil, count: rows.count)
+        var visiting = Array(repeating: false, count: rows.count)
+        func computeRollup(_ ix: Int) -> (Int, Int) {
+            if let cached = rollups[ix] { return cached }
+            let own = (urgencyRank(rows[ix]), activityAt(rows[ix]))
+            if visiting[ix] { return own }
+            visiting[ix] = true
+            var best = own
+            for child in children[ix] {
+                let sub = computeRollup(child)
+                best.0 = min(best.0, sub.0)
+                best.1 = max(best.1, sub.1)
+            }
+            visiting[ix] = false
+            rollups[ix] = best
+            return best
+        }
+        for ix in rows.indices { _ = computeRollup(ix) }
+        func comesBefore(_ lhs: Int, _ rhs: Int) -> Bool {
+            let a = rollups[lhs] ?? (3, 0)
+            let b = rollups[rhs] ?? (3, 0)
+            if a.0 != b.0 { return a.0 < b.0 }
+            if a.1 != b.1 { return a.1 > b.1 }
+            let ownA = activityAt(rows[lhs])
+            let ownB = activityAt(rows[rhs])
+            if ownA != ownB { return ownA > ownB }
+            return lhs < rhs
+        }
+        for ix in children.indices {
+            children[ix].sort(by: comesBefore)
+        }
+        let roots = rows.indices.filter { parent[$0] == nil }.sorted(by: comesBefore)
         var placed = Array(repeating: false, count: rows.count)
         var order: [(Int, Int)] = []
         func walk(_ ix: Int, _ depth: Int) {
@@ -280,7 +311,7 @@ extension DeviceView {
                 walk(child, depth + 1)
             }
         }
-        for ix in rows.indices where parent[ix] == nil && !placed[ix] {
+        for ix in roots where !placed[ix] {
             walk(ix, 0)
         }
         for ix in rows.indices where !placed[ix] {

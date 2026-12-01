@@ -21,12 +21,25 @@ private struct UnifiedItem {
     let host: HostData
     let lead: String?
     let project: String?
+    let projectName: String?
     let snoozed: Bool
     let away: Bool
     let chiefLed: Bool
     let startedAt: Int?
     var agent: AgentShown?
     var worker: RemoteAgent?
+
+    var urgencyRank: Int {
+        if let agent { return AgentTree.urgencyRank(agent) }
+        if let worker { return AgentTree.urgencyRank(worker) }
+        return 3
+    }
+
+    var activityAt: Int {
+        if let agent { return AgentTree.activityAt(agent) }
+        if let worker { return AgentTree.activityAt(worker) }
+        return startedAt ?? 0
+    }
 }
 
 private struct UnifiedTeam: Identifiable {
@@ -202,7 +215,7 @@ struct UnifiedHome: View {
                         ? [] : AgentTree.tree(led, id: \.id, lead: \.lead, root: 1, folded: folded)
                     if let project = team.project, let host = team.host, let chiefFoldId {
                         ChiefRow(
-                            core: host.core, project: project, shown: team.chief, mixed: true, now: now,
+                            core: host.core, project: project, shown: team.chief, mixed: data.multiProject, now: now,
                             foldId: led.isEmpty ? nil : chiefFoldId, foldCount: led.isEmpty ? nil : led.count,
                             teamNeedsYou: chiefShut && ledNeedsYou,
                             hostTag: showHostTags ? host.name : nil
@@ -216,6 +229,7 @@ struct UnifiedHome: View {
                         treeRow(
                             entry, folds: true, teamHostCore: team.host?.core, names: data.names,
                             needingAbove: data.needingAbove, now: now, showHostTags: showHostTags,
+                            showProject: false,
                             facesByCore: facesByCore, crewByCore: crewByCore)
                     }
                     let apart = AgentTree.tree(own, id: \.id, lead: \.lead, root: 0, folded: folded)
@@ -223,6 +237,7 @@ struct UnifiedHome: View {
                         treeRow(
                             entry, folds: true, teamHostCore: team.host?.core, names: data.names,
                             needingAbove: data.needingAbove, now: now, showHostTags: showHostTags,
+                            showProject: data.multiProject && team.project == nil,
                             facesByCore: facesByCore, crewByCore: crewByCore)
                     }
                 }
@@ -243,6 +258,7 @@ struct UnifiedHome: View {
                 treeRow(
                     entry, folds: false, teamHostCore: nil, names: data.names,
                     needingAbove: [], now: now, showHostTags: showHostTags,
+                    showProject: false,
                     facesByCore: facesByCore, crewByCore: crewByCore)
             }
         }
@@ -328,6 +344,7 @@ struct UnifiedHome: View {
     private func treeRow(
         _ placed: AgentTree.Placed<UnifiedItem>, folds: Bool, teamHostCore: String?,
         names: [String: String], needingAbove: Set<String>, now: Date, showHostTags: Bool,
+        showProject: Bool,
         facesByCore: [String: Faces?], crewByCore: [String: Crew?]
     ) -> some View {
         let item = placed.item
@@ -336,16 +353,17 @@ struct UnifiedHome: View {
         let shutNeedsYou = fold != nil && Folded.shared.teams.contains(item.id) && needingAbove.contains(item.id)
         let rowHostTag: String? =
             showHostTags && (teamHostCore == nil || item.host.core != teamHostCore) ? item.host.name : nil
+        let projectTag: String? = showProject && placed.depth == 0 ? item.projectName : nil
         let onHold: (() -> Void)? = item.host.full ? { snoozing = (item.host.core, item.id) } : nil
 
         Group {
             if let worker = item.worker {
-                WorkerRow(worker: worker, now: now, lead: lead, fold: fold)
+                WorkerRow(worker: worker, now: now, lead: lead, projectTag: projectTag, fold: fold)
             } else if let agent = item.agent {
                 if agent.session == nil {
                     ChatRow(
                         core: item.host.core, shown: agent, now: now, onHold: onHold, lead: lead,
-                        hostTag: rowHostTag, fold: fold, teamNeedsYou: shutNeedsYou)
+                        projectTag: projectTag, hostTag: rowHostTag, fold: fold, teamNeedsYou: shutNeedsYou)
                 } else {
                     TerminalAgentRow(
                         shown: agent, now: now,
@@ -353,7 +371,7 @@ struct UnifiedHome: View {
                             visitedTabs.insert(.terminals)
                             tab = .terminals
                         },
-                        onHold: onHold, lead: lead,
+                        onHold: onHold, lead: lead, projectTag: projectTag,
                         hostTag: rowHostTag, fold: fold, teamNeedsYou: shutNeedsYou)
                 }
             }
@@ -409,39 +427,9 @@ struct UnifiedHome: View {
             .map(\.element)
     }
 
-    private func mergeHostLists(_ lists: [[UnifiedItem]]) -> [UnifiedItem] {
-        if lists.count <= 1 { return lists.first ?? [] }
-        var queues: [[[UnifiedItem]]] = lists.map { list in
-            var groups: [[UnifiedItem]] = []
-            for item in list {
-                if let lead = item.lead, let last = groups.last, last.contains(where: { $0.id == lead }) {
-                    groups[groups.count - 1].append(item)
-                } else {
-                    groups.append([item])
-                }
-            }
-            return groups
-        }
-        var merged: [UnifiedItem] = []
-        while true {
-            var bestIndex = -1
-            var bestStart = Int.max
-            for index in queues.indices {
-                guard let head = queues[index].first?.first else { continue }
-                let start = head.startedAt ?? Int.max
-                if bestIndex == -1 || start < bestStart {
-                    bestIndex = index
-                    bestStart = start
-                }
-            }
-            if bestIndex == -1 { return merged }
-            merged.append(contentsOf: queues[bestIndex].removeFirst())
-        }
-    }
-
     private func collectAgents(hosts: [HostData]) -> (
         teams: [UnifiedTeam], snoozed: [UnifiedItem], names: [String: String],
-        needingAbove: Set<String>, recent: [HostRecentItem]
+        needingAbove: Set<String>, recent: [HostRecentItem], multiProject: Bool
     ) {
         struct Copy {
             let host: HostData
@@ -461,6 +449,7 @@ struct UnifiedHome: View {
         var names: [String: String] = [:]
         var openProjectsByHost: [String: Set<String>] = [:]
         var recent: [HostRecentItem] = []
+        var projectNames: [String: String] = [:]
 
         for host in hosts {
             guard let view = host.view else { continue }
@@ -479,6 +468,9 @@ struct UnifiedHome: View {
 
             let projectById = Dictionary(
                 view.workspace.projects.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
+            for (projectId, projectName) in projectById {
+                projectNames["\(host.core):\(projectId)"] = projectName
+            }
             for chat in view.recent where chat.agentId == nil {
                 recent.append(HostRecentItem(host: host, chat: chat, projectName: projectById[chat.project]))
             }
@@ -539,6 +531,10 @@ struct UnifiedHome: View {
             return group.copies[0]
         }
 
+        for group in foldedGroups {
+            projectNames[group.key] = pickPrimary(group).project.name
+        }
+
         var remoteLeadByAgent: [String: (lead: String?, projectKey: String?)] = [:]
         for host in hosts {
             guard let view = host.view else { continue }
@@ -550,7 +546,6 @@ struct UnifiedHome: View {
             }
         }
 
-        let hostIndexOf = Dictionary(hosts.enumerated().map { ($1.core, $0) }, uniquingKeysWith: { first, _ in first })
         var allItems: [UnifiedItem] = []
         var seen = Set<String>()
 
@@ -564,9 +559,13 @@ struct UnifiedHome: View {
                 let groupKey =
                     shown.project.flatMap { copyToGroupKey["\(host.core):\($0)"] }
                     ?? remoteLeadByAgent[shown.agentId]?.projectKey
+                let resolvedName =
+                    groupKey.flatMap { projectNames[$0] }
+                    ?? shown.project.flatMap { projectNames["\(host.core):\($0)"] }
+                    ?? shown.projectName
                 allItems.append(
                     UnifiedItem(
-                        id: shown.agentId, host: host, lead: lead, project: groupKey,
+                        id: shown.agentId, host: host, lead: lead, project: groupKey, projectName: resolvedName,
                         snoozed: shown.snoozedUntil != nil,
                         away: shown.snoozedUntil != nil || shown.settledAt != nil,
                         chiefLed: isChiefLed, startedAt: shown.startedAt, agent: shown))
@@ -581,9 +580,13 @@ struct UnifiedHome: View {
                 let isChiefLed = rawLead.map { chiefs.contains($0) } == true
                 let lead = rawLead.flatMap { chiefs.contains($0) ? nil : $0 }
                 let groupKey = worker.project.flatMap { copyToGroupKey["\(host.core):\($0)"] }
+                let resolvedName =
+                    groupKey.flatMap { projectNames[$0] }
+                    ?? worker.project.flatMap { projectNames["\(host.core):\($0)"] }
+                    ?? worker.projectName
                 allItems.append(
                     UnifiedItem(
-                        id: worker.agentId, host: host, lead: lead, project: groupKey,
+                        id: worker.agentId, host: host, lead: lead, project: groupKey, projectName: resolvedName,
                         snoozed: worker.snoozedUntil != nil,
                         away: worker.snoozedUntil != nil || worker.settledAt != nil,
                         chiefLed: isChiefLed, startedAt: worker.startedAt, worker: worker))
@@ -597,46 +600,86 @@ struct UnifiedHome: View {
 
         let mainLead = leadsOf(main)
         let mainIds = Set(main.map(\.id))
-        let projectByItemId = Dictionary(main.map { ($0.id, $0.project) }, uniquingKeysWith: { first, _ in first })
+        let itemById = Dictionary(main.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let placedGroups = Set(foldedGroups.map(\.key))
 
-        var groupedByTeam: [String: [Int: [UnifiedItem]]] = [:]
-        var looseByHost: [Int: [UnifiedItem]] = [:]
+        var chiefLedByGroup: [String: [UnifiedItem]] = [:]
+        var ownItems: [UnifiedItem] = []
 
         for item in main {
             let topId = AgentTree.top(of: item.id, mainLead, among: mainIds)
-            let groupKey = projectByItemId[topId] ?? nil
-            let hIndex = hostIndexOf[item.host.core] ?? 0
-            if let groupKey, placedGroups.contains(groupKey) {
-                groupedByTeam[groupKey, default: [:]][hIndex, default: []].append(item)
+            let top = itemById[topId]
+            if top?.chiefLed == true, let groupKey = top?.project, placedGroups.contains(groupKey) {
+                chiefLedByGroup[groupKey, default: []].append(item)
             } else {
-                looseByHost[hIndex, default: []].append(item)
+                ownItems.append(item)
             }
         }
 
-        func mergePerHost(_ perHost: [Int: [UnifiedItem]]?) -> [UnifiedItem] {
-            guard let perHost, !perHost.isEmpty else { return [] }
-            let ordered = perHost.keys.sorted().compactMap { perHost[$0] }
-            return mergeHostLists(ordered)
+        struct RankedEntry {
+            let urgency: Int
+            let activity: Int
+            let emptyChief: Bool
+            let seq: Int
+            let team: UnifiedTeam
         }
 
-        var teams: [UnifiedTeam] = foldedGroups.map { group in
+        var rankedEntries: [RankedEntry] = []
+        var seq = 0
+        for group in foldedGroups {
             let primary = pickPrimary(group)
             let chief = primary.host.view?.inbox.agents.first {
                 $0.chief == true && $0.project == primary.project.id
             }
-            return UnifiedTeam(
-                id: group.key, host: primary.host, project: primary.project, chief: chief,
-                items: mergePerHost(groupedByTeam[group.key]))
+            let sortedLed = AgentTree.sortTree(
+                chiefLedByGroup[group.key] ?? [],
+                id: \.id, lead: \.lead, urgency: \.urgencyRank, activity: \.activityAt)
+            var urgency = chief.map(AgentTree.urgencyRank) ?? 3
+            var activity = chief.map(AgentTree.activityAt) ?? 0
+            for item in sortedLed {
+                urgency = min(urgency, item.urgencyRank)
+                activity = max(activity, item.activityAt)
+            }
+            let team = UnifiedTeam(
+                id: group.key, host: primary.host, project: primary.project, chief: chief, items: sortedLed)
+            rankedEntries.append(
+                RankedEntry(
+                    urgency: urgency, activity: activity, emptyChief: chief == nil && sortedLed.isEmpty,
+                    seq: seq, team: team))
+            seq += 1
         }
 
-        let loose = mergePerHost(looseByHost)
-        if !loose.isEmpty {
-            teams.append(UnifiedTeam(id: "", host: nil, project: nil, chief: nil, items: loose))
+        let ownSubtrees = AgentTree.splitRankedSubtrees(
+            ownItems, id: \.id, lead: \.lead, urgency: \.urgencyRank, activity: \.activityAt)
+        for subtree in ownSubtrees {
+            guard let root = subtree.items.first else { continue }
+            let team = UnifiedTeam(
+                id: "own:\(root.host.core):\(subtree.rootId)",
+                host: nil, project: nil, chief: nil, items: subtree.items)
+            rankedEntries.append(
+                RankedEntry(
+                    urgency: subtree.rollup.urgency, activity: subtree.rollup.activity, emptyChief: false,
+                    seq: seq, team: team))
+            seq += 1
+        }
+
+        rankedEntries.sort { lhs, rhs in
+            if lhs.urgency != rhs.urgency { return lhs.urgency < rhs.urgency }
+            if lhs.activity != rhs.activity { return lhs.activity > rhs.activity }
+            if lhs.emptyChief != rhs.emptyChief { return !lhs.emptyChief && rhs.emptyChief }
+            return lhs.seq < rhs.seq
+        }
+        let teams = rankedEntries.map(\.team)
+
+        var distinctProjects = Set(foldedGroups.map(\.key))
+        for item in main {
+            if let key = item.project ?? item.projectName, !key.isEmpty {
+                distinctProjects.insert(key)
+            }
         }
 
         recent.sort { $0.chat.activeAt > $1.chat.activeAt }
-        return (teams, snoozed, names, needingAbove, recent)
+        return (teams, snoozed, names, needingAbove, recent, distinctProjects.count > 1)
     }
 
     private func resumeRecent(host: HostData, chat: RecentInfo) {

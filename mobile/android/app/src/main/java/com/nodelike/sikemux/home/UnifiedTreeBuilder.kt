@@ -13,6 +13,7 @@ data class UnifiedItem(
     val host: UnifiedHostEntry,
     val lead: String? = null,
     val project: String? = null,
+    val projectName: String? = null,
     val snoozed: Boolean = false,
     val away: Boolean = false,
     val chiefLed: Boolean = false,
@@ -45,6 +46,7 @@ data class UnifiedTreeResult(
     val names: Map<String, String>,
     val needingAbove: Set<String>,
     val needsYouAgentIds: Set<String>,
+    val multiProject: Boolean = false,
 )
 
 fun projectStandingRank(project: ProjectInfo): Int =
@@ -90,10 +92,11 @@ fun buildUnifiedTeams(hosts: List<UnifiedHostEntry>): UnifiedTreeResult {
     val openProjectsByHost = collectHostIndexes(hosts, chiefs, names)
     val foldedState = foldProjectGroups(hosts, openProjectsByHost)
     val remoteLeads = collectRemoteLeads(hosts, foldedState.copyToGroupKey)
-    val allItems = collectAllUnifiedItems(hosts, chiefs, foldedState.copyToGroupKey, remoteLeads)
+    val projectNames = collectProjectNames(hosts, foldedState.groups)
+    val allItems =
+        collectAllUnifiedItems(hosts, chiefs, foldedState.copyToGroupKey, projectNames, remoteLeads)
 
     return assembleTeamsResult(
-        hosts = hosts,
         foldedGroups = foldedState.groups,
         allItems = allItems,
         names = names,
@@ -224,16 +227,34 @@ private fun collectRemoteLeads(
     return result
 }
 
+private fun collectProjectNames(
+    hosts: List<UnifiedHostEntry>,
+    groups: List<FoldedGroup>,
+): Map<String, String> {
+    val names = HashMap<String, String>()
+    for (group in groups) {
+        names[group.key] = pickPrimaryCopy(group).project.name
+    }
+    for (host in hosts) {
+        val projects = host.view?.workspace?.projects ?: continue
+        for (project in projects) {
+            names.putIfAbsent("${host.core}:${project.id}", project.name)
+        }
+    }
+    return names
+}
+
 private fun collectAllUnifiedItems(
     hosts: List<UnifiedHostEntry>,
     chiefs: Set<String>,
     copyToGroupKey: Map<String, String>,
+    projectNames: Map<String, String>,
     remoteLeads: Map<String, RemoteLeadInfo>,
 ): List<UnifiedItem> {
     val allItems = mutableListOf<UnifiedItem>()
     val seen = HashSet<String>()
-    appendLocalAgents(hosts, chiefs, copyToGroupKey, remoteLeads, seen, allItems)
-    appendRemoteAgents(hosts, chiefs, copyToGroupKey, seen, allItems)
+    appendLocalAgents(hosts, chiefs, copyToGroupKey, projectNames, remoteLeads, seen, allItems)
+    appendRemoteAgents(hosts, chiefs, copyToGroupKey, projectNames, seen, allItems)
     return allItems
 }
 
@@ -241,6 +262,7 @@ private fun appendLocalAgents(
     hosts: List<UnifiedHostEntry>,
     chiefs: Set<String>,
     copyToGroupKey: Map<String, String>,
+    projectNames: Map<String, String>,
     remoteLeads: Map<String, RemoteLeadInfo>,
     seen: MutableSet<String>,
     out: MutableList<UnifiedItem>,
@@ -252,12 +274,17 @@ private fun appendLocalAgents(
             val remote = remoteLeads[shown.agentId]
             val rawLead = shown.lead ?: remote?.lead
             val groupKey = shown.project?.let { copyToGroupKey["${host.core}:$it"] } ?: remote?.projectKey
+            val resolvedName =
+                groupKey?.let(projectNames::get)
+                    ?: shown.project?.let { projectNames["${host.core}:$it"] }
+                    ?: shown.projectName
             out.add(
                 UnifiedItem(
                     id = shown.agentId,
                     host = host,
                     lead = rawLead?.takeIf { it !in chiefs },
                     project = groupKey,
+                    projectName = resolvedName,
                     snoozed = shown.snoozedUntil != null,
                     away = shown.snoozedUntil != null || shown.settledAt != null,
                     chiefLed = rawLead != null && rawLead in chiefs,
@@ -273,6 +300,7 @@ private fun appendRemoteAgents(
     hosts: List<UnifiedHostEntry>,
     chiefs: Set<String>,
     copyToGroupKey: Map<String, String>,
+    projectNames: Map<String, String>,
     seen: MutableSet<String>,
     out: MutableList<UnifiedItem>,
 ) {
@@ -281,12 +309,18 @@ private fun appendRemoteAgents(
         for (worker in workers) {
             if (!seen.add(worker.agentId)) continue
             val rawLead = worker.lead
+            val groupKey = worker.project?.let { copyToGroupKey["${host.core}:$it"] }
+            val resolvedName =
+                groupKey?.let(projectNames::get)
+                    ?: worker.project?.let { projectNames["${host.core}:$it"] }
+                    ?: worker.projectName
             out.add(
                 UnifiedItem(
                     id = worker.agentId,
                     host = host,
                     lead = rawLead?.takeIf { it !in chiefs },
-                    project = worker.project?.let { copyToGroupKey["${host.core}:$it"] },
+                    project = groupKey,
+                    projectName = resolvedName,
                     snoozed = worker.snoozedUntil != null,
                     away = worker.snoozedUntil != null || worker.settledAt != null,
                     chiefLed = rawLead != null && rawLead in chiefs,
@@ -299,7 +333,6 @@ private fun appendRemoteAgents(
 }
 
 private fun assembleTeamsResult(
-    hosts: List<UnifiedHostEntry>,
     foldedGroups: List<FoldedGroup>,
     allItems: List<UnifiedItem>,
     names: Map<String, String>,
@@ -310,79 +343,35 @@ private fun assembleTeamsResult(
     val blockedIds = main.filter { it.agent?.group == AgentGroup.BLOCKED }.mapTo(HashSet()) { it.id }
     val needingAbove = ancestorsAbove(main.map { it.asLeaf() }, blockedIds)
 
-    val hostIndexOf = hosts.withIndex().associate { (index, host) -> host.core to index }
-    val byId = main.associateBy { it.id }
-    val tops = topOfTree(main.map { it.asLeaf() })
-    val placedGroups = foldedGroups.mapTo(HashSet()) { it.key }
-    val groupedByTeam = HashMap<String, MutableMap<Int, MutableList<UnifiedItem>>>()
-    val looseByHost = HashMap<Int, MutableList<UnifiedItem>>()
-
-    for (item in main) {
-        val groupKey = byId[tops[item.id]]?.project
-        val hostIdx = hostIndexOf[item.host.core] ?: 0
-        if (groupKey != null && groupKey in placedGroups) {
-            groupedByTeam.getOrPut(groupKey) { HashMap() }.getOrPut(hostIdx) { mutableListOf() }.add(item)
-        } else {
-            looseByHost.getOrPut(hostIdx) { mutableListOf() }.add(item)
-        }
-    }
-
-    val teams =
+    val chiefInputs =
         foldedGroups.map { group ->
             val primary = pickPrimaryCopy(group)
             val chief =
                 primary.host.view?.inbox?.agents?.firstOrNull {
                     it.chief == true && it.project == primary.project.id
                 }
-            UnifiedTeam(
+            ChiefTreeInput(
                 id = group.key,
                 host = primary.host,
                 project = primary.project,
                 chief = chief,
-                items = mergePerHost(groupedByTeam[group.key]),
+                projectKey = group.key,
             )
-        }.toMutableList()
-
-    val loose = mergePerHost(looseByHost)
-    if (loose.isNotEmpty()) teams.add(UnifiedTeam(id = "", items = loose))
-
-    return UnifiedTreeResult(teams, snoozed, names, needingAbove, blockedIds)
-}
-
-private fun mergePerHost(perHost: Map<Int, List<UnifiedItem>>?): List<UnifiedItem> {
-    if (perHost.isNullOrEmpty()) return emptyList()
-    return mergeHostLists(perHost.entries.sortedBy { it.key }.map { it.value })
-}
-
-private fun mergeHostLists(lists: List<List<UnifiedItem>>): List<UnifiedItem> {
-    if (lists.size <= 1) return lists.firstOrNull().orEmpty()
-    val queues =
-        lists.map { list ->
-            val groups = ArrayDeque<MutableList<UnifiedItem>>()
-            for (item in list) {
-                val last = groups.lastOrNull()
-                if (last != null && item.lead != null && last.any { it.id == item.lead }) {
-                    last.add(item)
-                } else {
-                    groups.addLast(mutableListOf(item))
-                }
-            }
-            groups
         }
-
-    val merged = mutableListOf<UnifiedItem>()
-    while (true) {
-        var bestIndex = -1
-        var bestStart = Long.MAX_VALUE
-        for (i in queues.indices) {
-            val head = queues[i].firstOrNull()?.firstOrNull() ?: continue
-            val start = head.startedAt ?: Long.MAX_VALUE
-            if (bestIndex == -1 || start < bestStart) {
-                bestIndex = i
-                bestStart = start
-            }
-        }
-        if (bestIndex == -1) return merged
-        merged.addAll(queues[bestIndex].removeFirst())
+    val distinctProjects = HashSet<String>()
+    foldedGroups.forEach { distinctProjects.add(it.key) }
+    main.forEach { item ->
+        val key = item.project ?: item.projectName
+        if (!key.isNullOrBlank()) distinctProjects.add(key)
     }
+
+    val teams = buildGlobalTeams(chiefInputs, main)
+    return UnifiedTreeResult(
+        teams = teams,
+        snoozed = snoozed,
+        names = names,
+        needingAbove = needingAbove,
+        needsYouAgentIds = blockedIds,
+        multiProject = distinctProjects.size > 1,
+    )
 }

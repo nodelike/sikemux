@@ -136,7 +136,19 @@ struct HeadSection {
     fold: Option<Fold>,
     team_needs_you: bool,
     team: Vec<tree::Placed>,
-    own: Vec<tree::Placed>,
+}
+
+enum FeedTree {
+    Chief(Box<HeadSection>),
+    Own(Vec<tree::Placed>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct TreeSortKey {
+    urgency: u8,
+    activity: std::cmp::Reverse<u64>,
+    empty_chief: bool,
+    seq: usize,
 }
 
 pub(crate) struct DerivedAgents {
@@ -144,8 +156,8 @@ pub(crate) struct DerivedAgents {
     snoozed: Vec<tree::Placed>,
     agents: Vec<AgentRow>,
     chief_led: HashSet<String>,
-    sections: Vec<HeadSection>,
-    loose: Vec<tree::Placed>,
+    trees: Vec<FeedTree>,
+    multi_project: bool,
     pinned_teams: HashMap<String, Vec<tree::Placed>>,
     held_ids: HashSet<String>,
 }
@@ -219,25 +231,12 @@ fn derive_agents(bench: &Workbench, pins: &[&RecentInfo], key: TreeKey) -> Deriv
     let leading_chiefs: HashSet<&str> = (heads.iter())
         .filter_map(|(_, chief)| chief.as_ref().map(|chief| chief.id.as_str()))
         .collect();
-    let mut agents: Vec<AgentRow> = (agents.into_iter())
+    let agents: Vec<AgentRow> = (agents.into_iter())
         .filter(|agent| {
             !agent.chief
                 || (agent.place != Place::This && !leading_chiefs.contains(agent.id.as_str()))
         })
         .collect();
-    if bench.rails.all_projects {
-        let head_pos: HashMap<&str, usize> = heads
-            .iter()
-            .enumerate()
-            .map(|(ix, (known, _))| (known.id.as_str(), ix))
-            .collect();
-        agents.sort_by_key(|agent| {
-            head_pos
-                .get(home_of(&homes, agent))
-                .copied()
-                .unwrap_or(usize::MAX)
-        });
-    }
     let teams = bench.filter_text().is_empty();
     let mut rows: Vec<AgentRow> = agents.clone();
     let mut team_chief_led = chief_led.clone();
@@ -282,19 +281,48 @@ fn derive_agents(bench: &Workbench, pins: &[&RecentInfo], key: TreeKey) -> Deriv
             })
             .collect()
     };
-    let mut grouped: HashMap<String, (Vec<AgentRow>, Vec<AgentRow>)> = HashMap::new();
+    let head_ids: HashSet<&str> = heads
+        .iter()
+        .map(|(project, _)| project.id.as_str())
+        .collect();
+    let mut distinct_projects: HashSet<String> = heads
+        .iter()
+        .map(|(project, _)| project.id.clone())
+        .collect();
+    let mut chief_teams: HashMap<String, Vec<AgentRow>> = HashMap::new();
+    let mut own_rows: Vec<AgentRow> = Vec::new();
     for (row, (row_home, is_chief_led)) in rows.into_iter().zip(home) {
-        let entry = grouped.entry(row_home).or_default();
-        if is_chief_led {
-            entry.0.push(row);
+        if !row_home.is_empty() {
+            distinct_projects.insert(row_home.clone());
+        }
+        if is_chief_led && head_ids.contains(row_home.as_str()) {
+            chief_teams.entry(row_home).or_default().push(row);
         } else {
-            entry.1.push(row);
+            own_rows.push(row);
         }
     }
+    let multi_project = bench.rails.all_projects && distinct_projects.len() > 1;
     let folded = &bench.rails.folded_teams;
-    let mut sections = Vec::with_capacity(heads.len());
+    let mut ranked_entries: Vec<(TreeSortKey, FeedTree)> =
+        Vec::with_capacity(heads.len() + own_rows.len());
+    let mut seq = 0usize;
     for (project, chief) in heads {
-        let (team, own) = grouped.remove(&project.id).unwrap_or_default();
+        let team = flatten_ranked_trees(split_ranked_trees(
+            chief_teams.remove(&project.id).unwrap_or_default(),
+        ));
+        let urgency = chief
+            .iter()
+            .chain(team.iter())
+            .map(AgentRow::urgency_rank)
+            .min()
+            .unwrap_or(3);
+        let activity = chief
+            .iter()
+            .chain(team.iter())
+            .map(AgentRow::activity_at)
+            .max()
+            .unwrap_or(0);
+        let empty_chief = chief.is_none() && team.is_empty();
         let fold_id = format!("chief:{}", project.id);
         let shut = teams && !team.is_empty() && folded.contains(&fold_id);
         let fold = (teams && !team.is_empty()).then_some(Fold {
@@ -307,22 +335,42 @@ fn derive_agents(bench: &Workbench, pins: &[&RecentInfo], key: TreeKey) -> Deriv
         } else {
             tree::tree(&team, 1, folded)
         };
-        let placed_own = tree::tree(&own, 0, folded);
-        sections.push(HeadSection {
+        let section = HeadSection {
             project,
             chief,
             fold_id,
             fold,
             team_needs_you,
             team: placed_team,
-            own: placed_own,
-        });
+        };
+        ranked_entries.push((
+            TreeSortKey {
+                urgency,
+                activity: std::cmp::Reverse(activity),
+                empty_chief,
+                seq,
+            },
+            FeedTree::Chief(Box::new(section)),
+        ));
+        seq += 1;
     }
-    let loose_rows: Vec<AgentRow> = grouped
-        .into_values()
-        .flat_map(|(team, own)| team.into_iter().chain(own))
-        .collect();
-    let loose = tree::tree(&loose_rows, 0, folded);
+    for own_tree in split_ranked_trees(own_rows) {
+        let placed_own = tree::tree(&own_tree.rows, 0, folded);
+        ranked_entries.push((
+            TreeSortKey {
+                urgency: own_tree.urgency,
+                activity: std::cmp::Reverse(own_tree.activity),
+                empty_chief: false,
+                seq,
+            },
+            FeedTree::Own(placed_own),
+        ));
+        seq += 1;
+    }
+    if bench.rails.all_projects {
+        ranked_entries.sort_by_key(|(key, _)| *key);
+    }
+    let trees: Vec<FeedTree> = ranked_entries.into_iter().map(|(_, tree)| tree).collect();
     let mut pinned_teams = HashMap::new();
     for pin in pins {
         if let Some(id) = pin.agent_id.as_deref() {
@@ -344,11 +392,149 @@ fn derive_agents(bench: &Workbench, pins: &[&RecentInfo], key: TreeKey) -> Deriv
         snoozed,
         agents,
         chief_led,
-        sections,
-        loose,
+        trees,
+        multi_project,
         pinned_teams,
         held_ids,
     }
+}
+
+struct RankedTree {
+    urgency: u8,
+    activity: u64,
+    rows: Vec<AgentRow>,
+}
+
+fn split_ranked_trees(rows: Vec<AgentRow>) -> Vec<RankedTree> {
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    let at: HashMap<&str, usize> = rows
+        .iter()
+        .enumerate()
+        .map(|(ix, row)| (row.id.as_str(), ix))
+        .collect();
+    let lead_of: Vec<Option<usize>> = rows
+        .iter()
+        .enumerate()
+        .map(|(ix, row)| {
+            let lead = row.lead.as_deref()?;
+            at.get(lead).copied().filter(|&lead| lead != ix)
+        })
+        .collect();
+    let mut children = vec![Vec::new(); rows.len()];
+    for (ix, lead) in lead_of.iter().enumerate() {
+        if let Some(team) = lead.and_then(|lead| children.get_mut(lead)) {
+            team.push(ix);
+        }
+    }
+    let mut rollups: Vec<Option<(u8, u64)>> = vec![None; rows.len()];
+    let mut active = vec![false; rows.len()];
+    fn compute_rollup(
+        ix: usize,
+        rows: &[AgentRow],
+        children: &[Vec<usize>],
+        rollups: &mut [Option<(u8, u64)>],
+        active: &mut [bool],
+    ) -> (u8, u64) {
+        if let Some(cached) = rollups.get(ix).copied().flatten() {
+            return cached;
+        }
+        let Some(row) = rows.get(ix) else {
+            return (3, 0);
+        };
+        let own = (row.urgency_rank(), row.activity_at());
+        if active.get(ix) == Some(&true) {
+            return own;
+        }
+        if let Some(flag) = active.get_mut(ix) {
+            *flag = true;
+        }
+        let mut best = own;
+        if let Some(subs) = children.get(ix) {
+            for &child in subs {
+                let sub = compute_rollup(child, rows, children, rollups, active);
+                best.0 = best.0.min(sub.0);
+                best.1 = best.1.max(sub.1);
+            }
+        }
+        if let Some(flag) = active.get_mut(ix) {
+            *flag = false;
+        }
+        if let Some(slot) = rollups.get_mut(ix) {
+            *slot = Some(best);
+        }
+        best
+    }
+    for ix in 0..rows.len() {
+        compute_rollup(ix, &rows, &children, &mut rollups, &mut active);
+    }
+    let sort_key = |ix: usize| {
+        let (urgency, latest) = rollups.get(ix).copied().flatten().unwrap_or((3, 0));
+        let (own_activity, id) = rows
+            .get(ix)
+            .map_or((0, ""), |row| (row.activity_at(), row.id.as_str()));
+        (
+            urgency,
+            std::cmp::Reverse(latest),
+            std::cmp::Reverse(own_activity),
+            id,
+        )
+    };
+    for team in &mut children {
+        team.sort_by(|&a, &b| sort_key(a).cmp(&sort_key(b)));
+    }
+    let mut roots: Vec<usize> = lead_of
+        .iter()
+        .enumerate()
+        .filter_map(|(ix, lead)| lead.is_none().then_some(ix))
+        .collect();
+    roots.sort_by(|&a, &b| sort_key(a).cmp(&sort_key(b)));
+    fn gather(lead: usize, children: &[Vec<usize>], placed: &mut [bool], out: &mut Vec<usize>) {
+        if let Some(seen) = placed.get_mut(lead) {
+            *seen = true;
+        }
+        out.push(lead);
+        for &child in children.get(lead).into_iter().flatten() {
+            if placed.get(child) == Some(&false) {
+                gather(child, children, placed, out);
+            }
+        }
+    }
+    let mut placed = vec![false; rows.len()];
+    let mut groups: Vec<(u8, u64, Vec<usize>)> = Vec::with_capacity(roots.len());
+    for root in roots {
+        if placed.get(root) == Some(&false) {
+            let mut order = Vec::new();
+            gather(root, &children, &mut placed, &mut order);
+            let (urgency, activity) = rollups.get(root).copied().flatten().unwrap_or((3, 0));
+            groups.push((urgency, activity, order));
+        }
+    }
+    for (ix, rollup) in rollups.iter().enumerate() {
+        if placed.get(ix) == Some(&false) {
+            let mut order = Vec::new();
+            gather(ix, &children, &mut placed, &mut order);
+            let (urgency, activity) = rollup.unwrap_or((3, 0));
+            groups.push((urgency, activity, order));
+        }
+    }
+    let mut slots: Vec<Option<AgentRow>> = rows.into_iter().map(Some).collect();
+    groups
+        .into_iter()
+        .map(|(urgency, activity, order)| RankedTree {
+            urgency,
+            activity,
+            rows: order
+                .into_iter()
+                .filter_map(|ix| slots.get_mut(ix).and_then(Option::take))
+                .collect(),
+        })
+        .collect()
+}
+
+fn flatten_ranked_trees(trees: Vec<RankedTree>) -> Vec<AgentRow> {
+    trees.into_iter().flat_map(|tree| tree.rows).collect()
 }
 
 fn agents_page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
@@ -377,7 +563,17 @@ fn agents_page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
         let snoozed: Vec<AnyElement> = derived
             .snoozed
             .iter()
-            .map(|placed| agent_row(bench, &placed.row, &placed.hang, None, false, cx))
+            .map(|placed| {
+                agent_row(
+                    bench,
+                    &placed.row,
+                    &placed.hang,
+                    None,
+                    false,
+                    derived.multi_project,
+                    cx,
+                )
+            })
             .collect();
         let (copy, rows) = team_rows(bench, derived, cx);
         let moving = bench.pin_move.as_ref().filter(|_| cx.has_active_drag());
@@ -401,7 +597,15 @@ fn agents_page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
                                 open: !bench.rails.folded_teams.contains(&placed.row.id),
                                 count: placed.below,
                             });
-                            agent_row(bench, &placed.row, &placed.hang, fold, false, cx)
+                            agent_row(
+                                bench,
+                                &placed.row,
+                                &placed.hang,
+                                fold,
+                                false,
+                                derived.multi_project,
+                                cx,
+                            )
                         });
                         div().flex().flex_col().children(rows).into_any_element()
                     }
@@ -1120,8 +1324,9 @@ fn team_rows(
     let teams = bench.filter_text().is_empty();
     let folded = &bench.rails.folded_teams;
     let mut drawn: Vec<(String, AnyElement)> =
-        Vec::with_capacity(derived.agents.len() + derived.sections.len());
+        Vec::with_capacity(derived.agents.len() + derived.trees.len());
     let mut shown = Vec::new();
+    let multi_project = derived.multi_project;
     let mut place = |placed: &[tree::Placed],
                      drawn: &mut Vec<(String, AnyElement)>,
                      cx: &mut Context<Workbench>| {
@@ -1130,40 +1335,53 @@ fn team_rows(
                 open: !folded.contains(&placed.row.id),
                 count: placed.below,
             });
-            let row = agent_row(bench, &placed.row, &placed.hang, fold, glided, cx);
+            let row = agent_row(
+                bench,
+                &placed.row,
+                &placed.hang,
+                fold,
+                glided,
+                multi_project,
+                cx,
+            );
             drawn.push((placed.row.id.clone(), row));
             shown.push((placed.row.id.clone(), placed.row.clone()));
         }
     };
-    for section in &derived.sections {
-        let head = chief_row(
-            bench,
-            &section.project,
-            section.chief.as_ref(),
-            bench.rails.all_projects,
-            section.fold.as_ref(),
-            section.team_needs_you,
-            cx,
-        );
-        let head = match section.team.is_empty() {
-            true => head,
-            false => div()
-                .relative()
-                .child(head)
-                .children(hang_lines(
-                    &tree::Hang {
-                        open: true,
-                        ..Default::default()
-                    },
+    for tree in &derived.trees {
+        match tree {
+            FeedTree::Chief(section) => {
+                let head = chief_row(
+                    bench,
+                    &section.project,
+                    section.chief.as_ref(),
+                    multi_project,
+                    section.fold.as_ref(),
+                    section.team_needs_you,
                     cx,
-                ))
-                .into_any_element(),
-        };
-        drawn.push((section.fold_id.clone(), head));
-        place(&section.team, &mut drawn, cx);
-        place(&section.own, &mut drawn, cx);
+                );
+                let head = match section.team.is_empty() {
+                    true => head,
+                    false => div()
+                        .relative()
+                        .child(head)
+                        .children(hang_lines(
+                            &tree::Hang {
+                                open: true,
+                                ..Default::default()
+                            },
+                            cx,
+                        ))
+                        .into_any_element(),
+                };
+                drawn.push((section.fold_id.clone(), head));
+                place(&section.team, &mut drawn, cx);
+            }
+            FeedTree::Own(placed) => {
+                place(placed, &mut drawn, cx);
+            }
+        }
     }
-    place(&derived.loose, &mut drawn, cx);
     let view = format!(
         "{}:{}:{}",
         bench.rails.all_projects,
@@ -1188,7 +1406,15 @@ fn team_rows(
         })
         .collect();
     for gone in left {
-        let row = agent_row(bench, &gone.item, &tree::Hang::default(), None, false, cx);
+        let row = agent_row(
+            bench,
+            &gone.item,
+            &tree::Hang::default(),
+            None,
+            false,
+            multi_project,
+            cx,
+        );
         let key = SharedString::from(format!("depart:{}", gone.id));
         let row = crate::motion::departing(key, gone.since, crate::motion::ROW_DEPARTURE, row);
         rows.insert(gone.at.min(rows.len()), row.into_any_element());
@@ -1399,6 +1625,7 @@ fn agent_row(
     hang: &tree::Hang,
     fold: Option<Fold>,
     glided: bool,
+    show_project: bool,
     cx: &mut Context<Workbench>,
 ) -> AnyElement {
     let elsewhere = agent.place != bench.place();
@@ -1433,12 +1660,15 @@ fn agent_row(
         .filter(|retitling| retitling.agent == agent.id && retitling.in_rail)
         .map(|retitling| crate::home::retitle_field(retitling, 13., cx).w_full());
     let said = (bench.chat_of(&agent.id)).and_then(|chat| bench.said_in(&chat.id));
+    let place_name = (show_project && hang.depth == 0)
+        .then(|| project.clone())
+        .flatten();
     let host = host_tag(bench, agent, cx);
     let lead_apart = (hang.lead_apart.as_deref())
         .and_then(|lead| bench.agent_by_id(lead))
         .and_then(|lead| lead.name)
         .map(|lead| ui::meta(format!("@{lead} ›"), cx).pl(SPACE_2));
-    let first = host.is_none() && lead_apart.is_none();
+    let first = place_name.is_none() && host.is_none() && lead_apart.is_none();
     let name = (agent.handle())
         .map(|name| ui::meta(format!("@{name}"), cx).when(first, |name| name.pl(SPACE_2)));
     let wake = (agent.snoozed_until).map(|until| crate::agents::settled::wake_label(until, cx));
@@ -1447,11 +1677,11 @@ fn agent_row(
     let shut_fold = fold.as_ref().filter(|fold| !fold.open);
     // The hover buttons cover the name and counts, which fade for them, so nothing slides.
     let covered = fades
-        && (name.is_some() || counts.is_some())
+        && (place_name.is_some() || name.is_some() || counts.is_some())
         && shut_fold.is_none()
         && wake.is_none()
         && turn_time.is_none();
-    let (name, counts) = match covered {
+    let (place, name, counts) = match covered {
         true => {
             let tail = div()
                 .flex()
@@ -1460,14 +1690,23 @@ fn agent_row(
                 .gap(SPACE_2)
                 .min_w(px(if pin.is_some() { 40. } else { 20. }))
                 .pr(SPACE_1)
+                .children(place_name.map(|name| project_place(name, cx).pl(SPACE_2)))
                 .children(name)
                 .children(counts);
             (
+                None,
                 Some(ui::gives_way(AGENT_ROW, tail).into_any_element()),
                 None,
             )
         }
         false => (
+            place_name.map(|name| {
+                let badge = project_place(name, cx).pl(SPACE_2);
+                match fades {
+                    true => ui::gives_way(AGENT_ROW, badge).into_any_element(),
+                    false => badge.into_any_element(),
+                }
+            }),
             name.map(|name| {
                 let name = name.pr(SPACE_1);
                 match fades {
@@ -1520,6 +1759,7 @@ fn agent_row(
             }
         }
     }))
+    .children(place)
     .children(host)
     .children(lead_apart)
     .children(name)
@@ -1669,6 +1909,18 @@ fn chief_of<'a>(project: &ProjectInfo, agents: &'a [AgentRow]) -> Option<&'a Age
     (home.or(project.chief.as_deref())).and_then(|id| agents.iter().find(|agent| agent.id == id))
 }
 
+fn project_place(name: String, cx: &App) -> gpui_kit::Div {
+    let t = Tokens::get(cx);
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(3.))
+        .text_color(t.text_tertiary)
+        .child(ui::icon(Icon::Folder, 11.))
+        .child(ui::text(name, TEXT_2XS, FontWeight::MEDIUM))
+}
+
 /// A project's @Chief row: Sikemux's mark, @Chief, "Chief of staff", the project's name where
 /// projects mix, the host it lives on when that is another, and how its turn stands. Opening it
 /// opens the chief's chat, made the first time on the host it lives on.
@@ -1696,17 +1948,7 @@ fn chief_row(
                     .into_any_element()
             })
         });
-    let place = named.then(|| {
-        div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(3.))
-            .pl(SPACE_2)
-            .text_color(t.text_tertiary)
-            .child(ui::icon(Icon::Folder, 11.))
-            .child(ui::text(project.name.clone(), TEXT_2XS, FontWeight::MEDIUM))
-    });
+    let place = named.then(|| project_place(project.name.clone(), cx).pl(SPACE_2));
     let home = project.chief_home.as_ref().map(|home| {
         let said = match home.away_since {
             Some(since) => t!(

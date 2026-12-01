@@ -49,6 +49,7 @@ internal sealed interface AgentFeedRow {
         val folds: Boolean,
         val teamHostCore: String?,
         val needsYouMark: Boolean,
+        val projectTag: String? = null,
     ) : AgentFeedRow {
         override val contentType: String = "tree"
     }
@@ -196,9 +197,16 @@ private fun appendSingleTeamRows(
             ),
         )
     }
-    appendPlacedTreeRows(rows, placedLed, team.host?.core, teamFolded, needingAbove)
+    appendPlacedTreeRows(rows, placedLed, team.host?.core, teamFolded, needingAbove, showProject = false)
     val placedOwn = layoutTree(split.own, UnifiedItem::asLeaf, rootDepth = 0, folded = teamFolded)
-    appendPlacedTreeRows(rows, placedOwn, team.host?.core, teamFolded, needingAbove)
+    appendPlacedTreeRows(
+        rows,
+        placedOwn,
+        team.host?.core,
+        teamFolded,
+        needingAbove,
+        showProject = mixedProjects && team.project == null,
+    )
 }
 
 private fun appendPlacedTreeRows(
@@ -207,6 +215,7 @@ private fun appendPlacedTreeRows(
     teamHostCore: String?,
     teamFolded: Set<String>,
     needingAbove: Set<String>,
+    showProject: Boolean,
 ) {
     for (entry in placed) {
         val foldedNeeds = entry.below > 0 && entry.item.id in teamFolded && entry.item.id in needingAbove
@@ -217,6 +226,7 @@ private fun appendPlacedTreeRows(
                 folds = true,
                 teamHostCore = teamHostCore,
                 needsYouMark = entry.item.agent?.group == AgentGroup.BLOCKED || foldedNeeds,
+                projectTag = if (showProject && entry.depth == 0) entry.item.projectName else null,
             ),
         )
     }

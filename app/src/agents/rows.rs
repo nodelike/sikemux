@@ -6,6 +6,7 @@ use sikemux_calls::workspace::PinnedParams;
 use sikemux_view::device::{DeviceView, RecentInfo};
 use sikemux_view::inbox::{AgentShown, RemoteAgent};
 use sikemux_view::layout::PaneKind;
+use sikemux_view::turn::TurnPhase;
 use sikemux_view::workspace::{AgentFace, PinnedChat, ProjectInfo};
 use sikemux_wire::protocol::{AgentGroup, AgentStatus};
 
@@ -325,7 +326,7 @@ pub(crate) fn rows_of(view: &DeviceView) -> impl Iterator<Item = &AgentShown> {
 }
 
 /// Each host's ranked rows as one list: a lead keeps its workers after it, and the lists are
-/// taken by whose next row started first, as each core orders its own.
+/// taken by whose next team stands highest in urgency and recency.
 fn merged(lists: Vec<Vec<AgentRow>>) -> Vec<AgentRow> {
     let mut teams: Vec<std::collections::VecDeque<Vec<AgentRow>>> = (lists.into_iter())
         .map(|list| {
@@ -345,9 +346,14 @@ fn merged(lists: Vec<Vec<AgentRow>>) -> Vec<AgentRow> {
     let mut rows = Vec::new();
     loop {
         let next = (teams.iter().enumerate())
-            .filter_map(|(at, list)| Some((at, list.front()?.first()?)))
-            .min_by_key(|(at, head)| (head.started_at.unwrap_or(u64::MAX), *at))
-            .map(|(at, _)| at);
+            .filter_map(|(at, list)| {
+                let team = list.front()?;
+                let urgency = team.iter().map(AgentRow::urgency_rank).min().unwrap_or(3);
+                let activity = team.iter().map(AgentRow::activity_at).max().unwrap_or(0);
+                Some((at, urgency, activity))
+            })
+            .min_by_key(|&(at, urgency, activity)| (urgency, std::cmp::Reverse(activity), at))
+            .map(|(at, _, _)| at);
         let Some(at) = next else {
             return rows;
         };
@@ -427,6 +433,42 @@ pub fn worker(worker: &RemoteAgent) -> Option<AgentRow> {
 }
 
 impl AgentRow {
+    pub(crate) fn urgency_rank(&self) -> u8 {
+        if self.group == AgentGroup::Blocked
+            || matches!(
+                self.turn.as_ref().map(|turn| turn.state),
+                Some(TurnPhase::NeedsYou)
+            )
+        {
+            0
+        } else if self.group == AgentGroup::Working
+            || matches!(
+                self.turn.as_ref().map(|turn| turn.state),
+                Some(TurnPhase::Working | TurnPhase::Waiting)
+            )
+        {
+            1
+        } else if self.group == AgentGroup::Done
+            || matches!(
+                self.turn.as_ref(),
+                Some(turn)
+                    if (turn.state == TurnPhase::Done && !turn.seen)
+                        || turn.state == TurnPhase::Failed
+            )
+        {
+            2
+        } else {
+            3
+        }
+    }
+
+    pub(crate) fn activity_at(&self) -> u64 {
+        let turn_since = self.turn.as_ref().map_or(0, |turn| turn.since);
+        self.active_at
+            .max(turn_since)
+            .max(self.started_at.unwrap_or(0))
+    }
+
     /// The name drawn beside the title, which an untitled row already shows as its title.
     pub fn handle(&self) -> Option<&str> {
         self.name.as_deref().filter(|_| self.titled)

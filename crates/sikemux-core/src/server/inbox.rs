@@ -46,7 +46,7 @@ use sikemux_view::chat::FailureKind;
 use sikemux_view::host_stats::HostAlertKind;
 use sikemux_view::inbox::Celebration;
 use sikemux_view::push::ActivityGlance;
-use sikemux_view::turn::{TurnState, WorkAt};
+use sikemux_view::turn::{TurnPhase, TurnState, WorkAt};
 
 /// How each agent's turn stands, by agent, as one view worked it out.
 type Turned = HashMap<String, TurnState>;
@@ -1537,8 +1537,18 @@ pub(crate) fn view(core: &Core, chats: &[ChatInfo], sessions: &[SessionInfo]) ->
     let turns: Turned = (shown.iter())
         .filter_map(|agent| Some((agent.agent_id.clone(), agent.turn.clone()?)))
         .collect();
+    let records: HashMap<&str, &WorkspaceAgent> = (workspace_agents.iter())
+        .map(|agent| (agent.id.as_str(), agent))
+        .collect();
+    for agent in &mut shown {
+        if let Some(record) = records.get(agent.agent_id.as_str()) {
+            agent.face = record.face.clone();
+            agent.tags = record.tags.clone();
+            agent.started_at = Some(record.created_at).filter(|&at| at > 0);
+        }
+    }
     let (main, snoozed, settled) = super::settling::sections(shown);
-    let mut listed = in_teams(main, &leads);
+    let mut listed = in_teams_ranked(main, &leads);
     listed.extend(in_teams(snoozed, &leads));
     listed.extend(in_teams(settled, &leads));
     let project_names = core.workspaces().project_names();
@@ -1548,16 +1558,6 @@ pub(crate) fn view(core: &Core, chats: &[ChatInfo], sessions: &[SessionInfo]) ->
             Some(folder.to_string_lossy().into_owned())
         })
     };
-    let records: HashMap<&str, &WorkspaceAgent> = (workspace_agents.iter())
-        .map(|agent| (agent.id.as_str(), agent))
-        .collect();
-    for agent in &mut listed {
-        if let Some(record) = records.get(agent.agent_id.as_str()) {
-            agent.face = record.face.clone();
-            agent.tags = record.tags.clone();
-            agent.started_at = Some(record.created_at).filter(|&at| at > 0);
-        }
-    }
     let mut kept = kept_agents(core, &workspace_agents, &listed, called);
     for agent in listed.iter_mut().chain(kept.iter_mut()) {
         agent.lead = leads.get(&agent.agent_id).cloned();
@@ -1687,6 +1687,156 @@ fn kept_agents(
             shown.line = core.line().waiting(core, &agent.id);
             shown
         })
+        .collect()
+}
+
+fn urgency_rank(agent: &AgentShown) -> u8 {
+    if agent.group == AgentGroup::Blocked
+        || matches!(
+            agent.turn.as_ref().map(|turn| turn.state),
+            Some(TurnPhase::NeedsYou)
+        )
+    {
+        0
+    } else if agent.group == AgentGroup::Working
+        || matches!(
+            agent.turn.as_ref().map(|turn| turn.state),
+            Some(TurnPhase::Working | TurnPhase::Waiting)
+        )
+    {
+        1
+    } else if agent.group == AgentGroup::Done
+        || agent.unread
+        || agent.failed
+        || matches!(
+            agent.turn.as_ref(),
+            Some(turn)
+                if (turn.state == TurnPhase::Done && !turn.seen)
+                    || turn.state == TurnPhase::Failed
+        )
+    {
+        2
+    } else {
+        3
+    }
+}
+
+fn activity_at(agent: &AgentShown) -> u64 {
+    let turn_since = agent.turn.as_ref().map_or(0, |turn| turn.since);
+    agent
+        .active_at
+        .unwrap_or(0)
+        .max(turn_since)
+        .max(agent.started_at.unwrap_or(0))
+}
+
+fn in_teams_ranked(agents: Vec<AgentShown>, leads: &HashMap<String, String>) -> Vec<AgentShown> {
+    let lead_of: Vec<Option<usize>> = {
+        let at: HashMap<&str, usize> = agents
+            .iter()
+            .enumerate()
+            .map(|(ix, agent)| (agent.agent_id.as_str(), ix))
+            .collect();
+        agents
+            .iter()
+            .enumerate()
+            .map(|(ix, agent)| {
+                let lead = leads.get(&agent.agent_id)?;
+                at.get(lead.as_str()).copied().filter(|&lead| lead != ix)
+            })
+            .collect()
+    };
+    let mut workers = vec![Vec::new(); agents.len()];
+    for (ix, lead) in lead_of.iter().enumerate() {
+        if let Some(team) = lead.and_then(|lead| workers.get_mut(lead)) {
+            team.push(ix);
+        }
+    }
+    let mut rollups: Vec<Option<(u8, u64)>> = vec![None; agents.len()];
+    let mut active = vec![false; agents.len()];
+    fn compute_rollup(
+        ix: usize,
+        agents: &[AgentShown],
+        workers: &[Vec<usize>],
+        rollups: &mut [Option<(u8, u64)>],
+        active: &mut [bool],
+    ) -> (u8, u64) {
+        if let Some(cached) = rollups.get(ix).copied().flatten() {
+            return cached;
+        }
+        let Some(agent) = agents.get(ix) else {
+            return (3, 0);
+        };
+        let own = (urgency_rank(agent), activity_at(agent));
+        if active.get(ix) == Some(&true) {
+            return own;
+        }
+        if let Some(flag) = active.get_mut(ix) {
+            *flag = true;
+        }
+        let mut best = own;
+        if let Some(subs) = workers.get(ix) {
+            for &child in subs {
+                let sub = compute_rollup(child, agents, workers, rollups, active);
+                best.0 = best.0.min(sub.0);
+                best.1 = best.1.max(sub.1);
+            }
+        }
+        if let Some(flag) = active.get_mut(ix) {
+            *flag = false;
+        }
+        if let Some(slot) = rollups.get_mut(ix) {
+            *slot = Some(best);
+        }
+        best
+    }
+    for ix in 0..agents.len() {
+        compute_rollup(ix, &agents, &workers, &mut rollups, &mut active);
+    }
+    let sort_key = |ix: usize| {
+        let (urgency, latest) = rollups.get(ix).copied().flatten().unwrap_or((3, 0));
+        let (own_activity, id) = agents.get(ix).map_or((0, ""), |agent| {
+            (activity_at(agent), agent.agent_id.as_str())
+        });
+        (
+            urgency,
+            std::cmp::Reverse(latest),
+            std::cmp::Reverse(own_activity),
+            id,
+        )
+    };
+    for team in &mut workers {
+        team.sort_by(|&a, &b| sort_key(a).cmp(&sort_key(b)));
+    }
+    let mut roots: Vec<usize> = lead_of
+        .iter()
+        .enumerate()
+        .filter_map(|(ix, lead)| lead.is_none().then_some(ix))
+        .collect();
+    roots.sort_by(|&a, &b| sort_key(a).cmp(&sort_key(b)));
+    fn gather(lead: usize, workers: &[Vec<usize>], placed: &mut [bool], team: &mut Vec<usize>) {
+        if let Some(seen) = placed.get_mut(lead) {
+            *seen = true;
+        }
+        team.push(lead);
+        for &worker in workers.get(lead).into_iter().flatten() {
+            if placed.get(worker) == Some(&false) {
+                gather(worker, workers, placed, team);
+            }
+        }
+    }
+    let mut placed = vec![false; agents.len()];
+    let mut order = Vec::with_capacity(agents.len());
+    for root in roots {
+        if placed.get(root) == Some(&false) {
+            gather(root, &workers, &mut placed, &mut order);
+        }
+    }
+    order.extend((placed.iter().enumerate()).filter_map(|(ix, &placed)| (!placed).then_some(ix)));
+    let mut agents: Vec<Option<AgentShown>> = agents.into_iter().map(Some).collect();
+    order
+        .into_iter()
+        .filter_map(|ix| agents.get_mut(ix).and_then(Option::take))
         .collect()
 }
 
@@ -2117,6 +2267,83 @@ mod tests {
         assert_eq!(
             kept.turn.as_ref().map(|turn| turn.state),
             Some(TurnPhase::Waiting)
+        );
+    }
+
+    #[test]
+    fn in_teams_ranked_sorts_globally_by_tree_urgency_and_recency() {
+        let mut idle_old = agent_shown(
+            "a-idle-sike".into(),
+            "claude".into(),
+            "Idle sikemux".into(),
+            AgentStatus::Idle,
+        );
+        idle_old.project = Some("sikemux".into());
+        idle_old.active_at = Some(500);
+
+        let mut blocked_other = agent_shown(
+            "a-blocked-miq".into(),
+            "claude".into(),
+            "Blocked marketingiq".into(),
+            AgentStatus::Blocked,
+        );
+        blocked_other.project = Some("marketingiq".into());
+        blocked_other.active_at = Some(100);
+
+        let mut parent_idle = agent_shown(
+            "a-parent".into(),
+            "claude".into(),
+            "Idle parent".into(),
+            AgentStatus::Idle,
+        );
+        parent_idle.project = Some("other".into());
+        parent_idle.active_at = Some(50);
+
+        let mut child_working = agent_shown(
+            "a-child-working".into(),
+            "claude".into(),
+            "Working child".into(),
+            AgentStatus::Working,
+        );
+        child_working.project = Some("other".into());
+        child_working.active_at = Some(900);
+
+        let mut child_idle = agent_shown(
+            "a-child-idle".into(),
+            "claude".into(),
+            "Idle child".into(),
+            AgentStatus::Idle,
+        );
+        child_idle.project = Some("other".into());
+        child_idle.active_at = Some(400);
+
+        let leads = HashMap::from([
+            ("a-child-working".into(), "a-parent".into()),
+            ("a-child-idle".into(), "a-parent".into()),
+        ]);
+        let ordered = in_teams_ranked(
+            vec![
+                idle_old,
+                parent_idle,
+                child_idle,
+                child_working,
+                blocked_other,
+            ],
+            &leads,
+        );
+        let ids: Vec<&str> = ordered
+            .iter()
+            .map(|agent| agent.agent_id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                "a-blocked-miq",
+                "a-parent",
+                "a-child-working",
+                "a-child-idle",
+                "a-idle-sike",
+            ]
         );
     }
 }
