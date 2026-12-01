@@ -90,11 +90,16 @@ pub fn backdrop_color(t: &Tokens) -> Hsla {
     }
 }
 
+/// Row height shared by [`row`] and virtualized pickers.
+pub const ROW_HEIGHT: f32 = 28.;
+
 /// The floating panel a picker in a popover is drawn on, `width` wide.
 pub fn popup(width: f32, cx: &App) -> Div {
     let t = Tokens::get(cx);
     div()
         .w(px(width))
+        .max_w(px(width))
+        .overflow_hidden()
         .flex()
         .flex_col()
         .gap(SPACE_1)
@@ -132,10 +137,13 @@ pub fn row<V: 'static>(
     let t = Tokens::get(cx);
     let row = div()
         .id(id)
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
         .flex()
         .items_center()
         .gap(SPACE_2)
-        .h(px(28.))
+        .h(px(ROW_HEIGHT))
         .px(SPACE_2)
         .rounded(theme::radius_2())
         .cursor_pointer()
@@ -147,7 +155,9 @@ pub fn row<V: 'static>(
 pub fn label(name: impl IntoElement, current: bool, cx: &App) -> Div {
     let t = Tokens::get(cx);
     div()
-        .flex_none()
+        .min_w_0()
+        .flex_shrink(1.)
+        .truncate()
         .text_size(theme::ui_text(TEXT_XS_H))
         .text_color(if current {
             t.text_primary
@@ -170,5 +180,7 @@ pub fn detail(words: impl IntoElement, cx: &App) -> Div {
 
 /// The tick at the end of the row in use now.
 pub fn check(cx: &App) -> impl IntoElement {
-    crate::ui::icon(Icon::Check, 12.).text_color(Tokens::get(cx).text_secondary)
+    crate::ui::icon(Icon::Check, 12.)
+        .flex_none()
+        .text_color(Tokens::get(cx).text_secondary)
 }

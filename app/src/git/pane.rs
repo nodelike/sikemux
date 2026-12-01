@@ -26,6 +26,11 @@ use sikemux_view::workspace::{ProjectCodeHost, ProjectPull};
 
 mod bar;
 mod owners;
+mod pickers;
+
+pub fn install(cx: &mut App) {
+    pickers::install(cx);
+}
 
 use super::first_line;
 use super::review::{review, AskAnchor, Review};

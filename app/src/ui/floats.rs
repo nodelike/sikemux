@@ -250,7 +250,10 @@ impl MenuRow {
                             .child(label.clone()),
                     )
                     .children(hint.clone().map(|hint| {
-                        text(hint, TEXT_3XS_H, FontWeight::NORMAL).text_color(hint_ink)
+                        text(hint, TEXT_3XS_H, FontWeight::NORMAL)
+                            .flex_none()
+                            .whitespace_nowrap()
+                            .text_color(hint_ink)
                     }))
             })
         };
@@ -362,7 +365,10 @@ impl MenuRow {
                         })),
                 )
                 .children(hint.clone().map(|hint| {
-                    text(hint, TEXT_3XS_H, FontWeight::NORMAL).text_color(t.text_tertiary)
+                    text(hint, TEXT_3XS_H, FontWeight::NORMAL)
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .text_color(t.text_tertiary)
                 }))
         })
     }

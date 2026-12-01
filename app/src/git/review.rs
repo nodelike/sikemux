@@ -32,7 +32,6 @@ const FLASH_DURATION: Duration = Duration::from_millis(1100);
 
 /// Summary of one file in the current stream, for the file-jump popover and totals.
 pub struct FileSummary<'a> {
-    pub index: usize,
     pub path: &'a str,
     pub status: GitChange,
     pub adds: usize,
@@ -130,19 +129,17 @@ impl Review {
         self.cards.len()
     }
 
-    pub fn files(&self) -> impl Iterator<Item = FileSummary<'_>> {
-        self.cards.iter().enumerate().map(|(index, card)| {
-            let (adds, dels) = match &card.diff {
-                Some(Ok(diff)) => (diff.adds(), diff.dels()),
-                _ => (0, 0),
-            };
-            FileSummary {
-                index,
-                path: &card.path,
-                status: card.status,
-                adds,
-                dels,
-            }
+    pub fn file_at(&self, index: usize) -> Option<FileSummary<'_>> {
+        let card = self.cards.get(index)?;
+        let (adds, dels) = match &card.diff {
+            Some(Ok(diff)) => (diff.adds(), diff.dels()),
+            _ => (0, 0),
+        };
+        Some(FileSummary {
+            path: &card.path,
+            status: card.status,
+            adds,
+            dels,
         })
     }
 

@@ -2,23 +2,17 @@
 //! file-jump popover, ↑M to-push tab, Unified/Split icon toggles, fold all, Fetch,
 //! conditional Pull/Push/In sync state, and Create PR / PR #N.
 
-use std::path::Path;
-
 use gpui_kit::base::{Button as BaseButton, Selectable};
-use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    canvas, div, px, Anchor, AnyElement, App, Context, FontWeight, Hsla, InteractiveElement,
-    IntoElement, ParentElement, RenderOnce, SharedString, StatefulInteractiveElement, Styled,
-    Window,
+    canvas, div, px, AnyElement, App, Context, FontWeight, Hsla, InteractiveElement, IntoElement,
+    ParentElement, RenderOnce, SharedString, StatefulInteractiveElement, Styled, Window,
 };
-use sikemux_agents::git::status::GitChange;
 
-use super::{decoration, is_default_branch, plural, BusyOp, DiffMode, GitPane, Scope};
+use super::{is_default_branch, pickers, plural, BusyOp, DiffMode, GitPane, Scope};
 use crate::icons::Icon;
 use crate::theme::{
-    self, radius_2, Tokens, SPACE_1, SPACE_1H, SPACE_2, SPACE_2H, TEXT_2XS, TEXT_3XS, TEXT_XS,
-    TEXT_XS_H,
+    self, radius_2, Tokens, SPACE_1, SPACE_1H, SPACE_2, SPACE_2H, TEXT_2XS, TEXT_XS, TEXT_XS_H,
 };
 use crate::ui::{self, Clicks};
 
@@ -235,57 +229,11 @@ impl GitPane {
         if !has_menu {
             return trigger.into_any_element();
         }
-        let view = cx.entity().downgrade();
-        let bench = self.bench.clone();
-        let worktrees = self.worktrees.clone();
-        let current = self.repo.clone();
-        let labels: Vec<(String, String, SharedString, bool)> = worktrees
-            .iter()
-            .map(|wt| {
-                let name = wt
-                    .branch
-                    .clone()
-                    .unwrap_or_else(|| t!("detached").to_owned());
-                let where_text = self.worktree_label(wt, cx);
-                let is_main = wt.is_main || Path::new(&wt.path) == Path::new(&self.project_repo);
-                (wt.path.clone(), name, where_text, is_main)
-            })
-            .collect();
-        ui::menu_button(
-            "git-branch-menu",
-            Anchor::TopLeft,
+        pickers::checkout_popover(
             trigger,
-            move |mut popup: PopupMenu, _, cx| {
-                for (path, name, where_text, is_main) in &labels {
-                    let chosen = Path::new(path) == Path::new(&current);
-                    let switching = view.clone();
-                    let next_path = path.clone();
-                    popup = popup.item(
-                        ui::MenuRow::new(name.clone())
-                            .icon(if *is_main { Icon::Git } else { Icon::Checkout })
-                            .hint(where_text.clone())
-                            .chosen(chosen)
-                            .item(cx)
-                            .on_click(move |_, _, cx| {
-                                let next = next_path.clone();
-                                let _ =
-                                    switching.update(cx, |pane, cx| pane.switch_checkout(next, cx));
-                            }),
-                    );
-                }
-                if multi_repos {
-                    let bench = bench.clone();
-                    popup = popup.separator().item(
-                        ui::MenuRow::new(t!("All repositories…"))
-                            .icon(Icon::Folder)
-                            .item(cx)
-                            .on_click(move |_, _, cx| {
-                                let _ = bench.update(cx, |bench, cx| bench.list_git_repos(cx));
-                            }),
-                    );
-                }
-                popup
-            },
+            cx.entity().downgrade(),
+            self.bench.clone(),
+            multi_repos,
         )
         .into_any_element()
     }
@@ -323,101 +271,7 @@ impl GitPane {
                 body,
             };
             if active && can_jump {
-                let items_data: Vec<(usize, String, GitChange, usize, usize)> = self
-                    .review
-                    .files()
-                    .map(|f| (f.index, f.path.to_owned(), f.status, f.adds, f.dels))
-                    .collect();
-                let jumping = view.clone();
-                ui::menu_button(
-                    SharedString::from(format!("{id}-menu")),
-                    Anchor::TopLeft,
-                    chip,
-                    move |mut popup: PopupMenu, _, _| {
-                        popup = popup.min_w(px(320.));
-                        for (index, path, status, adds, dels) in &items_data {
-                            let (dir, base) = match path.rsplit_once('/') {
-                                Some((d, b)) => (Some(d.to_owned()), b.to_owned()),
-                                None => (None, path.clone()),
-                            };
-                            let (idx, status, adds, dels) = (*index, *status, *adds, *dels);
-                            let jumping = jumping.clone();
-                            let file_icon = base.clone();
-                            popup = popup.item(
-                                PopupMenuItem::element(move |_, cx| {
-                                    let t = Tokens::get(cx);
-                                    let st = decoration(status, t);
-                                    div()
-                                        .w_full()
-                                        .flex()
-                                        .items_center()
-                                        .gap(SPACE_2)
-                                        .child(crate::file_icons::glyph(&file_icon, 14., cx))
-                                        .child(
-                                            div()
-                                                .flex_none()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(t.text_primary)
-                                                .child(base.clone()),
-                                        )
-                                        .when_some(dir.clone(), |row, dir| {
-                                            row.child(
-                                                div()
-                                                    .min_w_0()
-                                                    .truncate()
-                                                    .text_size(theme::ui_text(TEXT_2XS))
-                                                    .text_color(t.text_tertiary)
-                                                    .child(dir),
-                                            )
-                                        })
-                                        .child(div().flex_1())
-                                        .when(adds > 0 || dels > 0, |row| {
-                                            row.child(
-                                                div()
-                                                    .flex_none()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(5.))
-                                                    .font_family(theme::mono_font())
-                                                    .text_size(theme::ui_text(TEXT_3XS))
-                                                    .when(adds > 0, |pm| {
-                                                        pm.child(
-                                                            div()
-                                                                .text_color(t.git_added)
-                                                                .child(format!("+{adds}")),
-                                                        )
-                                                    })
-                                                    .when(dels > 0, |pm| {
-                                                        pm.child(
-                                                            div()
-                                                                .text_color(t.git_deleted)
-                                                                .child(format!("−{dels}")),
-                                                        )
-                                                    }),
-                                            )
-                                        })
-                                        .when_some(st, |row, (letter, colour, _)| {
-                                            row.child(
-                                                div()
-                                                    .flex_none()
-                                                    .w(px(12.))
-                                                    .text_center()
-                                                    .text_size(theme::ui_text(TEXT_2XS))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(colour)
-                                                    .child(letter),
-                                            )
-                                        })
-                                })
-                                .on_click(move |_, _, cx| {
-                                    let _ = jumping.update(cx, |pane, cx| pane.jump_to(idx, cx));
-                                }),
-                            );
-                        }
-                        popup
-                    },
-                )
-                .into_any_element()
+                pickers::file_jump_popover(id, chip, view.clone()).into_any_element()
             } else {
                 let switching = view.clone();
                 div()
