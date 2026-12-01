@@ -216,7 +216,12 @@ struct AttachSheet: ViewModifier {
         .padding(.bottom, 10)
     }
 
-    private func tile(_ icon: IconDef, _ label: String, disabled: Bool = false, _ action: @escaping () -> Void) -> some View {
+    private func tile(
+        _ icon: IconDef,
+        _ label: String,
+        disabled: Bool = false,
+        _ action: @escaping () -> Void
+    ) -> some View {
         Button(action: action) {
             VStack(spacing: 6) {
                 IconView(icon: icon, size: 20)

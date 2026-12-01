@@ -8,8 +8,14 @@ struct AskListRow: View {
     let onOpen: () -> Void
 
     var body: some View {
-        let asker = call.asker.name.isEmpty ? nil : (call.asker.name.hasPrefix("@") ? call.asker.name : "@\(call.asker.name)")
-        let subtitle = [project.isEmpty ? nil : project, asker].compactMap { $0 }.joined(separator: " · ")
+        let askerName = call.asker.name
+        let asker: String? =
+            askerName.isEmpty
+            ? nil
+            : (askerName.hasPrefix("@") ? askerName : "@\(askerName)")
+        let subtitle = [project.isEmpty ? nil : project, asker]
+            .compactMap { $0 }
+            .joined(separator: " · ")
         Button(action: onOpen) {
             HStack(alignment: .top, spacing: 10) {
                 AskerMark(
