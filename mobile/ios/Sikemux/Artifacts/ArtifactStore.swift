@@ -473,16 +473,30 @@ enum ArtifactWords {
     static let loadingArtifact = String(localized: "Loading artifact…")
     static let loadingArtifacts = String(localized: "Loading artifacts…")
     static let keptWhileShared = String(localized: "Kept while it is shared")
-    static let withAsk = String(localized: "with ask")
-
-    static func handle(_ agent: String?) -> String? {
-        guard let raw = agent?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
-        return raw.hasPrefix("@") ? raw : "@\(raw)"
-    }
+    static let withAsk = String(localized: "with its ask")
 
     static func shortLeft(until millis: Int, now: Date = Date()) -> String {
-        let ms = millis - Int(now.timeIntervalSince1970 * 1000)
-        return CallWords.countdown(ms)
+        let leftMs = max(0, Double(millis) - now.timeIntervalSince1970 * 1000)
+        let minutes = max(1, Int((leftMs / 60_000).rounded()))
+        if minutes < 60 { return String(localized: "\(minutes)m") }
+        let hours = Int((Double(minutes) / 60).rounded())
+        if hours < 48 { return String(localized: "\(hours)h") }
+        let days = Int((Double(hours) / 24).rounded())
+        return String(localized: "\(days)d")
+    }
+
+    static func lifeCompact(_ item: ArtifactItem, now: Date = Date()) -> String {
+        if let share = item.shared {
+            return String(localized: "\(shortLeft(until: share.expiresAt, now: now)) left")
+        }
+        switch item.life {
+        case .kept:
+            return Format.age(Format.date(millis: item.shownAt), now: now)
+        case .withCall:
+            return withAsk
+        case .goes(let at):
+            return String(localized: "\(shortLeft(until: at, now: now)) left")
+        }
     }
 
     static func keepAccessibility(_ item: ArtifactItem?, now: Date = Date()) -> String {

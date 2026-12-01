@@ -60,7 +60,7 @@ struct ArtifactsTab: View {
                         SectionLabel("Shared", count: shared.count)
                         Rows {
                             ForEach(shared) { item in
-                                ArtifactRow(core: core, view: view, scope: scope, item: item, now: now)
+                                ArtifactRow(core: core, item: item, now: now)
                             }
                         }
                     }
@@ -68,7 +68,7 @@ struct ArtifactsTab: View {
                         SectionLabel("Expiring", count: expiring.count)
                         Rows {
                             ForEach(expiring) { item in
-                                ArtifactRow(core: core, view: view, scope: scope, item: item, now: now)
+                                ArtifactRow(core: core, item: item, now: now)
                             }
                         }
                     }
@@ -76,7 +76,7 @@ struct ArtifactsTab: View {
                         SectionLabel("Kept", count: kept.count)
                         Rows {
                             ForEach(kept) { item in
-                                ArtifactRow(core: core, view: view, scope: scope, item: item, now: now)
+                                ArtifactRow(core: core, item: item, now: now)
                             }
                         }
                     }
@@ -134,7 +134,7 @@ struct ArtifactsTab: View {
         let terms = words.lowercased().split(whereSeparator: \.isWhitespace).map(String.init)
         guard !terms.isEmpty else { return items }
         return items.filter { item in
-            let haystack = "\(item.title) \(item.agent ?? "")".lowercased()
+            let haystack = "\(item.title) \(item.agent ?? "") \(item.id)".lowercased()
             return terms.allSatisfy { haystack.contains($0) }
         }
     }
@@ -146,92 +146,47 @@ struct ArtifactsTab: View {
     }
 }
 
-private struct ArtifactRow: View {
+struct ArtifactRow: View {
     @Environment(\.palette) private var palette
     let core: String
-    let view: DeviceView
-    let scope: ProjectInfo?
     let item: ArtifactItem
     let now: Date
 
     var body: some View {
-        let project = scope == nil ? item.project.map { view.projectName($0) } : nil
-        let detail = metaParts.joined(separator: " · ")
-
-        Row(
-            title: item.title,
-            detail: detail.isEmpty ? nil : detail,
-            place: project,
-            onPress: {
-                Haptics.tap()
-                Router.shared.push(.artifact(core: core, id: item.id, title: item.title))
-            },
-            mark: {
+        let shared = item.shared != nil
+        Button {
+            Haptics.tap()
+            Router.shared.push(.artifact(core: core, id: item.id, title: item.title))
+        } label: {
+            HStack(spacing: 10) {
                 IconView(icon: Icons.presentation, size: 15)
-                    .foregroundStyle(item.shared != nil ? palette.accent : palette.secondary)
-            },
-            end: {
+                    .foregroundStyle(shared ? palette.accent : palette.tertiary)
+                    .frame(width: 20, height: 20)
+                Text(item.title)
+                    .font(Theme.ui(14.5, .medium))
+                    .tracking(-0.15)
+                    .foregroundStyle(palette.ink)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 HStack(spacing: 6) {
-                    if item.shared != nil {
-                        SharedBadge()
+                    Text(ArtifactWords.lifeCompact(item, now: now))
+                        .font(Theme.mono(11.5))
+                        .foregroundStyle(palette.tertiary)
+                        .lineLimit(1)
+                    if shared {
+                        IconView(icon: Icons.link, size: 12)
+                            .foregroundStyle(palette.accent)
+                            .accessibilityLabel("Shared")
                     }
-                    keepIndicator
                 }
                 .fixedSize()
-            })
-    }
-
-    private var metaParts: [String] {
-        var parts: [String] = []
-        if let handle = ArtifactWords.handle(item.agent) {
-            parts.append(handle)
-        }
-        parts.append(Format.age(Format.date(millis: item.shownAt), now: now))
-        return parts
-    }
-
-    @ViewBuilder
-    private var keepIndicator: some View {
-        switch item.life {
-        case .kept:
-            IconView(icon: ArtifactIcons.pinFilled, size: 13)
-                .foregroundStyle(palette.accent)
-                .accessibilityLabel("Kept")
-        case .goes(let at):
-            let left = ArtifactWords.shortLeft(until: at, now: now)
-            HStack(spacing: 3) {
-                IconView(icon: Icons.timer, size: 12)
-                Text(left).font(Theme.ui(12)).monospacedDigit()
             }
-            .foregroundStyle(palette.tertiary)
-            .accessibilityLabel("Expires in \(left)")
-        case .withCall:
-            HStack(spacing: 3) {
-                IconView(icon: Icons.timer, size: 12)
-                Text(ArtifactWords.withAsk).font(Theme.ui(12))
-            }
-            .foregroundStyle(palette.tertiary)
-            .accessibilityLabel("Expires with its ask")
+            .padding(.horizontal, 8)
+            .padding(.vertical, 10)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
         }
-    }
-}
-
-private struct SharedBadge: View {
-    @Environment(\.palette) private var palette
-
-    var body: some View {
-        HStack(spacing: 3) {
-            IconView(icon: Icons.share, size: 10)
-            Text("Shared").font(Theme.ui(11, .medium))
-        }
-        .foregroundStyle(palette.accent)
-        .padding(.horizontal, 6)
-        .frame(height: 20)
-        .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(palette.accentSoft))
-        .overlay(
-            RoundedRectangle(cornerRadius: 5, style: .continuous)
-                .strokeBorder(palette.borderSelected, lineWidth: 1)
-        )
-        .accessibilityLabel("Shared")
+        .buttonStyle(RowPressStyle())
     }
 }

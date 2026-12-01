@@ -1,5 +1,8 @@
 package com.nodelike.sikemux.artifacts
 
+import com.nodelike.sikemux.core.formatAgeShort
+import kotlin.math.roundToLong
+
 object ArtifactWords {
     const val TAB_TITLE = "Artifacts"
     const val ARTIFACT = "Artifact"
@@ -19,6 +22,7 @@ object ArtifactWords {
     const val KEPT = "Kept, tap to let it go"
     const val WILL_EXPIRE = "Will expire"
     const val SHARE = "Share"
+    const val SHARED = "Shared"
     const val SHARE_LINK = "Share link"
     const val CREATE_LINK = "Create link"
     const val CREATING_LINK = "Creating link…"
@@ -37,7 +41,7 @@ object ArtifactWords {
     const val SEALED =
         "The artifact stays sealed with the key in the link and is kept while shared. " +
             "Link previews show its title and your name — never your email."
-    const val WITH_ASK = "with ask"
+    const val WITH_ASK = "with its ask"
 
     fun noneIn(project: String): String = "No artifacts in $project."
 
@@ -56,18 +60,30 @@ object ArtifactWords {
             is ArtifactLife.Goes -> "Keep artifact, expires in ${timeLeft(life.atMs - nowMs)}"
         }
 
-    fun lifeLine(
+    fun lifeCompact(
         item: ArtifactItem,
         nowMs: Long,
-    ): String? {
+    ): String {
         val shared = item.shared
-        val life = item.life
-        return when {
-            shared != null -> endsIn(shared.expiresAt, nowMs)
-            life is ArtifactLife.Goes -> endsIn(life.atMs, nowMs)
-            life == ArtifactLife.WithAsk -> WITH_ASK
-            else -> null
+        if (shared != null) return "${leftShort(shared.expiresAt, nowMs)} left"
+        return when (val life = item.life) {
+            ArtifactLife.Kept -> formatAgeShort(item.shownAtMs, nowMs)
+            ArtifactLife.WithAsk -> WITH_ASK
+            is ArtifactLife.Goes -> "${leftShort(life.atMs, nowMs)} left"
         }
+    }
+
+    fun leftShort(
+        atMs: Long,
+        nowMs: Long,
+    ): String {
+        val leftMs = (atMs - nowMs).coerceAtLeast(0L)
+        val minutes = (leftMs.toDouble() / MINUTE_MS).roundToLong().coerceAtLeast(1L)
+        if (minutes < MINUTES_PER_HOUR) return "${minutes}m"
+        val hours = (minutes.toDouble() / MINUTES_PER_HOUR).roundToLong()
+        if (hours < HOURS_AS_HOURS) return "${hours}h"
+        val days = (hours.toDouble() / HOURS_PER_DAY).roundToLong()
+        return "${days}d"
     }
 
     fun timeLeft(leftMs: Long): String {

@@ -2,11 +2,15 @@ package com.nodelike.sikemux.artifacts
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -32,11 +36,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.nodelike.sikemux.core.formatAgeShort
-import com.nodelike.sikemux.design.ListRow
 import com.nodelike.sikemux.design.LocalAnimationsActive
 import com.nodelike.sikemux.design.LocalBottomBarClearance
 import com.nodelike.sikemux.design.PhoneIcons
@@ -88,7 +92,7 @@ fun artifactShelf(
 }
 
 private fun ArtifactItem.matches(words: String): Boolean =
-    listOfNotNull(title, agent, project).any { it.contains(words, ignoreCase = true) }
+    listOfNotNull(title, agent, project, id).any { it.contains(words, ignoreCase = true) }
 
 @Composable
 fun ArtifactsTab(
@@ -190,29 +194,64 @@ private fun ArtifactRow(
     onClick: () -> Unit,
 ) {
     val palette = SikemuxTheme.palette
-    ListRow(
-        title = item.title,
-        name = item.agent,
-        aside = formatAgeShort(item.shownAtMs, nowMs),
-        place = item.project,
-        under = ArtifactWords.lifeLine(item, nowMs),
-        onClick = onClick,
-        mark = {
+    val typography = SikemuxTheme.typography
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val shared = item.shared != null
+
+    Row(
+        horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s2h),
+        verticalAlignment = Alignment.CenterVertically,
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .defaultMinSize(minHeight = 44.dp)
+                .clip(RowShape)
+                .background(if (pressed) palette.active else Color.Transparent)
+                .clickable(
+                    interactionSource = interaction,
+                    indication = null,
+                    onClick = onClick,
+                )
+                .padding(horizontal = SikemuxSpace.s2, vertical = SikemuxSpace.s2),
+    ) {
+        Box(contentAlignment = Alignment.Center, modifier = Modifier.size(20.dp)) {
             Icon(
                 imageVector = PhoneIcons.Presentation,
                 contentDescription = null,
-                tint = palette.secondary,
-                modifier = Modifier.size(18.dp),
+                tint = if (shared) palette.accent else palette.tertiary,
+                modifier = Modifier.size(16.dp),
             )
-        },
-        end = {
-            if (item.shared != null) {
-                Icon(PhoneIcons.Link, null, tint = palette.accent, modifier = Modifier.size(14.dp))
-            } else if (item.life == ArtifactLife.Kept) {
-                Icon(PhoneIcons.Pin, null, tint = palette.secondary, modifier = Modifier.size(14.dp))
+        }
+        Text(
+            text = item.title,
+            style = typography.rowCompact,
+            color = palette.ink,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s1h),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = ArtifactWords.lifeCompact(item, nowMs),
+                style = typography.mono(11.5f),
+                color = palette.tertiary,
+                maxLines = 1,
+                softWrap = false,
+            )
+            if (shared) {
+                Icon(
+                    imageVector = PhoneIcons.Link,
+                    contentDescription = ArtifactWords.SHARED,
+                    tint = palette.accent,
+                    modifier = Modifier.size(13.dp),
+                )
             }
-        },
-    )
+        }
+    }
 }
 
 @Composable
@@ -260,5 +299,6 @@ private fun Notice(
     }
 }
 
+private val RowShape = RoundedCornerShape(SikemuxRadius.rowPress)
 private const val SEARCH_DEBOUNCE_MS = 180L
 private const val AGE_TICK_MS = 60_000L

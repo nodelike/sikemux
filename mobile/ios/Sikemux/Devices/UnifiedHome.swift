@@ -734,7 +734,7 @@ private struct UnifiedArtifacts: View {
         let all: [Entry] = hosts.flatMap { host in
             HostArtifacts.of(host.core).items.compactMap { item in
                 if !terms.isEmpty {
-                    let haystack = "\(item.title) \(item.agent ?? "") \(host.name)".lowercased()
+                    let haystack = "\(item.title) \(item.agent ?? "") \(item.id) \(host.name)".lowercased()
                     guard terms.allSatisfy({ haystack.contains($0) }) else { return nil }
                 }
                 return Entry(host: host, item: item)
@@ -768,15 +768,15 @@ private struct UnifiedArtifacts: View {
             } else {
                 if !shared.isEmpty {
                     SectionLabel("Shared", count: shared.count)
-                    Rows { ForEach(shared) { artifactRow($0) } }
+                    Rows { ForEach(shared) { ArtifactRow(core: $0.host.core, item: $0.item, now: now) } }
                 }
                 if !expiring.isEmpty {
                     SectionLabel("Expiring", count: expiring.count)
-                    Rows { ForEach(expiring) { artifactRow($0) } }
+                    Rows { ForEach(expiring) { ArtifactRow(core: $0.host.core, item: $0.item, now: now) } }
                 }
                 if !kept.isEmpty {
                     SectionLabel("Kept", count: kept.count)
-                    Rows { ForEach(kept) { artifactRow($0) } }
+                    Rows { ForEach(kept) { ArtifactRow(core: $0.host.core, item: $0.item, now: now) } }
                 }
             }
         }
@@ -827,35 +827,5 @@ private struct UnifiedArtifacts: View {
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(
                 searching ? palette.borderSelected : palette.border, lineWidth: 1))
-    }
-
-    private func artifactRow(_ entry: Entry) -> some View {
-        let item = entry.item
-        let project = item.project.flatMap { entry.host.view?.projectName($0) }
-        return Row(
-            title: item.title,
-            detail: Format.age(Format.date(millis: item.shownAt), now: now),
-            place: project,
-            onPress: {
-                Haptics.tap()
-                Router.shared.push(.artifact(core: entry.host.core, id: item.id, title: item.title))
-            },
-            mark: {
-                IconView(icon: Icons.presentation, size: 15)
-                    .foregroundStyle(item.shared != nil ? palette.accent : palette.secondary)
-            },
-            end: {
-                Group {
-                    if item.shared != nil || item.life.isKept {
-                        IconView(icon: ArtifactIcons.pinFilled, size: 13).foregroundStyle(palette.accent)
-                    } else if case .goes(let at) = item.life {
-                        Text(ArtifactWords.shortLeft(until: at, now: now))
-                            .font(Theme.ui(12))
-                            .monospacedDigit()
-                            .foregroundStyle(palette.tertiary)
-                    }
-                }
-                .fixedSize()
-            })
     }
 }
