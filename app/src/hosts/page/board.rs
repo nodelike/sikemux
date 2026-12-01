@@ -15,8 +15,8 @@ use super::{hair, ink};
 use crate::icons::Icon;
 use crate::keymap;
 use crate::theme::{
-    self, radius_4, Tokens, SPACE_1, SPACE_1H, SPACE_2, SPACE_2H, SPACE_3, SPACE_3H, SPACE_4,
-    SPACE_6, TEXT_2XS, TEXT_2XS_H, TEXT_3XS, TEXT_3XS_H, TEXT_MD, TEXT_XL, TEXT_XS, TEXT_XS_H,
+    radius_4, Tokens, SPACE_1, SPACE_1H, SPACE_2, SPACE_2H, SPACE_3, SPACE_3H, SPACE_4, SPACE_6,
+    TEXT_2XS, TEXT_2XS_H, TEXT_3XS, TEXT_3XS_H, TEXT_MD, TEXT_XL, TEXT_XS, TEXT_XS_H,
 };
 use crate::ui::{self, Button, Field, Segmented, Toggle, Variant};
 use crate::workbench::actions;
@@ -275,7 +275,7 @@ fn cards(
 
 /// The ground of a host's card or table, `share` of the ink mixed in for hover and choice.
 pub(super) fn lifted(t: &Tokens, share: f32) -> Hsla {
-    theme::mix(t.text_primary, t.surface_sunken, share).opacity(0.85)
+    crate::see_through::mix_on_tier(t.text_primary, t.surface_sunken, share).opacity(0.85)
 }
 
 fn state_mark(host: &Listed, tint: Hsla) -> AnyElement {

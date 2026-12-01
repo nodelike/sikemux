@@ -307,6 +307,7 @@ pub(super) fn sheet(
         .flex_col()
         .overflow_hidden()
         .bg(t.surface_overlay)
+        .backdrop_blur(px(20.))
         .border(crate::theme::border())
         .border_color(t.border)
         .rounded(radius_4())

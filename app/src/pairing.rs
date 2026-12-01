@@ -614,7 +614,7 @@ pub fn overlay(
             .flex_col()
             .items_center()
             .justify_center()
-            .bg(t.surface)
+            .bg(crate::see_through::overlay(t.surface, &t))
             .child(column)
             .child(
                 div()

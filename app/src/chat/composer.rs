@@ -1438,6 +1438,7 @@ fn context_meter(
                 .pb(px(11.))
                 .rounded(radius_3())
                 .bg(t.surface_overlay)
+                .backdrop_blur(px(20.))
                 .border(crate::theme::border())
                 .border_color(t.border)
                 .shadow(t.shadow_float())

@@ -58,7 +58,8 @@ or one the person made; the app wears the palette the core resolves from it
   at one unified step deeper (`t^3`) with zero double-stacking (`rows::card_fill` clears),
   lifted/inset in-pane surfaces (composer, bubbles, active tab, cards, inputs, wells) one
   step denser (`t^1.5`), and floating overlays (`--surface-overlay`, tooltips, toasts,
-  sticky headers) kept dense (`0.86 + 0.14 * t`) for legibility. All tiers converge to
+  sticky headers) kept dense (`0.90 + 0.10 * t`, with backdrop blur on small floating
+  popovers) for legibility. All tiers converge to
   `1.0` at solid opacity. Panes always paint `--surface` on the window's ground layer
   *under* grain and picture shaders so backdrops never vanish behind an opaque scene layer.
 - **Blur on large surfaces.** Blur on the rails or the stage costs frame time

@@ -596,7 +596,12 @@ impl RenderOnce for Tab {
             window,
             cx,
         );
-        let tint = motion::blend(rest, t.surface_hover, lit);
+        let hover_target = match self.active {
+            true => rest,
+            false if t.surface.a >= 1. => t.surface_hover,
+            false => crate::see_through::over_tier(t.surface_hover, t.surface),
+        };
+        let tint = motion::blend(rest, hover_target, lit);
         let ink = motion::blend(rest_ink, t.text_secondary, lit);
         let close_id = ElementId::NamedChild(Arc::new(self.id.clone()), "close".into());
         let label = self.label.clone();

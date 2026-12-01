@@ -667,7 +667,7 @@ pub(super) fn fired_request(
     let (reader, toggled, hover) = (
         looks.reader.clone(),
         key.to_owned(),
-        theme::mix(t.text_primary, t.surface_raised, 0.05),
+        crate::see_through::mix_on_tier(t.text_primary, t.surface_raised, 0.05),
     );
     let line = div()
         .id(SharedString::from(key.to_owned()))

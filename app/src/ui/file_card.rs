@@ -68,7 +68,7 @@ pub fn file_head(
         .items_center()
         .gap(SPACE_2)
         .rounded(px(7.))
-        .bg(t.surface_overlay)
+        .bg(crate::see_through::lifted(t.surface_overlay, &t))
         .hover(move |head| head.bg(t.surface_raised))
         .font_family(theme::ui_font())
         .cursor_pointer()

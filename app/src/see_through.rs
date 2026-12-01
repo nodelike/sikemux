@@ -77,7 +77,7 @@ pub fn overlay_alpha(t: f32) -> f32 {
     if t >= 1. {
         1.
     } else {
-        0.86 + 0.14 * t
+        0.90 + 0.10 * t
     }
 }
 
@@ -98,33 +98,80 @@ pub fn apply(tokens: &mut Tokens, cx: &App) {
     tokens.surface_tooltip.a *= overlay;
 }
 
-/// Selected tab or option tile fill: `surface_chosen` when solid, and the exact source-over
-/// of `surface_chosen` atop `surface_composer` when see-through so active items read brighter
-/// and denser than inactive panes over both bright and dark wallpapers.
-pub fn chosen_surface(t: &Tokens) -> Hsla {
-    let lifted = t.surface_composer.a;
-    if lifted >= 1. {
-        return t.surface_chosen;
+/// Places `color` on Tier 2 (lifted/inset in-pane surface), matching `surface_composer.a`.
+pub fn lifted(color: Hsla, t: &Tokens) -> Hsla {
+    Hsla {
+        a: t.surface_composer.a,
+        ..color
     }
-    let sheen = t.surface_chosen.a;
-    let alpha = sheen + lifted * (1. - sheen);
+}
+
+/// Places `color` on Tier 3 (floating overlay legibility), matching `surface_overlay.a`.
+pub fn overlay(color: Hsla, t: &Tokens) -> Hsla {
+    Hsla {
+        a: t.surface_overlay.a,
+        ..color
+    }
+}
+
+/// Exact source-over of `sheen` atop `base`, preserving `base`'s opacity tier.
+pub fn over_tier(sheen: Hsla, base: Hsla) -> Hsla {
+    let alpha = sheen.a + base.a * (1. - sheen.a);
     if alpha <= 0. {
-        return t.surface_chosen;
+        return sheen;
     }
     Hsla {
         a: alpha,
         ..crate::theme::mix(
-            Hsla {
-                a: 1.,
-                ..t.surface_chosen
-            },
-            Hsla {
-                a: 1.,
-                ..t.surface_composer
-            },
-            sheen / alpha,
+            Hsla { a: 1., ..sheen },
+            Hsla { a: 1., ..base },
+            sheen.a / alpha,
         )
     }
+}
+
+/// Mixes `tint` into `base` in Oklab while keeping `base`'s opacity tier.
+pub fn mix_on_tier(tint: Hsla, base: Hsla, amount: f32) -> Hsla {
+    Hsla {
+        a: base.a,
+        ..crate::theme::mix(tint, base, amount)
+    }
+}
+
+/// Inset text field fill, scaled to Tier 2 when see-through.
+pub fn field_fill(t: &Tokens) -> Hsla {
+    Hsla {
+        a: 0.62 * t.surface_composer.a,
+        ..t.line_soft
+    }
+}
+
+/// Markdown table ground, scaled to Tier 2 when see-through.
+pub fn table_ground(t: &Tokens) -> Hsla {
+    Hsla {
+        a: 0.72 * t.surface_composer.a,
+        ..t.line_soft
+    }
+}
+
+/// Selected tab or option tile fill: `surface_chosen` when solid, and the exact source-over
+/// of `surface_chosen` atop `surface_composer` when see-through so active items read brighter
+/// and denser than inactive panes over both bright and dark wallpapers.
+pub fn chosen_surface(t: &Tokens) -> Hsla {
+    if t.surface_composer.a >= 1. {
+        return t.surface_chosen;
+    }
+    over_tier(t.surface_chosen, t.surface_composer)
+}
+
+/// Hovered Tier 2 tile fill: `surface_hover` when solid, and the exact source-over of
+/// `surface_hover` atop `surface_composer` when see-through so tiles brighten instead of
+/// dropping opacity on hover.
+pub fn hovered_surface(t: &Tokens) -> Hsla {
+    if t.surface_composer.a >= 1. {
+        return t.surface_hover;
+    }
+    over_tier(t.surface_hover, t.surface_composer)
 }
 
 /// Gives the window the look the preferences ask for, when they have changed since.

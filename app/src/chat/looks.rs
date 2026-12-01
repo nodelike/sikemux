@@ -239,10 +239,7 @@ impl Looks {
             },
             found_current: t.accent,
             table_head: t.surface_hover,
-            table_ground: Hsla {
-                a: 0.72 * t.surface_composer.a,
-                ..t.line_soft
-            },
+            table_ground: crate::see_through::table_ground(t),
             card: crate::reading::code_card(t),
             code: Some(code_colours(reader.clone())),
             fences: Some(schema::fences(

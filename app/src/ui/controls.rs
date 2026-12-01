@@ -942,10 +942,7 @@ impl RenderOnce for Field {
                 .border(crate::theme::border())
                 .border_color(t.line)
                 .rounded(radius_2())
-                .bg(Hsla {
-                    a: 0.62 * t.surface_composer.a,
-                    ..t.line_soft
-                }),
+                .bg(crate::see_through::field_fill(t)),
         }
         .text_color(t.text_tertiary)
         .children(
@@ -1068,7 +1065,9 @@ pub fn corner_dot(color: Hsla, cx: &App) -> impl IntoElement {
 
 /// A `height` tall badge centred 4px in from its parent's top-right corner, whatever its size.
 fn corner_badge(color: Hsla, height: f32, cx: &App) -> gpui_kit::Div {
-    let ground = crate::see_through::ground(Tokens::get(cx).surface, cx);
+    let surface = Tokens::get(cx).surface;
+    let ground = crate::see_through::ground(surface, cx);
+    let ink = Hsla { a: 1., ..surface };
     let out = px(4. - height / 2.);
     div()
         .absolute()
@@ -1079,5 +1078,5 @@ fn corner_badge(color: Hsla, height: f32, cx: &App) -> gpui_kit::Div {
         .bg(color)
         .border_2()
         .border_color(ground)
-        .text_color(ground)
+        .text_color(ink)
 }

@@ -25,7 +25,7 @@ use sikemux_view::layout::{OpenTab, PaneKind};
 use crate::core::Target;
 use crate::hosts::Place;
 use crate::reads::Read;
-use crate::theme::{self, Tokens};
+use crate::theme::Tokens;
 use crate::ui;
 use crate::workbench::Workbench;
 
@@ -316,5 +316,5 @@ fn ink(t: &Tokens, share: f32) -> Hsla {
 
 /// `tint` washed over the card, as an alert's ground.
 fn wash(tint: Hsla, t: &Tokens, share: f32) -> Hsla {
-    theme::mix(tint, t.surface_raised, share).opacity(0.55)
+    crate::see_through::mix_on_tier(tint, t.surface_raised, share).opacity(0.55)
 }

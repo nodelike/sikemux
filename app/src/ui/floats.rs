@@ -31,7 +31,7 @@ pub fn float(cx: &App) -> Div {
     let t = Tokens::get(cx);
     div()
         .bg(Hsla {
-            a: 0.94,
+            a: 0.94 * t.surface_overlay.a,
             ..t.surface_overlay
         })
         .border(crate::theme::border())
@@ -421,6 +421,7 @@ impl Render for CardTooltipView {
             .pb(px(11.))
             .rounded(radius_3())
             .bg(t.surface_overlay)
+            .backdrop_blur(px(20.))
             .border(crate::theme::border())
             .border_color(t.border)
             .shadow(t.shadow_float())

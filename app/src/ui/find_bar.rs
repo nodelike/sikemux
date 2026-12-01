@@ -118,6 +118,7 @@ impl RenderOnce for FindBar {
             .border_color(t.line)
             .rounded(theme::radius_3())
             .bg(t.surface_overlay)
+            .backdrop_blur(px(20.))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(div().w(px(250.)).child(Field::new(&self.input)))
             .child(

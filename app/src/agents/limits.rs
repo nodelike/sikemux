@@ -437,6 +437,7 @@ fn floating(cx: &App) -> Div {
     let t = Tokens::get(cx);
     div()
         .bg(t.surface_overlay)
+        .backdrop_blur(px(20.))
         .border(crate::theme::border())
         .border_color(t.border)
         .rounded(radius_4())

@@ -2003,7 +2003,7 @@ fn activity(host: &Listed, stats: &HostStats, t: &Tokens, cx: &mut Context<Workb
                             .items_center()
                             .justify_center()
                             .rounded_full()
-                            .bg(crate::theme::mix(tint, t.surface_raised, 0.13))
+                            .bg(crate::see_through::mix_on_tier(tint, t.surface_raised, 0.13))
                             .child(ui::icon(icon, 12.).text_color(tint)),
                     )
                     .child(

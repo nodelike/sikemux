@@ -440,6 +440,7 @@ fn frame(
         .flex_col()
         .gap(SPACE_2H)
         .bg(t.surface_overlay)
+        .backdrop_blur(px(20.))
         .border(crate::theme::border())
         .border_color(t.border)
         .rounded(crate::theme::radius_3())

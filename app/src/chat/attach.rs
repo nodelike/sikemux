@@ -860,7 +860,7 @@ fn chip_face(
         .gap(px(5.))
         .rounded(theme::radius_2())
         .bg(if selected {
-            theme::over(
+            crate::see_through::over_tier(
                 Hsla {
                     a: 0.2,
                     ..t.text_primary
@@ -978,7 +978,7 @@ pub(crate) fn unknown_agent_pill(
 
 /// A step over `ground`.
 fn lifted(ground: Hsla, cx: &App) -> Hsla {
-    theme::over(Tokens::get(cx).surface_active, ground)
+    crate::see_through::over_tier(Tokens::get(cx).surface_active, ground)
 }
 
 /// A chip that opens `agent`'s chat, through `from` when given, with `hover` as its ground under the pointer.

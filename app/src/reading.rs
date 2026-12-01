@@ -57,10 +57,7 @@ pub(crate) fn reading_style(text_size: f32, cx: &App) -> Style {
         selection: Hsla { a: 0.3, ..t.accent },
         mark_ground: Hsla { a: 0.1, ..t.accent },
         table_head: t.surface_hover,
-        table_ground: Hsla {
-            a: 0.72,
-            ..t.line_soft
-        },
+        table_ground: crate::see_through::table_ground(t),
         card: code_card(t),
         ..Style::default()
     }

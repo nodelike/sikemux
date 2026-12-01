@@ -1236,7 +1236,7 @@ fn tile(
             ))
     });
     let (cards, held, id) = (cards.clone(), call.clone(), option.id.clone());
-    let hover = t.surface_hover;
+    let hover = crate::see_through::hovered_surface(t);
     BaseButton::new(SharedString::from(format!("call-option-{}-{ix}", call.id)))
         .w_full()
         .flex()
@@ -1291,7 +1291,7 @@ fn link_tile(call: &PersonCall, link: &CallLink, through: Through, t: &Tokens) -
         call.id.clone(),
         call.kind == CallKind::Look,
     );
-    let hover = t.surface_hover;
+    let hover = crate::see_through::hovered_surface(t);
     BaseButton::new(SharedString::from(format!("call-link-{}", call.id)))
         .w_full()
         .h(px(44.))

@@ -100,6 +100,7 @@ pub fn popup(width: f32, cx: &App) -> Div {
         .gap(SPACE_1)
         .p(px(crate::ui::PANEL_INSET))
         .bg(t.surface_overlay)
+        .backdrop_blur(px(20.))
         .border(crate::theme::border())
         .border_color(t.border)
         .rounded(theme::radius_3())

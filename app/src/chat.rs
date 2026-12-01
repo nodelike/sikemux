@@ -2005,7 +2005,8 @@ pub fn pane(
                 let agent = agent.id.clone();
                 move |bench, _, _, cx| bench.show_latest(&agent, cx)
             });
-            let (line, ground) = (Tokens::get(cx).line, Tokens::get(cx).surface_composer);
+            let t = Tokens::get(cx);
+            let (line, ground) = (t.line, crate::see_through::overlay(t.surface_composer, t));
             motion::animated(
                 "chat-latest-shown",
                 if away { 1. } else { 0. },

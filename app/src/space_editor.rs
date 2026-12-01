@@ -381,6 +381,7 @@ pub fn anchor(bench: &Workbench, width: f32, cx: &mut Context<Workbench>) -> imp
                 .mt(SPACE_1)
                 .rounded(radius_2() + px(3.))
                 .bg(t.surface_overlay)
+                .backdrop_blur(px(20.))
                 .border(crate::theme::border())
                 .border_color(t.border)
                 .when_some(editor, |pop, editor| pop.child(editor))

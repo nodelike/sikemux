@@ -225,9 +225,10 @@ pub fn dark_glass_card(
     cx: &App,
 ) -> Div {
     let t = Tokens::get(cx);
-    let top_bg = gpui_kit::hsla(250. / 360., 0.16, 0.14, 1.);
-    let bottom_bg = gpui_kit::hsla(245. / 360., 0.14, 0.08, 1.);
-    let chip_bg = gpui_kit::hsla(240. / 360., 0.10, 0.24, 1.);
+    let a = t.surface_raised.a;
+    let top_bg = gpui_kit::hsla(250. / 360., 0.16, 0.14, a);
+    let bottom_bg = gpui_kit::hsla(245. / 360., 0.14, 0.08, a);
+    let chip_bg = gpui_kit::hsla(240. / 360., 0.10, 0.24, a);
     let edge = gpui_kit::hsla(0., 0., 1., 0.12);
     let ink = gpui_kit::hsla(252. / 360., 0.24, 0.92, 1.);
     let muted = gpui_kit::hsla(252. / 360., 0.12, 0.64, 1.);

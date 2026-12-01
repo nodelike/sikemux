@@ -464,8 +464,8 @@ impl RowLook {
             deleted: t.danger,
             added_num: theme::mix(t.live, t.text_tertiary, 0.7),
             deleted_num: theme::mix(t.danger, t.text_tertiary, 0.7),
-            added_gutter: theme::mix(t.live, t.surface, if t.dark { 0.09 } else { 0.12 }),
-            deleted_gutter: theme::mix(t.danger, t.surface, if t.dark { 0.09 } else { 0.12 }),
+            added_gutter: t.live.opacity(if t.dark { 0.09 } else { 0.12 }),
+            deleted_gutter: t.danger.opacity(if t.dark { 0.09 } else { 0.12 }),
             number: t.ink_faint,
             border: t.border,
             ink: t.text_primary,
@@ -556,7 +556,7 @@ pub fn row(
     let ask_btn = ask.map(|on_ask| {
         let accent = look.accent;
         let raised = look.raised;
-        let hovered = theme::mix(look.accent, look.raised, 0.14);
+        let hovered = crate::see_through::mix_on_tier(look.accent, look.raised, 0.14);
         div()
             .id(SharedString::from(format!("ask-{id}")))
             .flex_none()

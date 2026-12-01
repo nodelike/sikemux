@@ -935,7 +935,7 @@ fn week_float(week: &Week, bench: WeakEntity<Workbench>, cx: &App) -> AnyElement
         .rounded(px(6.))
         .border(theme::border())
         .border_color(t.border)
-        .bg(gpui_kit::black())
+        .bg(t.surface_sunken)
         .overflow_hidden();
     let words = |text: &str| {
         div()

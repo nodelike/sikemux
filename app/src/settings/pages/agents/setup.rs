@@ -7,8 +7,8 @@ use gpui_kit::component::input::{InputState, Textarea, TextareaState};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
-    div, px, Anchor, AnyElement, App, AppContext, Context, Entity, Hsla, InteractiveElement,
-    IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
+    div, px, Anchor, AnyElement, App, AppContext, Context, Entity, InteractiveElement, IntoElement,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
 };
 use sikemux_agents::agent_accounts::status::AgentStatus;
 use sikemux_agents::custom_agents::CustomAgentConfig;
@@ -1146,10 +1146,7 @@ fn form(fields: &Fields, this: &Entity<Workbench>, cx: &App) -> AnyElement {
                 .border(theme::border())
                 .border_color(t.line)
                 .rounded(theme::radius_2())
-                .bg(Hsla {
-                    a: 0.62,
-                    ..t.line_soft
-                })
+                .bg(crate::see_through::field_fill(&t))
                 .font_family(theme::mono_font())
                 .text_size(theme::ui_text(TEXT_XS))
                 .text_color(t.text_primary)
