@@ -307,10 +307,13 @@ page a folder of its own). Remote `https` scripts load in desk tabs, not on
 
 1. Write the file, such as in the system temp folder.
 2. `page_preview` renders it off screen (default `1120×800` desktop viewport;
-   pass `width: 390` for phone, `fullPage: true` for a full-height shot) and
-   returns an above-the-fold screenshot, `contentHeight`, `unfoldedWords`,
-   `console`, and `warnings` (horizontal overflow, failed fonts, low-contrast
-   text, raw unstyled form controls). Fix any warnings before showing.
+   pass `width: 390` for phone, `fullPage: true` for a full-height shot),
+   automatically checks both desktop and `390px` mobile layouts in the same
+   pass, and returns an above-the-fold screenshot, `contentHeight`,
+   `unfoldedWords`, `console`, `mobileCheck`, and `warnings` (missing/fixed
+   viewport meta, desktop or `390px` mobile horizontal overflow, clipped
+   content, unreadable tiny body text, failed fonts, low-contrast text, raw
+   unstyled form controls). Fix any warnings before showing.
 3. `page_show` opens it in a tab on your desk and puts a card for it in your
    reply. Your following text should add only what the artifact does not say.
    In a turn the person did not start, a shut desk stays shut: raise a call
@@ -338,6 +341,12 @@ light or dark mode, and typography that genuinely fit the subject (default to
 crisp light paper for reports, business docs, and playbooks; use dark only when
 the domain calls for it or user memory asks for it).
 
+- Artifacts are viewed on **both desktop and mobile phones**. Always include
+  `<meta name="viewport" content="width=device-width, initial-scale=1">` in
+  `<head>`, stack multi-column grids and sidebars below ~640 px, keep images,
+  SVGs, videos, and canvases fluid (`max-width: 100%; height: auto`), wrap wide
+  tables, code blocks, and diagrams in `overflow-x: auto` containers, keep body
+  text readable (>= 14 px), and size interactive controls for touch.
 - Commit to a restrained palette (2–3 neutrals + 1 purposeful accent) and
   generous whitespace; let the layout reflow cleanly from 390 px to 1440 px.
 - Avoid AI dashboard slop: no KPI stat-card grids for prose, no 3 px colored

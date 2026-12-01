@@ -70,6 +70,11 @@ private fun sandboxedWebView(
     WebView(context).apply {
         setBackgroundColor(Color.WHITE)
         settings.javaScriptEnabled = true
+        settings.useWideViewPort = true
+        settings.loadWithOverviewMode = true
+        settings.setSupportZoom(true)
+        settings.builtInZoomControls = true
+        settings.displayZoomControls = false
         settings.domStorageEnabled = false
         settings.allowFileAccess = false
         settings.allowContentAccess = false

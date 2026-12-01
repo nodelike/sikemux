@@ -58,14 +58,38 @@ const DRAG_STEP_DELAY: Duration = Duration::from_millis(16);
 const NARROW_VIEWPORT: u64 = 700;
 const PAGE_PREVIEW_WIDTH: u64 = 1120;
 const PAGE_PREVIEW_HEIGHT: u64 = 800;
+const MOBILE_PREVIEW_WIDTH: u64 = 390;
+const MOBILE_PREVIEW_HEIGHT: u64 = 844;
+const MOBILE_CHECK_TIMEOUT: Duration = Duration::from_millis(800);
 const PAGE_VIEWPORT_HEIGHT: u64 = 600;
 const PAGE_SCRIPT_LIMIT: Duration = Duration::from_secs(20);
 const PREVIEW_LINT_SCRIPT: &str = r#"
     const warnings = [];
+    const viewportMeta = document.querySelector('meta[name="viewport" i]');
+    if (!viewportMeta || viewportMeta.hasAttribute("data-sikemux-auto")) {
+        warnings.push({
+            kind: "missingViewport",
+            message: 'Add <meta name="viewport" content="width=device-width, initial-scale=1"> in <head> so the artifact scales properly on phones.'
+        });
+    } else {
+        const content = (viewportMeta.getAttribute("content") || "").toLowerCase();
+        const widthMatch = content.match(/(?:^|[,\s;])width\s*=\s*([^,\s;]+)/);
+        if (widthMatch) {
+            const w = widthMatch[1];
+            const px = parseFloat(w);
+            if (w !== "device-width" && Number.isFinite(px) && px > 420) {
+                warnings.push({
+                    kind: "fixedViewport",
+                    width: px,
+                    message: `Viewport sets fixed width=${px}; use width=device-width, initial-scale=1 for mobile.`
+                });
+            }
+        }
+    }
     const doc = document.documentElement;
     const sw = doc ? doc.scrollWidth : 0;
     const cw = doc ? doc.clientWidth : 0;
-    if (cw > 0 && sw > cw + 2) {
+    if (cw > 390 && sw > cw + 2) {
         warnings.push({ kind: "horizontalOverflow", scrollWidth: sw, clientWidth: cw, overflowPx: sw - cw });
     }
     if (document.fonts) {
@@ -184,6 +208,242 @@ const PREVIEW_LINT_SCRIPT: &str = r#"
     }
     return JSON.stringify({ unfoldedWords, warnings });
 "#;
+
+const PREVIEW_MOBILE_CHECK_FN: &str = r##"
+    const checkMobile = () => {
+        const warnings = [];
+        const doc = document.documentElement;
+        const vw = Math.round((doc && doc.clientWidth) || window.innerWidth || 0);
+        const sw = Math.round(Math.max(doc ? doc.scrollWidth : 0, document.body ? document.body.scrollWidth : 0));
+        const isHidden = (el) => {
+            for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
+                if (cur.hidden) return true;
+                const cs = getComputedStyle(cur);
+                if (cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity) < 0.05) return true;
+                const parent = cur.parentElement;
+                if (parent && parent.tagName === "DETAILS" && !parent.open && cur.tagName !== "SUMMARY") return true;
+            }
+            return false;
+        };
+        const isScrollOrClipX = (cs) =>
+            cs.overflowX === "auto" || cs.overflowX === "scroll" || cs.overflowX === "hidden" || cs.overflowX === "clip";
+        const fitsInsideScrollOrClip = (el) => {
+            for (let cur = el.parentElement; cur && cur !== document.body && cur !== doc; cur = cur.parentElement) {
+                const cs = getComputedStyle(cur);
+                if (isScrollOrClipX(cs)) {
+                    const ar = cur.getBoundingClientRect();
+                    if (ar.right <= vw + 2) return true;
+                }
+            }
+            return false;
+        };
+        const describeEl = (el) => {
+            let label = el.tagName ? el.tagName.toLowerCase() : "el";
+            if (el.id) label += "#" + el.id;
+            if (typeof el.className === "string" && el.className.trim()) {
+                const cls = el.className.trim().split(/\s+/).slice(0, 2).join(".");
+                if (cls) label += "." + cls;
+            }
+            return label.slice(0, 48);
+        };
+        const isDescendantOfAny = (el, list) => {
+            for (const ancestor of list) {
+                if (ancestor && typeof ancestor.contains === "function" && ancestor.contains(el)) return true;
+            }
+            return false;
+        };
+        const skipTags = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE", "SVG", "PATH", "G", "DEFS", "META", "LINK", "BR", "WBR"]);
+
+        if (vw > 0 && sw > vw + 1) {
+            const offenderEls = [];
+            const offenders = [];
+            if (document.body) {
+                const all = document.body.querySelectorAll("*");
+                const limit = Math.min(all.length, 600);
+                for (let i = 0; i < limit && offenders.length < 3; i++) {
+                    const el = all[i];
+                    if (!el || skipTags.has(el.tagName)) continue;
+                    if (isDescendantOfAny(el, offenderEls)) continue;
+                    if (isHidden(el)) continue;
+                    const r = el.getBoundingClientRect();
+                    if (r.width < 1 || r.height < 1 || r.right <= vw + 2) continue;
+                    if (fitsInsideScrollOrClip(el)) continue;
+                    offenderEls.push(el);
+                    offenders.push(`${describeEl(el)} (${Math.round(r.width)}px)`);
+                }
+            }
+            const entry = {
+                kind: "mobileHorizontalOverflow",
+                viewportWidth: vw,
+                scrollWidth: sw,
+                overflowPx: sw - vw
+            };
+            if (offenders.length) entry.offenders = offenders;
+            warnings.push(entry);
+        } else if (vw > 0 && document.body) {
+            const docCs = doc ? getComputedStyle(doc) : null;
+            const bodyCs = getComputedStyle(document.body);
+            const pageClipsX =
+                (docCs && (docCs.overflowX === "hidden" || docCs.overflowX === "clip")) ||
+                bodyCs.overflowX === "hidden" ||
+                bodyCs.overflowX === "clip";
+            if (pageClipsX) {
+                const clippedEls = [];
+                const offenders = [];
+                let clippedCount = 0;
+                const all = document.body.querySelectorAll("*");
+                const limit = Math.min(all.length, 600);
+                for (let i = 0; i < limit; i++) {
+                    const el = all[i];
+                    if (!el || skipTags.has(el.tagName)) continue;
+                    if (el.getAttribute && el.getAttribute("aria-hidden") === "true") continue;
+                    if (isDescendantOfAny(el, clippedEls)) continue;
+                    if (isHidden(el)) continue;
+                    const cs = getComputedStyle(el);
+                    if (cs.pointerEvents === "none") continue;
+                    const r = el.getBoundingClientRect();
+                    if (r.width <= 24 || r.height < 8 || r.left >= vw - 8 || r.right <= vw + 8) continue;
+                    if (fitsInsideScrollOrClip(el)) continue;
+                    const hasContent =
+                        (el.textContent || "").trim().length > 0 ||
+                        el.tagName === "IMG" ||
+                        el.tagName === "VIDEO" ||
+                        el.tagName === "CANVAS" ||
+                        el.tagName === "TABLE" ||
+                        el.tagName === "INPUT" ||
+                        el.tagName === "BUTTON" ||
+                        el.tagName === "SELECT";
+                    if (!hasContent) continue;
+                    clippedCount++;
+                    clippedEls.push(el);
+                    if (offenders.length < 3) {
+                        offenders.push(`${describeEl(el)} (right ${Math.round(r.right)}px)`);
+                    }
+                }
+                if (clippedCount > 0) {
+                    warnings.push({
+                        kind: "mobileClippedContent",
+                        viewportWidth: vw,
+                        count: clippedCount,
+                        offenders
+                    });
+                }
+            }
+        }
+
+        if (vw > 0 && document.body) {
+            const proseTags = new Set(["P", "LI", "DD", "BLOCKQUOTE", "TD"]);
+            const skipInline = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE", "SVG", "SUB", "SUP", "SMALL", "CODE", "KBD", "TH", "FIGCAPTION", "TIME", "CAPTION", "BUTTON", "LABEL"]);
+            let totalChars = 0;
+            let smallChars = 0;
+            let weightedSize = 0;
+            const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+            let node;
+            let checked = 0;
+            while ((node = walker.nextNode()) && checked < 300) {
+                const txt = (node.nodeValue || "").trim();
+                if (txt.length < 16) continue;
+                const el = node.parentElement;
+                if (!el || skipInline.has(el.tagName) || el.closest("script,style,noscript,template,svg")) continue;
+                const inProse = proseTags.has(el.tagName) || Boolean(el.closest("p,li,dd,blockquote,td"));
+                if (!inProse && txt.length < 40) continue;
+                if (isHidden(el)) continue;
+                const r = el.getBoundingClientRect();
+                if (r.width < 1 || r.height < 1) continue;
+                const fs = parseFloat(getComputedStyle(el).fontSize);
+                if (!Number.isFinite(fs) || fs <= 0) continue;
+                checked++;
+                const n = txt.length;
+                totalChars += n;
+                weightedSize += fs * n;
+                if (fs < 12) smallChars += n;
+            }
+            if (totalChars >= 80 && smallChars / totalChars >= 0.5 && weightedSize / totalChars < 12) {
+                warnings.push({
+                    kind: "mobileSmallText",
+                    viewportWidth: vw,
+                    bodyFontPx: Math.round((weightedSize / totalChars) * 10) / 10
+                });
+            }
+        }
+
+        return { width: vw, warnings };
+    };
+"##;
+
+fn preview_mobile_check_script(wait_for_resize: bool) -> String {
+    if wait_for_resize {
+        format!(
+            "{PREVIEW_MOBILE_CHECK_FN}\n\
+            const tick = () => new Promise((resolve) => {{\n\
+                let done = false;\n\
+                const finish = () => {{ if (!done) {{ done = true; resolve(); }} }};\n\
+                requestAnimationFrame(finish);\n\
+                setTimeout(finish, 16);\n\
+            }});\n\
+            const deadline = Date.now() + 400;\n\
+            while (window.innerWidth > {} && Date.now() < deadline) {{\n\
+                await tick();\n\
+            }}\n\
+            if (window.innerWidth > {}) {{\n\
+                return JSON.stringify({{ skipped: true, width: Math.round(window.innerWidth) }});\n\
+            }}\n\
+            await tick();\n\
+            return JSON.stringify(checkMobile());",
+            MOBILE_PREVIEW_WIDTH + 2,
+            MOBILE_PREVIEW_WIDTH + 2
+        )
+    } else {
+        format!("{PREVIEW_MOBILE_CHECK_FN}\nreturn JSON.stringify(checkMobile());")
+    }
+}
+
+fn merge_mobile_check(result: &mut Value, mut warnings: Vec<Value>, mobile: Option<Value>) {
+    let mut mobile_issues: Vec<String> = warnings
+        .iter()
+        .filter_map(|w| w.get("kind").and_then(Value::as_str))
+        .filter(|kind| matches!(*kind, "missingViewport" | "fixedViewport"))
+        .map(str::to_owned)
+        .collect();
+
+    let mut checked_width: Option<u64> = None;
+    if let Some(obj) = mobile.as_ref().and_then(Value::as_object) {
+        if obj.get("skipped").and_then(Value::as_bool) != Some(true) {
+            checked_width = obj
+                .get("width")
+                .and_then(Value::as_u64)
+                .filter(|w| *w > 0)
+                .or(Some(MOBILE_PREVIEW_WIDTH));
+            if let Some(extra) = obj.get("warnings").and_then(Value::as_array) {
+                for warning in extra {
+                    if let Some(kind) = warning.get("kind").and_then(Value::as_str) {
+                        mobile_issues.push(kind.to_owned());
+                    }
+                    warnings.push(warning.clone());
+                }
+            }
+        }
+    }
+
+    if !warnings.is_empty() {
+        put(result, "warnings", Value::Array(warnings));
+    }
+
+    if let Some(checked_width) = checked_width {
+        let summary = if mobile_issues.is_empty() {
+            json!({ "width": checked_width, "ok": true })
+        } else {
+            json!({ "width": checked_width, "ok": false, "issues": mobile_issues })
+        };
+        put(result, "mobileCheck", summary);
+    } else if !mobile_issues.is_empty() {
+        put(
+            result,
+            "mobileCheck",
+            json!({ "width": MOBILE_PREVIEW_WIDTH, "ok": false, "issues": mobile_issues }),
+        );
+    }
+}
 
 /// A write a page is about to make to a site, put to the core before it goes: what it does,
 /// the site's origin, and what it does with each address's query, which only the check of
@@ -1804,75 +2064,93 @@ async fn run(
                 "contentHeight": content_height,
                 "console": console,
             });
+            let mut warnings = Vec::new();
             if let Some(lint) = lint.as_ref().and_then(Value::as_object) {
                 if let Some(words) = lint.get("unfoldedWords") {
                     put(&mut result, "unfoldedWords", words.clone());
                 }
-                if let Some(warnings) = lint
-                    .get("warnings")
-                    .and_then(Value::as_array)
-                    .filter(|w| !w.is_empty())
-                {
-                    put(&mut result, "warnings", Value::Array(warnings.clone()));
+                if let Some(list) = lint.get("warnings").and_then(Value::as_array) {
+                    warnings.extend(list.iter().cloned());
                 }
             }
             if let Some(ran) = ran {
                 put(&mut result, "script", ran);
             }
-            if params.get("picture").and_then(Value::as_bool) == Some(false) {
-                return Ok(result);
+            if params.get("picture").and_then(Value::as_bool) != Some(false) {
+                if let Some(selector) = text("selector") {
+                    let tall = content_height
+                        .as_f64()
+                        .unwrap_or(PAGE_VIEWPORT_HEIGHT as f64)
+                        .clamp(PAGE_VIEWPORT_HEIGHT as f64, MAX_PAGE_HEIGHT);
+                    crate::manager::place(
+                        view,
+                        crate::viewport::Layout::Parked {
+                            page: (width as f64, tall),
+                        },
+                        true,
+                    );
+                    call_page_settle(view).await;
+                    let area =
+                        call_when_shown(view, "areaOf", &[json!({ "selector": selector })]).await?;
+                    let image = screenshot(view, None, Some(area_rect(&area))).await?;
+                    let saved = std::env::temp_dir().join(format!(
+                        "sikemux-element-{}.jpg",
+                        uuid::Uuid::new_v4().simple()
+                    ));
+                    std::fs::write(&saved, &image)
+                        .map_err(|error| format!("could not write {}: {error}", saved.display()))?;
+                    put(&mut result, "saved", json!(saved));
+                    put(&mut result, "element", json!(area.get("label")));
+                    put(&mut result, "mimeType", json!("image/jpeg"));
+                    put(
+                        &mut result,
+                        "data",
+                        json!(base64::engine::general_purpose::STANDARD.encode(&image)),
+                    );
+                } else {
+                    let full_page = params.get("fullPage").and_then(Value::as_bool) == Some(true);
+                    let image = if full_page {
+                        let page_height = call(view, "pageHeight", &[])
+                            .await?
+                            .as_f64()
+                            .ok_or("the page did not report its height")?;
+                        if page_height > MAX_PAGE_HEIGHT {
+                            put(&mut result, "cutAt", json!(MAX_PAGE_HEIGHT));
+                        }
+                        screenshot(view, Some(page_height), None).await?
+                    } else {
+                        screenshot(view, None, None).await?
+                    };
+                    put(&mut result, "mimeType", json!("image/jpeg"));
+                    put(
+                        &mut result,
+                        "data",
+                        json!(base64::engine::general_purpose::STANDARD.encode(&image)),
+                    );
+                }
             }
-            if let Some(selector) = text("selector") {
-                let tall = content_height
-                    .as_f64()
-                    .unwrap_or(PAGE_VIEWPORT_HEIGHT as f64)
-                    .clamp(PAGE_VIEWPORT_HEIGHT as f64, MAX_PAGE_HEIGHT);
+            let mobile = if width > MOBILE_PREVIEW_WIDTH {
                 crate::manager::place(
                     view,
                     crate::viewport::Layout::Parked {
-                        page: (width as f64, tall),
+                        page: (MOBILE_PREVIEW_WIDTH as f64, MOBILE_PREVIEW_HEIGHT as f64),
                     },
                     true,
                 );
-                call_page_settle(view).await;
-                let area =
-                    call_when_shown(view, "areaOf", &[json!({ "selector": selector })]).await?;
-                let image = screenshot(view, None, Some(area_rect(&area))).await?;
-                let saved = std::env::temp_dir().join(format!(
-                    "sikemux-element-{}.jpg",
-                    uuid::Uuid::new_v4().simple()
-                ));
-                std::fs::write(&saved, &image)
-                    .map_err(|error| format!("could not write {}: {error}", saved.display()))?;
-                put(&mut result, "saved", json!(saved));
-                put(&mut result, "element", json!(area.get("label")));
-                put(&mut result, "mimeType", json!("image/jpeg"));
-                put(
-                    &mut result,
-                    "data",
-                    json!(base64::engine::general_purpose::STANDARD.encode(&image)),
-                );
-                return Ok(result);
-            }
-            let full_page = params.get("fullPage").and_then(Value::as_bool) == Some(true);
-            let image = if full_page {
-                let page_height = call(view, "pageHeight", &[])
-                    .await?
-                    .as_f64()
-                    .ok_or("the page did not report its height")?;
-                if page_height > MAX_PAGE_HEIGHT {
-                    put(&mut result, "cutAt", json!(MAX_PAGE_HEIGHT));
-                }
-                screenshot(view, Some(page_height), None).await?
+                let script = preview_mobile_check_script(true);
+                native::wait_helper(view, &script, MOBILE_CHECK_TIMEOUT)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
             } else {
-                screenshot(view, None, None).await?
+                let script = preview_mobile_check_script(false);
+                native::run_helper(view, &script)
+                    .await
+                    .ok()
+                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
             };
-            put(&mut result, "mimeType", json!("image/jpeg"));
-            put(
-                &mut result,
-                "data",
-                json!(base64::engine::general_purpose::STANDARD.encode(&image)),
-            );
+            merge_mobile_check(&mut result, warnings, mobile);
             Ok(result)
         }
         _ => Err("unknown browser method".into()),
@@ -3690,5 +3968,223 @@ mod tests {
                 "PUT https://api.cloudflare.com/client/v4/zones/1/dns_records",
             ]
         );
+    }
+
+    #[test]
+    fn preview_mobile_check_catches_desktop_only_overflow_and_passes_responsive_and_md_artifacts() {
+        let rt = rquickjs::Runtime::new().unwrap();
+        let ctx = rquickjs::Context::full(&rt).unwrap();
+
+        let run_case = |viewport_attr: Option<(&str, bool)>,
+                        desktop_sw: u64,
+                        mobile_sw: u64,
+                        body_overflow_x: &str,
+                        elements_js: &str,
+                        text_nodes_js: &str|
+         -> Value {
+            let meta_js = match viewport_attr {
+                Some((content, auto)) => format!(
+                    "{{ getAttribute: (k) => k === 'content' ? {} : null, hasAttribute: (k) => k === 'data-sikemux-auto' ? {} : false }}",
+                    serde_json::to_string(content).unwrap(),
+                    auto
+                ),
+                None => "null".to_owned(),
+            };
+            let mobile_script = preview_mobile_check_script(false);
+            let (lint_raw, mobile_raw): (String, String) = ctx.with(|ctx| {
+                let harness = format!(
+                    r#"(() => {{
+                    const makeEl = (spec) => {{
+                        const el = {{
+                            nodeType: 1,
+                            tagName: (spec.tag || "DIV").toUpperCase(),
+                            id: spec.id || "",
+                            className: spec.className || "",
+                            hidden: !!spec.hidden,
+                            open: spec.open !== false,
+                            textContent: spec.text || "",
+                            parentElement: null,
+                            _style: Object.assign({{
+                                display: "block",
+                                visibility: "visible",
+                                opacity: "1",
+                                overflowX: "visible",
+                                pointerEvents: "auto",
+                                fontSize: "16px",
+                                color: "rgb(24, 24, 27)",
+                                backgroundColor: "rgb(255, 255, 255)",
+                                appearance: "none",
+                                borderTopStyle: "solid",
+                            }}, spec.style || {{}}),
+                            _rect: Object.assign({{ left: 0, top: 0, right: 358, bottom: 40, width: 358, height: 40 }}, spec.rect || {{}}),
+                            _attrs: spec.attrs || {{}},
+                            getBoundingClientRect() {{ return this._rect; }},
+                            getAttribute(k) {{ return this._attrs[k] ?? null; }},
+                            closest(sel) {{
+                                const tags = sel.toUpperCase().split(",").map((s) => s.trim());
+                                for (let cur = this; cur; cur = cur.parentElement) {{
+                                    if (tags.includes(cur.tagName)) return cur;
+                                }}
+                                return null;
+                            }},
+                            contains(other) {{
+                                for (let cur = other; cur; cur = cur.parentElement) {{
+                                    if (cur === this) return true;
+                                }}
+                                return false;
+                            }},
+                        }};
+                        return el;
+                    }};
+                    globalThis.__buildScene = (vw, sw) => {{
+                        const elements = ({elements_js}).map(makeEl);
+                        const byId = Object.fromEntries(elements.filter((e) => e.id).map((e) => [e.id, e]));
+                        const body = makeEl({{
+                            tag: "BODY",
+                            style: {{ overflowX: {body_overflow_x:?} }},
+                            rect: {{ left: 0, top: 0, right: vw, bottom: 800, width: vw, height: 800 }},
+                        }});
+                        body.scrollWidth = sw;
+                        const doc = makeEl({{
+                            tag: "HTML",
+                            rect: {{ left: 0, top: 0, right: vw, bottom: 800, width: vw, height: 800 }},
+                        }});
+                        doc.clientWidth = vw;
+                        doc.scrollWidth = sw;
+                        body.parentElement = doc;
+                        for (let i = 0; i < elements.length; i++) {{
+                            const spec = ({elements_js})[i];
+                            elements[i].parentElement = spec.parent && byId[spec.parent] ? byId[spec.parent] : body;
+                        }}
+                        const textSpecs = {text_nodes_js};
+                        const textNodes = textSpecs.map((t) => ({{
+                            nodeValue: t.text,
+                            parentElement: t.parent && byId[t.parent] ? byId[t.parent] : body,
+                        }}));
+                        body.querySelectorAll = (sel) => sel === "*" ? elements : [];
+                        globalThis.window = globalThis;
+                        globalThis.innerWidth = vw;
+                        globalThis.NodeFilter = {{ SHOW_TEXT: 4 }};
+                        globalThis.getComputedStyle = (el) => (el && el._style) || {{}};
+                        globalThis.document = {{
+                            documentElement: doc,
+                            body,
+                            fonts: [],
+                            querySelector: (sel) => sel.includes("viewport") ? ({meta_js}) : null,
+                            createTreeWalker: () => {{
+                                let idx = 0;
+                                return {{ nextNode: () => idx < textNodes.length ? textNodes[idx++] : null }};
+                            }},
+                        }};
+                    }};
+                    }})();"#
+                );
+                ctx.eval::<(), _>(harness.as_str()).unwrap();
+                let run_lint = format!(
+                    "__buildScene(1120, {desktop_sw}); (() => {{\n{PREVIEW_LINT_SCRIPT}\n}})()"
+                );
+                let lint_raw = ctx.eval::<String, _>(run_lint.as_str()).unwrap();
+                let run_mobile = format!(
+                    "__buildScene(390, {mobile_sw}); (() => {{\n{mobile_script}\n}})()"
+                );
+                let mobile_raw = ctx.eval::<String, _>(run_mobile.as_str()).unwrap();
+                (lint_raw, mobile_raw)
+            });
+
+            let lint: Value = serde_json::from_str(&lint_raw).unwrap();
+            let mobile: Value = serde_json::from_str(&mobile_raw).unwrap();
+            let warnings = lint["warnings"].as_array().cloned().unwrap_or_default();
+            let mut result = json!({});
+            merge_mobile_check(&mut result, warnings, Some(mobile));
+            result
+        };
+
+        // 1. Desktop-only overflowing HTML artifact (missing viewport + 900px fixed grid).
+        let prepared_bad = sikemux_base::pages::prepare(
+            "<!doctype html><html><head><title>Desktop Only</title></head><body><div class=\"dashboard-grid\" style=\"width:900px\">Wide</div></body></html>",
+        );
+        assert!(prepared_bad.contains("data-sikemux-auto"));
+        let bad = run_case(
+            Some(("width=device-width, initial-scale=1", true)),
+            1120,
+            900,
+            "visible",
+            r#"[{ tag: "DIV", id: "grid", className: "dashboard-grid", text: "Wide", rect: { left: 16, right: 916, width: 900, height: 200 } }]"#,
+            r#"[{ parent: "grid", text: "Wide desktop dashboard metrics" }]"#,
+        );
+        assert_eq!(bad["mobileCheck"]["ok"], json!(false));
+        assert_eq!(
+            bad["mobileCheck"]["issues"],
+            json!(["missingViewport", "mobileHorizontalOverflow"])
+        );
+        let bad_warnings = bad["warnings"].as_array().unwrap();
+        assert!(bad_warnings.iter().any(|w| {
+            w["kind"] == "mobileHorizontalOverflow"
+                && w["overflowPx"] == 510
+                && w["offenders"] == json!(["div#grid.dashboard-grid (900px)"])
+        }));
+
+        // 2. Clipped fixed-width card under body overflow-x:hidden + tiny prose text,
+        //    while allowing a wide table inside an overflow-x:auto wrapper.
+        let clipped = run_case(
+            Some(("width=device-width, initial-scale=1", false)),
+            1120,
+            390,
+            "hidden",
+            r#"[
+                { tag: "DIV", id: "wrap", className: "md-table-wrap", style: { overflowX: "auto" }, rect: { left: 16, right: 374, width: 358, height: 120 } },
+                { tag: "TABLE", id: "tbl", parent: "wrap", text: "Col1 Col2", rect: { left: 16, right: 720, width: 704, height: 100 } },
+                { tag: "DIV", id: "card", className: "pricing-card", text: "Plan", rect: { left: 16, right: 640, width: 624, height: 120 } },
+                { tag: "P", id: "tiny", style: { fontSize: "10px" }, text: "Tiny text", rect: { left: 16, right: 374, width: 358, height: 40 } }
+            ]"#,
+            r#"[
+                { parent: "tiny", text: "This body paragraph is intentionally rendered at ten pixels so the mobile readability check flags it cleanly." }
+            ]"#,
+        );
+        assert_eq!(clipped["mobileCheck"]["ok"], json!(false));
+        assert_eq!(
+            clipped["mobileCheck"]["issues"],
+            json!(["mobileClippedContent", "mobileSmallText"])
+        );
+        let clipped_warnings = clipped["warnings"].as_array().unwrap();
+        assert!(clipped_warnings.iter().any(|w| {
+            w["kind"] == "mobileClippedContent"
+                && w["offenders"] == json!(["div#card.pricing-card (right 640px)"])
+        }));
+        assert!(clipped_warnings
+            .iter()
+            .any(|w| w["kind"] == "mobileSmallText" && w["bodyFontPx"].as_f64() == Some(10.0)));
+
+        // 3. Clean responsive HTML + built-in Markdown artifact pass with zero mobile issues.
+        let dir = tempfile::tempdir().unwrap();
+        let md_path = dir.path().join("summary.md");
+        std::fs::write(
+            &md_path,
+            "# Summary\n\nClean responsive write-up with a wide table.\n\n| A | B | C | D |\n| - | - | - | - |\n| 1 | 2 | 3 | 4 |\n",
+        )
+        .unwrap();
+        let md_html = sikemux_base::pages::prepare(
+            &sikemux_base::pages::build(&md_path, None, None).unwrap(),
+        );
+        assert!(md_html.contains("name=\"viewport\""));
+        assert!(!md_html.contains("data-sikemux-auto"));
+        let clean = run_case(
+            Some(("width=device-width, initial-scale=1", false)),
+            1120,
+            390,
+            "visible",
+            r#"[
+                { tag: "DIV", id: "wrap", className: "md-table-wrap", style: { overflowX: "auto" }, rect: { left: 16, right: 374, width: 358, height: 120 } },
+                { tag: "TABLE", id: "tbl", parent: "wrap", text: "A B C D", rect: { left: 16, right: 640, width: 624, height: 100 } },
+                { tag: "P", id: "bodyp", style: { fontSize: "16px" }, text: "Readable", rect: { left: 16, right: 374, width: 358, height: 48 } },
+                { tag: "SPAN", id: "eyebrow", style: { fontSize: "11px" }, text: "REPORT", rect: { left: 16, right: 80, width: 64, height: 14 } }
+            ]"#,
+            r#"[
+                { parent: "eyebrow", text: "REPORT" },
+                { parent: "bodyp", text: "Clean responsive write-up rendered at sixteen pixels with an inner horizontally scrollable table wrapper." }
+            ]"#,
+        );
+        assert_eq!(clean["mobileCheck"], json!({ "width": 390, "ok": true }));
+        assert!(clean.get("warnings").is_none());
     }
 }

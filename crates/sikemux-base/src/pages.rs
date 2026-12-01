@@ -796,7 +796,7 @@ const ARTIFACT_BASE_CSS: &str = concat!(
     "body{margin:0;overflow-wrap:break-word}",
     "h1,h2,h3,h4,h5,h6{line-height:1.25;letter-spacing:-0.015em;text-wrap:balance}",
     "p,li{text-wrap:pretty}",
-    "img,svg,video,canvas{max-width:100%}",
+    "img,svg,video,canvas,iframe{max-width:100%}",
     "img,video{height:auto}",
     "a{color:inherit;text-underline-offset:0.18em;text-decoration-thickness:1px;text-decoration-color:color-mix(in oklab,currentColor 40%,transparent)}",
     "a:hover{text-decoration-color:currentColor}",
@@ -804,7 +804,7 @@ const ARTIFACT_BASE_CSS: &str = concat!(
     "blockquote{margin:1.25em 0;padding:0.25em 0 0.25em 1em;border-left:2px solid color-mix(in oklab,currentColor 24%,transparent)}",
     "code,kbd,pre,samp{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}",
     ":not(pre)>code{font-size:0.88em;padding:0.15em 0.38em;border-radius:4px;background:color-mix(in oklab,currentColor 7%,transparent)}",
-    "pre{overflow-x:auto;padding:0.9em 1.05em;border-radius:8px;background:color-mix(in oklab,currentColor 5%,transparent);border:1px solid color-mix(in oklab,currentColor 12%,transparent);line-height:1.5;font-size:0.88em}",
+    "pre{overflow-x:auto;-webkit-overflow-scrolling:touch;padding:0.9em 1.05em;border-radius:8px;background:color-mix(in oklab,currentColor 5%,transparent);border:1px solid color-mix(in oklab,currentColor 12%,transparent);line-height:1.5;font-size:0.88em}",
     "pre code{background:transparent;padding:0;font-size:inherit}",
     "table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}",
     "th,td{padding:0.55em 0.75em;text-align:left;vertical-align:top;border-bottom:1px solid color-mix(in oklab,currentColor 14%,transparent)}",
@@ -912,6 +912,17 @@ pub fn themed_panel(html: &str, theme: &str, script: Option<&str>) -> String {
     insert_head(html, &markup)
 }
 
+fn has_viewport_meta(prefix_lower: &str) -> bool {
+    prefix_lower.contains("name=\"viewport\"")
+        || prefix_lower.contains("name='viewport'")
+        || prefix_lower.match_indices("name=viewport").any(|(i, _)| {
+            prefix_lower
+                .as_bytes()
+                .get(i + "name=viewport".len())
+                .is_none_or(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/')
+        })
+}
+
 /// Prepares an artifact document with UTF-8/viewport metadata and the palette-neutral
 /// `@layer sikemux` base reset (skipped when `<html data-sikemux-raw>` opts out).
 pub fn prepare(html: &str) -> String {
@@ -920,8 +931,10 @@ pub fn prepare(html: &str) -> String {
     if !prefix_lower.contains("charset=") && !prefix_lower.contains("charset =") {
         head.push_str("<meta charset=\"utf-8\">");
     }
-    if !prefix_lower.contains("name=\"viewport\"") && !prefix_lower.contains("name='viewport'") {
-        head.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">");
+    if !has_viewport_meta(&prefix_lower) {
+        head.push_str(
+            "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" data-sikemux-auto>",
+        );
     }
     if !has_raw_opt_out(html) && !prefix_lower.contains("id=\"sikemux-base\"") {
         head.push_str("<style id=\"sikemux-base\">");
@@ -1892,5 +1905,36 @@ mod tests {
             std::os::unix::fs::symlink(&outside, &escape).unwrap();
             assert!(read_page_asset(&kept, &page_a.id, "escape.txt", 0, Some(64)).is_err());
         }
+    }
+
+    #[test]
+    fn markdown_and_html_prepare_handle_mobile_viewport_and_responsive_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let md = dir.path().join("report.md");
+        std::fs::write(
+            &md,
+            "# Weekly Report\n\n| Col A | Col B | Col C |\n| --- | --- | --- |\n| 1 | 2 | 3 |\n\n```rust\nlet x = 1;\n```\n",
+        )
+        .unwrap();
+        let rendered = build(&md, None, None).unwrap();
+        let prepared_md = prepare(&rendered);
+        assert!(prepared_md
+            .contains("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"));
+        assert!(!prepared_md.contains("data-sikemux-auto"));
+        assert!(prepared_md.contains("@media (max-width:640px)"));
+        assert!(
+            prepared_md.contains(".md-table-wrap{margin:1.35em 0;max-width:100%;overflow-x:auto")
+        );
+        assert!(prepared_md.contains("img,svg,video{max-width:100%;height:auto"));
+
+        let missing_vp = prepare(
+            "<!doctype html><html><head><title>Plain</title></head><body><p>Hi</p></body></html>",
+        );
+        assert!(missing_vp.contains("data-sikemux-auto"));
+
+        let custom_vp = prepare(
+            "<!doctype html><html><head><meta name=viewport content=\"width=device-width, initial-scale=1\"></head><body><p>Hi</p></body></html>",
+        );
+        assert!(!custom_vp.contains("data-sikemux-auto"));
     }
 }

@@ -43,6 +43,13 @@ type FetchResult =
  * of its own, and local assets are already inlined as data:/blob: so remote tracking is blocked.
  */
 const FRAME_POLICY = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; img-src data: blob:; font-src data: blob:; media-src data: blob:; connect-src 'none'; form-action 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'">`;
+const FALLBACK_VIEWPORT = `<meta name="viewport" content="width=device-width, initial-scale=1">`;
+
+function hasViewportMeta(html: string): boolean {
+  return /<meta\b[^>]*\bname\s*=\s*(?:"viewport"|'viewport'|viewport(?=[\s/>]))/i.test(
+    html.slice(0, 8192),
+  );
+}
 
 function scrollBridge(scroll: ScrollPos): string {
   const x = Math.max(0, Math.round(scroll.x));
@@ -52,8 +59,13 @@ function scrollBridge(scroll: ScrollPos): string {
 
 function framed(html: string, scroll: ScrollPos): string {
   const doctype = /^\s*<!doctype[^>]*>/i.exec(html)?.[0] ?? "";
+  const viewport = hasViewportMeta(html) ? "" : FALLBACK_VIEWPORT;
   return (
-    doctype + FRAME_POLICY + scrollBridge(scroll) + html.slice(doctype.length)
+    doctype +
+    FRAME_POLICY +
+    viewport +
+    scrollBridge(scroll) +
+    html.slice(doctype.length)
   );
 }
 
