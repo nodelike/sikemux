@@ -41,16 +41,6 @@
 
 <p align="center">Each runs on its own native driver with your existing plan. OpenCode brings every provider it supports, free models included, and any other ACP (Agent Client Protocol) agent can be added by hand.</p>
 
-## Harness-agnostic memory
-
-Set a rule once and every agent follows it—whether it's **Claude Code**, **Codex**, **Antigravity (Gemini)**, **OpenCode**, or any other harness. Sikemux keeps one durable memory outside each CLI's own store, managed in each project's **Playbook**.
-
-- **Shared Rules, Decisions, and Knowledge.** Project rules, standing decisions, and FTS5-retrieved knowledge follow the repository across every worktree and harness. Personal rules and facts follow you across every project with end-to-end encrypted cross-host sync.
-- **Survives compaction, restarts, and handoffs.** Rules are pinned in system instructions and re-injected automatically after context compaction, session restarts, and mid-thread cross-agent handoffs—so long threads and model switches never drift.
-- **Playbook Dreaming and code-anchored staleness.** Notes anchor to the repo paths they reference; when code moves or a path/port check fails, stale notes stay out of briefs automatically. Idle background Dreaming merges duplicate agent notes, retires stale ones, and flags contradictions with a full undo log—without touching your own rules.
-
-[Memory](https://docs.sikemux.com/agents/memory) · [Playbook →](https://docs.sikemux.com/agents/playbook)
-
 ## Features
 
 <table>
