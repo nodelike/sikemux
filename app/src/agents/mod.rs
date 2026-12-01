@@ -307,9 +307,7 @@ fn derive_agents(bench: &Workbench, pins: &[&RecentInfo], key: TreeKey) -> Deriv
         Vec::with_capacity(heads.len() + own_rows.len());
     let mut seq = 0usize;
     for (project, chief) in heads {
-        let team = flatten_ranked_trees(split_ranked_trees(
-            chief_teams.remove(&project.id).unwrap_or_default(),
-        ));
+        let team = sort_child_trees(chief_teams.remove(&project.id).unwrap_or_default());
         let urgency = chief
             .iter()
             .chain(team.iter())
@@ -406,6 +404,17 @@ struct RankedTree {
 }
 
 fn split_ranked_trees(rows: Vec<AgentRow>) -> Vec<RankedTree> {
+    order_trees(rows, true)
+}
+
+fn sort_child_trees(rows: Vec<AgentRow>) -> Vec<AgentRow> {
+    order_trees(rows, false)
+        .into_iter()
+        .flat_map(|tree| tree.rows)
+        .collect()
+}
+
+fn order_trees(rows: Vec<AgentRow>, rank_roots: bool) -> Vec<RankedTree> {
     if rows.is_empty() {
         return Vec::new();
     }
@@ -481,15 +490,27 @@ fn split_ranked_trees(rows: Vec<AgentRow>) -> Vec<RankedTree> {
             id,
         )
     };
+    let child_sort_key = |ix: usize| {
+        rows.get(ix).map_or((std::cmp::Reverse(0), ""), |row| {
+            (
+                std::cmp::Reverse(row.started_at.unwrap_or(0)),
+                row.id.as_str(),
+            )
+        })
+    };
     for team in &mut children {
-        team.sort_by(|&a, &b| sort_key(a).cmp(&sort_key(b)));
+        team.sort_by(|&a, &b| child_sort_key(a).cmp(&child_sort_key(b)));
     }
     let mut roots: Vec<usize> = lead_of
         .iter()
         .enumerate()
         .filter_map(|(ix, lead)| lead.is_none().then_some(ix))
         .collect();
-    roots.sort_by(|&a, &b| sort_key(a).cmp(&sort_key(b)));
+    if rank_roots {
+        roots.sort_by(|&a, &b| sort_key(a).cmp(&sort_key(b)));
+    } else {
+        roots.sort_by(|&a, &b| child_sort_key(a).cmp(&child_sort_key(b)));
+    }
     fn gather(lead: usize, children: &[Vec<usize>], placed: &mut [bool], out: &mut Vec<usize>) {
         if let Some(seen) = placed.get_mut(lead) {
             *seen = true;
@@ -531,10 +552,6 @@ fn split_ranked_trees(rows: Vec<AgentRow>) -> Vec<RankedTree> {
                 .collect(),
         })
         .collect()
-}
-
-fn flatten_ranked_trees(trees: Vec<RankedTree>) -> Vec<AgentRow> {
-    trees.into_iter().flat_map(|tree| tree.rows).collect()
 }
 
 fn agents_page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
@@ -2134,29 +2151,9 @@ const AGENT_ROW: &str = "agent-row";
 /// The hover group of a saved chat's rail row, whose unpin button shows on hover.
 const RECENT_ROW: &str = "recent-row";
 
-/// The thing an agent waits for while another holds it, cut short so the task keeps its room, with
-/// the whole name on hover.
-fn thing_waited(agent_id: &str, label: String, color: Hsla) -> impl IntoElement {
-    div()
-        .id(SharedString::from(format!("thing-waited-{agent_id}")))
-        .flex()
-        .items_center()
-        .gap(px(3.))
-        .min_w_0()
-        .tooltip(ui::tooltip(label.clone()))
-        .child(ui::icon(Icon::Hourglass, 11.).text_color(color))
-        .child(
-            ui::text(label, TEXT_2XS, FontWeight::MEDIUM)
-                .max_w(px(56.))
-                .whitespace_nowrap()
-                .overflow_hidden()
-                .text_ellipsis(),
-        )
-}
-
 pub fn counts(agent: &AgentRow, cx: &App) -> Option<impl IntoElement> {
     let t = Tokens::get(cx).clone();
-    (agent.subagents > 0 || agent.tasks > 0 || agent.line.is_some()).then(|| {
+    (agent.subagents > 0 || agent.tasks > 0).then(|| {
         let count = |glyph: Icon, size: f32, color, value: u32| {
             div()
                 .flex()
@@ -2165,17 +2162,6 @@ pub fn counts(agent: &AgentRow, cx: &App) -> Option<impl IntoElement> {
                 .child(ui::icon(glyph, size).text_color(color))
                 .child(
                     ui::text(value.to_string(), TEXT_2XS, FontWeight::MEDIUM)
-                        .font_features(crate::theme::tabular()),
-                )
-        };
-        let labelled = |glyph: Icon, color, label: String| {
-            div()
-                .flex()
-                .items_center()
-                .gap(px(3.))
-                .child(ui::icon(glyph, 11.).text_color(color))
-                .child(
-                    ui::text(label, TEXT_2XS, FontWeight::MEDIUM)
                         .font_features(crate::theme::tabular()),
                 )
         };
@@ -2188,14 +2174,6 @@ pub fn counts(agent: &AgentRow, cx: &App) -> Option<impl IntoElement> {
             })
             .when(agent.tasks > 0, |row| {
                 row.child(count(Icon::Command, 11., t.warn, agent.tasks))
-            })
-            .when_some(agent.line.as_ref(), |row, line| match line.by {
-                Some(_) => row.child(thing_waited(&agent.id, line.what.clone(), t.warn)),
-                None => row.child(labelled(
-                    Icon::Hourglass,
-                    t.warn,
-                    crate::turn_line::in_line(line.place),
-                )),
             })
     })
 }

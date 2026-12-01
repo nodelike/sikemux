@@ -179,13 +179,55 @@ enum AgentTree {
         id: (Item) -> String,
         lead: (Item) -> String?,
         urgency: (Item) -> Int,
-        activity: (Item) -> Int
+        activity: (Item) -> Int,
+        startedAt: (Item) -> Int
+    ) -> [RankedSubtree<Item>] {
+        orderSubtrees(
+            items, id: id, lead: lead, urgency: urgency, activity: activity,
+            startedAt: startedAt, rankRoots: true)
+    }
+
+    static func sortTree<Item>(
+        _ items: [Item],
+        id: (Item) -> String,
+        lead: (Item) -> String?,
+        urgency: (Item) -> Int,
+        activity: (Item) -> Int,
+        startedAt: (Item) -> Int
+    ) -> [Item] {
+        orderSubtrees(
+            items, id: id, lead: lead, urgency: urgency, activity: activity,
+            startedAt: startedAt, rankRoots: true
+        ).flatMap(\.items)
+    }
+
+    static func sortChildTree<Item>(
+        _ items: [Item],
+        id: (Item) -> String,
+        lead: (Item) -> String?,
+        startedAt: (Item) -> Int
+    ) -> [Item] {
+        orderSubtrees(
+            items, id: id, lead: lead, urgency: { _ in 3 }, activity: { _ in 0 },
+            startedAt: startedAt, rankRoots: false
+        ).flatMap(\.items)
+    }
+
+    private static func orderSubtrees<Item>(
+        _ items: [Item],
+        id: (Item) -> String,
+        lead: (Item) -> String?,
+        urgency: (Item) -> Int,
+        activity: (Item) -> Int,
+        startedAt: (Item) -> Int,
+        rankRoots: Bool
     ) -> [RankedSubtree<Item>] {
         guard !items.isEmpty else { return [] }
         let ids = items.map(id)
         let leads = items.map(lead)
         let urgencies = items.map(urgency)
         let activities = items.map(activity)
+        let starts = items.map(startedAt)
         let at = Dictionary(ids.enumerated().map { ($1, $0) }, uniquingKeysWith: { first, _ in first })
         let parent: [Int?] = leads.enumerated().map { index, lead in
             guard let lead, let up = at[lead], up != index else { return nil }
@@ -225,8 +267,13 @@ enum AgentTree {
             if activities[lhs] != activities[rhs] { return activities[lhs] > activities[rhs] }
             return ids[lhs] < ids[rhs]
         }
-        for index in children.indices { children[index].sort(by: comesBefore) }
-        let roots = items.indices.filter { parent[$0] == nil }.sorted(by: comesBefore)
+        func childComesBefore(_ lhs: Int, _ rhs: Int) -> Bool {
+            if starts[lhs] != starts[rhs] { return starts[lhs] > starts[rhs] }
+            return ids[lhs] < ids[rhs]
+        }
+        for index in children.indices { children[index].sort(by: childComesBefore) }
+        let roots = items.indices.filter { parent[$0] == nil }
+            .sorted(by: rankRoots ? comesBefore : childComesBefore)
 
         var placed = Array(repeating: false, count: items.count)
         func gather(_ index: Int, into bucket: inout [Item]) {
@@ -256,17 +303,6 @@ enum AgentTree {
                     items: bucket))
         }
         return subtrees
-    }
-
-    static func sortTree<Item>(
-        _ items: [Item],
-        id: (Item) -> String,
-        lead: (Item) -> String?,
-        urgency: (Item) -> Int,
-        activity: (Item) -> Int
-    ) -> [Item] {
-        splitRankedSubtrees(items, id: id, lead: lead, urgency: urgency, activity: activity)
-            .flatMap(\.items)
     }
 }
 

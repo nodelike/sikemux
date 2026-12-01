@@ -2,7 +2,6 @@ package com.nodelike.sikemux.home
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -12,14 +11,12 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.nodelike.sikemux.core.AgentFace
 import com.nodelike.sikemux.core.AgentGroup
 import com.nodelike.sikemux.core.DeviceView
 import com.nodelike.sikemux.core.HostKind
-import com.nodelike.sikemux.core.InLine
 import com.nodelike.sikemux.core.TurnPhase
 import com.nodelike.sikemux.core.TurnState
 import com.nodelike.sikemux.design.AgentBuddyMark
@@ -85,31 +82,6 @@ fun ShellCount(
             text = count.toString(),
             style = typography.ui(12f, FontWeight.Medium).copy(fontFeatureSettings = "tnum"),
             color = palette.secondary,
-        )
-    }
-}
-
-@Composable
-fun LinePlace(
-    line: InLine,
-    modifier: Modifier = Modifier,
-) {
-    val palette = SikemuxTheme.palette
-    val typography = SikemuxTheme.typography
-    val words = if (line.by == null) formatInLine(line.place) else line.what
-    Row(
-        horizontalArrangement = Arrangement.spacedBy(3.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        modifier = modifier.semantics { contentDescription = words },
-    ) {
-        BrandMark(vector = PhoneIcons.Hourglass, size = 11.dp, tint = palette.warn)
-        Text(
-            text = words,
-            style = typography.ui(12f, FontWeight.Medium).copy(fontFeatureSettings = "tnum"),
-            color = palette.secondary,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = if (line.by != null) Modifier.widthIn(max = 56.dp) else Modifier,
         )
     }
 }
@@ -230,21 +202,4 @@ fun DeviceKindIcon(
     tint: Color = SikemuxTheme.palette.host,
 ) {
     BrandMark(vector = hostKindIcon(kind), size = size, tint = tint, modifier = modifier)
-}
-
-private fun formatInLine(place: Long): String {
-    if (place <= 1L) return "next in line"
-    val mod100 = place % 100L
-    val suffix =
-        if (mod100 in 11L..13L) {
-            "th"
-        } else {
-            when (place % 10L) {
-                1L -> "st"
-                2L -> "nd"
-                3L -> "rd"
-                else -> "th"
-            }
-        }
-    return "$place$suffix in line"
 }

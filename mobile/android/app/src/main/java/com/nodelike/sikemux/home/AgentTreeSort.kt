@@ -93,18 +93,29 @@ internal fun UnifiedItem.activityAt(): Long =
         else -> startedAt ?: 0L
     }
 
-internal fun splitRankedSubtrees(items: List<UnifiedItem>): List<RankedSubtree> {
-    if (items.isEmpty()) return emptyList()
-    val graph = buildTreeAdjacency(items)
-    val rollups = computeSubtreeRollups(items, graph.children)
-    val order = subtreeIndexComparator(items, rollups)
-    graph.children.forEach { it.sortWith(order) }
-    val roots = items.indices.filter { graph.parent[it] < 0 }.sortedWith(order)
-    return collectRankedSubtrees(items, graph.children, rollups, roots)
-}
+internal fun UnifiedItem.spawnedAt(): Long = agent?.startedAt ?: worker?.startedAt ?: startedAt ?: 0L
+
+internal fun splitRankedSubtrees(items: List<UnifiedItem>): List<RankedSubtree> = orderSubtrees(items, rankRoots = true)
 
 internal fun sortTreeItems(items: List<UnifiedItem>): List<UnifiedItem> =
     splitRankedSubtrees(items).flatMap { it.items }
+
+internal fun sortChildTreeItems(items: List<UnifiedItem>): List<UnifiedItem> =
+    orderSubtrees(items, rankRoots = false).flatMap { it.items }
+
+private fun orderSubtrees(
+    items: List<UnifiedItem>,
+    rankRoots: Boolean,
+): List<RankedSubtree> {
+    if (items.isEmpty()) return emptyList()
+    val graph = buildTreeAdjacency(items)
+    val rollups = computeSubtreeRollups(items, graph.children)
+    val childOrder = childIndexComparator(items)
+    graph.children.forEach { it.sortWith(childOrder) }
+    val rootOrder = if (rankRoots) subtreeIndexComparator(items, rollups) else childOrder
+    val roots = items.indices.filter { graph.parent[it] < 0 }.sortedWith(rootOrder)
+    return collectRankedSubtrees(items, graph.children, rollups, roots)
+}
 
 internal fun buildGlobalTeams(
     chiefs: List<ChiefTreeInput>,
@@ -180,6 +191,10 @@ private fun subtreeIndexComparator(
         .thenByDescending { items[it].activityAt() }
         .thenBy { items[it].id }
 
+private fun childIndexComparator(items: List<UnifiedItem>): Comparator<Int> =
+    compareByDescending<Int> { items[it].spawnedAt() }
+        .thenBy { items[it].id }
+
 private fun collectRankedSubtrees(
     items: List<UnifiedItem>,
     children: Array<MutableList<Int>>,
@@ -233,7 +248,7 @@ private fun buildChiefEntry(
     rawLed: List<UnifiedItem>,
     seq: Int,
 ): RankedTeamEntry {
-    val sortedLed = sortTreeItems(rawLed)
+    val sortedLed = sortChildTreeItems(rawLed)
     var urgency = entry.chief?.urgencyRank() ?: URGENCY_IDLE
     var activity = entry.chief?.activityAt() ?: 0L
     for (item in sortedLed) {

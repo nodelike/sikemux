@@ -122,7 +122,6 @@ struct Entry: Identifiable, Equatable {
     /// Subagents, and shells or monitors, its agent still has going.
     var subagents: Int { agent?.subagents ?? 0 }
     var tasks: Int { agent?.tasks ?? 0 }
-    var inLine: InLine? { agent?.line }
     /// When its agent was last named with `@` or messaged by another agent.
     var calledAt: Int? { agent?.calledAt }
     /// It is its project's chief, @Chief.
@@ -254,7 +253,13 @@ extension DeviceView {
     }
 
     private static func activityAt(_ entry: Entry) -> Int {
-        max(entry.agent?.turn?.since ?? 0, entry.item?.at ?? 0)
+        max(
+            entry.agent?.activeAt ?? 0,
+            max(
+                entry.agent?.turn?.since ?? 0,
+                max(entry.agent?.startedAt ?? 0, entry.item?.at ?? 0)
+            )
+        )
     }
 
     private static func withHierarchy(_ rows: [Entry], rootDepth: Int, namesById: [String: String]) -> [Entry] {
@@ -298,8 +303,17 @@ extension DeviceView {
             if ownA != ownB { return ownA > ownB }
             return lhs < rhs
         }
+        func childComesBefore(_ lhs: Int, _ rhs: Int) -> Bool {
+            let startA = rows[lhs].agent?.startedAt ?? 0
+            let startB = rows[rhs].agent?.startedAt ?? 0
+            if startA != startB { return startA > startB }
+            let idA = rows[lhs].agentId ?? rows[lhs].id
+            let idB = rows[rhs].agentId ?? rows[rhs].id
+            if idA != idB { return idA < idB }
+            return lhs < rhs
+        }
         for ix in children.indices {
-            children[ix].sort(by: comesBefore)
+            children[ix].sort(by: childComesBefore)
         }
         let roots = rows.indices.filter { parent[$0] == nil }.sorted(by: comesBefore)
         var placed = Array(repeating: false, count: rows.count)
@@ -335,9 +349,9 @@ private extension RemoteAgent {
         AgentShown(
             agentId: agentId, chief: chief, name: name, cli: cli, title: title, titled: titled,
             session: session, group: group, turn: turn, subagents: subagents, tasks: tasks,
-            failed: failed, nextTrigger: nextTrigger, line: line, calledAt: calledAt, face: face,
-            lead: lead, project: project, projectName: projectName, reconnecting: reconnecting,
-            snoozedUntil: snoozedUntil, settledAt: settledAt
+            failed: failed, activeAt: activeAt, startedAt: startedAt, nextTrigger: nextTrigger,
+            calledAt: calledAt, face: face, lead: lead, project: project, projectName: projectName,
+            reconnecting: reconnecting, snoozedUntil: snoozedUntil, settledAt: settledAt
         )
     }
 }

@@ -113,6 +113,10 @@ struct DeviceAgents: View {
             if let worker { return AgentTree.activityAt(worker) }
             return 0
         }
+
+        var spawnedAt: Int {
+            agent?.startedAt ?? worker?.startedAt ?? 0
+        }
     }
 
     /// The agents the list draws, each hung under its lead: every open agent and worker shown, a chief only where a
@@ -186,16 +190,15 @@ struct DeviceAgents: View {
     private func teams(_ open: [Item]) -> (teams: [Team], multiProject: Bool) {
         if provider != nil {
             let sorted = AgentTree.sortTree(
-                open, id: \.id, lead: \.lead, urgency: \.urgencyRank, activity: \.activityAt)
+                open, id: \.id, lead: \.lead, urgency: \.urgencyRank, activity: \.activityAt, startedAt: \.spawnedAt)
             return ([Team(id: "", project: nil, items: sorted)], false)
         }
         if let scope {
             let raw = Team(id: scope.id, project: scope, items: open)
             let (led, own) = byStarter(raw)
-            let sortedLed = AgentTree.sortTree(
-                led, id: \.id, lead: \.lead, urgency: \.urgencyRank, activity: \.activityAt)
+            let sortedLed = AgentTree.sortChildTree(led, id: \.id, lead: \.lead, startedAt: \.spawnedAt)
             let sortedOwn = AgentTree.sortTree(
-                own, id: \.id, lead: \.lead, urgency: \.urgencyRank, activity: \.activityAt)
+                own, id: \.id, lead: \.lead, urgency: \.urgencyRank, activity: \.activityAt, startedAt: \.spawnedAt)
             return ([Team(id: scope.id, project: scope, items: sortedLed + sortedOwn)], false)
         }
         let shown = view.workspace.projects.filter { $0.chief != nil || $0.chiefHome != nil || ($0.agents ?? 0) > 0 }
@@ -224,9 +227,9 @@ struct DeviceAgents: View {
         var seq = 0
         for project in shown {
             let chief = view.inbox.agents.first { $0.chief == true && $0.project == project.id }
-            let sortedLed = AgentTree.sortTree(
+            let sortedLed = AgentTree.sortChildTree(
                 chiefLedByProject[project.id] ?? [],
-                id: \.id, lead: \.lead, urgency: \.urgencyRank, activity: \.activityAt)
+                id: \.id, lead: \.lead, startedAt: \.spawnedAt)
             var urgency = chief.map(AgentTree.urgencyRank) ?? 3
             var activity = chief.map(AgentTree.activityAt) ?? 0
             for item in sortedLed {
@@ -243,7 +246,7 @@ struct DeviceAgents: View {
         }
 
         let ownSubtrees = AgentTree.splitRankedSubtrees(
-            ownItems, id: \.id, lead: \.lead, urgency: \.urgencyRank, activity: \.activityAt)
+            ownItems, id: \.id, lead: \.lead, urgency: \.urgencyRank, activity: \.activityAt, startedAt: \.spawnedAt)
         for subtree in ownSubtrees {
             rankedEntries.append(
                 RankedEntry(
@@ -370,7 +373,6 @@ struct ChatRow: View {
                 } else {
                     if shown.subagents > 0 { SubagentCount(count: shown.subagents) }
                     if shown.tasks > 0 { ShellCount(count: shown.tasks) }
-                    if let line = shown.line { LinePlace(line: line) }
                     if teamNeedsYou && shown.turn?.state != .needsYou { NeedsYou() }
                     TurnMark(turn: shown.turn, now: now)
                 }
@@ -508,7 +510,6 @@ struct WorkerRow: View {
                 if reachable {
                     if worker.subagents > 0 { SubagentCount(count: worker.subagents) }
                     if worker.tasks > 0 { ShellCount(count: worker.tasks) }
-                    if let line = worker.line { LinePlace(line: line) }
                     TurnMark(turn: worker.turn, now: now)
                 }
             },

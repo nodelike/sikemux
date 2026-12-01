@@ -313,7 +313,7 @@ struct RowLine: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             ProjectLabel(project: entry.project).frame(maxWidth: 150, alignment: .trailing).fixedSize()
-            if entry.host != nil || entry.leadName != nil || entry.name != nil || entry.subagents > 0 || entry.tasks > 0 || entry.inLine != nil || entry.mark != .idle || entry.teamNeedsYou {
+            if entry.host != nil || entry.leadName != nil || entry.name != nil || entry.subagents > 0 || entry.tasks > 0 || entry.mark != .idle || entry.teamNeedsYou {
                 HStack(spacing: 8) {
                     if let host = entry.host {
                         IconView(icon: Icons.server, size: 11)
@@ -328,7 +328,6 @@ struct RowLine: View {
                     }
                     if entry.subagents > 0 { SubagentCount(count: entry.subagents) }
                     if entry.tasks > 0 { ShellCount(count: entry.tasks) }
-                    if let line = entry.inLine { LinePlace(line: line) }
                     if entry.isChief, entry.mark == .idle, entry.teamNeedsYou {
                         Circle().fill(Theme.warn).frame(width: 7, height: 7).frame(width: 16, height: 16)
                     } else {

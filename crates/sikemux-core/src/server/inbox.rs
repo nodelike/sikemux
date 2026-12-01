@@ -1680,6 +1680,7 @@ fn kept_agents(
             shown.titled = agent.titled;
             shown.face = agent.face.clone();
             shown.tags = agent.tags.clone();
+            shown.started_at = Some(agent.created_at).filter(|&at| at > 0);
             shown.project = Some(agent.project.clone());
             shown.project_name = called(&agent.project);
             shown.next_trigger = core.triggers().next_at(&agent.id);
@@ -1805,8 +1806,16 @@ fn in_teams_ranked(agents: Vec<AgentShown>, leads: &HashMap<String, String>) -> 
             id,
         )
     };
+    let child_sort_key = |ix: usize| {
+        agents.get(ix).map_or((std::cmp::Reverse(0), ""), |agent| {
+            (
+                std::cmp::Reverse(agent.started_at.unwrap_or(0)),
+                agent.agent_id.as_str(),
+            )
+        })
+    };
     for team in &mut workers {
-        team.sort_by(|&a, &b| sort_key(a).cmp(&sort_key(b)));
+        team.sort_by(|&a, &b| child_sort_key(a).cmp(&child_sort_key(b)));
     }
     let mut roots: Vec<usize> = lead_of
         .iter()
@@ -2306,6 +2315,7 @@ mod tests {
             AgentStatus::Working,
         );
         child_working.project = Some("other".into());
+        child_working.started_at = Some(300);
         child_working.active_at = Some(900);
 
         let mut child_idle = agent_shown(
@@ -2315,6 +2325,7 @@ mod tests {
             AgentStatus::Idle,
         );
         child_idle.project = Some("other".into());
+        child_idle.started_at = Some(200);
         child_idle.active_at = Some(400);
 
         let leads = HashMap::from([
@@ -2382,5 +2393,66 @@ mod tests {
             .map(|agent| agent.agent_id.as_str())
             .collect();
         assert_eq!(ids, vec!["c-sikemux", "c-miq", "a-bakugo"]);
+    }
+
+    #[test]
+    fn in_teams_ranked_keeps_child_teammates_stable_on_activity_ticks() {
+        let leads = HashMap::from([
+            ("w-older".into(), "c-sikemux".into()),
+            ("w-newer".into(), "c-sikemux".into()),
+        ]);
+        let run = |older_active: u64, newer_active: u64, older_status: AgentStatus| {
+            let mut chief_miq = agent_shown(
+                "c-miq".into(),
+                "claude".into(),
+                "@Chief marketingiq".into(),
+                AgentStatus::Blocked,
+            );
+            chief_miq.active_at = Some(1_000);
+
+            let mut chief_sikemux = agent_shown(
+                "c-sikemux".into(),
+                "claude".into(),
+                "@Chief sikemux".into(),
+                AgentStatus::Working,
+            );
+            chief_sikemux.active_at = Some(10_000);
+
+            let mut older = agent_shown(
+                "w-older".into(),
+                "claude".into(),
+                "Older worker".into(),
+                older_status,
+            );
+            older.started_at = Some(2_000);
+            older.active_at = Some(older_active);
+
+            let mut newer = agent_shown(
+                "w-newer".into(),
+                "claude".into(),
+                "Newer worker".into(),
+                AgentStatus::Working,
+            );
+            newer.started_at = Some(3_000);
+            newer.active_at = Some(newer_active);
+
+            in_teams_ranked(vec![chief_miq, older, chief_sikemux, newer], &leads)
+                .into_iter()
+                .map(|agent| agent.agent_id)
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            run(50_000, 10_000, AgentStatus::Blocked),
+            vec!["c-sikemux", "w-newer", "w-older", "c-miq"]
+        );
+        assert_eq!(
+            run(50_000, 60_000, AgentStatus::Working),
+            vec!["c-sikemux", "w-newer", "w-older", "c-miq"]
+        );
+        assert_eq!(
+            run(70_000, 60_000, AgentStatus::Working),
+            vec!["c-sikemux", "w-newer", "w-older", "c-miq"]
+        );
     }
 }

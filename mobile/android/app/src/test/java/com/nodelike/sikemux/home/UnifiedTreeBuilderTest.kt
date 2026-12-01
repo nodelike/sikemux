@@ -283,6 +283,132 @@ class UnifiedTreeBuilderTest {
     }
 
     @Test
+    fun `keeps child teammates stable across live activity ticks while top-level stays recency-first`() {
+        val dayMs = 86_400_000L
+        val now = 100 * dayMs
+        val sikemux =
+            makeProject(
+                id = "p-sikemux",
+                name = "sikemux",
+                standing = ProjectStanding.AT_WORK,
+                chief = "c-sikemux",
+                agents = 4,
+            )
+        val miq =
+            makeProject(
+                id = "p-miq",
+                name = "marketingiq",
+                standing = ProjectStanding.NEEDS_YOU,
+                chief = "c-miq",
+                agents = 1,
+            )
+
+        fun buildTick(
+            olderActive: Long,
+            newerActive: Long,
+            olderGroup: AgentGroup,
+            grandOlderActive: Long,
+            grandNewerActive: Long,
+        ): UnifiedTreeResult {
+            val view =
+                makeView(
+                    projects = listOf(miq, sikemux),
+                    agents =
+                        listOf(
+                            makeAgent(
+                                agentId = "c-miq",
+                                title = "@Chief",
+                                chief = true,
+                                project = "p-miq",
+                                group = AgentGroup.BLOCKED,
+                                activeAt = now - 5 * dayMs,
+                            ),
+                            makeAgent(
+                                agentId = "c-sikemux",
+                                title = "@Chief",
+                                chief = true,
+                                project = "p-sikemux",
+                                group = AgentGroup.WORKING,
+                                activeAt = now,
+                            ),
+                            makeAgent(
+                                agentId = "w-older",
+                                title = "Older worker",
+                                name = "Furuta",
+                                project = "p-sikemux",
+                                lead = "c-sikemux",
+                                group = olderGroup,
+                                startedAt = now - 20_000L,
+                                activeAt = olderActive,
+                            ),
+                            makeAgent(
+                                agentId = "w-newer",
+                                title = "Newer worker",
+                                name = "Jinshi",
+                                project = "p-sikemux",
+                                lead = "c-sikemux",
+                                group = AgentGroup.WORKING,
+                                startedAt = now - 10_000L,
+                                activeAt = newerActive,
+                            ),
+                            makeAgent(
+                                agentId = "g-older",
+                                title = "Older grandchild",
+                                name = "Zeno",
+                                project = "p-sikemux",
+                                lead = "w-newer",
+                                group = AgentGroup.WORKING,
+                                startedAt = now - 8_000L,
+                                activeAt = grandOlderActive,
+                            ),
+                            makeAgent(
+                                agentId = "g-newer",
+                                title = "Newer grandchild",
+                                name = "Hanayama",
+                                project = "p-sikemux",
+                                lead = "w-newer",
+                                group = AgentGroup.WORKING,
+                                startedAt = now - 5_000L,
+                                activeAt = grandNewerActive,
+                            ),
+                        ),
+                )
+            return buildUnifiedTeams(listOf(makeHost("throne", "throne", view)))
+        }
+
+        val expectedOrder = listOf("w-newer", "g-newer", "g-older", "w-older")
+        val tick1 =
+            buildTick(
+                olderActive = now + 5_000L,
+                newerActive = now + 1_000L,
+                olderGroup = AgentGroup.BLOCKED,
+                grandOlderActive = now + 6_000L,
+                grandNewerActive = now + 1_000L,
+            )
+        val tick2 =
+            buildTick(
+                olderActive = now + 5_000L,
+                newerActive = now + 9_000L,
+                olderGroup = AgentGroup.WORKING,
+                grandOlderActive = now + 6_000L,
+                grandNewerActive = now + 10_000L,
+            )
+        val tick3 =
+            buildTick(
+                olderActive = now + 12_000L,
+                newerActive = now + 9_000L,
+                olderGroup = AgentGroup.WORKING,
+                grandOlderActive = now + 15_000L,
+                grandNewerActive = now + 10_000L,
+            )
+
+        for (tick in listOf(tick1, tick2, tick3)) {
+            assertEquals(listOf("throne:p-sikemux", "throne:p-miq"), tick.teams.map { it.id })
+            assertEquals(expectedOrder, tick.teams.first().items.map { it.id })
+        }
+    }
+
+    @Test
     fun `folds multi-host copies sharing identity under chief owner and deduplicates remote workers`() {
         val throneProj =
             makeProject(

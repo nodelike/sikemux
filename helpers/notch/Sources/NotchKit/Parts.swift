@@ -162,37 +162,6 @@ struct ShellCount: View {
     }
 }
 
-/// Where a heavy command the agent started stands in the host's line: "2nd in line", or the thing it waits for while
-/// another agent holds it, cut short so the task keeps its room.
-struct LinePlace: View {
-    let line: InLine
-
-    var body: some View {
-        let words = line.by == nil ? Self.words(line.place) : line.what
-        HStack(spacing: 3) {
-            IconView(icon: Icons.hourglass, size: 11).foregroundStyle(Theme.warn)
-            Text(words).font(Theme.ui(11, .medium)).monospacedDigit().foregroundStyle(Theme.ink)
-                .lineLimit(1).truncationMode(.tail).frame(maxWidth: 56, alignment: .leading)
-        }
-        .fixedSize()
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(words)
-        .help(words)
-    }
-
-    static func words(_ place: Int) -> String {
-        guard place > 1 else { return "next in line" }
-        let suffix = switch (place % 100, place % 10) {
-        case (11...13, _): "th"
-        case (_, 1): "st"
-        case (_, 2): "nd"
-        case (_, 3): "rd"
-        default: "th"
-        }
-        return "\(place)\(suffix) in line"
-    }
-}
-
 private struct Dot: View {
     let colour: Color
 

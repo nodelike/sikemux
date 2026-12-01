@@ -154,7 +154,7 @@ private fun buildScopedTeams(
     if (scope != null) {
         val chief = view.inbox.agents.firstOrNull { it.chief == true && it.project == scope.id }
         val split = byStarter(open)
-        val sorted = sortTreeItems(split.led) + sortTreeItems(split.own)
+        val sorted = sortChildTreeItems(split.led) + sortTreeItems(split.own)
         return listOf(UnifiedTeam(id = scope.id, host = host, project = scope, chief = chief, items = sorted))
     }
     val shownProjects =

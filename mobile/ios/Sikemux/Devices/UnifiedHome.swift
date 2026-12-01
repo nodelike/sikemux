@@ -40,6 +40,10 @@ private struct UnifiedItem {
         if let worker { return AgentTree.activityAt(worker) }
         return startedAt ?? 0
     }
+
+    var spawnedAt: Int {
+        agent?.startedAt ?? worker?.startedAt ?? startedAt ?? 0
+    }
 }
 
 private struct UnifiedTeam: Identifiable {
@@ -644,9 +648,9 @@ struct UnifiedHome: View {
             let chief = primary.host.view?.inbox.agents.first {
                 $0.chief == true && $0.project == primary.project.id
             }
-            let sortedLed = AgentTree.sortTree(
+            let sortedLed = AgentTree.sortChildTree(
                 chiefLedByGroup[group.key] ?? [],
-                id: \.id, lead: \.lead, urgency: \.urgencyRank, activity: \.activityAt)
+                id: \.id, lead: \.lead, startedAt: \.spawnedAt)
             var urgency = chief.map(AgentTree.urgencyRank) ?? 3
             var activity = chief.map(AgentTree.activityAt) ?? 0
             for item in sortedLed {
@@ -665,7 +669,7 @@ struct UnifiedHome: View {
         }
 
         let ownSubtrees = AgentTree.splitRankedSubtrees(
-            ownItems, id: \.id, lead: \.lead, urgency: \.urgencyRank, activity: \.activityAt)
+            ownItems, id: \.id, lead: \.lead, urgency: \.urgencyRank, activity: \.activityAt, startedAt: \.spawnedAt)
         for subtree in ownSubtrees {
             guard let root = subtree.items.first else { continue }
             let team = UnifiedTeam(

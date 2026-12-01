@@ -101,7 +101,6 @@ private fun ChatAgentRowEnd(
     }
     if (shown.subagents > 0L) SubagentCount(count = shown.subagents.toInt())
     if (shown.tasks > 0L) ShellCount(count = shown.tasks.toInt())
-    shown.line?.let { LinePlace(line = it) }
     if (teamNeedsYou && shown.turn?.state != TurnPhase.NEEDS_YOU) NeedsYouDot()
     TurnMark(turn = shown.turn, nowMs = nowMs)
 }
@@ -218,7 +217,6 @@ fun WorkerAgentRow(
                 if (worker.reachable) {
                     if (worker.subagents > 0L) SubagentCount(count = worker.subagents.toInt())
                     if (worker.tasks > 0L) ShellCount(count = worker.tasks.toInt())
-                    worker.line?.let { LinePlace(line = it) }
                     TurnMark(turn = worker.turn, nowMs = nowMs)
                 }
             },
