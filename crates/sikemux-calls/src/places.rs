@@ -33,6 +33,20 @@ pub struct SeenParams {
     pub seen: String,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrustAllParams {
+    pub project: String,
+    pub trust_all: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RevokeTargetParams {
+    pub project: String,
+    pub target: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Place {

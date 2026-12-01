@@ -589,6 +589,8 @@ calls! { core, client, method, params;
     "confirmPlaces" = ConfirmPlaces: Full, signs("Confirm the list of production places, so each one keeps the level you give it."), counted => super::places::confirm(&core, params).await?,
     "addPlace" = AddPlace: Full, counted => super::places::add(&core, &client.peer, params).await?,
     "countAsProduction" = CountAsProduction: Full, counted => super::places::count_as_production(&core, &client.peer, params).await?,
+    "setTrustAll" = SetTrustAll: Full, counted => super::places::set_trust_all(&core, &client.peer, params).await?,
+    "revokeAllowedTarget" = RevokeAllowedTarget: Full, counted => super::places::revoke_target(&core, params).await?,
     "placePin" = PlacePin: Full, counted => super::pins::place(&core, params).await?,
     "placePins" = PlacePins: Full, counted => super::pins::place_batch(&core, params).await?,
     "notePin" = NotePin: Full, counted => super::pins::note(&core, params).await?,

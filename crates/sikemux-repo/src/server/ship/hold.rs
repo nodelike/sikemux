@@ -339,6 +339,8 @@ fn held_call(core: &Core, hold: &Hold) -> PersonCall {
             id: slug(&name),
             name,
             repository: None,
+            target: None,
+            target_label: None,
         }),
         can_hand_back: false,
         multi: false,

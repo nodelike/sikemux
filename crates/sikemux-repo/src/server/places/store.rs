@@ -131,6 +131,10 @@ pub struct Kept {
     /// Workflows that deploy pushes to the project's branch, kept once seen.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub push_workflows: Vec<PushDeploy>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub trust_all: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_targets: Vec<sikemux_view::places::AllowedTarget>,
 }
 
 pub struct Store {

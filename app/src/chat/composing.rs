@@ -814,10 +814,18 @@ pub(super) fn composer(
                 .then_some(PermissionMode::Auto),
             Some(PermissionMode::Bypass),
         ];
+        let trust_all = saved.is_some_and(|saved| {
+            bench
+                .projects()
+                .iter()
+                .find(|project| project.id == saved.project)
+                .is_some_and(|project| project.trust_all)
+        });
         composer = composer.modes(super::composer::Modes {
             current: mode,
             offered: offered.into_iter().flatten().collect(),
             held,
+            trust_all,
             pick: Rc::new(move |chosen, _, cx| {
                 this.update(cx, |bench, _| bench.switch_mode(&agent, chosen))
                     .ok();

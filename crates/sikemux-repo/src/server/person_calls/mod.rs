@@ -945,7 +945,10 @@ fn allows(kept: &Kept, option: &str) -> bool {
 
 /// Whether answering `option` also sets how its place asks from now on.
 fn sets_level(option: &str) -> bool {
-    matches!(option, super::ship::FROM_NOW_ON | super::ship::ALWAYS)
+    matches!(
+        option,
+        super::ship::FROM_NOW_ON | super::ship::ALWAYS | super::ship::ALLOW_TARGET
+    )
 }
 
 /// Whether `source` raised the call, first or since.

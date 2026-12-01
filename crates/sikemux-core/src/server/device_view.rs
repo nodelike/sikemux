@@ -322,6 +322,7 @@ impl DeviceViewCore for Core {
             let folder = project.path.to_string_lossy();
             project.worktree_default =
                 preferences.agent_worktree_defaults.get(&*folder) == Some(&true);
+            project.trust_all = self.places().of(&folder).trust_all;
             let fresh = !workspace
                 .agents
                 .iter()

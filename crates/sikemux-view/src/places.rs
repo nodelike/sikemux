@@ -167,6 +167,20 @@ pub struct Seen {
     pub last_at: u64,
 }
 
+/// A specific target the person allowed on a gate card without unlocking its whole place.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AllowedTarget {
+    pub key: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub said_by: Option<Learned>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub said_from: Option<String>,
+}
+
 /// A project's places, as the Playbook's Places page reads them.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -181,6 +195,10 @@ pub struct Places {
     /// until the person counts some as production.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub more_seen: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub trust_all: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_targets: Vec<AllowedTarget>,
 }
 
 fn is_zero(count: &u32) -> bool {

@@ -41,6 +41,7 @@ pub struct Modes {
     pub current: PermissionMode,
     pub offered: Vec<PermissionMode>,
     pub held: bool,
+    pub trust_all: bool,
     pub pick: PickMode,
     /// The agent's own ways of working, such as OpenCode's build and plan, and what picking
     /// one does.
@@ -1002,9 +1003,14 @@ fn mode_chip(modes: Modes, settable: bool, agent: &str, room: Room, cx: &App) ->
         let first = picker.choices.first()?;
         (first.value != picker.current).then(|| chosen(picker, ""))
     });
+    let trust_all = modes.trust_all;
     let about = match mode {
-        PermissionMode::Bypass => t!(
+        PermissionMode::Bypass if trust_all => t!(
             "YOLO mode on — {agent} runs without approvals.",
+            agent = agent
+        ),
+        PermissionMode::Bypass => t!(
+            "YOLO mode on — local tools run free, production places still ask.",
             agent = agent
         ),
         PermissionMode::Auto => t!(
@@ -1078,7 +1084,7 @@ fn mode_chip(modes: Modes, settable: bool, agent: &str, room: Room, cx: &App) ->
                     ui::MenuRow::new(mode_label(choice))
                         .icon(mode_icon(choice))
                         .tiled()
-                        .about(mode_about(choice))
+                        .about(mode_about(choice, trust_all))
                         .when(choice == PermissionMode::Bypass, |row| {
                             row.title(move || ui::yolo::wordmark(11., &t))
                         })
@@ -1128,9 +1134,10 @@ fn mode_label(mode: PermissionMode) -> &'static str {
     }
 }
 
-fn mode_about(mode: PermissionMode) -> &'static str {
+fn mode_about(mode: PermissionMode, trust_all: bool) -> &'static str {
     match mode {
-        PermissionMode::Bypass => t!("Never asks"),
+        PermissionMode::Bypass if trust_all => t!("Never asks"),
+        PermissionMode::Bypass => t!("Local tools free · Prod asks"),
         PermissionMode::Auto => t!("Asks only what's risky"),
         PermissionMode::WorkspaceWrite => t!("Asks before it acts"),
     }

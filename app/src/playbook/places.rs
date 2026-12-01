@@ -1,17 +1,19 @@
 //! The Places page: the project's production places with how much agents may do at each,
 //! the places that aren't production, and what agents sent out that nothing could place.
 
+use gpui_kit::component::switch::Switch;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     div, px, AnyElement, App, Context, Entity, InteractiveElement, IntoElement, ParentElement,
     SharedString, Styled,
 };
 use sikemux_calls::call;
-use sikemux_calls::places::AddPlaceParams;
-use sikemux_calls::places::PlaceLevelParams;
-use sikemux_calls::places::PlacesParams;
-use sikemux_calls::places::SeenParams;
-use sikemux_view::places::{Level, Place, PlaceKind, PlaceStats, Places, Recognise, Seen};
+use sikemux_calls::places::{
+    AddPlaceParams, PlaceLevelParams, PlacesParams, RevokeTargetParams, SeenParams, TrustAllParams,
+};
+use sikemux_view::places::{
+    AllowedTarget, Level, Place, PlaceKind, PlaceStats, Places, Recognise, Seen,
+};
 use sikemux_view::playbook::Playbook;
 
 use super::said::{self, Action, Moment};
@@ -86,15 +88,18 @@ pub(super) fn page(
     let (production, other): (Vec<&Place>, Vec<&Place>) =
         places.places.iter().partition(|place| place.production);
     let confirmed = places.confirmed;
-    let mut listed: Vec<AnyElement> = match production.is_empty() {
-        true => vec![rows::note(
+    let mut listed: Vec<AnyElement> = vec![trust_all_row(places.trust_all, folder, this, cx)];
+    match production.is_empty() {
+        true => listed.push(rows::note(
             t!("None found. Tell any agent where the project ships, or add it here."),
             cx,
-        )],
-        false => (production.iter())
-            .map(|place| place_row(place, confirmed.is_some(), folder, this, cx))
-            .collect(),
-    };
+        )),
+        false => listed.extend(
+            production
+                .iter()
+                .map(|place| place_row(place, confirmed.is_some(), folder, this, cx)),
+        ),
+    }
     if settings.adding.is_some() {
         listed.push(add_form(settings, folder, this, cx));
     }
@@ -126,6 +131,14 @@ pub(super) fn page(
         div().children(listed),
         cx,
     )];
+    if !places.allowed_targets.is_empty() {
+        page.push(allowed_targets_section(
+            &places.allowed_targets,
+            folder,
+            this,
+            cx,
+        ));
+    }
     if !other.is_empty() {
         page.push(rows::section(
             t!("Other places"),
@@ -350,6 +363,125 @@ fn set_level(
         asked,
         t!("The level was not changed"),
         move |bench, _, cx| bench.reload_playbook(&folder, cx),
+        cx,
+    );
+}
+
+fn trust_all_row(
+    trust_all: bool,
+    folder: &str,
+    this: &Entity<Workbench>,
+    cx: &mut Context<Workbench>,
+) -> AnyElement {
+    let this = this.clone();
+    let folder = folder.to_owned();
+    rows::row(
+        t!("Trust all places in this project"),
+        Some(t!(
+            "Agents change any production place here without asking. YOLO mode never asks in this project."
+        )),
+        Switch::new("playbook-trust-all")
+            .checked(trust_all)
+            .on_change(move |on: &bool, _, cx| {
+                let (folder, on) = (folder.clone(), *on);
+                this.update(cx, |bench, cx| set_trust_all(bench, &folder, on, cx));
+            }),
+        cx,
+    )
+    .into_any_element()
+}
+
+fn set_trust_all(
+    bench: &mut Workbench,
+    folder: &str,
+    trust_all: bool,
+    cx: &mut Context<Workbench>,
+) {
+    let asked = bench
+        .target()
+        .request_typed::<call::SetTrustAll>(TrustAllParams {
+            project: folder.to_owned(),
+            trust_all,
+        });
+    let folder = folder.to_owned();
+    bench.report(
+        asked,
+        t!("Trust all places was not changed"),
+        move |bench, _, cx| {
+            let msg = match trust_all {
+                true => t!("All places in this project trusted"),
+                false => t!("Production places ask again"),
+            };
+            bench.notify(toast::success(msg), cx);
+            bench.reload_playbook(&folder, cx);
+        },
+        cx,
+    );
+}
+
+fn allowed_targets_section(
+    targets: &[AllowedTarget],
+    folder: &str,
+    this: &Entity<Workbench>,
+    cx: &mut Context<Workbench>,
+) -> AnyElement {
+    let rows = targets.iter().map(|target| {
+        let (this, folder, key) = (this.clone(), folder.to_owned(), target.key.clone());
+        let detail = match (&target.place, &target.said_by) {
+            (Some(place), Some(said_by)) => t!(
+                "Allowed on {place} on {day}",
+                place = place,
+                day = said::day(said_by.at)
+            ),
+            (Some(place), None) => t!("Allowed on {place}", place = place),
+            (None, Some(said_by)) => t!("Allowed on {day}", day = said::day(said_by.at)),
+            (None, None) => t!("Runs without asking").to_owned(),
+        };
+        rows::row_with(
+            None,
+            target.label.clone(),
+            Some(detail.into()),
+            Button::new(
+                SharedString::from(format!("playbook-revoke-target-{}", target.key)),
+                t!("Revoke"),
+                Variant::Ghost,
+            )
+            .on_click(move |_, _, cx| {
+                let (folder, key) = (folder.clone(), key.clone());
+                this.update(cx, |bench, cx| revoke_target(bench, &folder, &key, cx));
+            }),
+            cx,
+        )
+        .into_any_element()
+    });
+    rows::section(
+        t!("Always allowed"),
+        Some(SharedString::from(targets.len().to_string())),
+        Some(
+            t!("Specific targets allowed from a gate card. Other targets and releases still ask.")
+                .into(),
+        ),
+        false,
+        div().children(rows),
+        cx,
+    )
+}
+
+fn revoke_target(bench: &mut Workbench, folder: &str, target: &str, cx: &mut Context<Workbench>) {
+    let asked = bench
+        .target()
+        .request_typed::<call::RevokeAllowedTarget>(RevokeTargetParams {
+            project: folder.to_owned(),
+            target: target.to_owned(),
+        });
+    let folder = folder.to_owned();
+    bench.report(
+        asked,
+        t!("The allowed target was not revoked"),
+        move |bench, _, cx| {
+            bench.notify(toast::success(t!("Allowed target revoked")), cx);
+            bench.reload_playbook(&folder, cx);
+        },
         cx,
     );
 }

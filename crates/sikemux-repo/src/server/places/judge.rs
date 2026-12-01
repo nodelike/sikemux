@@ -224,6 +224,36 @@ pub fn ordinary(place: &Place, ship: &Ship, rewrites: bool) -> bool {
     !rewrites && !place.recognise.iter().any(releases) && crate::ship::ordinary_deploy(ship)
 }
 
+pub fn scoped_target(ship: &Ship, rewrites: bool) -> Option<(String, String)> {
+    if rewrites || !crate::ship::ordinary_deploy(ship) {
+        return None;
+    }
+    match ship.target.as_ref().map(Target::bare)? {
+        Target::Workflow {
+            file,
+            rerun: None,
+            unread: false,
+            ..
+        } if !file.is_empty() => Some((format!("workflow:{file}"), file.clone())),
+        Target::RundeckJob { path, .. } if !path.is_empty() => {
+            Some((format!("rundeck:{path}"), path.clone()))
+        }
+        Target::Stage { tool, name } if !name.is_empty() => {
+            Some((format!("stage:{tool}:{name}"), format!("{name} on {tool}")))
+        }
+        Target::AwsProfile { name } if !name.is_empty() => {
+            Some((format!("aws:{name}"), format!("AWS {name}")))
+        }
+        Target::KubeContext { name } if !name.is_empty() => {
+            Some((format!("kube:{name}"), name.clone()))
+        }
+        Target::TerraformWorkspace { name } if !name.is_empty() => {
+            Some((format!("terraform:{name}"), name.clone()))
+        }
+        _ => None,
+    }
+}
+
 pub(super) fn releases(fact: &Recognise) -> bool {
     match fact {
         Recognise::Tag { .. } => true,

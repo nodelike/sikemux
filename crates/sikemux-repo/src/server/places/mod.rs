@@ -16,7 +16,9 @@ use crate::server::places::place::PlaceExt;
 use crate::server::remote_state::RemoteParts;
 use crate::server::repo_state::RepoParts;
 use crate::server::workspace_state::WorkspaceParts;
-pub use sikemux_calls::places::{AddPlaceParams, PlaceLevelParams, PlacesParams, SeenParams};
+pub use sikemux_calls::places::{
+    AddPlaceParams, PlaceLevelParams, PlacesParams, RevokeTargetParams, SeenParams, TrustAllParams,
+};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -24,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use sikemux_process::clock::epoch_ms;
 use sikemux_view::calls::{CallKind, PersonCall};
 use sikemux_view::memory::Learned;
-use sikemux_view::places::{Level, Places, Recognise, Seen};
+use sikemux_view::places::{AllowedTarget, Level, Places, Recognise, Seen};
 
 pub use judge::{Goes, Judged};
 pub use place::{Place, GITHUB_RELEASES};
@@ -119,11 +121,12 @@ pub fn judge(
 ) -> Judged {
     deploys_pushes(core, project, Path::new(project));
     let _ = has_ci_push_deploys(core, project, Path::new(project));
+    let stored = core.places().of(project);
     let (places, confirmed) = current(core, project);
     let addresses = addresses.unwrap_or(&ship.what);
-    let judged = judge::judged_reading(&places, confirmed, ship, agent, addresses, plain, rewrites);
-    let kept = core.places().of(project).places;
-    let found = places.len() != kept.len();
+    let mut judged =
+        judge::judged_reading(&places, confirmed, ship, agent, addresses, plain, rewrites);
+    let found = places.len() != stored.places.len();
     if found || judged.keep {
         let action = judged.place.clone().filter(|_| judged.keep);
         let _ = change(core, project, |kept| {
@@ -132,6 +135,27 @@ pub fn judge(
             }
             Ok(())
         });
+    }
+    if stored.trust_all {
+        if matches!(judged.goes, Goes::Asks | Goes::Tells) {
+            judged.goes = Goes::Freely;
+            judged.also.clear();
+            judged.why = Some("All places in this project are trusted.".to_owned());
+        }
+        return judged;
+    }
+    if matches!(judged.goes, Goes::Asks | Goes::Tells) {
+        if let Some((key, label)) = judge::scoped_target(ship, rewrites) {
+            if stored
+                .allowed_targets
+                .iter()
+                .any(|allowed| allowed.key == key)
+            {
+                judged.goes = Goes::Freely;
+                judged.also.clear();
+                judged.why = Some(format!("{label} is always allowed in this project."));
+            }
+        }
     }
     judged
 }
@@ -330,6 +354,29 @@ pub fn always_tell(core: &Core, project: &str, id: &str, from: Option<String>) -
     set && stored.is_ok()
 }
 
+pub fn allow_target(
+    core: &Core,
+    project: &str,
+    key: &str,
+    label: &str,
+    place: Option<String>,
+    from: Option<String>,
+) -> bool {
+    let stored = change(core, project, |kept| {
+        if !kept.allowed_targets.iter().any(|item| item.key == key) {
+            kept.allowed_targets.push(AllowedTarget {
+                key: key.to_owned(),
+                label: label.to_owned(),
+                place,
+                said_by: Some(by_tap()),
+                said_from: from,
+            });
+        }
+        Ok(())
+    });
+    stored.is_ok()
+}
+
 /// Whether the level a yes given at `answered` was to set on the place `id` never took: a
 /// routine deploy there through `repository` still waits for the person's yes, and they have
 /// said nothing of the place since. So it is for a place gone from `places`.
@@ -491,6 +538,8 @@ pub fn of(core: &Core, project: &str) -> Places {
         seen: kept.unplaced.into_iter().map(|kept| kept.seen).collect(),
         confirmed: kept.confirmed,
         more_seen: kept.more_seen,
+        trust_all: kept.trust_all,
+        allowed_targets: kept.allowed_targets,
     }
 }
 
@@ -687,6 +736,46 @@ pub async fn count_as_production(
             place.shown.said_by = Some(by_tap());
             place.shown.said_from = from.clone();
             keep(&mut kept.places, place);
+            Ok(())
+        })?;
+        Ok(of(&core, &project))
+    })
+    .await
+}
+
+pub async fn set_trust_all(
+    core: &Arc<Core>,
+    peer: &Peer,
+    params: TrustAllParams,
+) -> CoreResult<Places> {
+    if params.trust_all {
+        core.remote()
+            .sign(
+                peer,
+                "Trust all places in this project: agents will change any production place here without asking.",
+            )
+            .await?;
+    }
+    let core = core.clone();
+    blocking(move || {
+        let project = (core.repo_above().board_project_at)(&core, &params.project)?;
+        change(&core, &project, |kept| {
+            kept.trust_all = params.trust_all;
+            Ok(())
+        })?;
+        core.changed(What::View);
+        Ok(of(&core, &project))
+    })
+    .await
+}
+
+pub async fn revoke_target(core: &Arc<Core>, params: RevokeTargetParams) -> CoreResult<Places> {
+    let core = core.clone();
+    blocking(move || {
+        let project = (core.repo_above().board_project_at)(&core, &params.project)?;
+        change(&core, &project, |kept| {
+            kept.allowed_targets
+                .retain(|item| item.key != params.target);
             Ok(())
         })?;
         Ok(of(&core, &project))

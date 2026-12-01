@@ -166,10 +166,13 @@ pub const FROM_NOW_ON: &str = "allowFromNowOn";
 /// The option of a call that says yes, and stops asking for any change at its place.
 pub const ALWAYS: &str = "allowAlways";
 
+/// The option of a call that says yes, and stops asking for this specific target.
+pub const ALLOW_TARGET: &str = "allowTarget";
+
 fn said_yes(option: Option<&str>) -> bool {
     matches!(
         option,
-        Some(person_calls::HOLD_ALLOW | FROM_NOW_ON | ALWAYS)
+        Some(person_calls::HOLD_ALLOW | FROM_NOW_ON | ALWAYS | ALLOW_TARGET)
     )
 }
 
@@ -184,6 +187,7 @@ pub(super) struct Asking<'a> {
     pub(super) once: bool,
     pub(super) routine: Option<String>,
     pub(super) always: bool,
+    pub(super) allow_target: Option<(String, String)>,
     pub(super) attempt: Option<Attempt>,
     pub(super) among: Vec<places::Asker>,
 }
@@ -380,6 +384,14 @@ pub(super) fn call_for(
                     )
                 }),
             asking
+                .and_then(|asking| asking.allow_target.as_ref())
+                .map(|(_, label)| CallOption {
+                    detail: Some(format!(
+                        "Agents run {label} without asking from now on. Other targets and releases still wait for you. Manage in Playbook → Places."
+                    )),
+                    ..option(ALLOW_TARGET, format!("Always allow {label}"))
+                }),
+            asking
                 .filter(|asking| asking.always)
                 .map(|_| CallOption {
                     detail: Some(format!(
@@ -405,6 +417,10 @@ pub(super) fn call_for(
             id: place.shown.id.clone(),
             name: named,
             repository: asking.and_then(|asking| asking.routine.clone()),
+            target: asking
+                .and_then(|asking| asking.allow_target.as_ref().map(|(key, _)| key.clone())),
+            target_label: asking
+                .and_then(|asking| asking.allow_target.as_ref().map(|(_, label)| label.clone())),
         }),
         key: asking.map(|asking| asking.key.clone()),
         yes: Some(person_calls::HOLD_ALLOW.to_owned()),
@@ -868,6 +884,7 @@ pub async fn gate_answered(core: &Arc<Core>, call: &PersonCall, typed: Option<St
         _ => "Sikemux".to_owned(),
     });
     let mut always = false;
+    let mut allowed_target = false;
     match option.as_deref() {
         Some(FROM_NOW_ON) => {
             let repository = (call.place.as_ref()).and_then(|place| place.repository.as_deref());
@@ -878,6 +895,20 @@ pub async fn gate_answered(core: &Arc<Core>, call: &PersonCall, typed: Option<St
         Some(ALWAYS) => {
             if let Some(place) = &call.place {
                 always = places::always_tell(core, &call.project, &place.id, from);
+            }
+        }
+        Some(ALLOW_TARGET) => {
+            if let Some(place) = &call.place {
+                if let (Some(key), Some(label)) = (&place.target, &place.target_label) {
+                    allowed_target = places::allow_target(
+                        core,
+                        &call.project,
+                        key,
+                        label,
+                        Some(place.name.clone()),
+                        from,
+                    );
+                }
             }
         }
         _ => {}
@@ -894,6 +925,16 @@ pub async fn gate_answered(core: &Arc<Core>, call: &PersonCall, typed: Option<St
             "The person said yes on the call \"{}\", and to let deploys to {place} run from now on, telling them of each; a release, a forced push or anything that isn't a deploy still asks there. Run `{action}` again now.",
             asked
         ),
+        Some(ALLOW_TARGET) if allowed_target => {
+            let target = call
+                .place
+                .as_ref()
+                .and_then(|place| place.target_label.as_deref())
+                .unwrap_or(place);
+            format!(
+                "The person said yes on the call \"{asked}\", and to always allow {target} from now on. Run `{action}` again now."
+            )
+        }
         _ if said_yes(option.as_deref()) && once => format!(
             "The person said yes on the call \"{}\". Run exactly `{action}` again now. The yes lets it run once, and stands until it runs without failing.",
             asked

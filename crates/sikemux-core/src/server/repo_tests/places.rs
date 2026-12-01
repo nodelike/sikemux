@@ -585,3 +585,33 @@ fn this_repositorys_docs_workflow_reads_as_deploying() {
         [".github/workflows/_deploy.yml"]
     );
 }
+
+#[test]
+fn readonly_gh_release_in_nightly_does_not_classify_as_publishing_releases() {
+    let nightly = include_str!("../../../../../.github/workflows/nightly.yml");
+    let release = include_str!("../../../../../.github/workflows/release.yml");
+    assert!(!crate::ship::read_workflow(nightly).publishes);
+    assert!(crate::ship::read_workflow(release).publishes);
+
+    for readonly in [
+        "steps:\n  - run: gh release list --limit 30\n",
+        "steps:\n  - run: gh release view v1.0.0\n",
+        "steps:\n  - run: gh release download v1.0.0 -p app.dmg\n",
+        "steps:\n  - run: gh release -R owner/repo list\n",
+    ] {
+        assert!(
+            !crate::ship::read_workflow(readonly).publishes,
+            "{readonly}"
+        );
+    }
+    for mutating in [
+        "steps:\n  - run: gh release create v1.0.0\n",
+        "steps:\n  - run: gh release upload v1.0.0 app.dmg --clobber\n",
+        "steps:\n  - run: gh release edit v1.0.0 --draft=false\n",
+        "steps:\n  - run: gh release delete v1.0.0 --yes\n",
+        "steps:\n  - run: gh release -R owner/repo create v1.0.0\n",
+        "steps:\n  - uses: softprops/action-gh-release@v2\n",
+    ] {
+        assert!(crate::ship::read_workflow(mutating).publishes, "{mutating}");
+    }
+}

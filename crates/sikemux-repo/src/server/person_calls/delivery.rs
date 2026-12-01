@@ -353,6 +353,21 @@ fn settle_levelled(core: &Core, ids: Vec<String>) -> Vec<String> {
             .or_insert_with(|| places::current(core, &call.project));
         let answered = call.answer.as_ref().map_or(0, |answer| answer.at);
         let not_taken = call.place.as_ref().is_none_or(|place| {
+            if call
+                .answer
+                .as_ref()
+                .and_then(|answer| answer.option.as_deref())
+                == Some(ship::ALLOW_TARGET)
+            {
+                return place.target.as_deref().is_none_or(|key| {
+                    !core
+                        .places()
+                        .of(&call.project)
+                        .allowed_targets
+                        .iter()
+                        .any(|allowed| allowed.key == key)
+                });
+            }
             let repository = place.repository.as_deref();
             places::level_not_taken(kept, *confirmed, &place.id, repository, answered)
         });

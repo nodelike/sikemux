@@ -38,7 +38,7 @@ mod tests;
 mod tools;
 
 pub(crate) use gate::with_reason;
-pub use gate::{explain_held, gate_answered, key_of, take_back, ALWAYS, FROM_NOW_ON};
+pub use gate::{explain_held, gate_answered, key_of, take_back, ALLOW_TARGET, ALWAYS, FROM_NOW_ON};
 pub use hold::{allow, refuse};
 pub use tools::{check_tool, ended, tool_ran};
 
@@ -902,8 +902,12 @@ pub(super) fn check_call(
             }
             let own = among.is_empty();
             let routine = plain.filter(|_| own && places::judge::routine(&gated, &ship));
+            let allow_target = own
+                .then(|| places::judge::scoped_target(&ship, rewrites))
+                .flatten();
             let asking = Asking {
                 always: own && may_stop_asking(core, &project, &gated, &ship, rewrites),
+                allow_target,
                 place: &gated,
                 key,
                 once,

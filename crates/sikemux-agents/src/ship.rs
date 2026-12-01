@@ -1233,20 +1233,22 @@ pub fn read_workflow(text: &str) -> WorkflowRead {
             }
         }
     }
-    let publishes = [
-        "gh release",
-        "action-gh-release",
-        "npm publish",
-        "pnpm publish",
-        "yarn publish",
-        "cargo publish",
-        "twine upload",
-        "changeset publish",
-        "release:",
-        "releases:",
-    ]
-    .iter()
-    .any(|says| text.contains(says));
+    let publishes = mutates_gh_release(text)
+        || [
+            "action-gh-release",
+            "npm publish",
+            "pnpm publish",
+            "yarn publish",
+            "cargo publish",
+            "twine upload",
+            "changeset publish",
+            "publish-release",
+            "release:",
+            "releases:",
+        ]
+        .iter()
+        .any(|says| text.contains(says))
+        || text.lines().any(|line| line.trim() == "publish:");
     let deploys = DEPLOY_STEPS.iter().any(|says| text.contains(says))
         || run_lines(text).iter().any(|line| line_ships(line));
     WorkflowRead {
@@ -1254,6 +1256,46 @@ pub fn read_workflow(text: &str) -> WorkflowRead {
         publishes,
         deploys,
     }
+}
+
+fn mutates_gh_release(text: &str) -> bool {
+    const NEEDLE: &str = "gh release";
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('#') {
+            continue;
+        }
+        let mut search = line;
+        while let Some((head, after)) = search.split_once(NEEDLE) {
+            let before = head.chars().next_back();
+            let word_start =
+                before.is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_' && c != '-');
+            let word_end = after.starts_with([' ', '\t']);
+            if word_start && word_end {
+                let tail = after
+                    .split([';', '|', '&', ')', '#'])
+                    .next()
+                    .unwrap_or_default();
+                let mut words = tail.split_whitespace();
+                while let Some(word) = words.next() {
+                    let word = word.trim_matches(['"', '\'']);
+                    if matches!(word, "-R" | "--repo") {
+                        let _ = words.next();
+                        continue;
+                    }
+                    if word.starts_with('-') {
+                        continue;
+                    }
+                    if !word.is_empty() && !GH_RELEASE_READS.contains(&word) {
+                        return true;
+                    }
+                    break;
+                }
+            }
+            search = after;
+        }
+    }
+    false
 }
 
 /// The commands a workflow's steps run, each line of a `run:` block by itself.

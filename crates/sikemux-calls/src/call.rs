@@ -53,6 +53,8 @@ crate::calls! {
     "confirmPlaces" ConfirmPlaces (crate::places::PlacesParams) -> sikemux_view::places::Places;
     "addPlace" AddPlace (crate::places::AddPlaceParams) -> sikemux_view::places::Places;
     "countAsProduction" CountAsProduction (crate::places::SeenParams) -> sikemux_view::places::Places;
+    "setTrustAll" SetTrustAll (crate::places::TrustAllParams) -> sikemux_view::places::Places;
+    "revokeAllowedTarget" RevokeAllowedTarget (crate::places::RevokeTargetParams) -> sikemux_view::places::Places;
     "playbook" Playbook (crate::playbook::PlaybookParams) -> sikemux_view::playbook::Playbook;
     "pluginSetDisabled" PluginSetDisabled (crate::plugins::Disabled) -> ();
     "pluginStream" PluginStream (crate::plugins::StreamCall) -> serde_json::Value;
