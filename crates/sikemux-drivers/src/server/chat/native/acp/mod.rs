@@ -33,7 +33,7 @@ use crate::agent_catalog::ChatDriver;
 use crate::launch::PermissionMode;
 use crate::server::chat::prompt::{command_parts, prompt_blocks};
 use crate::sessions;
-use sikemux_wire::protocol::ChatLaunch;
+use sikemux_wire::protocol::{ChatContext, ChatLaunch};
 
 use super::super::Respond;
 use super::antigravity;
@@ -286,6 +286,58 @@ enum MidTurnCompact {
     Compacting { turn: u64 },
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct BufferedSteer {
+    text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    context: Vec<ChatContext>,
+}
+
+impl BufferedSteer {
+    fn is_empty(&self) -> bool {
+        self.text.trim().is_empty() && self.paths.is_empty() && self.context.is_empty()
+    }
+}
+
+fn combine_buffered_steers(
+    prefix: Vec<String>,
+    steers: Vec<BufferedSteer>,
+    trailing: Option<BufferedSteer>,
+) -> (String, Vec<String>, Vec<ChatContext>) {
+    let mut texts = Vec::new();
+    for part in prefix {
+        let trimmed = part.trim();
+        if !trimmed.is_empty() {
+            texts.push(trimmed.to_owned());
+        }
+    }
+    let mut seen = HashSet::new();
+    let mut paths = Vec::new();
+    let mut context = Vec::new();
+    for steer in steers.into_iter().chain(trailing) {
+        let trimmed = steer.text.trim();
+        if !trimmed.is_empty() {
+            texts.push(trimmed.to_owned());
+        }
+        paths.extend(
+            steer
+                .paths
+                .into_iter()
+                .filter(|path| seen.insert(format!("path:{path}"))),
+        );
+        context.extend(
+            steer
+                .context
+                .into_iter()
+                .filter(|item| seen.insert(format!("uri:{}", item.uri))),
+        );
+    }
+    (texts.join("\n\n"), paths, context)
+}
+
 /// The turn last prompted, the last one asked to stop while it ran, and
 /// whether the agent's output has closed.
 #[derive(Default, Serialize, Deserialize)]
@@ -328,7 +380,11 @@ struct Turns {
     #[serde(default)]
     mid_turn_compactions: u32,
     #[serde(default)]
-    steered_during_compact: Vec<String>,
+    steered_during_compact: Vec<BufferedSteer>,
+    #[serde(skip)]
+    embedded_context: bool,
+    #[serde(skip)]
+    images: bool,
     #[serde(skip)]
     boundary_token: u64,
     #[serde(skip)]
@@ -731,22 +787,33 @@ impl Driver {
         let mut buffered = Vec::new();
         {
             let mut turns = self.turns.locked();
+            turns.embedded_context = embedded_context;
+            turns.images = images;
             if turns.mid_turn_compact != MidTurnCompact::Idle || turns.compacting {
                 if turns.mid_turn_compacting() && turns.mid_turn_compact_continued {
                     buffered = turns.steered_during_compact.clone();
                     if !buffered.is_empty() {
-                        let mut parts = buffered.clone();
-                        if !prompt.text.trim().is_empty() {
-                            parts.push(prompt.text);
-                        }
-                        prompt.text = parts.join("\n\n");
+                        let (text, paths, context) = combine_buffered_steers(
+                            Vec::new(),
+                            buffered.clone(),
+                            Some(BufferedSteer {
+                                text: prompt.text,
+                                paths: prompt.paths,
+                                context: prompt.context,
+                            }),
+                        );
+                        prompt.text = text;
+                        prompt.paths = paths;
+                        prompt.context = context;
                     }
                 } else {
-                    if !prompt.paths.is_empty() || !prompt.context.is_empty() {
-                        return Ok(Steered::PromptRequired);
-                    }
-                    if !prompt.text.trim().is_empty() {
-                        turns.steered_during_compact.push(prompt.text);
+                    let held = BufferedSteer {
+                        text: prompt.text,
+                        paths: prompt.paths,
+                        context: prompt.context,
+                    };
+                    if !held.is_empty() {
+                        turns.steered_during_compact.push(held);
                     }
                     return Ok(Steered::Injected);
                 }
@@ -776,7 +843,7 @@ impl Driver {
     }
 
     fn flush_steered_after_compact(&self) {
-        let (turn, session_id, steered) = {
+        let (turn, session_id, steered, embedded_context, images) = {
             let mut turns = self.turns.locked();
             let MidTurnCompact::Compacting { turn } = turns.mid_turn_compact else {
                 return;
@@ -791,22 +858,25 @@ impl Driver {
             }
             let steered = std::mem::take(&mut turns.steered_during_compact);
             turns.unanswered += 1;
-            (turn, turns.session_id.clone(), steered)
+            (
+                turn,
+                turns.session_id.clone(),
+                steered,
+                turns.embedded_context,
+                turns.images,
+            )
         };
-        let text = steered
-            .iter()
-            .map(|part| part.trim())
-            .filter(|part| !part.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n\n");
-        if text.is_empty() {
+        let (text, paths, context) = combine_buffered_steers(Vec::new(), steered.clone(), None);
+        if text.is_empty() && paths.is_empty() && context.is_empty() {
             self.turns.locked().carried_on(turn);
             return;
         }
-        let Ok(request) = params(PromptRequest::new(
-            session_id,
-            vec![ContentBlock::from(text)],
-        )) else {
+        let Ok(blocks) = prompt_blocks(text, paths, context, embedded_context) else {
+            self.turns.locked().carried_on(turn);
+            return;
+        };
+        let blocks = with_pictures(blocks, images);
+        let Ok(request) = params(PromptRequest::new(session_id, blocks)) else {
             self.turns.locked().carried_on(turn);
             return;
         };
@@ -825,7 +895,17 @@ impl Driver {
         session_id: String,
         answer: Result<Value, Value>,
     ) {
-        let (post_used, user_cancelled, gone, continued, carried_on, steered, succeeded) = {
+        let (
+            post_used,
+            user_cancelled,
+            gone,
+            continued,
+            carried_on,
+            steered,
+            succeeded,
+            embedded_context,
+            images,
+        ) = {
             let mut turns = self.turns.locked();
             if turns.mid_turn_compact != (MidTurnCompact::Compacting { turn }) {
                 turns.prompt_settled.notify_waiters();
@@ -860,7 +940,11 @@ impl Driver {
             if carried_on {
                 turns.mid_turn_compact = MidTurnCompact::Idle;
             }
-            let steered = std::mem::take(&mut turns.steered_during_compact);
+            let steered = if carried_on {
+                Vec::new()
+            } else {
+                std::mem::take(&mut turns.steered_during_compact)
+            };
             (
                 used,
                 user_cancelled,
@@ -869,6 +953,8 @@ impl Driver {
                 carried_on,
                 steered,
                 succeeded,
+                turns.embedded_context,
+                turns.images,
             )
         };
         if succeeded {
@@ -893,27 +979,26 @@ impl Driver {
             self.finish_answered(turn, answer);
             return;
         }
-        let mut parts = Vec::new();
+        let mut prefix = Vec::new();
         if let Some(rules) = self.sink.after_compaction() {
             let trimmed = rules.trim();
             if !trimmed.is_empty() {
-                parts.push(trimmed.to_owned());
+                prefix.push(trimmed.to_owned());
             }
         }
         if !continued {
-            parts.push(MID_TURN_CONTINUE.to_owned());
+            prefix.push(MID_TURN_CONTINUE.to_owned());
         }
-        for extra in steered {
-            let trimmed = extra.trim();
-            if !trimmed.is_empty() {
-                parts.push(trimmed.to_owned());
+        let (text, paths, context) = combine_buffered_steers(prefix, steered, None);
+        let blocks = match prompt_blocks(text, paths, context, embedded_context) {
+            Ok(blocks) => with_pictures(blocks, images),
+            Err(error) => {
+                self.turns.locked().mid_turn_compact = MidTurnCompact::Idle;
+                self.sink.end_turn(turn, TurnEnd::Refused(error));
+                return;
             }
-        }
-        let continuation = parts.join("\n\n");
-        let resume_request = match params(PromptRequest::new(
-            session_id.clone(),
-            vec![ContentBlock::from(continuation)],
-        )) {
+        };
+        let resume_request = match params(PromptRequest::new(session_id.clone(), blocks)) {
             Ok(request) => request,
             Err(error) => {
                 self.turns.locked().mid_turn_compact = MidTurnCompact::Idle;
@@ -960,7 +1045,17 @@ impl Driver {
             return;
         }
         self.gateway_calls.clear();
-        let start_mid_turn_compact = {
+        enum AfterAnswer {
+            Compact(String),
+            FlushSteered {
+                session_id: String,
+                steered: Vec<BufferedSteer>,
+                embedded_context: bool,
+                images: bool,
+            },
+            Finish,
+        }
+        let next = {
             let mut turns = self.turns.locked();
             turns.in_flight_tools.clear();
             turns.pending_permissions = 0;
@@ -974,22 +1069,54 @@ impl Driver {
                 turns.mid_turn_compact_continued = false;
                 turns.compacting = true;
                 turns.mid_turn_compactions = turns.mid_turn_compactions.saturating_add(1);
-                Some(turns.session_id.clone())
+                AfterAnswer::Compact(turns.session_id.clone())
             } else {
                 turns.mid_turn_compact = MidTurnCompact::Idle;
                 turns.mid_turn_compact_continued = false;
-                turns.steered_during_compact.clear();
-                None
+                if turns.cancelled != turn
+                    && !turns.gone
+                    && !turns.session_id.is_empty()
+                    && !turns.steered_during_compact.is_empty()
+                {
+                    let steered = std::mem::take(&mut turns.steered_during_compact);
+                    turns.unanswered = 1;
+                    AfterAnswer::FlushSteered {
+                        session_id: turns.session_id.clone(),
+                        steered,
+                        embedded_context: turns.embedded_context,
+                        images: turns.images,
+                    }
+                } else {
+                    turns.steered_during_compact.clear();
+                    AfterAnswer::Finish
+                }
             }
         };
-        if let Some(session_id) = start_mid_turn_compact {
-            let driver = self.clone();
-            tokio::spawn(async move {
-                driver.run_mid_turn_compact(turn, session_id).await;
-            });
-            return;
+        match next {
+            AfterAnswer::Compact(session_id) => {
+                let driver = self.clone();
+                tokio::spawn(async move {
+                    driver.run_mid_turn_compact(turn, session_id).await;
+                });
+            }
+            AfterAnswer::FlushSteered {
+                session_id,
+                steered,
+                embedded_context,
+                images,
+            } => {
+                let (text, paths, context) = combine_buffered_steers(Vec::new(), steered, None);
+                let sent = prompt_blocks(text, paths, context, embedded_context)
+                    .map(|blocks| with_pictures(blocks, images))
+                    .and_then(|blocks| params(PromptRequest::new(session_id, blocks)))
+                    .and_then(|request| self.send_prompt(turn, request));
+                if let Err(error) = sent {
+                    self.turns.locked().unanswered = 0;
+                    self.sink.end_turn(turn, TurnEnd::Refused(error));
+                }
+            }
+            AfterAnswer::Finish => self.finish_answered(turn, answer),
         }
-        self.finish_answered(turn, answer);
     }
 
     fn finish_answered(&self, turn: u64, answer: Result<Value, Value>) {
@@ -1316,6 +1443,11 @@ impl Reads for Driver {
                             if turns.hides_updates() {
                                 return;
                             }
+                            if UpdateKind::of(&update) == Some(UpdateKind::UserMessageChunk)
+                                && !turns.session_id.is_empty()
+                            {
+                                return;
+                            }
                             if turns.mid_turn_compacting()
                                 && matches!(
                                     UpdateKind::of(&update),
@@ -1581,7 +1713,17 @@ impl Acp {
             }
             Err(Refused::SignIn(error) | Refused::Other(error)) => return Err(failed(error)),
         };
-        driver.turns.locked().session_id = session_id.clone();
+        let embedded_context = initialized
+            .agent_capabilities
+            .prompt_capabilities
+            .embedded_context;
+        let images = initialized.agent_capabilities.prompt_capabilities.image;
+        {
+            let mut turns = driver.turns.locked();
+            turns.session_id = session_id.clone();
+            turns.embedded_context = embedded_context;
+            turns.images = images;
+        }
         if let Some(account) = account {
             if !account.confirmed().await {
                 return Err(accounts::WRONG_STORE.to_owned());
@@ -1620,11 +1762,8 @@ impl Acp {
                 model_outside_config: native::models_outside_config(&setup),
                 setup: native::with_model_config(setup),
                 steering,
-                embedded_context: initialized
-                    .agent_capabilities
-                    .prompt_capabilities
-                    .embedded_context,
-                images: initialized.agent_capabilities.prompt_capabilities.image,
+                embedded_context,
+                images,
                 can_load: !matches!(reopens, Reopens::No),
                 brief: brief.map(str::to_owned),
             },
@@ -2158,6 +2297,8 @@ impl Backend for Acp {
         if state.turns.session_id.is_empty() {
             state.turns.session_id = state.kept.session_id.clone();
         }
+        state.turns.embedded_context = state.kept.embedded_context;
+        state.turns.images = state.kept.images;
         let adopted = reconcile_adopted_turns(&mut state.turns, &state.rpc.waiting, sink.running());
         let driver = Driver {
             rpc: Rpc::restored(writer, state.rpc),
@@ -2998,7 +3139,16 @@ mod tests {
             unanswered: 0,
             compacting: true,
             mid_turn_compact: MidTurnCompact::Idle,
-            steered_during_compact: vec!["Done".to_owned(), "STOP".to_owned()],
+            steered_during_compact: vec![
+                BufferedSteer {
+                    text: "Done".to_owned(),
+                    ..BufferedSteer::default()
+                },
+                BufferedSteer {
+                    text: "STOP".to_owned(),
+                    ..BufferedSteer::default()
+                },
+            ],
             session_id: "ses-wedged".to_owned(),
             ..Turns::default()
         };
@@ -3192,6 +3342,270 @@ mod tests {
         let (turn, end) = tokio::time::timeout(Duration::from_secs(1), sink.next_end())
             .await
             .expect("turn ends once final steer completes");
+        assert_eq!(turn, 1);
+        assert!(matches!(end, TurnEnd::Completed(_)));
+    }
+
+    #[tokio::test]
+    async fn antigravity_drops_live_user_message_chunk_echoes_while_keeping_session_load_replay() {
+        let (mut driver, sink, _rx) = test_driver();
+
+        // During session/load (before session_id is set), user_message_chunk history replays through.
+        driver.message(json!({
+            "jsonrpc": "2.0",
+            "method": CLIENT_METHOD_NAMES.session_update,
+            "params": {
+                "sessionId": "ses-live",
+                "update": {
+                    "sessionUpdate": "user_message_chunk",
+                    "content": { "type": "text", "text": "replayed user turn" }
+                }
+            }
+        }));
+        assert_eq!(sink.updates.locked().len(), 1);
+        sink.updates.locked().clear();
+
+        // Once the session is open, live Antigravity user_message_chunk echoes (such as steered
+        // trigger XML and /compact instructions) must never leak into the transcript.
+        {
+            let mut turns = driver.turns.locked();
+            turns.session_id = "ses-live".to_owned();
+            turns.prompted = 1;
+            turns.compacting = true;
+            turns.mid_turn_compact = MidTurnCompact::Compacting { turn: 1 };
+        }
+        driver.message(json!({
+            "jsonrpc": "2.0",
+            "method": CLIENT_METHOD_NAMES.session_update,
+            "params": {
+                "sessionId": "ses-live",
+                "update": {
+                    "sessionUpdate": "user_message_chunk",
+                    "content": {
+                        "type": "text",
+                        "text": "<agent-message from=\"Trigger\">CI passed.\n</agent-message>"
+                    }
+                }
+            }
+        }));
+        driver.message(json!({
+            "jsonrpc": "2.0",
+            "method": CLIENT_METHOD_NAMES.session_update,
+            "params": {
+                "sessionId": "ses-live",
+                "update": {
+                    "sessionUpdate": "user_message_chunk",
+                    "content": {
+                        "type": "text",
+                        "text": " Sikemux keeps the record of this chat. In the summary, keep..."
+                    }
+                }
+            }
+        }));
+        assert!(
+            sink.updates.locked().is_empty(),
+            "live Antigravity user_message_chunk echoes must be dropped during mid-turn compact"
+        );
+
+        // Assistant output during mid-turn compact still flows through, while post-compact live
+        // user_message_chunk echoes stay dropped.
+        driver.message(json!({
+            "jsonrpc": "2.0",
+            "method": CLIENT_METHOD_NAMES.session_update,
+            "params": {
+                "sessionId": "ses-live",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Continuing work." }
+                }
+            }
+        }));
+        {
+            let mut turns = driver.turns.locked();
+            turns.compacting = false;
+            turns.mid_turn_compact = MidTurnCompact::Idle;
+            turns.unanswered = 1;
+        }
+        driver.message(json!({
+            "jsonrpc": "2.0",
+            "method": CLIENT_METHOD_NAMES.session_update,
+            "params": {
+                "sessionId": "ses-live",
+                "update": {
+                    "sessionUpdate": "user_message_chunk",
+                    "content": { "type": "text", "text": "steered user echo" }
+                }
+            }
+        }));
+        let updates = sink.updates.locked();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0]["sessionUpdate"], "agent_message_chunk");
+    }
+
+    #[tokio::test]
+    async fn antigravity_buffers_and_flushes_steered_prompt_with_paths_and_context_during_compact()
+    {
+        let (mut driver, sink, mut rx) = test_driver();
+        {
+            let mut turns = driver.turns.locked();
+            turns.prompted = 1;
+            turns.unanswered = 1;
+            turns.native_compact = true;
+            turns.session_id = "ses-media".to_owned();
+            turns.next_compact_at = crate::server::chat::cap::ANTIGRAVITY_AUTO_COMPACT;
+        }
+        driver
+            .send_prompt(1, json!({ "sessionId": "ses-media", "prompt": ["work"] }))
+            .expect("initial prompt");
+        let initial = rx.recv().await.expect("initial session/prompt");
+
+        driver.message(json!({
+            "jsonrpc": "2.0",
+            "method": CLIENT_METHOD_NAMES.session_update,
+            "params": {
+                "sessionId": "ses-media",
+                "update": { "sessionUpdate": "usage_update", "used": 156_000, "size": 1_000_000 }
+            }
+        }));
+        let _cancel = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("cancel")
+            .expect("cancel payload");
+        driver.message(json!({
+            "jsonrpc": "2.0",
+            "id": initial["id"],
+            "result": { "stopReason": "cancelled" }
+        }));
+        let compact_req = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("/compact sent")
+            .expect("compact payload");
+
+        // Steering a message with image paths and context during compaction must buffer and return
+        // Injected (never PromptRequired), preserving attachments and order.
+        let steered = driver
+            .steer_into_turn(
+                "ses-media",
+                true,
+                false,
+                Prompt {
+                    message_id: None,
+                    text: "[Image #1] tf is this [Image #2]".to_owned(),
+                    paths: vec!["/tmp/shot-1.png".to_owned(), "/tmp/shot-2.jpg".to_owned()],
+                    context: vec![ChatContext {
+                        uri: "sikemux://note/1".to_owned(),
+                        title: "Note".to_owned(),
+                        text: "extra context".to_owned(),
+                    }],
+                    letter: false,
+                    resent: false,
+                },
+            )
+            .expect("buffered media steer");
+        assert_eq!(steered, Steered::Injected);
+
+        // Once continuation starts inside /compact, the buffered prompt flushes with paths + context.
+        driver.message(json!({
+            "jsonrpc": "2.0",
+            "method": CLIENT_METHOD_NAMES.session_update,
+            "params": {
+                "sessionId": "ses-media",
+                "update": {
+                    "sessionUpdate": "agent_thought_chunk",
+                    "content": { "type": "text", "text": "Resuming..." }
+                }
+            }
+        }));
+        let flushed = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("flushed media steer")
+            .expect("flushed payload");
+        assert_eq!(flushed["method"], AGENT_METHOD_NAMES.session_prompt);
+        let serialized = flushed.to_string();
+        assert!(serialized.contains("tf is this"), "{serialized}");
+        assert!(serialized.contains("/tmp/shot-1.png"), "{serialized}");
+        assert!(serialized.contains("/tmp/shot-2.jpg"), "{serialized}");
+        assert!(serialized.contains("extra context"), "{serialized}");
+
+        driver.message(json!({
+            "jsonrpc": "2.0",
+            "id": compact_req["id"],
+            "result": { "stopReason": "cancelled" }
+        }));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(sink.ended.locked().is_empty());
+
+        driver.message(json!({
+            "jsonrpc": "2.0",
+            "id": flushed["id"],
+            "result": { "stopReason": "end_turn" }
+        }));
+        let (turn, end) = tokio::time::timeout(Duration::from_secs(1), sink.next_end())
+            .await
+            .expect("turn completes");
+        assert_eq!(turn, 1);
+        assert!(matches!(end, TurnEnd::Completed(_)));
+    }
+
+    #[tokio::test]
+    async fn antigravity_flushes_buffered_steer_when_turn_ends_before_mid_turn_cancel() {
+        let (mut driver, sink, mut rx) = test_driver();
+        {
+            let mut turns = driver.turns.locked();
+            turns.prompted = 1;
+            turns.unanswered = 1;
+            turns.native_compact = true;
+            turns.session_id = "ses-pending".to_owned();
+            turns.mid_turn_compact = MidTurnCompact::Pending;
+        }
+        driver
+            .send_prompt(1, json!({ "sessionId": "ses-pending", "prompt": ["work"] }))
+            .expect("initial prompt");
+        let initial = rx.recv().await.expect("initial session/prompt");
+
+        // User steers while mid-turn compact is Pending (waiting on a tool).
+        let steered = driver
+            .steer_into_turn(
+                "ses-pending",
+                false,
+                false,
+                Prompt {
+                    message_id: None,
+                    text: "check this screenshot".to_owned(),
+                    paths: vec!["/tmp/screen.png".to_owned()],
+                    context: Vec::new(),
+                    letter: false,
+                    resent: false,
+                },
+            )
+            .expect("steer buffered");
+        assert_eq!(steered, Steered::Injected);
+
+        // Initial prompt finishes with end_turn before cancel fires: buffered steer must be flushed
+        // instead of silently cleared.
+        driver.message(json!({
+            "jsonrpc": "2.0",
+            "id": initial["id"],
+            "result": { "stopReason": "end_turn" }
+        }));
+        let flushed = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("buffered steer flushed instead of dropped")
+            .expect("flushed payload");
+        assert_eq!(flushed["method"], AGENT_METHOD_NAMES.session_prompt);
+        let serialized = flushed.to_string();
+        assert!(serialized.contains("check this screenshot"), "{serialized}");
+        assert!(serialized.contains("/tmp/screen.png"), "{serialized}");
+        assert!(sink.ended.locked().is_empty());
+
+        driver.message(json!({
+            "jsonrpc": "2.0",
+            "id": flushed["id"],
+            "result": { "stopReason": "end_turn" }
+        }));
+        let (turn, end) = tokio::time::timeout(Duration::from_secs(1), sink.next_end())
+            .await
+            .expect("turn completes after flushed steer");
         assert_eq!(turn, 1);
         assert!(matches!(end, TurnEnd::Completed(_)));
     }

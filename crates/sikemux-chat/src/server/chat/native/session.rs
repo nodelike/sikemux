@@ -724,7 +724,6 @@ pub async fn run<B: Backend>(
         state,
         stalled: stalled_tx,
         broken: broken_rx,
-        letter_turn: false,
         sink: telling,
     };
     rotation::runs_on(&running.chat, running.footing());
@@ -787,8 +786,6 @@ struct Running<'a, B> {
     state: SessionState,
     stalled: mpsc::UnboundedSender<u64>,
     broken: mpsc::UnboundedReceiver<String>,
-    /// The running turn was started by another agent's message.
-    letter_turn: bool,
     /// Tells the chat what a fresh session under it says.
     sink: Sink,
 }
@@ -1475,9 +1472,7 @@ impl<B: Backend> Running<'_, B> {
         };
         let chat = &self.chat;
         if chat.start_prompted() {
-            // Another agent's message can start a turn just as the
-            // person sends one, so theirs goes next rather than lost.
-            if self.letter_turn || shown {
+            if shown || by_letter {
                 let held = ChatCommand::Prompt {
                     message_id,
                     text,
@@ -1494,7 +1489,6 @@ impl<B: Backend> Running<'_, B> {
             }
             return ControlFlow::Continue(());
         }
-        self.letter_turn = by_letter;
         self.state.fresh_turn(chat);
         let replay = Replay {
             announce: true,
@@ -1589,7 +1583,6 @@ impl<B: Backend> Running<'_, B> {
         };
         self.show(&replay);
         self.chat.start_prompted();
-        self.letter_turn = false;
         self.send(replay).await;
     }
 
@@ -1735,7 +1728,6 @@ impl<B: Backend> Running<'_, B> {
 
     /// Sends a prompt that ran before as a new turn.
     async fn again(&mut self, prompt: Replay) {
-        self.letter_turn = false;
         self.state.fresh_turn(&self.chat);
         self.send(prompt).await;
     }
