@@ -202,8 +202,10 @@ final class HostCalls {
         calls[index].snoozedUntil = until
         next.calls = calls
         let step = was == calls[index].waiting ? 0 : (was ? -1 : 1)
-        if step != 0, let projectIndex = next.workspace.projects.firstIndex(where: { $0.path == calls[index].project }) {
-            next.workspace.projects[projectIndex].calls = max(0, (next.workspace.projects[projectIndex].calls ?? 0) + step)
+        let project = calls[index].project
+        if step != 0, let projectIndex = next.workspace.projects.firstIndex(where: { $0.path == project }) {
+            let count = next.workspace.projects[projectIndex].calls ?? 0
+            next.workspace.projects[projectIndex].calls = max(0, count + step)
         }
         return next
     }
