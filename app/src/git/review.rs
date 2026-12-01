@@ -160,6 +160,13 @@ impl Review {
                 .all(|card| self.folded.contains(&card.path))
     }
 
+    #[cfg(feature = "drive")]
+    pub fn folded_paths(&self) -> Vec<String> {
+        let mut paths: Vec<String> = self.folded.iter().cloned().collect();
+        paths.sort();
+        paths
+    }
+
     pub fn sync_ask(&mut self, ask: Option<AskAnchor>, asked: Vec<AskAnchor>) {
         if self.ask != ask || self.asked != asked {
             self.ask = ask;
@@ -883,6 +890,12 @@ fn header(
     let prefix = if sticky { "sticky-card" } else { "card" };
     let status = decoration(shown.status, &t);
     let head = ui::file_head(format!("{prefix}-{path}"), path, open, Some(opens), cx)
+        .relative()
+        .children(
+            (!sticky)
+                .then(|| ui::spot(|| format!("git-file-{path}")))
+                .flatten(),
+        )
         .when(flashing, |head| {
             head.border(crate::theme::border()).border_color(t.accent)
         })
@@ -927,19 +940,28 @@ fn header(
                 .items_center()
                 .gap(px(2.))
                 .child(
-                    ui::IconButton::new(
-                        SharedString::from(format!("{prefix}-ask-{path}")),
-                        Icon::Message,
-                        t!("Ask {agent} about this file", agent = agent_name),
-                    )
-                    .compact()
-                    .on_click(move |_, window, cx| {
-                        cx.stop_propagation();
-                        let path = ask_path.clone();
-                        asking.update(cx, |pane, cx| {
-                            pane.start_ask(path, None, window, cx);
-                        });
-                    }),
+                    div()
+                        .relative()
+                        .children(
+                            (!sticky)
+                                .then(|| ui::spot(|| format!("git-ask-{path}")))
+                                .flatten(),
+                        )
+                        .child(
+                            ui::IconButton::new(
+                                SharedString::from(format!("{prefix}-ask-{path}")),
+                                Icon::Message,
+                                t!("Ask {agent} about this file", agent = agent_name),
+                            )
+                            .compact()
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                let path = ask_path.clone();
+                                asking.update(cx, |pane, cx| {
+                                    pane.start_ask(path, None, window, cx);
+                                });
+                            }),
+                        ),
                 )
                 .child(
                     ui::IconButton::new(

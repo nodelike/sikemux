@@ -83,24 +83,38 @@ impl GitPane {
                 .items_center()
                 .gap(px(2.))
                 .child(
-                    ui::IconButton::new("git-mode-unified", Icon::Rows2, t!("Unified diff"))
-                        .glyph(14.)
-                        .quiet(false)
-                        .pressed(mode == DiffMode::Unified)
-                        .on_click(cx.listener(|pane, _, _, cx| {
-                            pane.review.set_mode(DiffMode::Unified);
-                            cx.notify();
-                        })),
+                    div()
+                        .relative()
+                        .children(ui::spot(|| "git-mode-unified".into()))
+                        .child(
+                            ui::IconButton::new(
+                                "git-mode-unified",
+                                Icon::Rows2,
+                                t!("Unified diff"),
+                            )
+                            .glyph(14.)
+                            .quiet(false)
+                            .pressed(mode == DiffMode::Unified)
+                            .on_click(cx.listener(|pane, _, _, cx| {
+                                pane.review.set_mode(DiffMode::Unified);
+                                cx.notify();
+                            })),
+                        ),
                 )
                 .child(
-                    ui::IconButton::new("git-mode-split", Icon::Columns2, t!("Split diff"))
-                        .glyph(14.)
-                        .quiet(false)
-                        .pressed(mode == DiffMode::Split)
-                        .on_click(cx.listener(|pane, _, _, cx| {
-                            pane.review.set_mode(DiffMode::Split);
-                            cx.notify();
-                        })),
+                    div()
+                        .relative()
+                        .children(ui::spot(|| "git-mode-split".into()))
+                        .child(
+                            ui::IconButton::new("git-mode-split", Icon::Columns2, t!("Split diff"))
+                                .glyph(14.)
+                                .quiet(false)
+                                .pressed(mode == DiffMode::Split)
+                                .on_click(cx.listener(|pane, _, _, cx| {
+                                    pane.review.set_mode(DiffMode::Split);
+                                    cx.notify();
+                                })),
+                        ),
                 )
                 .child(
                     ui::IconButton::new(

@@ -1067,6 +1067,8 @@ impl GitPane {
                 DiffMode::Unified => "unified",
                 DiffMode::Split => "split",
             },
+            "folded": self.review.folded_paths(),
+            "ask": self.ask.as_ref().map(|ask| &ask.path),
         })
     }
 }
@@ -1079,6 +1081,7 @@ impl Focusable for GitPane {
 
 impl Render for GitPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        ui::forget_spots(|| "git-".into());
         let bar: AnyElement = self.top_bar(cx);
         let away = self.out_of_reach.clone().map(|host| {
             let t = Tokens::get(cx);
@@ -1100,9 +1103,10 @@ impl Render for GitPane {
         let stream = review(self, window, cx);
         ui::pane(cx)
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(|pane, event: &gpui_kit::KeyDownEvent, _, cx| {
+            .capture_key_down(cx.listener(|pane, event: &gpui_kit::KeyDownEvent, _, cx| {
                 if event.keystroke.key == "escape" && pane.ask.is_some() {
                     pane.cancel_ask(cx);
+                    cx.stop_propagation();
                 }
             }))
             .child(bar)
