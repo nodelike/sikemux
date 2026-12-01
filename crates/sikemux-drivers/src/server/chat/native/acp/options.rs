@@ -40,7 +40,13 @@ async fn read(launch: &ChatLaunch) -> Result<Value, String> {
         call(&rpc, AGENT_METHOD_NAMES.session_new, session, None).await
     };
     let setup = tokio::select! {
-        result = answer => result,
+        biased;
+        result = answer => match result {
+            Err(error) if rpc.is_closed() && error.contains(STOPPED_BEFORE_ANSWERING) => {
+                Err(process.exit_or(error).await)
+            }
+            other => other,
+        },
         ended = process.exited() => Err(ended),
     }
     .map_err(|error| process.start_error(error));

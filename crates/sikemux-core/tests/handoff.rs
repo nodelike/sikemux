@@ -559,7 +559,7 @@ async fn a_chat_handed_to_an_account_never_used_offers_its_models() {
     chat.until(|chat| {
         (chat.head().models_unread.as_ref())
             .and_then(|unread| unread.details.as_deref())
-            .is_some_and(|why| why.contains("stopped before it answered"))
+            .is_some_and(|why| why.contains("exited with status 1"))
     })
     .await;
     std::fs::remove_file(third.join("broken")).expect("agy works again");

@@ -35,7 +35,7 @@ use super::super::feed::Reach;
 use super::super::Respond;
 use super::file_link;
 use super::parts::{inline_picture, parts, Part};
-use super::pending::Purpose;
+use super::pending::{Purpose, STOPPED_BEFORE_ANSWERING};
 use super::predict;
 use super::process::{self, Lines, Process, Reading, Released, Writer};
 use super::servers;
@@ -499,12 +499,18 @@ impl Claude {
             task_stops,
         };
         let initialized = tokio::select! {
+            biased;
             answer = control.request(json!({
                 "subtype": "initialize",
                 "hooks": cap::claude_hooks(rotates),
                 "forwardSubagentText": true,
                 "perTaskStopAffordance": true,
-            })) => answer,
+            })) => match answer {
+                Err(error) if control.is_closed() && error.contains(STOPPED_BEFORE_ANSWERING) => {
+                    Err(running.process.exit_or(error).await)
+                }
+                other => other,
+            },
             ended = running.process.exited() => Err(ended),
         };
         match initialized {

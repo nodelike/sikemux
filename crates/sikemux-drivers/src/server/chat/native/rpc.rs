@@ -255,6 +255,10 @@ impl Rpc {
         }
     }
 
+    pub fn is_closed(&self) -> bool {
+        self.pending.is_closed()
+    }
+
     pub fn close(&self) {
         self.pending.close();
     }

@@ -517,9 +517,13 @@ async fn ready(process: &Process, lines: &mut Lines) -> Result<String, String> {
     let started = tokio::time::timeout(READY_WAIT, async {
         loop {
             tokio::select! {
+                biased;
                 line = lines.next::<Value>() => {
                     let Some(line) = line else {
-                        return Err(process.start_error("OpenCode's server stopped".to_owned()));
+                        let error = process
+                            .exit_or("OpenCode's server stopped".to_owned())
+                            .await;
+                        return Err(process.start_error(error));
                     };
                     if let Ok(url) = ready_url(&line) {
                         return Ok(url);

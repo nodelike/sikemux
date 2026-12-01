@@ -233,6 +233,14 @@ impl Process {
         status
     }
 
+    /// Waits briefly for the process's exit status when stdout closed before reaping finished.
+    pub async fn exit_or(&self, fallback: String) -> String {
+        const EXIT_GRACE: Duration = Duration::from_secs(2);
+        tokio::time::timeout(EXIT_GRACE, self.exited())
+            .await
+            .unwrap_or(fallback)
+    }
+
     /// Stops the agent and waits until it has exited.
     pub async fn stop(&self) {
         kill_group(self.pid);

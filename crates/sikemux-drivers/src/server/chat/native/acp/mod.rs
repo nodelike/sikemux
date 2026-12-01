@@ -39,7 +39,7 @@ use super::super::Respond;
 use super::antigravity;
 use super::mcp_calls;
 use super::parts::inline_picture;
-use super::pending::{Answered, Purpose};
+use super::pending::{Answered, Purpose, STOPPED_BEFORE_ANSWERING};
 use super::process::{self, Lines, Process, Reading, Reads, Released, Writer};
 use super::rpc::{error_text, Incoming, Rpc, RpcState, Sent, ANSWER_WAIT};
 use super::servers;
@@ -1648,11 +1648,19 @@ impl Acp {
         let failed = |error: String| process.start_error(error);
 
         let initialized = tokio::select! {
+            biased;
             result = driver.call(
                 AGENT_METHOD_NAMES.initialize,
                 initialize(),
                 Some(ANSWER_WAIT),
-            ) => result,
+            ) => match result {
+                Err(error)
+                    if driver.rpc.is_closed() && error.contains(STOPPED_BEFORE_ANSWERING) =>
+                {
+                    Err(process.exit_or(error).await)
+                }
+                other => other,
+            },
             ended = process.exited() => Err(ended),
         }
         .map_err(failed)?;
@@ -1702,7 +1710,15 @@ impl Acp {
             }
         };
         let opened = tokio::select! {
-            result = opening => result,
+            biased;
+            result = opening => match result {
+                Err(Refused::Other(error))
+                    if driver.rpc.is_closed() && error.contains(STOPPED_BEFORE_ANSWERING) =>
+                {
+                    Err(Refused::Other(process.exit_or(error).await))
+                }
+                other => other,
+            },
             ended = process.exited() => Err(Refused::Other(ended)),
         };
         let (session_id, setup) = match opened {

@@ -14,6 +14,8 @@ use tokio::sync::oneshot;
 /// The code JSON-RPC gives an error inside the side that reports it.
 const INTERNAL_ERROR: i64 = -32603;
 
+pub const STOPPED_BEFORE_ANSWERING: &str = "The agent stopped before it answered";
+
 /// An answer, or the error object the agent turned the request down with.
 pub type Answered = Result<Value, Value>;
 
@@ -73,10 +75,15 @@ struct Waiting {
     purpose: Option<Purpose>,
 }
 
+struct State<K> {
+    waiting: HashMap<K, Waiting>,
+    closed: bool,
+}
+
 /// The requests still waiting on their answers, by id. One with a purpose is
 /// answered through [`Pending::settle`] once nothing here waits on it.
 pub struct Pending<K> {
-    waiting: Mutex<HashMap<K, Waiting>>,
+    state: Mutex<State<K>>,
 }
 
 impl<K: Eq + Hash + Ord + Clone> Pending<K> {
@@ -97,14 +104,18 @@ impl<K: Eq + Hash + Ord + Clone> Pending<K> {
             })
             .collect();
         Self {
-            waiting: Mutex::new(waiting),
+            state: Mutex::new(State {
+                waiting,
+                closed: false,
+            }),
         }
     }
 
     /// The requests sent with a purpose that are still unanswered.
     pub fn state(&self) -> Vec<(K, Purpose)> {
         let mut kept: Vec<(K, Purpose)> = self
-            .waiting()
+            .lock()
+            .waiting
             .iter()
             .filter_map(|(id, waiting)| Some((id.clone(), waiting.purpose.clone()?)))
             .collect();
@@ -112,33 +123,50 @@ impl<K: Eq + Hash + Ord + Clone> Pending<K> {
         kept
     }
 
-    fn waiting(&self) -> MutexGuard<'_, HashMap<K, Waiting>> {
-        self.waiting.locked()
+    fn lock(&self) -> MutexGuard<'_, State<K>> {
+        self.state.locked()
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.lock().closed
     }
 
     /// Notes request `id`, whose answer comes to the receiver, or once nothing
     /// waits on it is read for `purpose`.
     pub fn waited(&self, id: K, purpose: Option<Purpose>) -> oneshot::Receiver<Answered> {
         let (answer, answered) = oneshot::channel();
-        let answer = Some(answer);
-        self.waiting().insert(id, Waiting { answer, purpose });
+        let mut state = self.lock();
+        if state.closed {
+            let _ = answer.send(Err(unanswered(STOPPED_BEFORE_ANSWERING)));
+            return answered;
+        }
+        state.waiting.insert(
+            id,
+            Waiting {
+                answer: Some(answer),
+                purpose,
+            },
+        );
         answered
     }
 
     /// Notes request `id`, whose answer is read for `purpose`.
     pub fn noted(&self, id: K, purpose: Purpose) {
-        let purpose = Some(purpose);
-        self.waiting().insert(
+        let mut state = self.lock();
+        if state.closed {
+            return;
+        }
+        state.waiting.insert(
             id,
             Waiting {
                 answer: None,
-                purpose,
+                purpose: Some(purpose),
             },
         );
     }
 
     pub fn forget(&self, id: &K) {
-        self.waiting().remove(id);
+        self.lock().waiting.remove(id);
     }
 
     /// The answer to request `id`. With a `wait`, one left unanswered that
@@ -160,17 +188,17 @@ impl<K: Eq + Hash + Ord + Clone> Pending<K> {
             },
             None => answered.await,
         };
-        answered.unwrap_or_else(|_| Err(unanswered("The agent stopped before it answered")))
+        answered.unwrap_or_else(|_| Err(unanswered(STOPPED_BEFORE_ANSWERING)))
     }
 
     /// Nothing waits on request `id` any more; one with a purpose still has
     /// its answer read for it.
     pub fn abandon(&self, id: &K) {
-        let mut waiting = self.waiting();
-        match waiting.get_mut(id) {
+        let mut state = self.lock();
+        match state.waiting.get_mut(id) {
             Some(entry) if entry.purpose.is_some() => entry.answer = None,
             _ => {
-                waiting.remove(id);
+                state.waiting.remove(id);
             }
         }
     }
@@ -178,7 +206,7 @@ impl<K: Eq + Hash + Ord + Clone> Pending<K> {
     /// Hands `result` to whatever waits on request `id`, or back with the
     /// purpose it was sent for when nothing does.
     pub fn settle(&self, id: &K, result: Answered) -> Option<(Purpose, Answered)> {
-        let waiting = self.waiting().remove(id)?;
+        let waiting = self.lock().waiting.remove(id)?;
         let result = match waiting.answer {
             Some(answer) => answer.send(result).err()?,
             None => result,
@@ -188,9 +216,11 @@ impl<K: Eq + Hash + Ord + Clone> Pending<K> {
 
     /// Fails every request still waiting, once the agent is gone.
     pub fn close(&self) {
-        for (_, waiting) in self.waiting().drain() {
+        let mut state = self.lock();
+        state.closed = true;
+        for (_, waiting) in state.waiting.drain() {
             if let Some(answer) = waiting.answer {
-                let _ = answer.send(Err(unanswered("The agent stopped before it answered")));
+                let _ = answer.send(Err(unanswered(STOPPED_BEFORE_ANSWERING)));
             }
         }
     }
