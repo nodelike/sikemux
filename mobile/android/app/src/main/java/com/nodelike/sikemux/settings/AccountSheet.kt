@@ -184,25 +184,6 @@ private fun Header(profile: AccountProfile) {
 }
 
 @Composable
-private fun CardRow(
-    modifier: Modifier = Modifier,
-    content: @Composable () -> Unit,
-) {
-    val palette = SikemuxTheme.palette
-    val shape = RoundedCornerShape(SikemuxRadius.rowPress)
-    Column(
-        modifier =
-            modifier
-                .fillMaxWidth()
-                .padding(top = SikemuxSpace.s2)
-                .clip(shape)
-                .background(palette.raised)
-                .border(1.dp, palette.border, shape)
-                .padding(horizontal = SikemuxSpace.s1, vertical = SikemuxSpace.s0),
-    ) { content() }
-}
-
-@Composable
 private fun PhoneRow(
     phone: ThisPhone?,
     registration: Registration,

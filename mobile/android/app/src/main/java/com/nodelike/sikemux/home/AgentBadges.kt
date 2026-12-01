@@ -143,33 +143,6 @@ fun WakeTime(
 }
 
 @Composable
-fun HostTag(
-    name: String,
-    modifier: Modifier = Modifier,
-) {
-    val palette = SikemuxTheme.palette
-    val typography = SikemuxTheme.typography
-    val shape = RoundedCornerShape(SikemuxRadius.chip)
-    Box(
-        modifier =
-            modifier
-                .widthIn(max = 88.dp)
-                .clip(shape)
-                .background(palette.overlay)
-                .border(1.dp, palette.border, shape)
-                .padding(horizontal = 5.dp, vertical = 1.5.dp),
-    ) {
-        Text(
-            text = name,
-            style = typography.ui(10f, FontWeight.Medium),
-            color = palette.secondary,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-    }
-}
-
-@Composable
 fun AgentFaceMark(
     provider: String,
     modifier: Modifier = Modifier,

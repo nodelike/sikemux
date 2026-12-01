@@ -35,8 +35,6 @@ struct Composer: View {
     /// The send button was held to stash the prompt, so the lift that ends the hold sends nothing.
     @State private var heldSend = false
 
-    private enum Adding { case files, stash }
-
     /// How far up an empty composer is pulled before it opens the recent prompts.
     private static let pullUp: CGFloat = 18
 
@@ -215,13 +213,6 @@ struct Composer: View {
                     configuring = true
                     session.readModels()
                 }
-            }
-            if let usage = rows.usage {
-                ContextRing(
-                    usage: usage, provider: provider,
-                    summarising: session.expiredCache.flatMap { $0.summarise ? $0.tokens : nil }
-                ) { configuring = true }
-                .fixedSize()
             }
             Spacer(minLength: 4)
             sendOrStop(sendable: sendable, uploading: uploading)

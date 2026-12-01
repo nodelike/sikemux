@@ -182,17 +182,6 @@ internal fun AgentFeedList(
     }
 }
 
-private fun collectNeedingIndices(rows: List<AgentFeedRow>): List<Int> =
-    rows.mapIndexedNotNull { index, row ->
-        val flagged =
-            when (row) {
-                is AgentFeedRow.ChiefHeader -> row.needsYouMark
-                is AgentFeedRow.TreeAgent -> row.needsYouMark
-                else -> false
-            }
-        if (flagged) index else null
-    }
-
 private fun validateResumeAccess(
     item: RecentFeedItem,
     hub: Hub,

@@ -331,15 +331,6 @@ class UnifiedTreeBuilderTest {
     }
 
     @Test
-    fun `suppresses host tags whenever user has only one paired host`() {
-        assertFalse(shouldShowHostTag(hostCount = 1, rowHostCore = "throne", teamHostCore = null))
-        assertFalse(shouldShowHostTag(hostCount = 1, rowHostCore = "throne", teamHostCore = "temple"))
-        assertTrue(shouldShowHostTag(hostCount = 2, rowHostCore = "temple", teamHostCore = "throne"))
-        assertFalse(shouldShowHostTag(hostCount = 2, rowHostCore = "throne", teamHostCore = "throne"))
-        assertTrue(shouldShowHostTag(hostCount = 2, rowHostCore = "throne", teamHostCore = null))
-    }
-
-    @Test
     fun `excludes asks from agents tab needs-you set`() {
         val proj =
             makeProject(

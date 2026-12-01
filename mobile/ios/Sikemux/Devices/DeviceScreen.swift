@@ -92,9 +92,6 @@ struct DeviceBody: View {
     @State private var filter: String?
     @State private var held: String?
     @State private var barHeight: CGFloat = 34
-    @State private var listHeight: CGFloat = 0
-    /// The rows that need the person scrolled out of the list, for the chips at its edges.
-    @State private var unseen = Unseen()
 
     /// How far rows take to fade out as they reach the tabs pinned at the top.
     private static let fade: CGFloat = 22
@@ -191,76 +188,47 @@ struct DeviceBody: View {
             ZStack(alignment: .top) {
                 if visitedTabs.contains(.agents) || (tab != .terminals && tab != .calls && tab != .artifacts) {
                     let isAgents = tab != .terminals && tab != .calls && tab != .artifacts
-                    ScrollViewReader { reader in
-                        ScrollView(showsIndicators: false) {
-                            VStack(spacing: 0) {
-                                ProjectHead(
-                                    title: Self.projectLabel(view, device: device), line: shownFacts,
-                                    provider: filtering ? provider : nil,
-                                    onPick: Self.pickable(view, device: device) ? { picking = true } : nil
-                                )
-                                .onGeometryChange(for: CGFloat.self) {
-                                    $0.size.height
-                                } action: {
-                                    headHeight = $0
-                                }
-                                .onGeometryChange(for: CGFloat.self) {
-                                    $0.frame(in: .named("list")).minY
-                                } action: {
-                                    if isAgents { scrolled = -$0 }
-                                }
+                    ScrollView(showsIndicators: false) {
+                        VStack(spacing: 0) {
+                            ProjectHead(
+                                title: Self.projectLabel(view, device: device), line: shownFacts,
+                                provider: filtering ? provider : nil,
+                                onPick: Self.pickable(view, device: device) ? { picking = true } : nil
+                            )
+                            .onGeometryChange(for: CGFloat.self) {
+                                $0.size.height
+                            } action: {
+                                headHeight = $0
+                            }
+                            .onGeometryChange(for: CGFloat.self) {
+                                $0.frame(in: .named("list")).minY
+                            } action: {
+                                if isAgents { scrolled = -$0 }
+                            }
+                            Color.clear.frame(height: barHeight)
+                            DeviceAgents(
+                                core: core, view: view, scope: scope, provider: provider,
+                                full: device?.access == .full,
+                                hostName: hostName, onTab: switchTo,
+                                onHold: device?.access == .full ? { held = $0 } : nil
+                            )
+                            .padding(.horizontal, 16)
+                        }
+                        .padding(.bottom, bottomGap + 24)
+                    }
+                    .coordinateSpace(.named("list"))
+                    .pausesBackdrop()
+                    .opacity(showOnline ? 1 : 0.5)
+                    .accessibilityHint(showOnline ? "" : "Out of date until the host answers again")
+                    .mask {
+                        VStack(spacing: 0) {
+                            if pinned {
                                 Color.clear.frame(height: barHeight)
-                                DeviceAgents(
-                                    core: core, view: view, scope: scope, provider: provider,
-                                    full: device?.access == .full,
-                                    hostName: hostName, onTab: switchTo,
-                                    onHold: device?.access == .full ? { held = $0 } : nil
-                                )
-                                .padding(.horizontal, 16)
+                                LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom)
+                                    .frame(height: Self.fade)
                             }
-                            .padding(.bottom, bottomGap + 24)
-                        }
-                        .coordinateSpace(.named("list"))
-                        .onGeometryChange(for: CGFloat.self) {
-                            $0.size.height
-                        } action: {
-                            listHeight = $0
-                        }
-                        .onPreferenceChange(NeedsYouRows.self) { rows in
-                            // From under the pinned tabs to above the home bar's fade.
-                            let next = Unseen(rows, top: barTop + barHeight, bottom: listHeight - bottomGap - 24)
-                            if next != unseen { unseen = next }
-                        }
-                        .pausesBackdrop()
-                        .opacity(showOnline ? 1 : 0.5)
-                        .accessibilityHint(showOnline ? "" : "Out of date until the host answers again")
-                        .mask {
-                            VStack(spacing: 0) {
-                                if pinned {
-                                    Color.clear.frame(height: barHeight)
-                                    LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom)
-                                        .frame(height: Self.fade)
-                                }
-                                Color.black
-                            }
-                        }
-                        .overlay(alignment: .bottom) {
-                            if isAgents, let nearest = unseen.below.first {
-                                NeedsYouChip(count: unseen.below.count, up: false) {
-                                    Folded.shared.unfoldTeam(nearest)
-                                    withAnimation(.snappy) { reader.scrollTo(nearest, anchor: .center) }
-                                }
-                                .padding(.bottom, bottomGap + 8)
-                            }
-                        }
-                        .overlay(alignment: .top) {
-                            if isAgents, let nearest = unseen.above.first {
-                                NeedsYouChip(count: unseen.above.count, up: true) {
-                                    Folded.shared.unfoldTeam(nearest)
-                                    withAnimation(.snappy) { reader.scrollTo(nearest, anchor: .center) }
-                                }
-                                .padding(.top, barTop + barHeight + 6)
-                            }
+                            Color.black
+                            Color.black
                         }
                     }
                     .opacity(isAgents ? 1 : 0)
@@ -556,7 +524,6 @@ private struct HostHead: View {
     }
 }
 
-/// Agents, Terminals and Calls as one segmented control, each with its icon in its own colour.
 struct HostTabs: View {
     @Environment(\.palette) private var palette
     let tab: Route.DeviceTab
@@ -565,50 +532,46 @@ struct HostTabs: View {
 
     var body: some View {
         HStack(spacing: 2) {
-            segment(.agents, String(localized: "Agents"), Icons.agent, palette.accent)
-            segment(.terminals, String(localized: "Terminals"), Icons.terminal, palette.warn)
-            segment(.calls, CallWords.calls, Icons.message, palette.warn, count: calling)
-            segment(.artifacts, ArtifactWords.artifacts, Icons.presentation, palette.live)
+            segment(.agents, String(localized: "Agents"))
+            segment(.terminals, String(localized: "Terminals"))
+            segment(.calls, CallWords.calls, count: calling)
+            segment(.artifacts, ArtifactWords.artifacts)
         }
         .padding(3)
         .background {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(.ultraThinMaterial)
-                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(palette.raised.opacity(0.6)))
+                .fill(palette.ground)
                 .overlay(
                     RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(palette.border, lineWidth: 1))
         }
         .padding(.horizontal, 16)
-        .padding(.top, 4)
-        .padding(.bottom, 10)
+        .padding(.top, 2)
+        .padding(.bottom, 6)
     }
 
     private func segment(
-        _ which: Route.DeviceTab, _ label: String, _ icon: IconDef, _ tint: Color, count: Int = 0
+        _ which: Route.DeviceTab, _ label: String, count: Int = 0
     ) -> some View {
         let on = tab == which
         return Button {
             onSwitch(which)
         } label: {
-            HStack(spacing: 4) {
-                IconView(icon: icon, size: 13.5).foregroundStyle(tint)
+            HStack(spacing: 5) {
                 Text(label)
-                    .font(Theme.ui(12.5, .semibold))
+                    .font(Theme.ui(13, .medium))
                     .tracking(-0.15)
-                    .foregroundStyle(on ? palette.ink : palette.secondary)
+                    .foregroundStyle(on ? palette.ink : palette.tertiary)
                     .lineLimit(1)
                     .minimumScaleFactor(0.85)
                 if count > 0 {
                     Text("\(count)")
-                        .font(Theme.ui(10.5, .semibold))
-                        .foregroundStyle(palette.ground)
-                        .padding(.horizontal, 4.5)
-                        .frame(minWidth: 15, minHeight: 15)
-                        .background(Capsule().fill(palette.ink))
+                        .font(Theme.ui(12, .semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(palette.warn)
                 }
             }
             .padding(.horizontal, 4)
-            .frame(maxWidth: .infinity, minHeight: 34)
+            .frame(maxWidth: .infinity, minHeight: 32)
             .background(
                 RoundedRectangle(cornerRadius: 9, style: .continuous).fill(on ? palette.active : .clear)
             )
