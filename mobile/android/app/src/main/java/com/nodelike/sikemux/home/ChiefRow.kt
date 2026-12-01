@@ -43,7 +43,6 @@ import com.nodelike.sikemux.core.TurnPhase
 import com.nodelike.sikemux.core.problemOf
 import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.PhoneIcons
-import com.nodelike.sikemux.design.ShimmerText
 import com.nodelike.sikemux.design.SikemuxRadius
 import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
@@ -84,7 +83,6 @@ fun ChiefRow(
     val home = project.chiefHome
     val awaySince = home?.awaySince
     val fullAccess = (hub.device(core)?.access ?: DeviceAccess.FULL) == DeviceAccess.FULL
-    val working = shown?.turn?.state == TurnPhase.WORKING && shown.turn.seen != true
     val subtitle = resolveChiefSubtitle(refused, home, nowMs)
 
     fun requestChief(takeOver: Boolean) {
@@ -144,7 +142,6 @@ fun ChiefRow(
                 AgentFaceMark(provider = shown?.cli ?: "claude", chief = true, size = 20.dp)
             }
             ChiefLabelColumn(
-                working = working,
                 subtitle = subtitle,
                 isError = refused != null,
                 modifier = Modifier.weight(1f),
@@ -218,7 +215,6 @@ private fun dispatchChiefOpen(
 
 @Composable
 private fun ChiefLabelColumn(
-    working: Boolean,
     subtitle: String?,
     isError: Boolean,
     modifier: Modifier = Modifier,
@@ -227,22 +223,13 @@ private fun ChiefLabelColumn(
     val typography = SikemuxTheme.typography
     Column(verticalArrangement = Arrangement.spacedBy(1.dp), modifier = modifier) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            if (working) {
-                ShimmerText(
-                    text = CHIEF_HANDLE,
-                    style = typography.rowCompact,
-                    baseColor = palette.inkDim,
-                    highlightColor = palette.ink,
-                )
-            } else {
-                Text(
-                    text = CHIEF_HANDLE,
-                    style = typography.rowCompact,
-                    color = palette.ink,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
+            Text(
+                text = CHIEF_HANDLE,
+                style = typography.rowCompact,
+                color = palette.ink,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
             Text(
                 text = "  $CHIEF_ROLE",
                 style = typography.ui(13.5f),

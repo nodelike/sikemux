@@ -32,7 +32,6 @@ import com.nodelike.sikemux.core.RemoteAgent
 import com.nodelike.sikemux.core.TurnPhase
 import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.PhoneIcons
-import com.nodelike.sikemux.design.ShimmerText
 import com.nodelike.sikemux.design.SikemuxRadius
 import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
@@ -57,14 +56,12 @@ fun ChatAgentRow(
     val haptics = LocalHaptics.current
     val snoozed = shown.snoozedUntil != null
     val settled = shown.settledAt != null
-    val working = !snoozed && !settled && shown.turn?.state == TurnPhase.WORKING && shown.turn.seen != true
 
     AgentRowFrame(
         title = shown.title,
         agentName = if (snoozed) null else shown.name,
         leadName = leadName,
         place = projectTag,
-        working = working,
         dim = snoozed || settled,
         onClick = {
             haptics.tabSwitch()
@@ -133,14 +130,12 @@ fun TerminalAgentRow(
     val haptics = LocalHaptics.current
     val snoozed = shown.snoozedUntil != null
     val settled = shown.settledAt != null
-    val working = !snoozed && !settled && shown.turn?.state == TurnPhase.WORKING && shown.turn.seen != true
 
     AgentRowFrame(
         title = shown.title,
         agentName = if (snoozed) null else shown.name,
         leadName = leadName,
         place = projectTag,
-        working = working,
         dim = snoozed || settled,
         onClick = {
             haptics.tabSwitch()
@@ -199,7 +194,6 @@ fun WorkerAgentRow(
     val haptics = LocalHaptics.current
     var told by remember(worker.agentId) { mutableStateOf(false) }
 
-    val working = worker.reachable && worker.turn?.state == TurnPhase.WORKING && worker.turn.seen != true
     val who = worker.name?.let(::atHandle) ?: worker.title
     val hostNote = if (worker.reachable) worker.host else "${worker.host} · out of reach"
 
@@ -210,7 +204,6 @@ fun WorkerAgentRow(
             leadName = leadName,
             place = projectTag,
             subtitle = if (showHostTag) hostNote else null,
-            working = working,
             dim = !worker.reachable,
             onClick = {
                 haptics.tabSwitch()
@@ -259,7 +252,6 @@ private fun AgentRowFrame(
     title: String?,
     agentName: String?,
     leadName: String?,
-    working: Boolean,
     dim: Boolean,
     onClick: () -> Unit,
     onLongClick: (() -> Unit)?,
@@ -308,22 +300,13 @@ private fun AgentRowFrame(
                 verticalArrangement = Arrangement.spacedBy(1.dp),
                 modifier = Modifier.weight(1f),
             ) {
-                if (working) {
-                    ShimmerText(
-                        text = primaryLabel,
-                        style = typography.rowCompact,
-                        baseColor = palette.inkDim,
-                        highlightColor = palette.ink,
-                    )
-                } else {
-                    Text(
-                        text = primaryLabel,
-                        style = typography.rowCompact,
-                        color = if (dim) palette.tertiary else palette.ink,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
+                Text(
+                    text = primaryLabel,
+                    style = typography.rowCompact,
+                    color = if (dim) palette.tertiary else palette.ink,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
                 if (place != null) {
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
