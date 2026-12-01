@@ -275,6 +275,10 @@ icons!(
     Omarchy => "omarchy",
     OnePassword => "onepassword",
     Linux => "linux",
+    WindowMinimize => "window-minimize",
+    WindowMaximize => "window-maximize",
+    WindowRestore => "window-restore",
+    WindowClose => "window-close",
 );
 
 /// Whether an SVG draws in `currentColor`.

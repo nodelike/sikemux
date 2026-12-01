@@ -53,7 +53,7 @@ fn main() {
             window_min_size: Some(size(px(860.), px(540.))),
             titlebar: Some(TitlebarOptions {
                 title: Some("Sikemux".into()),
-                appears_transparent: cfg!(target_os = "macos"),
+                appears_transparent: cfg!(any(target_os = "macos", target_os = "windows")),
                 traffic_light_position: cfg!(target_os = "macos").then(window_buttons_at),
             }),
             window_decorations: Some(WindowDecorations::Server),
@@ -108,18 +108,25 @@ fn x11_session() -> gpui_kit::GraphicalEnvironment {
 
 fn initial_window_bounds(cx: &gpui_kit::App) -> Bounds<gpui_kit::Pixels> {
     let desired = size(px(WINDOW_SIZE.0), px(WINDOW_SIZE.1));
-    #[cfg(not(target_os = "macos"))]
-    let desired = cx.primary_display().map_or(desired, |display| {
-        // Reserve room for native server-side titlebar and borders so GPUI's client-to-window
-        // expansion does not push the titlebar above y = 0 on 1280x800 or 150% DPI displays.
-        let frame = size(px(24.), px(48.));
-        let visible = display.visible_bounds().size;
-        let max_client = size(
-            (visible.width - frame.width).max(px(1.)),
-            (visible.height - frame.height).max(px(1.)),
-        );
-        desired.min(&max_client)
-    });
+    let desired = if cfg!(target_os = "macos") {
+        desired
+    } else {
+        cx.primary_display().map_or(desired, |display| {
+            // Reserve room for window borders (and Linux server-side titlebars) so GPUI's
+            // client-to-window expansion does not push the top above y = 0 on small or 150% DPI displays.
+            let frame = if cfg!(target_os = "windows") {
+                size(px(24.), px(16.))
+            } else {
+                size(px(24.), px(48.))
+            };
+            let visible = display.visible_bounds().size;
+            let max_client = size(
+                (visible.width - frame.width).max(px(1.)),
+                (visible.height - frame.height).max(px(1.)),
+            );
+            desired.min(&max_client)
+        })
+    };
     Bounds::centered(None, desired, cx)
 }
 

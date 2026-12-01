@@ -16,10 +16,10 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::WindowExt;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    canvas, deferred, div, AnyElement, AnyWindowHandle, App, AppContext, Bounds, Context, Entity,
-    ExternalPaths, FocusHandle, Image, InteractiveElement, IntoElement, MouseButton,
+    canvas, deferred, div, px, AnyElement, AnyWindowHandle, App, AppContext, Bounds, Context,
+    Entity, ExternalPaths, FocusHandle, Image, InteractiveElement, IntoElement, MouseButton,
     NavigationDirection, ParentElement, Pixels, Render, SharedString, StyleRefinement, Styled,
-    Subscription, Task, WeakEntity, Window,
+    Subscription, Task, WeakEntity, Window, WindowControlArea,
 };
 use sikemux_view::device::DeviceView;
 use sikemux_view::prefs::Preferences;
@@ -341,6 +341,10 @@ impl Workbench {
                     }
                 }
                 crate::terminal::keep_blinking(bench, cx);
+                if cfg!(target_os = "windows") {
+                    bench.parts.redraw(&bench.parts.bar, cx);
+                    cx.notify();
+                }
             }),
             cx.observe_window_visibility(window, |bench, _, _, cx| {
                 crate::terminal::keep_blinking(bench, cx)
@@ -351,6 +355,18 @@ impl Workbench {
                 }
             }),
         ];
+        if cfg!(target_os = "windows") {
+            let mut frame_state = (window.is_maximized(), window.is_fullscreen());
+            cx.observe_window_bounds(window, move |bench, window, cx| {
+                let next = (window.is_maximized(), window.is_fullscreen());
+                if next != frame_state {
+                    frame_state = next;
+                    bench.parts.redraw(&bench.parts.bar, cx);
+                    cx.notify();
+                }
+            })
+            .detach();
+        }
         let rails = crate::rail::Rails::new(cx);
         for edge in [crate::rail::Rail::Side, crate::rail::Rail::Agents] {
             cx.on_blur(&rails.keyed(edge).focus, window, move |bench, _, cx| {
@@ -1089,7 +1105,17 @@ impl Render for Workbench {
             .text_color(t.text_secondary)
             .child(self.draw_skeleton([side_tuck, tab_tuck], cx))
             // Web pages cover all GPUI draws but deferred layers, so what floats goes here.
-            .child(deferred(
+            .child(deferred({
+                let reconnecting = crate::boot::reconnecting(self, cx);
+                let stopped = crate::boot::stopped(self, cx);
+                let required = crate::updates::required(self, cx);
+                let opening = crate::boot::opening(self, cx);
+                let stuck = crate::boot::stuck(self, cx);
+                let boot_covered = reconnecting.is_some()
+                    || stopped.is_some()
+                    || required.is_some()
+                    || opening.is_some()
+                    || stuck.is_some();
                 div()
                     .absolute()
                     .inset_0()
@@ -1105,11 +1131,11 @@ impl Render for Workbench {
                     .children(crate::agents::setup::sheet(self, &cx.entity(), cx))
                     .children(crate::connector_sign_in::dialog(self, &cx.entity(), cx))
                     .children(crate::pairing::sign_in_box(self, cx))
-                    .children(crate::boot::reconnecting(self, cx))
-                    .children(crate::boot::stopped(self, cx))
-                    .children(crate::updates::required(self, cx))
-                    .children(crate::boot::opening(self, cx))
-                    .children(crate::boot::stuck(self, cx))
+                    .children(reconnecting)
+                    .children(stopped)
+                    .children(required)
+                    .children(opening)
+                    .children(stuck)
                     .when(self.overlays.in_layer(Layer::Finder), |above| {
                         above.child(
                             parts
@@ -1125,7 +1151,38 @@ impl Render for Workbench {
                                 .clone()
                                 .cached(StyleRefinement::default().absolute().inset_0()),
                         )
-                    }),
-            ))
+                    })
+                    .when(
+                        cfg!(target_os = "windows") && boot_covered && !self.over_shown(),
+                        |above| {
+                            above.child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .left_0()
+                                    .right_0()
+                                    .h(px(crate::tabs::bar_height()))
+                                    .flex()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .h_full()
+                                            .window_control_area(WindowControlArea::Drag),
+                                    )
+                                    .child(crate::tabs::window_controls(window, cx)),
+                            )
+                        },
+                    )
+                    .when(cfg!(target_os = "windows") && self.over_shown(), |above| {
+                        above.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .right_0()
+                                .h(px(crate::tabs::bar_height()))
+                                .child(crate::tabs::window_controls(window, cx)),
+                        )
+                    })
+            }))
     }
 }

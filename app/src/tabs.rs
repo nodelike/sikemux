@@ -32,7 +32,7 @@ use crate::icons::Icon;
 use crate::motion;
 use crate::theme::{Tokens, SPACE_1, SPACE_2, SPACE_2H, SPACE_4, TEXT_3XS, TEXT_XS};
 use crate::toast;
-use crate::ui::{self, IconButton, Tab};
+use crate::ui::{self, Clicks, IconButton, Tab};
 use crate::workbench::{Strip, StripRef, Workbench};
 
 /// Where the bar's tabs start: one pane gap down, the same room as the panes leave under them.
@@ -165,53 +165,157 @@ pub fn bar(bench: &Workbench, window: &Window, cx: &mut Context<Workbench>) -> i
     let tabs = strip_with_tabs(bench).map(|strip| strip_area(bench, &strip, cx));
     div()
         .id("top-bar")
-        .relative()
         .flex()
         .flex_none()
-        .items_center()
         .h(px(bar_height()))
-        .pt(px(tabs_top()))
-        .child(window_grip())
-        .when(cfg!(target_os = "macos"), |bar| {
-            bar.child(div().w(px(80.)).flex_none())
-        })
-        .child(
-            div()
-                .block_mouse_except_scroll()
-                .child(crate::visits::arrows(bench, cx)),
-        )
-        .child(div().flex_1().min_w_0().h_full().ml(SPACE_2).children(tabs))
         .child(
             div()
                 .relative()
+                .flex_1()
+                .min_w_0()
+                .h_full()
                 .flex()
-                .flex_none()
                 .items_center()
-                .block_mouse_except_scroll()
-                .gap(SPACE_1)
-                .ml(SPACE_4)
-                .pr(SPACE_2H)
-                .children(crate::tasks::cards(bench, cx))
-                .children(crate::hosts::bar::set_up_offer(bench, cx))
-                .children(crate::calls::chip(bench, cx))
-                .child(crate::hosts::bar::devices(bench, cx))
-                .children(crate::overload::chip(bench, roomy, cx))
-                .children(battery_chip(bench, cx))
-                .child(clock(cx))
+                .pt(px(tabs_top()))
+                .child(window_grip())
+                .when(cfg!(target_os = "macos"), |bar| {
+                    bar.child(div().w(px(80.)).flex_none())
+                })
+                .child(div().occlude().child(crate::visits::arrows(bench, cx)))
+                .child(div().flex_1().min_w_0().h_full().ml(SPACE_2).children(tabs))
                 .child(
-                    glyph_chip(
-                        "focus",
-                        Icon::Focus,
-                        match crate::keymap::hint(actions::FocusMode::ID, cx) {
-                            Some(keys) => t!("Focus mode — hide rails — {keys}", keys = keys),
-                            None => t!("Focus mode — hide rails").to_owned(),
-                        },
-                    )
-                    .pressed(!bench.rails.side_open && !bench.rails.tab_open)
-                    .on_click(|_, window, cx| {
-                        crate::keymap::dispatch(actions::FocusMode::ID, window, cx)
-                    }),
+                    div()
+                        .relative()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .occlude()
+                        .gap(SPACE_1)
+                        .ml(SPACE_4)
+                        .pr(if cfg!(target_os = "windows") {
+                            SPACE_2
+                        } else {
+                            SPACE_2H
+                        })
+                        .children(crate::tasks::cards(bench, cx))
+                        .children(crate::hosts::bar::set_up_offer(bench, cx))
+                        .children(crate::calls::chip(bench, cx))
+                        .child(crate::hosts::bar::devices(bench, cx))
+                        .children(crate::overload::chip(bench, roomy, cx))
+                        .children(battery_chip(bench, cx))
+                        .child(clock(cx))
+                        .child(
+                            glyph_chip(
+                                "focus",
+                                Icon::Focus,
+                                match crate::keymap::hint(actions::FocusMode::ID, cx) {
+                                    Some(keys) => {
+                                        t!("Focus mode — hide rails — {keys}", keys = keys)
+                                    }
+                                    None => t!("Focus mode — hide rails").to_owned(),
+                                },
+                            )
+                            .pressed(!bench.rails.side_open && !bench.rails.tab_open)
+                            .on_click(|_, window, cx| {
+                                crate::keymap::dispatch(actions::FocusMode::ID, window, cx)
+                            }),
+                        ),
                 ),
+        )
+        .when(cfg!(target_os = "windows"), |bar| {
+            bar.child(
+                div()
+                    .flex_none()
+                    .w(px(1.))
+                    .h(px(14.))
+                    .my_auto()
+                    .bg(Tokens::get(cx).border),
+            )
+            .child(window_controls(window, cx))
+        })
+}
+
+const CAPTION_BUTTON_WIDTH: f32 = 46.;
+
+const CAPTION_GLYPH: f32 = 12.;
+
+pub(crate) fn window_controls(window: &Window, cx: &App) -> impl IntoElement {
+    let t = Tokens::get(cx);
+    let controls = window.window_controls();
+    let maximized = window.is_maximized();
+    let fullscreen = window.is_fullscreen();
+    let ink = if window.is_window_active() {
+        t.text_secondary
+    } else {
+        t.text_tertiary
+    };
+    let hover_bg = t.surface_hover;
+    let active_bg = t.surface_active;
+    let hover_ink = t.text_primary;
+    let close_hover = gpui_kit::rgb(0xc42b1c);
+    let close_active = gpui_kit::rgb(0xb32619);
+    let close_ink = gpui_kit::rgb(0xffffff);
+
+    let button = |id: &'static str, area: WindowControlArea, glyph: Icon| {
+        div()
+            .id(id)
+            .flex_none()
+            .w(px(CAPTION_BUTTON_WIDTH))
+            .h_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .occlude()
+            .window_control_area(area)
+            .text_color(ink)
+            .child(ui::icon(glyph, CAPTION_GLYPH))
+    };
+
+    // No on_click outside fullscreen: gpui_windows handles HTMINBUTTON, HTMAXBUTTON
+    // (including Snap Layouts and maximize/restore toggle), and HTCLOSE on WM_NCLBUTTONUP
+    // only when event propagation is not stopped.
+    div()
+        .id("window-controls")
+        .flex_none()
+        .h_full()
+        .flex()
+        .items_stretch()
+        .when(controls.minimize, |row| {
+            row.child(
+                button(
+                    "window-minimize",
+                    WindowControlArea::Min,
+                    Icon::WindowMinimize,
+                )
+                .hover(move |style| style.bg(hover_bg).text_color(hover_ink))
+                .active(move |style| style.bg(active_bg).text_color(hover_ink))
+                .when(fullscreen, |button| {
+                    button.clicks_keep_cursor(|_, window, _| window.minimize_window())
+                }),
+            )
+        })
+        .when(controls.maximize, |row| {
+            let glyph = if maximized || fullscreen {
+                Icon::WindowRestore
+            } else {
+                Icon::WindowMaximize
+            };
+            row.child(
+                button("window-maximize", WindowControlArea::Max, glyph)
+                    .hover(move |style| style.bg(hover_bg).text_color(hover_ink))
+                    .active(move |style| style.bg(active_bg).text_color(hover_ink))
+                    .when(fullscreen, |button| {
+                        button.clicks_keep_cursor(|_, window, _| window.toggle_fullscreen())
+                    }),
+            )
+        })
+        .child(
+            button("window-close", WindowControlArea::Close, Icon::WindowClose)
+                .hover(move |style| style.bg(close_hover).text_color(close_ink))
+                .active(move |style| style.bg(close_active).text_color(close_ink))
+                .when(fullscreen, |button| {
+                    button.clicks_keep_cursor(|_, window, _| window.remove_window())
+                }),
         )
 }
 
@@ -223,13 +327,14 @@ fn window_grip() -> impl IntoElement {
         .absolute()
         .inset_0()
         .window_control_area(WindowControlArea::Drag)
-        .on_mouse_down(
-            gpui_kit::MouseButton::Left,
-            |event, window, _| match event.click_count {
+        .when(!cfg!(target_os = "windows"), |grip| {
+            grip.on_mouse_down(gpui_kit::MouseButton::Left, |event, window, _| match event
+                .click_count
+            {
                 2 => window.titlebar_double_click(),
                 _ => window.start_window_move(),
-            },
-        )
+            })
+        })
 }
 
 /// The strip's tabs, sharing its width as `StripFit` works out, the new-tab button after them,
@@ -330,7 +435,7 @@ fn strip_area(bench: &Workbench, strip: &Strip, cx: &mut Context<Workbench>) -> 
                     crate::settings::leaves(div(), cx)
                         .on_children_prepainted(measured)
                         .id("tab-strip")
-                        .block_mouse_except_scroll()
+                        .occlude()
                         .h_full()
                         .min_w_0()
                         .flex()
@@ -344,7 +449,7 @@ fn strip_area(bench: &Workbench, strip: &Strip, cx: &mut Context<Workbench>) -> 
                 .when(faded && edges.1, |strip| strip.child(fade(270.).right_0())),
         )
         .child(
-            div().block_mouse_except_scroll().child(
+            div().occlude().child(
                 IconButton::new("new-tab", Icon::Plus, t!("New tab"))
                     .glyph(13.)
                     .on_click(|_, window, cx| {
