@@ -11,10 +11,12 @@ import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -143,89 +145,94 @@ fun AwaySheet(
         }
     }
 
-    SikemuxSheet(onDismissRequest = onDismiss) {
-        Text(
-            text = if (snoozed) "${shown.title} is snoozed" else "Snooze ${shown.title}",
-            style = typography.ui(16f, FontWeight.SemiBold),
-            color = palette.ink,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.padding(horizontal = SikemuxSpace.s2, vertical = SikemuxSpace.s1),
-        )
-
-        if (snoozed) {
-            Column(
-                verticalArrangement = Arrangement.spacedBy(SikemuxSpace.s2),
-                modifier = Modifier.padding(top = SikemuxSpace.s2),
-            ) {
-                SheetMenuItem(
-                    label = "Wake now",
-                    leadingIcon = { BrandMark(vector = PhoneIcons.Clock, size = 18.dp, tint = palette.ink) },
-                    onClick = { snoozeUntil(until = null) },
+    SikemuxSheet(
+        onDismissRequest = onDismiss,
+        header = {
+            Text(
+                text = if (snoozed) "${shown.title} is snoozed" else "Snooze ${shown.title}",
+                style = typography.ui(16f, FontWeight.SemiBold),
+                color = palette.ink,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(horizontal = SikemuxSpace.s2, vertical = SikemuxSpace.s1),
+            )
+        },
+    ) {
+        Column(modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
+            if (snoozed) {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(SikemuxSpace.s2),
+                    modifier = Modifier.padding(top = SikemuxSpace.s2),
+                ) {
+                    SheetMenuItem(
+                        label = "Wake now",
+                        leadingIcon = { BrandMark(vector = PhoneIcons.Clock, size = 18.dp, tint = palette.ink) },
+                        onClick = { snoozeUntil(until = null) },
+                    )
+                }
+            } else {
+                SnoozePresetsBlock(
+                    presets = presets,
+                    typed = typed,
+                    onTypedChange = {
+                        typed = it
+                        failed = null
+                    },
+                    onPickPreset = { snoozeUntil(it) },
+                    onSubmitTyped = {
+                        val trimmed = typed.trim()
+                        if (trimmed.isNotEmpty()) snoozeUntil(until = null, words = trimmed)
+                    },
                 )
             }
-        } else {
-            SnoozePresetsBlock(
-                presets = presets,
-                typed = typed,
-                onTypedChange = {
-                    typed = it
-                    failed = null
+
+            if (failed != null) {
+                Text(
+                    text = failed.orEmpty(),
+                    style = typography.meta,
+                    color = palette.danger,
+                    modifier = Modifier.padding(horizontal = SikemuxSpace.s2, vertical = SikemuxSpace.s2),
+                )
+            }
+
+            AwaySettleSection(
+                settled = settled,
+                onRestore = {
+                    performAction(optimistic = { it.copy(settledAt = null) }, said = null) { conn ->
+                        HostCalls.invoke(conn, PhoneCall.SettleAgents, SettleParams(agentIds = ids, settled = false))
+                    }
                 },
-                onPickPreset = { snoozeUntil(it) },
-                onSubmitTyped = {
-                    val trimmed = typed.trim()
-                    if (trimmed.isNotEmpty()) snoozeUntil(until = null, words = trimmed)
+                onSettle = {
+                    val now = System.currentTimeMillis()
+                    performAction(
+                        optimistic = { it.copy(settledAt = now) },
+                        said =
+                            AwayNoteState(
+                                text = "Settled",
+                                onUndo = {
+                                    launchAwayUndo(
+                                        scope,
+                                        hub,
+                                        core,
+                                        ids,
+                                        toast,
+                                        haptics::errorReject,
+                                        { it.copy(settledAt = null) },
+                                    ) { conn ->
+                                        HostCalls.invoke(
+                                            conn,
+                                            PhoneCall.SettleAgents,
+                                            SettleParams(agentIds = ids, settled = false),
+                                        )
+                                    }
+                                },
+                            ),
+                    ) { conn ->
+                        HostCalls.invoke(conn, PhoneCall.SettleAgents, SettleParams(agentIds = ids, settled = true))
+                    }
                 },
             )
         }
-
-        if (failed != null) {
-            Text(
-                text = failed.orEmpty(),
-                style = typography.meta,
-                color = palette.danger,
-                modifier = Modifier.padding(horizontal = SikemuxSpace.s2, vertical = SikemuxSpace.s2),
-            )
-        }
-
-        AwaySettleSection(
-            settled = settled,
-            onRestore = {
-                performAction(optimistic = { it.copy(settledAt = null) }, said = null) { conn ->
-                    HostCalls.invoke(conn, PhoneCall.SettleAgents, SettleParams(agentIds = ids, settled = false))
-                }
-            },
-            onSettle = {
-                val now = System.currentTimeMillis()
-                performAction(
-                    optimistic = { it.copy(settledAt = now) },
-                    said =
-                        AwayNoteState(
-                            text = "Settled",
-                            onUndo = {
-                                launchAwayUndo(
-                                    scope,
-                                    hub,
-                                    core,
-                                    ids,
-                                    toast,
-                                    haptics::errorReject,
-                                    { it.copy(settledAt = null) },
-                                ) { conn ->
-                                    HostCalls.invoke(
-                                        conn,
-                                        PhoneCall.SettleAgents,
-                                        SettleParams(agentIds = ids, settled = false),
-                                    )
-                                }
-                            },
-                        ),
-                ) { conn ->
-                    HostCalls.invoke(conn, PhoneCall.SettleAgents, SettleParams(agentIds = ids, settled = true))
-                }
-            },
-        )
     }
 }
 

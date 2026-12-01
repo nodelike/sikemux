@@ -109,40 +109,51 @@ struct ProjectSheet<Tail: View>: View {
             .overlay(
                 RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(
                     query.isEmpty ? palette.border : palette.borderSelected, lineWidth: 1))
-            VStack(spacing: 0) {
-                if showAll {
-                    row(on: chosen == nil, divided: false, action: { choose(nil) }) {
-                        IconView(icon: Icons.folders, size: 16).foregroundStyle(palette.live)
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text("All projects").font(Theme.ui(15, .medium)).foregroundStyle(palette.ink)
-                            Text(all ?? "").metaStyle(palette)
+            SheetScrollBody {
+                VStack(spacing: 0) {
+                    if showAll || !found.isEmpty {
+                        VStack(spacing: 0) {
+                            if showAll {
+                                row(on: chosen == nil, divided: false, action: { choose(nil) }) {
+                                    IconView(icon: Icons.folders, size: 16).foregroundStyle(palette.live)
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text("All projects").font(Theme.ui(15, .medium)).foregroundStyle(palette.ink)
+                                        Text(all ?? "").metaStyle(palette)
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                            }
+                            ForEach(Array(found.enumerated()), id: \.element.id) { index, project in
+                                row(
+                                    on: project.id == chosen, divided: showAll || index > 0,
+                                    action: { choose(project.id) }
+                                ) {
+                                    IconView(icon: Icons.folder, size: 16).foregroundStyle(palette.live)
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(project.name).font(Theme.ui(15, .medium)).foregroundStyle(palette.ink)
+                                        Text(Self.home(project.path))
+                                            .font(Theme.mono(11.5))
+                                            .foregroundStyle(palette.tertiary)
+                                            .lineLimit(1)
+                                            .truncationMode(.head)
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    tail(project)
+                                }
+                            }
                         }
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(palette.raised))
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(
+                                palette.border, lineWidth: 1))
                     }
-                }
-                ForEach(Array(found.enumerated()), id: \.element.id) { index, project in
-                    row(on: project.id == chosen, divided: showAll || index > 0, action: { choose(project.id) }) {
-                        IconView(icon: Icons.folder, size: 16).foregroundStyle(palette.live)
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(project.name).font(Theme.ui(15, .medium)).foregroundStyle(palette.ink)
-                            Text(Self.home(project.path))
-                                .font(Theme.mono(11.5))
-                                .foregroundStyle(palette.tertiary)
-                                .lineLimit(1)
-                                .truncationMode(.head)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        tail(project)
+                    if found.isEmpty {
+                        Text("No open project matches.").metaStyle(palette).frame(maxWidth: .infinity).padding(.top, 24)
                     }
                 }
             }
-            .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(palette.raised))
-            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(palette.border, lineWidth: 1))
             .padding(.top, 12)
-            if found.isEmpty {
-                Text("No open project matches.").metaStyle(palette).frame(maxWidth: .infinity).padding(.top, 24)
-            }
         }
         .onDisappear { query = "" }
     }

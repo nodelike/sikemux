@@ -152,7 +152,7 @@ private struct NewChatContent: View {
             }
             composer(launcher: launcher, project: project, worktree: worktree, sendable: sendable, starting: starting)
         }
-        .sheet(shown: Binding(get: { sheet == .model }, set: { if !$0 { sheet = nil } })) {
+        .sheet(shown: Binding(get: { sheet == .model }, set: { if !$0 { sheet = nil } }), scrolls: false) {
             if let launcher {
                 ConfigSheet(
                     provider: launcher.provider, agents: Composer.agents(core: core),
@@ -225,7 +225,8 @@ private struct NewChatContent: View {
         )
         .sheet(
             shown: Binding(get: { sheet == .project }, set: { if !$0 { sheet = nil } }),
-            tall: (workspace?.projects.count ?? 0) > 6
+            tall: (workspace?.projects.count ?? 0) > 6,
+            scrolls: false
         ) {
             ProjectSheet(projects: workspace?.projects ?? [], chosen: project?.id) {
                 if let next = $0 { projectId = next }

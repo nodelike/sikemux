@@ -7,8 +7,12 @@ import android.provider.Settings
 import android.text.format.DateUtils
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -79,86 +83,94 @@ fun NotifySettingsSheet(
         scope.launch { switch.shareAll() }
     }
 
-    SikemuxSheet(onDismissRequest = onClose) {
-        val on = choice == NotifyChoice.ON
-        SwitchListRow(
-            title = "Notifications",
-            checked = on && allowed,
-            enabled = !busy,
-            onCheckedChange = { next ->
-                if (!next) {
-                    haptics.select()
-                    busy = true
-                    scope.launch {
-                        switch.turnOff()
-                        busy = false
+    val on = choice == NotifyChoice.ON
+    SikemuxSheet(
+        onDismissRequest = onClose,
+        header = {
+            SwitchListRow(
+                title = "Notifications",
+                checked = on && allowed,
+                enabled = !busy,
+                onCheckedChange = { next ->
+                    if (!next) {
+                        haptics.select()
+                        busy = true
+                        scope.launch {
+                            switch.turnOff()
+                            busy = false
+                        }
+                    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        asking.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    } else {
+                        turnOn()
                     }
-                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    asking.launch(Manifest.permission.POST_NOTIFICATIONS)
-                } else {
-                    turnOn()
-                }
-            },
-            detail = { Detail("Cards from your hosts when an agent needs you or finishes.") },
-        )
-        if (on && !allowed) Blocked { context.startActivity(systemSettings(context.packageName)) }
+                },
+                detail = { Detail("Cards from your hosts when an agent needs you or finishes.") },
+            )
+            if (on && !allowed) Blocked { context.startActivity(systemSettings(context.packageName)) }
+        },
+    ) {
         if (!on || !allowed) return@SikemuxSheet
 
-        SheetLabel("Tell me when")
-        SwitchListRow(
-            title = "An agent needs you",
-            checked = current.needsYou,
-            onCheckedChange = { next ->
-                haptics.select()
-                change { it.copy(needsYou = next) }
-            },
-        )
-        SwitchListRow(
-            title = "An agent finishes",
-            checked = current.finished,
-            onCheckedChange = { next ->
-                haptics.select()
-                change { it.copy(finished = next) }
-            },
-        )
-        SwitchListRow(
-            title = "Something goes wrong",
-            checked = current.problems,
-            onCheckedChange = { next ->
-                haptics.select()
-                change { it.copy(problems = next) }
-            },
-        )
-
-        SheetLabel("Only while")
-        SegmentedTrack(
-            options = WHEN,
-            selectedValue = current.`when`,
-            onSelect = { next ->
-                haptics.tabSwitch()
-                change { it.copy(`when` = next) }
-            },
-        )
-
-        val mutes = current.mutes
-        if (mutes.isEmpty()) return@SikemuxSheet
-        SheetLabel("Muted agents")
-        mutes.forEach { mute ->
-            ListRow(
-                title = agentName(mute.agentId),
-                detail =
-                    mute.until?.let { "Until ${DateUtils.formatDateTime(context, it, DateUtils.FORMAT_SHOW_TIME)}" }
-                        ?: "Until it stops",
-                end = {
-                    SikemuxChip(title = "Unmute", onClick = {
-                        haptics.select()
-                        prefs.unmute(mute.agentId)
-                        scope.launch { switch.shareAll() }
-                    })
+        Column(modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
+            SheetLabel("Tell me when")
+            SwitchListRow(
+                title = "An agent needs you",
+                checked = current.needsYou,
+                onCheckedChange = { next ->
+                    haptics.select()
+                    change { it.copy(needsYou = next) }
                 },
             )
+            SwitchListRow(
+                title = "An agent finishes",
+                checked = current.finished,
+                onCheckedChange = { next ->
+                    haptics.select()
+                    change { it.copy(finished = next) }
+                },
+            )
+            SwitchListRow(
+                title = "Something goes wrong",
+                checked = current.problems,
+                onCheckedChange = { next ->
+                    haptics.select()
+                    change { it.copy(problems = next) }
+                },
+            )
+
+            SheetLabel("Only while")
+            SegmentedTrack(
+                options = WHEN,
+                selectedValue = current.`when`,
+                onSelect = { next ->
+                    haptics.tabSwitch()
+                    change { it.copy(`when` = next) }
+                },
+            )
+
+            val mutes = current.mutes
+            if (mutes.isNotEmpty()) {
+                SheetLabel("Muted agents")
+                mutes.forEach { mute ->
+                    ListRow(
+                        title = agentName(mute.agentId),
+                        detail =
+                            mute.until?.let {
+                                "Until ${DateUtils.formatDateTime(context, it, DateUtils.FORMAT_SHOW_TIME)}"
+                            } ?: "Until it stops",
+                        end = {
+                            SikemuxChip(title = "Unmute", onClick = {
+                                haptics.select()
+                                prefs.unmute(mute.agentId)
+                                scope.launch { switch.shareAll() }
+                            })
+                        },
+                    )
+                }
+                Spacer(Modifier.height(SikemuxSpace.s4))
+            }
         }
-        Spacer(Modifier.height(SikemuxSpace.s4))
     }
 }
 

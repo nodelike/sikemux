@@ -47,8 +47,10 @@ fun RecentSheet(
     val typography = SikemuxTheme.typography
     val recent = remember(prompts) { prompts.asReversed().take(MAX_RECENT_PROMPTS) }
 
-    SikemuxSheet(onDismissRequest = onDismiss) {
-        SheetLabel(text = "Sent in this chat")
+    SikemuxSheet(
+        onDismissRequest = onDismiss,
+        header = { SheetLabel(text = "Sent in this chat") },
+    ) {
         Column(
             verticalArrangement = Arrangement.spacedBy(2.dp),
             modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),

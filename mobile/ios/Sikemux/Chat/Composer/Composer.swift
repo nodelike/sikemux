@@ -174,7 +174,7 @@ struct Composer: View {
             onStashPrompt: sendable && !uploading ? { stashPrompt() } : nil,
             onProblem: { session.report($0) }
         )
-        .liftedSheet(shown: $configuring) {
+        .liftedSheet(shown: $configuring, scrolls: false) {
             ConfigSheet(
                 provider: provider, agents: Self.agents(core: core),
                 onAgent: { agent in

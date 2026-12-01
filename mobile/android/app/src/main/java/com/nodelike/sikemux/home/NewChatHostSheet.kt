@@ -13,7 +13,9 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -179,14 +181,21 @@ fun NewChatHostSheet(
     val haptics = LocalHaptics.current
     val groupShape = RoundedCornerShape(SikemuxRadius.card)
 
-    SikemuxSheet(onDismissRequest = onDismiss) {
-        Column(verticalArrangement = Arrangement.spacedBy(SikemuxSpace.s3), modifier = Modifier.fillMaxWidth()) {
+    SikemuxSheet(
+        onDismissRequest = onDismiss,
+        header = {
             Text(
                 text = "New chat on",
                 style = typography.heading,
                 color = palette.ink,
-                modifier = Modifier.padding(horizontal = SikemuxSpace.s1),
+                modifier = Modifier.padding(horizontal = SikemuxSpace.s1).padding(bottom = SikemuxSpace.s3),
             )
+        },
+    ) {
+        Column(
+            verticalArrangement = Arrangement.spacedBy(SikemuxSpace.s3),
+            modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+        ) {
             Column(
                 modifier =
                     Modifier

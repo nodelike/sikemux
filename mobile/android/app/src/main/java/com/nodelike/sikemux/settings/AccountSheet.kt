@@ -7,6 +7,8 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -90,74 +92,80 @@ fun AccountSheet(
         scope.launch { leaving = actions.signOut()?.let(Leaving::Unconfirmed) ?: Leaving.Here }
     }
 
-    SikemuxSheet(onDismissRequest = onClose) {
-        Header(profile)
-        Hairline()
-        PhoneRow(phone, registration, actions::retryRegistration)
-        Hairline()
-        ListRow(
-            title = "Notifications",
-            onClick = {
-                engine.tabSwitch()
-                onNotifications()
-            },
-            mark = { BrandMark(PhoneIcons.Bell, tint = SikemuxTheme.palette.secondary) },
-            end = { BrandMark(PhoneIcons.Chevron, size = 14.dp, tint = SikemuxTheme.palette.tertiary) },
-        )
-        Hairline()
-        LockRow(store = lock)
-        Hairline()
-        SwitchListRow(
-            title = "Haptics",
-            checked = hapticsOn,
-            onCheckedChange = { next ->
-                haptics.set(next)
-                if (next) engine.askApprove()
-            },
-            icon = { BrandMark(PhoneIcons.Tap) },
-        )
-        if (crashReports.offered) {
+    SikemuxSheet(
+        onDismissRequest = onClose,
+        header = {
+            Header(profile)
+            Hairline()
+        },
+    ) {
+        Column(modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
+            PhoneRow(phone, registration, actions::retryRegistration)
+            Hairline()
+            ListRow(
+                title = "Notifications",
+                onClick = {
+                    engine.tabSwitch()
+                    onNotifications()
+                },
+                mark = { BrandMark(PhoneIcons.Bell, tint = SikemuxTheme.palette.secondary) },
+                end = { BrandMark(PhoneIcons.Chevron, size = 14.dp, tint = SikemuxTheme.palette.tertiary) },
+            )
+            Hairline()
+            LockRow(store = lock)
             Hairline()
             SwitchListRow(
-                title = "Send crash reports",
-                checked = sharing,
+                title = "Haptics",
+                checked = hapticsOn,
                 onCheckedChange = { next ->
-                    engine.select()
-                    crashReports.share(next)
+                    haptics.set(next)
+                    if (next) engine.askApprove()
                 },
-                icon = { BrandMark(PhoneIcons.Shield) },
-                detail = { Meta("What broke and on which phone; never your chats or name.") },
+                icon = { BrandMark(PhoneIcons.Tap) },
             )
+            if (crashReports.offered) {
+                Hairline()
+                SwitchListRow(
+                    title = "Send crash reports",
+                    checked = sharing,
+                    onCheckedChange = { next ->
+                        engine.select()
+                        crashReports.share(next)
+                    },
+                    icon = { BrandMark(PhoneIcons.Shield) },
+                    detail = { Meta("What broke and on which phone; never your chats or name.") },
+                )
+            }
+            Hairline()
+            UpdateAccountRow(
+                state = update,
+                onCheckUpdates = onCheckUpdates,
+                onAction = onUpdate,
+            )
+            Spacer(Modifier.height(SikemuxSpace.s4))
+            SignOut(
+                leaving = leaving,
+                signOut = {
+                    engine.askDeny()
+                    signOut()
+                },
+                anyway = {
+                    engine.askDeny()
+                    leaving = Leaving.Going
+                    scope.launch { actions.signOutAnyway() }
+                },
+            )
+            Spacer(Modifier.height(SikemuxSpace.s1))
+            ActionButton(
+                title = "Delete account…",
+                onClick = {
+                    engine.select()
+                    onDelete()
+                },
+                kind = ButtonKind.Text,
+            )
+            Footer(staff)
         }
-        Hairline()
-        UpdateAccountRow(
-            state = update,
-            onCheckUpdates = onCheckUpdates,
-            onAction = onUpdate,
-        )
-        Spacer(Modifier.height(SikemuxSpace.s4))
-        SignOut(
-            leaving = leaving,
-            signOut = {
-                engine.askDeny()
-                signOut()
-            },
-            anyway = {
-                engine.askDeny()
-                leaving = Leaving.Going
-                scope.launch { actions.signOutAnyway() }
-            },
-        )
-        Spacer(Modifier.height(SikemuxSpace.s1))
-        ActionButton(
-            title = "Delete account…",
-            onClick = {
-                engine.select()
-                onDelete()
-            },
-            kind = ButtonKind.Text,
-        )
-        Footer(staff)
     }
     LaunchedEffect(leaving) { if (leaving is Leaving.Unconfirmed) engine.errorReject() }
 }

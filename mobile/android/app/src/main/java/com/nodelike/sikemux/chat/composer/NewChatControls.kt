@@ -74,27 +74,36 @@ fun NewChatAccountSheet(
 ) {
     val palette = SikemuxTheme.palette
     val typography = SikemuxTheme.typography
-    SikemuxSheet(onDismissRequest = onDismiss) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s2h),
-            modifier = Modifier.padding(horizontal = SikemuxSpace.s1),
-        ) {
-            mark(chosen.provider, 20.dp)
-            Text(agentLabel, style = typography.heading, color = palette.ink)
-        }
-        SheetLabel("Account")
-        Choices(accounts.map { it.id }, chosen.id, { id -> accounts.first { it.id == id }.let(onChoose) }) { id, on ->
-            val launcher = accounts.first { it.id == id }
-            mark(launcher.provider, 18.dp)
-            Text(
-                accountName(launcher, agentLabel),
-                style = typography.row,
-                color = if (on) palette.ink else palette.secondary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
+    SikemuxSheet(
+        onDismissRequest = onDismiss,
+        header = {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s2h),
+                modifier = Modifier.padding(horizontal = SikemuxSpace.s1),
+            ) {
+                mark(chosen.provider, 20.dp)
+                Text(agentLabel, style = typography.heading, color = palette.ink)
+            }
+            SheetLabel("Account")
+        },
+    ) {
+        Box(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
+            Choices(accounts.map { it.id }, chosen.id, { id -> accounts.first { it.id == id }.let(onChoose) }) {
+                    id,
+                    on,
+                ->
+                val launcher = accounts.first { it.id == id }
+                mark(launcher.provider, 18.dp)
+                Text(
+                    accountName(launcher, agentLabel),
+                    style = typography.row,
+                    color = if (on) palette.ink else palette.secondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+            }
         }
     }
 }
@@ -114,9 +123,9 @@ fun NewChatProjectSheet(
     SikemuxSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = !tall),
+        header = { SheetLabel("Project") },
     ) {
-        SheetLabel("Project")
-        Box(Modifier.verticalScroll(rememberScrollState())) {
+        Box(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
             Choices(projects.map { it.id }, chosen, { id -> projects.first { it.id == id }.let(onChoose) }) { id, on ->
                 val project = projects.first { it.id == id }
                 BrandMark(PhoneIcons.Folder, size = 16.dp, tint = palette.live)

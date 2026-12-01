@@ -159,7 +159,7 @@ private fun HostsListBody(
 
     Column(
         verticalArrangement = Arrangement.spacedBy(SikemuxSpace.s3),
-        modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+        modifier = Modifier.fillMaxWidth(),
     ) {
         Row(
             horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s2),
@@ -173,35 +173,40 @@ private fun HostsListBody(
                 color = palette.tertiary,
             )
         }
-        if (hosts.isNotEmpty()) {
-            val groupShape = RoundedCornerShape(SikemuxRadius.card)
-            Column(
-                modifier =
-                    Modifier
-                        .fillMaxWidth()
-                        .clip(groupShape)
-                        .background(palette.raised)
-                        .border(1.dp, palette.border, groupShape),
-            ) {
-                hosts.forEachIndexed { index, entry ->
-                    if (index > 0) Hairline()
-                    HostSheetRow(
-                        entry = entry,
-                        offAccount = listed && entry.core !in accountKeys,
-                        selected = hosts.size + unpaired.size > 1 && selectedCore == entry.core,
-                        onSelect = {
-                            haptics.hostPill()
-                            onSelectHost(entry.core)
-                        },
-                        onManage = {
-                            haptics.tabSwitch()
-                            onManageHost(entry.core)
-                        },
-                    )
+        Column(
+            verticalArrangement = Arrangement.spacedBy(SikemuxSpace.s3),
+            modifier = Modifier.fillMaxWidth().weight(1f, fill = false).verticalScroll(rememberScrollState()),
+        ) {
+            if (hosts.isNotEmpty()) {
+                val groupShape = RoundedCornerShape(SikemuxRadius.card)
+                Column(
+                    modifier =
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(groupShape)
+                            .background(palette.raised)
+                            .border(1.dp, palette.border, groupShape),
+                ) {
+                    hosts.forEachIndexed { index, entry ->
+                        if (index > 0) Hairline()
+                        HostSheetRow(
+                            entry = entry,
+                            offAccount = listed && entry.core !in accountKeys,
+                            selected = hosts.size + unpaired.size > 1 && selectedCore == entry.core,
+                            onSelect = {
+                                haptics.hostPill()
+                                onSelectHost(entry.core)
+                            },
+                            onManage = {
+                                haptics.tabSwitch()
+                                onManageHost(entry.core)
+                            },
+                        )
+                    }
                 }
             }
+            unpaired.forEach { host -> AccountHostCard(host = host, hostJoins = hostJoins) }
         }
-        unpaired.forEach { host -> AccountHostCard(host = host, hostJoins = hostJoins) }
         val pairShape = RoundedCornerShape(SikemuxRadius.card)
         Row(
             horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s2h),

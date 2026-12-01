@@ -1,5 +1,6 @@
 package com.nodelike.sikemux.chat.composer
 
+import android.text.format.DateUtils
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -12,8 +13,10 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -22,16 +25,24 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.nodelike.sikemux.core.CatalogAgent
+import com.nodelike.sikemux.core.ChatFailure
 import com.nodelike.sikemux.core.ConfigPicker
 import com.nodelike.sikemux.core.ContextUsage
+import com.nodelike.sikemux.core.ExpiredCache
+import com.nodelike.sikemux.core.FailureKind
 import com.nodelike.sikemux.core.UsageCost
 import com.nodelike.sikemux.design.PhoneIcons
+import com.nodelike.sikemux.design.SegmentedTrack
 import com.nodelike.sikemux.design.SikemuxPalette
 import com.nodelike.sikemux.design.SikemuxRadius
+import com.nodelike.sikemux.design.SikemuxSwitch
 import com.nodelike.sikemux.design.SikemuxTheme
+import com.nodelike.sikemux.design.TrackOption
+import com.nodelike.sikemux.design.TrackOptions
 import com.nodelike.sikemux.design.parsePaletteColor
 import java.text.NumberFormat
 import java.util.Currency
@@ -278,6 +289,81 @@ private fun Strength(lit: Int) {
                     .clip(RoundedCornerShape(1.dp))
                     .background(if (bar < lit) palette.accent else palette.borderStrong),
             )
+        }
+    }
+}
+
+@Composable
+internal fun UnreadNotice(
+    unread: ChatFailure,
+    name: String,
+    hostName: String,
+) {
+    val words =
+        when {
+            unread.kind == FailureKind.SIGN_IN ->
+                "$name isn't signed in on $hostName. Sign in there, then its models show here."
+            unread.details != null -> "Couldn't ask $name for its models: ${unread.details}"
+            else -> "Couldn't ask $name for its models."
+        }
+    Text(
+        words,
+        style = SikemuxTheme.typography.ui(13f),
+        color = SikemuxTheme.palette.secondary,
+        modifier = Modifier.padding(start = 4.dp, end = 4.dp, bottom = 12.dp),
+    )
+}
+
+@Composable
+internal fun SpeedSection(
+    speed: ConfigPicker,
+    onPick: (ConfigPicker, String) -> Unit,
+) {
+    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 14.dp, start = 6.dp)) {
+        Text(
+            "Speed",
+            style = SikemuxTheme.typography.label,
+            color = SikemuxTheme.palette.tertiary,
+            modifier = Modifier.weight(1f),
+        )
+        SegmentedTrack(
+            options = TrackOptions(speed.choices.map { TrackOption(it.value, it.label) }),
+            selectedValue = speed.current,
+            onSelect = { onPick(speed, it) },
+            modifier = Modifier.widthIn(max = 200.dp),
+        )
+    }
+}
+
+@Composable
+internal fun ExpiredSection(
+    expired: ExpiredCache,
+    onSummarise: (Boolean) -> Unit,
+) {
+    val palette = SikemuxTheme.palette
+    val typography = SikemuxTheme.typography
+    val ago = DateUtils.getRelativeTimeSpanString(expired.at, System.currentTimeMillis(), DateUtils.MINUTE_IN_MILLIS)
+    Column(Modifier.padding(top = 18.dp, start = 4.dp, end = 4.dp)) {
+        HorizontalDivider(color = palette.border, thickness = 0.5.dp)
+        Text(
+            "Cache expired $ago · your next message re-reads all ${ContextFill.tokens(
+                expired.tokens.toDouble(),
+            )} tokens",
+            style = typography.ui(12.5f),
+            color = palette.secondary,
+            modifier = Modifier.padding(top = 16.dp),
+        )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(top = 8.dp).heightIn(min = 48.dp),
+        ) {
+            Text(
+                "Summarise the chat before your next message",
+                style = typography.ui(15f, FontWeight.Medium),
+                color = palette.ink,
+                modifier = Modifier.weight(1f),
+            )
+            SikemuxSwitch(checked = expired.summarise, onCheckedChange = onSummarise)
         }
     }
 }

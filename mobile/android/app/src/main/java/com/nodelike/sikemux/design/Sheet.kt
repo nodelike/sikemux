@@ -10,11 +10,15 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -35,12 +39,16 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 
+private val SHEET_TOP_GAP = 24.dp
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SikemuxSheet(
     onDismissRequest: () -> Unit,
     modifier: Modifier = Modifier,
     sheetState: SheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+    header: (@Composable ColumnScope.() -> Unit)? = null,
+    footer: (@Composable ColumnScope.() -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val palette = SikemuxTheme.palette
@@ -49,11 +57,16 @@ fun SikemuxSheet(
     ModalBottomSheet(
         onDismissRequest = onDismissRequest,
         sheetState = sheetState,
-        modifier = modifier,
+        modifier =
+            Modifier
+                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top))
+                .padding(top = SHEET_TOP_GAP)
+                .then(modifier),
         shape = RoundedCornerShape(topStart = SikemuxRadius.sheet, topEnd = SikemuxRadius.sheet),
         containerColor = palette.overlay,
         contentColor = palette.ink,
         scrimColor = Color(0x9E09090B),
+        contentWindowInsets = { WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom) },
         dragHandle = {
             Box(
                 modifier =
@@ -70,10 +83,19 @@ fun SikemuxSheet(
                 Modifier
                     .fillMaxWidth()
                     .padding(horizontal = SikemuxSpace.s4)
-                    .navigationBarsPadding()
                     .padding(bottom = SikemuxSpace.s3),
-            content = content,
-        )
+        ) {
+            header?.invoke(this)
+            if (header != null || footer != null) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().weight(1f, fill = false),
+                    content = content,
+                )
+            } else {
+                content()
+            }
+            footer?.invoke(this)
+        }
     }
 }
 

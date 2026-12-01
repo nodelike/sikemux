@@ -293,7 +293,7 @@ struct DeviceBody: View {
                 AwaySheet(core: core, shown: shown) { held = nil }
             }
         }
-        .sheet(shown: $picking, tall: view.workspace.projects.count > 6) {
+        .sheet(shown: $picking, tall: view.workspace.projects.count > 6, scrolls: false) {
             ProjectSheet(
                 device: device?.displayName, projects: view.workspace.projects, chosen: scope?.id,
                 all: HostStatus.summary(view),

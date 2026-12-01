@@ -14,8 +14,10 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -148,12 +150,18 @@ fun EndedTasksRow(tasks: EndedTasks) {
     }
 
     if (showSheet) {
-        SikemuxSheet(onDismissRequest = { showSheet = false }) {
-            Text(text = "Background tasks", style = typography.heading, color = palette.ink)
-            Spacer(modifier = Modifier.height(8.dp))
-            tasks.tasks.forEachIndexed { idx, task ->
-                if (idx > 0) Hairline(color = palette.border)
-                EndedTaskSheetRow(task)
+        SikemuxSheet(
+            onDismissRequest = { showSheet = false },
+            header = {
+                Text(text = "Background tasks", style = typography.heading, color = palette.ink)
+                Spacer(modifier = Modifier.height(8.dp))
+            },
+        ) {
+            Column(modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
+                tasks.tasks.forEachIndexed { idx, task ->
+                    if (idx > 0) Hairline(color = palette.border)
+                    EndedTaskSheetRow(task)
+                }
             }
         }
     }

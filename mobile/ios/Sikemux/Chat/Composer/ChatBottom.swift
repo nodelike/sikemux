@@ -32,7 +32,7 @@ struct ChatBottom: View {
             focus: focus,
             place: context.place
         )
-        .liftedSheet(shown: $focus.recent) {
+        .liftedSheet(shown: $focus.recent, scrolls: false) {
             RecentSheet(prompts: focus.recent ? RecentSheet.sent(rows.messages, queued: rows.queued.map(\.text)) : []) {
                 text in
                 session.setDraft(text)

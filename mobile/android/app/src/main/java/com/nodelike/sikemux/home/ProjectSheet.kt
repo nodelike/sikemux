@@ -10,7 +10,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
@@ -81,47 +80,49 @@ fun ProjectSheet(
         }
     val showAll = needle.isEmpty()
 
-    SikemuxSheet(onDismissRequest = onDismiss) {
-        if (offeredProviders.size > 1) {
-            ProviderTiles(
-                offered = offeredProviders,
-                chosen = chosenProvider,
-                onChoose = { provider ->
-                    haptics.tabSwitch()
-                    onChooseProvider(provider)
+    SikemuxSheet(
+        onDismissRequest = onDismiss,
+        header = {
+            if (offeredProviders.size > 1) {
+                ProviderTiles(
+                    offered = offeredProviders,
+                    chosen = chosenProvider,
+                    onChoose = { provider ->
+                        haptics.tabSwitch()
+                        onChooseProvider(provider)
+                    },
+                )
+            }
+
+            Row(
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+                modifier =
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = SikemuxSpace.s1, vertical = SikemuxSpace.s2),
+            ) {
+                Text(text = "Projects", style = typography.heading, color = palette.ink)
+                Text(text = hostName, style = typography.meta, color = palette.tertiary, maxLines = 1)
+            }
+
+            ProjectSearchField(
+                query = query,
+                onQueryChange = { query = it },
+                onSubmit = {
+                    matched.firstOrNull()?.let { first ->
+                        haptics.tabSwitch()
+                        onChooseProject(first.id)
+                    }
                 },
             )
-        }
-
-        Row(
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-            modifier =
-                Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = SikemuxSpace.s1, vertical = SikemuxSpace.s2),
-        ) {
-            Text(text = "Projects", style = typography.heading, color = palette.ink)
-            Text(text = hostName, style = typography.meta, color = palette.tertiary, maxLines = 1)
-        }
-
-        ProjectSearchField(
-            query = query,
-            onQueryChange = { query = it },
-            onSubmit = {
-                matched.firstOrNull()?.let { first ->
-                    haptics.tabSwitch()
-                    onChooseProject(first.id)
-                }
-            },
-        )
-
+        },
+    ) {
         Column(
             modifier =
                 Modifier
                     .fillMaxWidth()
                     .padding(top = SikemuxSpace.s3)
-                    .heightIn(max = 420.dp)
                     .verticalScroll(rememberScrollState()),
         ) {
             val groupShape = RoundedCornerShape(SikemuxRadius.card)
