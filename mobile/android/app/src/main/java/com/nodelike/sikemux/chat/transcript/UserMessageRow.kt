@@ -26,8 +26,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.text.Placeholder
-import androidx.compose.ui.text.PlaceholderVerticalAlign
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -43,10 +41,12 @@ import com.nodelike.sikemux.design.AgentInlinePill
 import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.ImageInlinePill
 import com.nodelike.sikemux.design.InlinePill
+import com.nodelike.sikemux.design.InlinePillSizer
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxPalette
 import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.design.appendInline
+import com.nodelike.sikemux.design.currentInlinePillSizer
 import com.nodelike.sikemux.design.mixedWith
 import com.nodelike.sikemux.haptics.Haptics
 
@@ -113,9 +113,10 @@ internal fun UserMessageRow(
                 onSend = { callbacks.onSendEdit(message.id, it) },
             )
         } else if (rawText.isNotEmpty() || (attachments.isEmpty() && extraContext.isEmpty())) {
+            val pillSizer = currentInlinePillSizer()
             val built =
-                remember(rawText, spans, typed, ctx.finding, ctx.crew, thumbs.size, palette) {
-                    buildSentText(rawText, spans, typed, ctx.finding, ctx.crew, thumbs, palette, callbacks)
+                remember(rawText, spans, typed, ctx.finding, ctx.crew, thumbs.size, palette, pillSizer) {
+                    buildSentText(rawText, spans, typed, ctx.finding, ctx.crew, thumbs, palette, callbacks, pillSizer)
                 }
             Box(
                 modifier =
@@ -199,6 +200,7 @@ internal fun buildSentText(
     thumbs: Map<String, ImageBitmap>,
     palette: SikemuxPalette,
     callbacks: MessageRowCallbacks,
+    pillSizer: InlinePillSizer = InlinePillSizer.Fallback,
 ): Pair<AnnotatedString, Map<String, InlineTextContent>> {
     if (finding != null) return buildHighlightedSentText(typed, finding, palette) to emptyMap()
     if (spans.isEmpty()) return AnnotatedString(text) to emptyMap()
@@ -214,16 +216,37 @@ internal fun buildSentText(
                 }
                 val (key, title) = PillWords.words(chip.kind, chip.label)
                 val id = "sent_${seq++}"
-                val totalChars = key.length + (title?.let { it.length + 1 } ?: 0)
-                val widthSp = (totalChars * 7.4f + 32f).coerceIn(58f, 240f)
+                val placeholder = sentChipPlaceholder(chip, key, title, crew, pillSizer)
                 inlines[id] =
-                    InlineTextContent(Placeholder(widthSp.sp, 21.sp, PlaceholderVerticalAlign.TextCenter)) {
+                    InlineTextContent(placeholder) {
                         SentChipPill(chip, key, title, crew, thumbs, palette, callbacks)
                     }
                 appendInline(id, key)
             }
         }
     return annotated to inlines
+}
+
+private fun sentChipPlaceholder(
+    chip: SentChip,
+    key: String,
+    title: String?,
+    crew: TranscriptCrew,
+    pillSizer: InlinePillSizer,
+) = when (chip.kind) {
+    SentChipKind.IMAGE -> {
+        val num = imageNumberRegex.find(chip.label)?.value?.toIntOrNull()
+        if (num != null) {
+            pillSizer.imagePlaceholder(num)
+        } else {
+            pillSizer.placeholder(label = key, textSizeSp = 12.5f, hasMark = true)
+        }
+    }
+    SentChipKind.AGENT -> {
+        val known = crew.agent(PillWords.agentId(chip.carried))
+        pillSizer.agentPlaceholder(known?.written ?: ChatWords.formatHandle(key))
+    }
+    else -> pillSizer.placeholder(label = key, title = title, textSizeSp = 12.5f, hasMark = true)
 }
 
 private fun buildHighlightedSentText(

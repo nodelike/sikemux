@@ -37,10 +37,12 @@ fun SikemuxTheme(
 ) {
     val colorScheme = remember(palette) { palette.toMaterialColorScheme() }
     val materialTypography = remember(typography) { typography.toMaterialTypography() }
+    val pillSizer = rememberInlinePillSizer(typography)
 
     CompositionLocalProvider(
         LocalSikemuxPalette provides palette,
         LocalSikemuxTypography provides typography,
+        LocalInlinePillSizer provides pillSizer,
         LocalReducedMotion provides reducedMotion,
         LocalContentColor provides palette.ink,
     ) {

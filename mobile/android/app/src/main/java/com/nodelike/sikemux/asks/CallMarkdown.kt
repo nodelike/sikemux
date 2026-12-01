@@ -9,8 +9,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
-import androidx.compose.ui.text.Placeholder
-import androidx.compose.ui.text.PlaceholderVerticalAlign
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.TextStyle
@@ -25,10 +23,12 @@ import com.nodelike.sikemux.core.DeviceView
 import com.nodelike.sikemux.design.AgentBuddyMark
 import com.nodelike.sikemux.design.AgentInlinePill
 import com.nodelike.sikemux.design.BuddyFace
+import com.nodelike.sikemux.design.InlinePillSizer
 import com.nodelike.sikemux.design.JetBrainsMonoFamily
 import com.nodelike.sikemux.design.SikemuxPalette
 import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.design.appendInline
+import com.nodelike.sikemux.design.currentInlinePillSizer
 import com.nodelike.sikemux.design.mixedWith
 import com.nodelike.sikemux.haptics.Haptics
 
@@ -137,9 +137,10 @@ fun CallMarkdownText(
     modifier: Modifier = Modifier,
 ) {
     val palette = SikemuxTheme.palette
+    val pillSizer = currentInlinePillSizer()
     val built =
-        remember(raw, strong, palette, crew, onOpenUrl, onOpenAgent) {
-            CallMdBuilder(strong, palette, crew, onOpenUrl, onOpenAgent).build(parseCallMarkdown(raw))
+        remember(raw, strong, palette, crew, onOpenUrl, onOpenAgent, pillSizer) {
+            CallMdBuilder(strong, palette, crew, onOpenUrl, onOpenAgent, pillSizer).build(parseCallMarkdown(raw))
         }
     Text(
         text = built.first,
@@ -265,12 +266,13 @@ private fun parseDel(
 private fun isOpenableUrl(url: String): Boolean =
     url.startsWith("https://") || url.startsWith("http://") || url.startsWith("mailto:")
 
-private class CallMdBuilder(
+internal class CallMdBuilder(
     private val strong: Color,
     private val palette: SikemuxPalette,
     private val crew: AskCrew,
     private val onOpenUrl: (String) -> Unit,
     private val onOpenAgent: (String) -> Unit,
+    private val pillSizer: InlinePillSizer = InlinePillSizer.Fallback,
 ) {
     private val inlines = LinkedHashMap<String, InlineTextContent>()
     private var seq = 0
@@ -346,10 +348,9 @@ private class CallMdBuilder(
         }
         for ((words, agent) in crew.split(text)) {
             if (agent != null) {
-                val width = (agent.written.length * 7.6f + 28f).coerceIn(54f, 220f)
                 val id = "ask_inl_${seq++}"
                 inlines[id] =
-                    InlineTextContent(Placeholder(width.sp, 21.sp, PlaceholderVerticalAlign.TextCenter)) {
+                    InlineTextContent(pillSizer.agentPlaceholder(agent.written)) {
                         AgentInlinePill(
                             agentName = agent.written,
                             onClick = {

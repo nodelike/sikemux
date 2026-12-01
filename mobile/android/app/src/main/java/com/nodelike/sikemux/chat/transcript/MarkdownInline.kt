@@ -9,7 +9,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.Placeholder
-import androidx.compose.ui.text.PlaceholderVerticalAlign
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.TextStyle
@@ -28,11 +27,13 @@ import com.nodelike.sikemux.core.WhyOpen
 import com.nodelike.sikemux.design.AgentInlinePill
 import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.InlinePill
+import com.nodelike.sikemux.design.InlinePillSizer
 import com.nodelike.sikemux.design.JetBrainsMonoFamily
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxPalette
 import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.design.appendInline
+import com.nodelike.sikemux.design.currentInlinePillSizer
 import com.nodelike.sikemux.design.mixedWith
 import com.nodelike.sikemux.haptics.Haptics
 
@@ -51,9 +52,10 @@ fun RichProseText(
 ) {
     val palette = SikemuxTheme.palette
     val typography = SikemuxTheme.typography
+    val pillSizer = currentInlinePillSizer()
     val built =
-        remember(nodes, style, crew, whyChips, marks, palette) {
-            InlineMarkdownBuilder(crew, whyChips, marks, palette, callbacks).build(nodes)
+        remember(nodes, style, crew, whyChips, marks, palette, pillSizer) {
+            InlineMarkdownBuilder(crew, whyChips, marks, palette, callbacks, pillSizer).build(nodes)
         }
     val textStyle =
         remember(typography.body.fontFamily, fontWeight, style, letterSpacingSp) {
@@ -87,6 +89,7 @@ internal class InlineMarkdownBuilder(
     private val marks: FindMarks?,
     private val palette: SikemuxPalette,
     private val callbacks: MarkdownCallbacks,
+    private val pillSizer: InlinePillSizer = InlinePillSizer.Fallback,
 ) {
     private val inlines = LinkedHashMap<String, InlineTextContent>()
     private val cursor = marks?.let { FindCursor(it.base) }
@@ -98,17 +101,19 @@ internal class InlineMarkdownBuilder(
     }
 
     private fun registerInline(
-        widthSp: Float,
-        heightSp: Float,
+        placeholder: Placeholder,
         content: @Composable () -> Unit,
     ): String {
         val id = "inl_${inlineSeq++}"
-        inlines[id] =
-            InlineTextContent(
-                placeholder = Placeholder(widthSp.sp, heightSp.sp, PlaceholderVerticalAlign.TextCenter),
-            ) { content() }
+        inlines[id] = InlineTextContent(placeholder = placeholder) { content() }
         return id
     }
+
+    private fun registerIcon(
+        widthDp: Float,
+        heightDp: Float,
+        content: @Composable () -> Unit,
+    ): String = registerInline(pillSizer.iconPlaceholder(widthDp, heightDp), content)
 
     private fun AnnotatedString.Builder.appendPlain(
         text: String,
@@ -147,9 +152,8 @@ internal class InlineMarkdownBuilder(
             val agent = part.agent
             if (agent != null) {
                 cursor?.let { it.at += part.words.length }
-                val width = (agent.written.length * 7.6f + 28f).coerceIn(54f, 220f)
                 val id =
-                    registerInline(width, 21f) {
+                    registerInline(pillSizer.agentPlaceholder(agent.written)) {
                         AgentInlinePill(
                             agentName = agent.written,
                             onClick = {
@@ -195,7 +199,7 @@ internal class InlineMarkdownBuilder(
         val linkInk = palette.accent.mixedWith(palette.ink, 0.5f)
         HostFileRules.serviceMarkIcon(url)?.let { iconName ->
             PhoneIcons.named(iconName)?.let { vector ->
-                val id = registerInline(16f, 15f) { BrandMark(vector = vector, size = 12.dp, tint = linkInk) }
+                val id = registerIcon(16f, 15f) { BrandMark(vector = vector, size = 12.dp, tint = linkInk) }
                 appendInline(id, "")
             }
         }
@@ -290,7 +294,7 @@ internal class InlineMarkdownBuilder(
         val imagePath = if (allowPaths) HostFileRules.imagePath(el.href) else null
         if (allowPaths && HostFileRules.namesFile(el.href)) {
             val iconId =
-                registerInline(15f, 14f) {
+                registerIcon(15f, 14f) {
                     BrandMark(vector = PhoneIcons.File, size = 12.dp, tint = palette.inkDim)
                 }
             appendInline(iconId, "")
@@ -335,7 +339,7 @@ internal class InlineMarkdownBuilder(
             web != null -> appendWebLink(web) { appendNodes(el.c, false) }
             imgPath != null -> {
                 val iconId =
-                    registerInline(15f, 14f) {
+                    registerIcon(15f, 14f) {
                         BrandMark(vector = PhoneIcons.File, size = 12.dp, tint = palette.inkDim)
                     }
                 appendInline(iconId, "")
@@ -349,21 +353,27 @@ internal class InlineMarkdownBuilder(
         cursor?.let { it.at += FindText.words(MdElement.P(el.c), false).length }
         val chip = whyChips.firstOrNull { it.href == el.href } ?: return
         val words = WhyLink.words(chip)
-        val totalChars = words.key.length + (if (words.title.isNotEmpty()) words.title.length + 1 else 0)
-        val width = (totalChars * 7.2f + 32f).coerceIn(72f, 250f)
+        val title = words.title.takeIf { it.isNotEmpty() }
+        val icon = PhoneIcons.named(words.iconName)
+        val placeholder =
+            pillSizer.placeholder(
+                label = words.key,
+                title = title,
+                textSizeSp = 12.5f,
+                hasMark = icon != null,
+            )
         val chatTarget = (chip.open as? WhyOpen.Chat)?.agent
         val id =
-            registerInline(width, 21f) {
+            registerInline(placeholder) {
                 InlinePill(
                     label = words.key,
-                    title = words.title.takeIf { it.isNotEmpty() },
+                    title = title,
                     textSizeSp = 12.5f,
                     onClick = chatTarget?.let { agent -> { callbacks.onOpenAgent(agent) } },
-                    mark = {
-                        PhoneIcons.named(words.iconName)?.let { vec ->
-                            BrandMark(vector = vec, size = 12.dp, tint = palette.tertiary)
-                        }
-                    },
+                    mark =
+                        icon?.let { vec ->
+                            { BrandMark(vector = vec, size = 12.dp, tint = palette.tertiary) }
+                        },
                 )
             }
         appendInline(id, words.key)
