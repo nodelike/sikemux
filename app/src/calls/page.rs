@@ -38,7 +38,7 @@ pub(crate) fn waiting_on_desk(bench: &Workbench, agent: &str) -> usize {
         + crate::chat::vault_cards::pending_count_for(bench, agent)
 }
 
-/// The active calls waiting on the person in agent `agent`'s chat, oldest first.
+/// The active calls waiting on the person in agent `agent`'s chat, newest first.
 pub(crate) fn on_desk(bench: &Workbench, agent: &str) -> Vec<PersonCall> {
     (bench.open_calls(&bench.place(), agent).into_iter())
         .cloned()
@@ -180,7 +180,7 @@ impl Render for Page {
             let header = list_header(calls.len() + vault_cards.len(), &t, cx);
             let show_list = !calls.is_empty() || !snoozed.is_empty() || !has_vault;
             let list = show_list
-                .then(|| queue_list(&calls, &snoozed, self.snoozed_open, &this, through, &t, cx));
+                .then(|| queue_list(&calls, &snoozed, self.snoozed_open, &this, through, cx));
             return div()
                 .size_full()
                 .flex()
@@ -288,22 +288,7 @@ fn header_bar(inner: gpui_kit::Div, t: &Tokens) -> gpui_kit::Div {
 
 fn list_header(active_count: usize, t: &Tokens, _cx: &App) -> gpui_kit::Div {
     header_bar(
-        div()
-            .child(
-                div()
-                    .pl(px(10.))
-                    .text_size(theme::ui_text(12.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(t.text_primary)
-                    .child(t!("Asks")),
-            )
-            .child(
-                div()
-                    .text_size(theme::ui_text(12.))
-                    .font_features(theme::tabular())
-                    .text_color(t.text_tertiary)
-                    .child(t!("{count} waiting on you", count = active_count)),
-            ),
+        div().child(list::header_label(active_count, t).pl(px(10.))),
         t,
     )
 }
@@ -487,260 +472,39 @@ fn queue_list(
     snoozed_open: bool,
     page: &WeakEntity<Page>,
     through: Through,
-    t: &Tokens,
     cx: &App,
 ) -> gpui_kit::Div {
-    let active_body: AnyElement = if calls.is_empty() {
-        div()
-            .w_full()
-            .pt(px(72.))
-            .pb(px(40.))
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(SPACE_2)
-            .child(ui::icon(Icon::Bell, 18.).text_color(t.text_disabled))
-            .child(ui::meta(t!("Nothing waits on you"), cx))
-            .into_any_element()
-    } else {
-        div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(1.))
-            .children(
-                calls
-                    .iter()
-                    .map(|call| active_list_row(call, page, through, t, cx)),
-            )
-            .into_any_element()
-    };
-
-    let snoozed_block = (!snoozed.is_empty()).then(|| {
-        let rows: Vec<AnyElement> = snoozed
-            .iter()
-            .map(|call| snoozed_list_row(call, page, through, t, cx))
-            .collect();
-        let page_toggle = page.clone();
-        div().mt(px(10.)).child(super::snoozed_disclosure(
-            "calls-page-snoozed",
-            snoozed.len(),
-            snoozed_open,
-            move |cx| {
-                let _ = page_toggle.update(cx, |page, cx| {
-                    page.snoozed_open = !page.snoozed_open;
-                    cx.notify();
-                });
-            },
-            rows,
-            cx,
-        ))
+    let page_open = page.clone();
+    let on_open: list::OnOpen = Rc::new(move |id, cx| {
+        let _ = page_open.update(cx, |page, cx| page.open_detail(id, cx));
     });
+    let page_toggle = page.clone();
+    let on_toggle: list::OnToggle = Rc::new(move |cx| {
+        let _ = page_toggle.update(cx, |page, cx| {
+            page.snoozed_open = !page.snoozed_open;
+            cx.notify();
+        });
+    });
+    let content = list::AsksList::new(
+        "call-list",
+        calls,
+        through.target,
+        through.bench,
+        on_open,
+        list::snooze_on_bench(through.bench),
+    )
+    .snoozed(snoozed, snoozed_open, on_toggle)
+    .empty_state(true)
+    .render(cx);
 
     div()
         .w_full()
         .max_w(px(COLUMN + 2. * SIDE))
         .mx_auto()
         .px(px(12.))
-        .pt(px(8.))
-        .pb(px(48.))
-        .flex()
-        .flex_col()
-        .child(active_body)
-        .children(snoozed_block)
-}
-
-fn active_list_row(
-    call: &PersonCall,
-    page: &WeakEntity<Page>,
-    through: Through,
-    t: &Tokens,
-    cx: &App,
-) -> AnyElement {
-    let row_group = SharedString::from(format!("ask-list-row-{}", call.id));
-    let hover = t.surface_hover;
-    let (page_open, id_open) = (page.clone(), call.id.clone());
-    let title = prose::plain_name(call);
-    let prod = (call.kind == CallKind::Production)
-        .then(|| ui::icon(Icon::Rocket, 12.).text_color(t.warn).flex_none());
-    let teammate = call
-        .from_person
-        .as_ref()
-        .map(|person| super::teammate_chip(person, true, through.bench, cx));
-    let tab_action = tab_row_controls(call, through, "call-list", t, cx);
-    let (tab_profile, tab_btn) = match tab_action {
-        Some((profile, action)) => (profile, Some(action)),
-        None => (None, None),
-    };
-    let age = div()
-        .absolute()
-        .inset_0()
-        .flex()
-        .items_center()
-        .justify_end()
-        .text_size(theme::ui_text(11.5))
-        .font_features(theme::tabular())
-        .text_color(t.text_tertiary)
-        .whitespace_nowrap()
-        .group_hover(row_group.clone(), |style| style.opacity(0.))
-        .child(ui::time::age(call.raised_at));
-    let snooze = div()
-        .absolute()
-        .right(px(-2.))
-        .top_0()
-        .bottom_0()
-        .flex()
-        .items_center()
-        .opacity(0.)
-        .group_hover(row_group.clone(), |style| style.opacity(1.))
-        .child(super::snooze_icon_control(call, through.bench, "call-list"));
-    let tail = div()
-        .relative()
-        .w(px(28.))
-        .h(px(24.))
-        .flex_none()
-        .child(age)
-        .child(snooze);
-
-    div()
-        .id(SharedString::from(format!("ask-row-{}", call.id)))
-        .group(row_group)
-        .w_full()
-        .h(px(44.))
-        .px(px(10.))
-        .flex()
-        .items_center()
-        .gap(px(10.))
-        .rounded(radius_2())
-        .hover(move |style| style.bg(hover))
-        .clicks(move |_, _, cx| {
-            let _ = page_open.update(cx, |page, cx| page.open_detail(&id_open, cx));
-        })
-        .child(
-            div()
-                .id(SharedString::from(format!("ask-row-asker-{}", call.id)))
-                .min_w(px(84.))
-                .flex_none()
-                .flex()
-                .items_center()
-                .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
-                    cx.stop_propagation();
-                })
-                .clicks_keep_cursor(|_, _, cx| cx.stop_propagation())
-                .child(asker_pill(call, through, cx)),
-        )
-        .child(
-            div()
-                .min_w_0()
-                .truncate()
-                .text_size(theme::ui_text(13.))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(t.text_primary)
-                .child(title),
-        )
-        .children(prod)
-        .child(div().flex_1().min_w(px(8.)))
-        .children(teammate)
-        .children(tab_profile)
-        .children(tab_btn.map(|btn| div().flex_none().child(btn)))
-        .child(tail)
-        .into_any_element()
-}
-
-fn snoozed_list_row(
-    call: &PersonCall,
-    page: &WeakEntity<Page>,
-    through: Through,
-    t: &Tokens,
-    cx: &App,
-) -> AnyElement {
-    let hover = t.surface_hover;
-    let ink = t.text_primary;
-    let (page_open, id_open) = (page.clone(), call.id.clone());
-    let (bench_wake, id_wake) = (through.bench.clone(), call.id.clone());
-    let title = prose::plain_name(call);
-    let teammate = call.from_person.as_ref().map(|person| {
-        div().opacity(0.55).flex_none().child(super::teammate_chip(
-            person,
-            false,
-            through.bench,
-            cx,
-        ))
-    });
-    let until = call.snoozed_until.map(|until| {
-        div()
-            .flex_none()
-            .text_size(theme::ui_text(11.5))
-            .font_features(theme::tabular())
-            .text_color(t.text_tertiary)
-            .whitespace_nowrap()
-            .child(t!("Until {time}", time = ui::time::clock(until)))
-    });
-    let unsnooze = BaseButton::new(SharedString::from(format!(
-        "call-list-unsnooze-{}",
-        call.id
-    )))
-    .h(px(22.))
-    .px(px(8.))
-    .flex()
-    .flex_none()
-    .items_center()
-    .rounded(radius_2())
-    .border(crate::theme::border())
-    .border_color(t.border)
-    .text_size(theme::ui_text(11.5))
-    .font_weight(FontWeight::MEDIUM)
-    .text_color(t.text_secondary)
-    .hover(move |style| style.bg(hover).text_color(ink))
-    .on_click(move |_, _, cx| {
-        cx.stop_propagation();
-        let _ = bench_wake.update(cx, |bench, cx| bench.snooze_call(&id_wake, None, cx));
-    })
-    .child(t!("Unsnooze"));
-
-    div()
-        .id(SharedString::from(format!("ask-snoozed-row-{}", call.id)))
-        .w_full()
-        .h(px(44.))
-        .px(px(10.))
-        .flex()
-        .items_center()
-        .gap(px(10.))
-        .rounded(radius_2())
-        .hover(move |style| style.bg(hover))
-        .clicks(move |_, _, cx| {
-            let _ = page_open.update(cx, |page, cx| page.open_detail(&id_open, cx));
-        })
-        .child(
-            div()
-                .id(SharedString::from(format!("ask-snoozed-asker-{}", call.id)))
-                .min_w(px(84.))
-                .flex_none()
-                .flex()
-                .items_center()
-                .opacity(0.55)
-                .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
-                    cx.stop_propagation();
-                })
-                .clicks_keep_cursor(|_, _, cx| cx.stop_propagation())
-                .child(asker_pill(call, through, cx)),
-        )
-        .child(
-            div()
-                .min_w_0()
-                .truncate()
-                .opacity(0.55)
-                .text_size(theme::ui_text(13.))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(t.text_primary)
-                .child(title),
-        )
-        .child(div().flex_1().min_w(px(8.)))
-        .children(teammate)
-        .children(until)
-        .child(unsnooze)
-        .into_any_element()
+        .pt(px(4.))
+        .pb(px(40.))
+        .child(content)
 }
 
 /// The composer floating over the end of the artifact in front of an agent's desk, which writes
@@ -773,7 +537,7 @@ impl Workbench {
             .position(|call| Some(call.id.as_str()) == opened)
         {
             Some(picked) => Some(listed.swap_remove(picked)),
-            None => listed.pop(),
+            None => listed.into_iter().next(),
         }
     }
 
@@ -1815,24 +1579,6 @@ fn section(name: &str, count: Option<usize>, t: &Tokens, cx: &App) -> gpui_kit::
         .child(div().flex_1().h(px(1.)).bg(t.line))
 }
 
-/// The pill naming who asks `call`, which opens that agent.
-fn asker_pill(call: &PersonCall, through: Through, cx: &App) -> AnyElement {
-    let Through { target, bench, .. } = through;
-    let asker = (bench.upgrade())
-        .map(|strong| asker_mark(strong.read(cx), call, 12., cx))
-        .unwrap_or_else(|| ui::mark(&call.asker.cli, 12., cx));
-    crate::chat::agent_pill_of(
-        &call.asker.agent_id,
-        &call.asker.name,
-        asker,
-        11.5,
-        target.clone(),
-        bench,
-        cx,
-    )
-    .into_any_element()
-}
-
 /// A chat's open calls when more than one waits: one row with their count and the newest
 /// question, which opens into a block of their rows.
 pub(super) fn chat_fold(
@@ -1860,7 +1606,7 @@ pub(super) fn chat_fold(
     let folded = (!open).then(|| {
         [
             dot().into_any_element(),
-            asker_pill(newest, through, cx),
+            list::asker_pill(newest, through.target, through.bench, cx),
             div()
                 .flex_1()
                 .min_w_0()
@@ -1880,7 +1626,12 @@ pub(super) fn chat_fold(
         ]
     });
     let unfolded = open.then(|| {
-        let asker = one_asker.then(|| [dot().into_any_element(), asker_pill(newest, through, cx)]);
+        let asker = one_asker.then(|| {
+            [
+                dot().into_any_element(),
+                list::asker_pill(newest, through.target, through.bench, cx),
+            ]
+        });
         (asker.into_iter().flatten()).chain([div().flex_1().into_any_element()])
     });
     let hover = t.surface_hover;
@@ -1943,77 +1694,6 @@ pub(super) enum RowFrame {
     LastInBlock,
 }
 
-fn tab_row_controls(
-    call: &PersonCall,
-    through: Through,
-    id_prefix: &str,
-    t: &Tokens,
-    cx: &App,
-) -> Option<(Option<gpui_kit::Div>, AnyElement)> {
-    let tab = call.tab.as_ref()?;
-    let strong = through.bench.upgrade()?;
-    let bench_read = strong.read(cx);
-    let state = tab_takeover_state(bench_read, through.target.place(), tab, cx);
-    let profile = bench_read
-        .non_default_profile_name(tab.profile_id.as_deref())
-        .map(|name| profile_badge(name, t));
-    let action = match state {
-        TabTakeoverState::Waiting => {
-            let (bench_take, id_take) = (through.bench.clone(), call.id.clone());
-            Button::new(
-                SharedString::from(format!("{id_prefix}-takeover-{}", call.id)),
-                t!("Take over tab"),
-                Variant::Primary,
-            )
-            .icon(Icon::Hand)
-            .sized(22., 8., 11.5)
-            .on_click(move |_, _, cx| {
-                cx.stop_propagation();
-                bench_take
-                    .update(cx, |bench, cx| bench.take_over_call_tab(&id_take, cx))
-                    .ok();
-            })
-            .into_any_element()
-        }
-        TabTakeoverState::Projected => {
-            let (bench_take, id_take) = (through.bench.clone(), call.id.clone());
-            BaseButton::new(SharedString::from(format!(
-                "{id_prefix}-on-desk-{}",
-                call.id
-            )))
-            .h(px(22.))
-            .px(px(8.))
-            .flex()
-            .items_center()
-            .gap(px(5.))
-            .rounded(radius_2())
-            .bg(t.surface_hover)
-            .text_size(theme::ui_text(11.5))
-            .text_color(t.text_secondary)
-            .child(div().size(px(6.)).rounded_full().bg(t.live))
-            .child(t!("On desk"))
-            .on_click(move |_, _, cx| {
-                cx.stop_propagation();
-                bench_take
-                    .update(cx, |bench, cx| bench.take_over_call_tab(&id_take, cx))
-                    .ok();
-            })
-            .into_any_element()
-        }
-        TabTakeoverState::Remote(host) => div()
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap(px(4.))
-            .text_size(theme::ui_text(11.5))
-            .text_color(t.text_tertiary)
-            .child(ui::icon(Icon::Laptop, 11.).text_color(t.text_tertiary))
-            .child(t!("On {host}", host = host))
-            .into_any_element(),
-    };
-    Some((profile, action))
-}
-
 /// A call in its asker's chat, folded to one row: who asks, the question and its age, which
 /// offers Open in Asks while hovered and opens it on the agent's desk. Inside the open calls'
 /// block it drops its own frame and leaves its bell to the block's first row.
@@ -2067,10 +1747,11 @@ pub(super) fn chat_row(
             .into_any_element(),
     };
     let headline = prose::plain_headline(call);
-    let (tab_profile, tab_action) = match tab_row_controls(call, through, "call-chat", t, cx) {
-        Some((profile, action)) => (profile, Some(action)),
-        None => (None, None),
-    };
+    let (tab_profile, tab_action) =
+        match list::tab_row_controls(call, through.target, through.bench, "call-chat", t, cx) {
+            Some((profile, action)) => (profile, Some(action)),
+            None => (None, None),
+        };
     BaseButton::new(SharedString::from(format!("call-chat-row-{}", call.id)))
         .accessibility_label(SharedString::from(headline.clone()))
         .group(CHAT_ROW)
@@ -2099,7 +1780,7 @@ pub(super) fn chat_row(
                 .ok();
         })
         .child(bell)
-        .child(asker_pill(call, through, cx))
+        .child(list::asker_pill(call, through.target, through.bench, cx))
         .child(div().flex_1().min_w_0().truncate().child(headline))
         .children(tab_profile)
         .map(|row| match tab_action {

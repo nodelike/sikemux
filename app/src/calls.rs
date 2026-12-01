@@ -34,6 +34,7 @@ use crate::theme::{self, radius_2, radius_4, Tokens, SPACE_1, SPACE_1H, SPACE_2,
 use crate::ui::{self, selectable, Button, Variant};
 use crate::workbench::Workbench;
 
+pub(crate) mod list;
 mod page;
 mod prose;
 pub(crate) mod reply;
@@ -45,21 +46,22 @@ pub(crate) fn listed_in(call: &PersonCall, agent: &str) -> bool {
     call.shown_in.iter().any(|chat| chat == agent)
 }
 
-/// Of `calls`, those actively waiting on the person that agent `agent`'s chat lists, oldest first.
+/// Of `calls`, those actively waiting on the person that agent `agent`'s chat lists, newest first.
 fn open_in<'a>(calls: &'a [PersonCall], agent: &str) -> Vec<&'a PersonCall> {
     let mut open: Vec<&PersonCall> = (calls.iter())
         .filter(|call| call.state == CallState::Open && !call.snoozed() && listed_in(call, agent))
         .collect();
-    open.sort_by_key(|call| call.raised_at);
+    open.sort_by_key(|call| std::cmp::Reverse(call.raised_at));
     open
 }
 
-/// Of `calls`, those snoozed out of active asks that agent `agent`'s chat lists, soonest first.
+/// Of `calls`, those snoozed out of active asks that agent `agent`'s chat lists, soonest to
+/// resurface first (newest first on ties).
 fn snoozed_in<'a>(calls: &'a [PersonCall], agent: &str) -> Vec<&'a PersonCall> {
     let mut snoozed: Vec<&PersonCall> = (calls.iter())
         .filter(|call| call.snoozed() && listed_in(call, agent))
         .collect();
-    snoozed.sort_by_key(|call| (call.snoozed_until, call.raised_at));
+    snoozed.sort_by_key(|call| (call.snoozed_until, std::cmp::Reverse(call.raised_at)));
     snoozed
 }
 
@@ -500,7 +502,7 @@ impl Workbench {
     /// Opens what a notification about agent `agent` of this core told of: the artifact of the
     /// latest ask its chat holds, else its chat.
     pub(crate) fn open_notified(&mut self, agent: &str, cx: &mut Context<Self>) {
-        let asked = (self.open_calls(&Place::This, agent).into_iter().next_back())
+        let asked = (self.open_calls(&Place::This, agent).into_iter().next())
             .filter(|call| call.kind != CallKind::Look)
             .and_then(|call| Some((call.id.clone(), call.page.as_ref()?.id.clone())));
         match asked {
@@ -523,7 +525,8 @@ impl Workbench {
         open
     }
 
-    /// The snoozed calls on every core this window reaches, soonest to resurface first.
+    /// The snoozed calls on every core this window reaches, soonest to resurface first (newest
+    /// first on ties).
     pub(crate) fn snoozed_everywhere(&self) -> Vec<(Place, &PersonCall)> {
         let mut snoozed: Vec<(Place, &PersonCall)> = (self.reached_views())
             .flat_map(|(place, view)| {
@@ -532,7 +535,7 @@ impl Workbench {
                     .map(move |call| (place.clone(), call))
             })
             .collect();
-        snoozed.sort_by_key(|(_, call)| (call.snoozed_until, call.raised_at));
+        snoozed.sort_by_key(|(_, call)| (call.snoozed_until, std::cmp::Reverse(call.raised_at)));
         snoozed
     }
 
@@ -577,7 +580,7 @@ impl Workbench {
     }
 
     /// The calls on the host at `place` that actively wait on the person and that agent `agent`'s
-    /// chat lists, oldest first.
+    /// chat lists, newest first.
     pub(crate) fn open_calls(&self, place: &Place, agent: &str) -> Vec<&PersonCall> {
         self.view_at(place)
             .map_or_else(Vec::new, |view| open_in(&view.calls, agent))
@@ -589,7 +592,7 @@ impl Workbench {
             .map_or_else(Vec::new, |view| snoozed_in(&view.calls, agent))
     }
 
-    /// The calls agent `agent`'s chat lists, as the core places them, oldest first, and those
+    /// The calls agent `agent`'s chat lists, as the core places them, newest first, and those
     /// answered since its chat's last row.
     pub(crate) fn calls_of(&self, place: &Place, agent: &str, last_row: u64) -> CallsOf {
         let Some(view) = self.view_at(place) else {
@@ -604,7 +607,8 @@ impl Workbench {
                 _ => {}
             }
         }
-        of.open.sort_by_key(|call| call.raised_at);
+        of.open
+            .sort_by_key(|call| std::cmp::Reverse(call.raised_at));
         of.settled.sort_by_key(settled_at);
         of
     }
@@ -2381,19 +2385,17 @@ fn popover(
 fn snooze_menu_items(
     mut popup: gpui_kit::component::menu::PopupMenu,
     id: &str,
-    bench: &WeakEntity<Workbench>,
+    on_snooze: list::OnSnooze,
     cx: &mut Context<gpui_kit::component::menu::PopupMenu>,
 ) -> gpui_kit::component::menu::PopupMenu {
     popup = popup.label(t!("Snooze until"));
     for preset in sikemux_calls::settling::ask_presets() {
-        let (bench, id, until) = (bench.clone(), id.to_owned(), preset.until);
+        let (on_snooze, id, until) = (on_snooze.clone(), id.to_owned(), preset.until);
         popup = popup.item(
             ui::MenuRow::new(preset.label)
                 .hint(ui::time::clock(until))
                 .item(cx)
-                .on_click(move |_, _, cx| {
-                    let _ = bench.update(cx, |bench, cx| bench.snooze_call(&id, Some(until), cx));
-                }),
+                .on_click(move |_, _, cx| on_snooze(&id, Some(until), cx)),
         );
     }
     popup
@@ -2429,44 +2431,15 @@ fn snooze_control(
     )
     .icon(Icon::Clock)
     .sized(height, 8., 12.);
+    let on_snooze = list::snooze_on_bench(&bench);
     let _ = cx;
     ui::menu_button(
         SharedString::from(format!("{id_prefix}-snooze-{id}")),
         Anchor::TopRight,
         trigger,
-        move |popup, _, cx| snooze_menu_items(popup, &id, &bench, cx),
+        move |popup, _, cx| snooze_menu_items(popup, &id, on_snooze.clone(), cx),
     )
     .into_any_element()
-}
-
-/// Quiet 24x24 clock icon button opening the snooze preset menu on an ask list row.
-fn snooze_icon_control(
-    call: &PersonCall,
-    bench: &WeakEntity<Workbench>,
-    id_prefix: &str,
-) -> AnyElement {
-    let (bench, id) = (bench.clone(), call.id.clone());
-    let trigger = ui::IconButton::new(
-        SharedString::from(format!("{id_prefix}-snooze-icon-{id}")),
-        Icon::Clock,
-        t!("Snooze"),
-    )
-    .small();
-    div()
-        .id(SharedString::from(format!("{id_prefix}-snooze-wrap-{id}")))
-        .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
-            cx.stop_propagation();
-        })
-        .clicks_keep_cursor(|_, _, cx| {
-            cx.stop_propagation();
-        })
-        .child(ui::menu_button(
-            SharedString::from(format!("{id_prefix}-snooze-menu-{id}")),
-            Anchor::TopRight,
-            trigger,
-            move |popup, _, cx| snooze_menu_items(popup, &id, &bench, cx),
-        ))
-        .into_any_element()
 }
 
 /// Teammate profile picture (with automatic initials fallback) and optional name for Team plan
@@ -2528,7 +2501,7 @@ fn snoozed_pill(call: &PersonCall, t: &Tokens) -> Option<gpui_kit::Div> {
 
 /// Collapsed-by-default `Snoozed (N)` disclosure section shared between the Asks page and popover.
 fn snoozed_disclosure(
-    id: &'static str,
+    id: impl Into<SharedString>,
     count: usize,
     open: bool,
     on_toggle: impl Fn(&mut App) + 'static,
@@ -2545,9 +2518,9 @@ fn snoozed_disclosure(
                 std::f32::consts::FRAC_PI_2,
             )))
         });
-    let head = BaseButton::new(id)
+    let head = BaseButton::new(id.into())
         .w_full()
-        .h(px(30.))
+        .h(px(28.))
         .px(px(10.))
         .flex()
         .items_center()
@@ -2565,10 +2538,10 @@ fn snoozed_disclosure(
         .w_full()
         .flex()
         .flex_col()
-        .gap(SPACE_1)
+        .gap(px(2.))
         .child(head)
         .when(open, |section| {
-            section.child(div().flex().flex_col().gap(px(2.)).children(rows))
+            section.child(div().flex().flex_col().gap(px(1.)).children(rows))
         })
         .into_any_element()
 }
