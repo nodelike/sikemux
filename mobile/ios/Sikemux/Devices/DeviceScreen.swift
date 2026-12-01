@@ -228,7 +228,6 @@ struct DeviceBody: View {
                                     .frame(height: Self.fade)
                             }
                             Color.black
-                            Color.black
                         }
                     }
                     .opacity(isAgents ? 1 : 0)
