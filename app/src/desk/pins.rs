@@ -1,4 +1,4 @@
-//! Pins on a desk's pages: a click in snip mode puts a note on one spot, which goes to the
+//! Pins on a desk's pages: a click in pin mode puts a note on one spot, which goes to the
 //! desk's agent and stays on the page, drawn by the page itself, until the agent answers it.
 //! Pictures of the spot come only from the person's own tab while it shows the page, or for a
 //! page this machine serves, from a private view off screen that sees nothing signed in.
@@ -914,7 +914,7 @@ impl Workbench {
         self.notify(toast::info(t!("Cleared review draft")), cx);
     }
 
-    /// The person clicked an element in snip/pin mode and chose immediate send: a picture of the
+    /// The person clicked an element in pin mode and chose immediate send: a picture of the
     /// spot is taken from their own tab, and the pin (plus any queued drafts/edits) goes in one turn.
     pub(crate) fn pinned(
         &mut self,

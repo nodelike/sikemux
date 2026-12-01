@@ -420,7 +420,7 @@ pub(crate) enum Heard {
     Acting(String),
     Snipped(sikemux_browser::snip::Snip),
     SnipEnded(String),
-    /// A click in snip/pin mode on `agent`'s page, with the note written on it.
+    /// A click in pin mode on `agent`'s page, with the note written on it.
     Pinned(String, String, serde_json::Value),
     /// A numbered draft pin added to `agent`'s review batch without firing a turn yet.
     DraftPinned(String, String, serde_json::Value),

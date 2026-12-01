@@ -1,5 +1,5 @@
-//! Snip mode: the person drags a box over an agent's page, and what it covers comes back as a
-//! picture with the page's address and the elements under it, for the agent's chat.
+//! Snip mode: the person drags a box or clicks an element on an agent's page, and what it covers
+//! comes back as a picture with the page's address and the elements under it, for the agent's chat.
 
 use std::time::Duration;
 
@@ -11,7 +11,7 @@ use crate::tools::{active, call, screenshot, wait_page_helper};
 /// How long one wait for a box lasts before the next takes over.
 const WAIT: Duration = Duration::from_secs(60);
 
-/// A box the person dragged over a page.
+/// A region or clicked element the person snipped on a page.
 pub struct Snip {
     pub jpeg: Vec<u8>,
     /// Where the box sat in the page's viewport, the page's address and title, and the
@@ -50,9 +50,9 @@ impl SnipMode {
 }
 
 pub enum Snipped {
-    /// The person dragged a box over tab `tab_id`; `page` is what the page said of it.
+    /// The person dragged a box or clicked an element on tab `tab_id`; `page` is what the page said of it.
     Boxed { tab_id: String, page: Value },
-    /// The person clicked an element on tab `tab_id` and chose immediate send.
+    /// The person clicked an element in pin mode on tab `tab_id` and chose immediate send.
     Pinned { tab_id: String, pin: Value },
     /// The person added a numbered draft pin to the review batch without sending yet.
     DraftPinned { tab_id: String, pin: Value },

@@ -1,5 +1,5 @@
-//! Snip mode on a desk's pages: each box the person drags over the page in front goes to the
-//! project's front chat as a picture at its draft's caret, with what the page holds there.
+//! Snip mode on a desk's pages: each box dragged or element clicked on the page in front goes to
+//! the project's front chat as a picture at its draft's caret, with what the page holds there.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};

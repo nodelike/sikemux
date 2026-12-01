@@ -884,7 +884,7 @@
         ":host { all: initial; }",
         ":host([aside]) .layer * { pointer-events: none !important; }",
         ".layer { position: fixed; inset: 0; pointer-events: none; z-index: 2147483647; font: 600 12px/1.3 -apple-system, system-ui, sans-serif; }",
-        ".layer.quiet .pointer, .layer.quiet .ripple { visibility: hidden; }",
+        ".layer.quiet .pointer, .layer.quiet .ripple, .layer.quiet .hover, .layer.quiet .hover-tag { visibility: hidden; }",
         ".pointer { position: absolute; left: 0; top: 0; width: 18px; height: 18px; margin: -2.1px 0 0 -2.1px; transition: transform 220ms cubic-bezier(.2,.7,.3,1), opacity 400ms; opacity: 0; }",
         ".pointer.shown { opacity: 1; }",
         // The shadow falls along the arrow's own diagonal; a straight-down one makes it look lopsided.
@@ -1065,6 +1065,16 @@
         }
         return holder ? { ...found, holder: snipEntry(holder) } : found;
     };
+    const snippedElement = (element, rect) => ({
+        left: rect.left,
+        top: rect.top,
+        width: rect.width,
+        height: rect.height,
+        viewport: { width: innerWidth, height: innerHeight },
+        url: location.href,
+        title: document.title,
+        elements: [snipEntry(element)],
+    });
     // A thin crosshair in the app's accent, outlined in white so it shows on any page.
     const snipCursor = (accent) => {
         const arms = "M12 2v7M12 15v7M2 12h7M15 12h7";
@@ -1241,6 +1251,7 @@
             if (panState.space) return;
             event.preventDefault();
             if (snipMode === "snip") {
+                outlineOn(null);
                 catcher.setPointerCapture(event.pointerId);
                 start = corner(event);
                 drawn = document.createElement("div");
@@ -1258,7 +1269,7 @@
                 flashTaken(payload.rect);
                 return answerSnip({ element: payload });
             }
-            askPin(catcher, event);
+            askPin(element);
         });
         catcher.addEventListener("pointermove", (event) => {
             if (panState.space) return;
@@ -1271,10 +1282,18 @@
             const area = between(start, corner(event));
             start = null;
             drawn.remove();
-            if (area.right - area.left < SNIP_SMALLEST || area.bottom - area.top < SNIP_SMALLEST) return askPin(catcher, event);
-            catcher.style.pointerEvents = "none";
-            const found = snipped(area);
-            catcher.style.pointerEvents = "";
+            outlineOn(null);
+            let found = null;
+            if (area.right - area.left < SNIP_SMALLEST || area.bottom - area.top < SNIP_SMALLEST) {
+                const element = hitUnder(catcher, event);
+                const rect = element && visibleRect(element);
+                if (!rect) return;
+                found = snippedElement(element, rect);
+            } else {
+                catcher.style.pointerEvents = "none";
+                found = snipped(area);
+                catcher.style.pointerEvents = "";
+            }
             root.classList.add("quiet");
             requestAnimationFrame(() => requestAnimationFrame(() => answerSnip(found)));
         });
@@ -1289,7 +1308,7 @@
         setTimeout(() => node.remove(), 600);
     };
 
-    // Pins: a click in pin/snip mode puts a note on the element under it, either queued in a
+    // Pins: a click in pin mode puts a note on the element under it, either queued in a
     // numbered review batch or sent immediately. Placed pins draw a ring while open, a done mark
     // once answered, and fall back to a corner tray if v2 restructured the DOM selector.
     const CHECK_SVG = '<svg viewBox="0 0 10 10"><path d="M2 5.2 4.1 7.2 8 2.8" fill="none" stroke="#fff" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
@@ -1337,7 +1356,7 @@
         const rect = visibleRect(element) || rectOf(element);
         const tag = element.tagName.toLowerCase();
         const name = clip(pinLabel(element), 34);
-        const hint = snipMode === "pin" ? "Click to pin · ⇧Click attach" : snipMode === "edit" ? "Click to edit or hide" : `${Math.round(rect.width)}×${Math.round(rect.height)}`;
+        const hint = snipMode === "pin" ? "Click to pin · ⇧Click attach" : "Click to edit or hide";
         hoverTag.innerHTML = `<span></span><span class="dim"></span>`;
         hoverTag.firstChild.textContent = name && name !== tag ? `<${tag}> ${name}` : `<${tag}>`;
         hoverTag.lastChild.textContent = hint;
@@ -1380,16 +1399,11 @@
         pinState.open = null;
         pinState.marks.forEach(placePinMark);
     };
-    const askPin = (catcher, event) => {
-        const element = hitUnder(catcher, event);
-        if (!element) return;
+    const askPin = (element) => {
         closeFloat();
         const float = document.createElement("div");
         float.className = "float asking";
-        const isBatchMode = snipMode === "pin";
-        const primaryLabel = isBatchMode ? "Add pin ↵" : "Send ↵";
-        const secondaryBtn = isBatchMode ? `<button data-act="send">Send ⌘↵</button>` : `<button data-act="draft">Queue</button>`;
-        float.innerHTML = `<input placeholder="Say what to change…"><div class="what">${PIN_SVG} <span></span></div><div class="foot"><button class="ghost" data-act="attach">Attach chip</button><span class="grow"></span>${secondaryBtn}<button class="primary" data-act="primary">${primaryLabel}</button></div>`;
+        float.innerHTML = `<input placeholder="Say what to change…"><div class="what">${PIN_SVG} <span></span></div><div class="foot"><button class="ghost" data-act="attach">Attach chip</button><span class="grow"></span><button data-act="send">Send ⌘↵</button><button class="primary" data-act="add">Add pin ↵</button></div>`;
         float.querySelector(".what span").textContent = `${pinLabel(element)} · ${pageName()}`;
         layer().layer.append(float);
         floatNear(float, rectOf(element));
@@ -1421,8 +1435,7 @@
             if (key.key === "Escape") return closeFloat();
             if (key.key !== "Enter") return;
             key.preventDefault();
-            const sendNow = isBatchMode ? Boolean(key.metaKey || key.ctrlKey) : !key.shiftKey;
-            submit(sendNow);
+            submit(Boolean(key.metaKey || key.ctrlKey));
         });
         float.addEventListener("click", (ev) => {
             const btn = ev.target && ev.target.closest && ev.target.closest("button[data-act]");
@@ -1436,8 +1449,7 @@
                 return answerSnip({ element: payload });
             }
             if (act === "send") return submit(true);
-            if (act === "draft") return submit(false);
-            if (act === "primary") return submit(!isBatchMode);
+            if (act === "add") return submit(false);
         });
         input.focus();
     };
