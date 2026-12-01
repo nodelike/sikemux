@@ -258,13 +258,20 @@ struct LimitsSheet: View {
         let account = item.account
         let windows = LimitsFormat.orderedWindows(account, now: now)
         let stale = LimitsFormat.isStale(account, now: now)
-        let tier = (account.usage?.tier?.isEmpty == false ? account.usage?.tier : nil)
-            ?? (account.usage?.plan?.isEmpty == false ? account.usage?.plan : nil)
+        let rawTier = account.usage?.tier?.isEmpty == false ? account.usage?.tier : nil
+        let rawPlan = account.usage?.plan?.isEmpty == false ? account.usage?.plan : nil
+        let tier = rawTier ?? rawPlan
+        let displayName = LimitsFormat.safeAccountName(
+            account.label,
+            provider: provider,
+            index: index,
+            total: total
+        )
 
         return VStack(alignment: .leading, spacing: 4) {
             if showHeader {
                 accountHeader(
-                    displayName: LimitsFormat.safeAccountName(account.label, provider: provider, index: index, total: total),
+                    displayName: displayName,
                     tier: tier,
                     isNext: account.next == true
                 )

@@ -209,7 +209,10 @@ enum LimitsFormat {
                 if let existing = deduped[key] {
                     let candidateRead = account.readAt ?? -1
                     let existingRead = existing.account.readAt ?? -1
-                    if candidateRead > existingRead || (candidateRead == existingRead && canReset && !existing.canReset) {
+                    let prefersCandidate =
+                        candidateRead > existingRead
+                        || (candidateRead == existingRead && canReset && !existing.canReset)
+                    if prefersCandidate {
                         deduped[key] = candidate
                     }
                 } else {

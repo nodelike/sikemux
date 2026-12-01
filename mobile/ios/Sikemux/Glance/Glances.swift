@@ -102,9 +102,11 @@ enum Glances {
         }
         return newest.values.sorted { ($0.provider, $0.label) < ($1.provider, $1.label) }.flatMap { account in
             (account.usage?.windows ?? []).map { window in
-                LimitGlance(
+                let safeName = LimitsFormat.safeAccountName(
+                    account.label, provider: account.provider, index: 0, total: 1)
+                return LimitGlance(
                     provider: account.provider,
-                    account: LimitsFormat.safeAccountName(account.label, provider: account.provider, index: 0, total: 1),
+                    account: safeName,
                     plan: account.usage?.tier ?? account.usage?.plan,
                     window: window.scope.map { "\(window.label) · \($0)" } ?? window.label,
                     used: window.usedPercent, resetsAt: window.resetsAt?.date,
