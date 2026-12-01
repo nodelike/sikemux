@@ -128,12 +128,19 @@ struct NamedMark: View {
     let size: CGFloat
 
     var body: some View {
-        if agent.chief {
+        switch AgentSource.resolve(
+            provider: agent.provider, chief: agent.chief, agentId: agent.id, name: agent.written)
+        {
+        case .sikemux:
             ChiefMark(size: size, color: accent)
-        } else if let face = agent.face, let art = BuddyArt.shared.art(face, state: .idle) {
-            BuddyFigure(art: art, state: .idle, moves: false, size: size)
-        } else {
-            AgentMark(provider: agent.provider, size: size)
+        case .trigger:
+            IconView(icon: Icons.timer, size: size * 0.85).foregroundStyle(accent).frame(width: size, height: size)
+        case .agent:
+            if let face = agent.face, let art = BuddyArt.shared.art(face, state: .idle) {
+                BuddyFigure(art: art, state: .idle, moves: false, size: size)
+            } else {
+                AgentMark(provider: agent.provider, size: size)
+            }
         }
     }
 }
@@ -220,5 +227,52 @@ struct AgentPill: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(agent.written)
+    }
+}
+
+struct SenderPill: View {
+    @Environment(\.palette) private var palette
+    @Environment(\.hostCore) private var core
+    @Environment(\.crew) private var crew
+    let agentId: String?
+    let provider: String
+    let name: String
+    var size: CGFloat = 12.5
+    @State private var failure: Failure?
+
+    private var handle: String { name.hasPrefix("@") ? name : "@\(name)" }
+
+    private var openableId: String? {
+        guard let agentId, !agentId.isEmpty else { return nil }
+        return AgentSource.resolve(provider: provider, agentId: agentId, name: name) == .agent ? agentId : nil
+    }
+
+    var body: some View {
+        let known = crew?.agent(agentId)
+        let resolvedProvider = provider.isEmpty ? (known?.provider ?? "") : provider
+        let chip = HStack(spacing: 5) {
+            AgentFaceView(
+                agentId: agentId, provider: resolvedProvider, name: name, chief: known?.chief == true, size: size + 1)
+            Text(handle).lineLimit(1)
+        }
+        .font(Theme.ui(size, .medium))
+        .foregroundStyle(palette.ink)
+        .padding(.leading, 4)
+        .padding(.trailing, 6)
+        .frame(height: size + 8)
+        .background(palette.active, in: RoundedRectangle(cornerRadius: Radius.control * 0.5))
+
+        if let targetId = openableId, !core.isEmpty {
+            Button {
+                Haptics.select()
+                AgentChat.open(core: core, agent: targetId) { failure = $0 }
+            } label: {
+                chip
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(handle)
+        } else {
+            chip.accessibilityLabel(handle)
+        }
     }
 }

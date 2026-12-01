@@ -306,6 +306,7 @@ private fun buildRowContext(
         session,
         header.provider,
         header.isChief,
+        header.watchOnly,
         header.face,
         header.crew,
         finding,
@@ -333,6 +334,10 @@ private fun buildRowContext(
             markWatched = session::markWatched,
             loadToolDetail = session::toolDetail,
             fileCache = fileCache,
+            canAct = !header.watchOnly,
+            onOverruleDecision = session::overruleDecision,
+            onUndoOverrule = session::undoOverrule,
+            onReopenCard = session::reopenCard,
         )
     }
 }

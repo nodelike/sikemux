@@ -30,13 +30,12 @@ private struct DecisionLineLayout: View {
             }
             .font(Theme.ui(13))
             if let quote, !quote.isEmpty {
-                Text(CallWords.quoted(quote)).font(Theme.ui(14)).foregroundStyle(palette.ink).lineLimit(2)
+                Text(CallWords.quoted(quote)).font(Theme.ui(14)).foregroundStyle(palette.ink)
             }
-            if let why { Text(why).font(Theme.ui(12.5)).foregroundStyle(palette.tertiary).lineLimit(2) }
+            if let why { Text(why).font(Theme.ui(12.5)).foregroundStyle(palette.tertiary) }
             if let refused { Text(refused).font(Theme.ui(12.5)).foregroundStyle(palette.danger) }
         }
-        .padding(.leading, 12)
-        .padding(.vertical, 10)
+        .padding(.vertical, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
@@ -89,7 +88,7 @@ struct OverruledLine: View {
     }
 
     var body: some View {
-        let undoes = context.acts && overruled.undone != true
+        let undoes = context.acts && overruled.undone != true && overruled.stoppedAuto != true
         DecisionLineLayout(
             icon: Icons.reply, head: overruled.undone == true ? CallWords.overruledUndone : CallWords.overruled,
             action: undoes ? CallWords.undo : nil, sending: sending, act: undo, quote: overruled.text, why: why,
@@ -187,7 +186,6 @@ struct RuleLine: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel([head, rule, tail].compactMap { $0 }.joined(separator: ", "))
         .font(Theme.ui(13))
-        .padding(.leading, 12)
         .padding(.vertical, 6)
         .frame(maxWidth: .infinity, alignment: .leading)
     }

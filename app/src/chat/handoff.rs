@@ -3,12 +3,11 @@
 use super::*;
 use sikemux_view::chat::{ContextHandoff, HandoffSide};
 
-use crate::theme::{SPACE_1, SPACE_3};
+use crate::theme::SPACE_1;
 
 pub(super) fn line(handoff: &ContextHandoff, looks: &Drawn, cx: &App) -> AnyElement {
     let rule = || div().flex_1().min_w(px(12.)).h(px(1.)).bg(looks.rule);
     notice_box(looks)
-        .pr(SPACE_3)
         .child(rule())
         .child(ui::icon(Icon::Swap, 12.).text_color(looks.quiet))
         .child(div().flex_none().child(t!("Context handoff")))

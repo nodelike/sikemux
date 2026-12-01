@@ -182,7 +182,13 @@ internal fun LiveQueuedSection(
                 if (letter.trigger != null) {
                     BrandMark(vector = PhoneIcons.Timer, size = 15.dp, tint = palette.inkDim)
                 } else {
-                    AgentMarkIcon(provider = letter.cli, chief = false, sizeDp = 16f)
+                    AgentMarkIcon(
+                        provider = letter.cli,
+                        chief = false,
+                        sizeDp = 16f,
+                        agentId = letter.agentId,
+                        name = letter.name,
+                    )
                 }
             },
             end = {},

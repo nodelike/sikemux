@@ -24,6 +24,7 @@ struct RowLook: Equatable {
     /// The messages before and after this one are the person's own too, so they stack together.
     var followsOwn = false
     var followedByOwn = false
+    var followsTeamLetter = false
 }
 
 struct RowEntry: Equatable {

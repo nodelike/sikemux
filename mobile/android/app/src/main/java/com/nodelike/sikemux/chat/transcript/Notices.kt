@@ -27,7 +27,6 @@ import com.nodelike.sikemux.core.MoveReason
 import com.nodelike.sikemux.core.NoticeSeverity
 import com.nodelike.sikemux.core.NoticeState
 import com.nodelike.sikemux.core.TaskNotice
-import com.nodelike.sikemux.core.TeamLine
 import com.nodelike.sikemux.design.AgentBuddyMark
 import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.BuddyFace
@@ -37,7 +36,6 @@ import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.design.mixedWith
 import com.nodelike.sikemux.haptics.Haptics
-import kotlin.math.roundToInt
 
 @Composable
 fun WorkSummaryRow(
@@ -85,92 +83,14 @@ fun WorkSummaryRow(
 }
 
 @Composable
-fun TeamFoldLineRow(
-    line: TeamLine,
-    open: Boolean,
-    all: Boolean,
-    onToggle: () -> Unit,
-    onShowAll: () -> Unit,
-    modifier: Modifier = Modifier,
-    crew: TranscriptCrew = TranscriptCrew.Empty,
-) {
-    val palette = SikemuxTheme.palette
-    val typography = SikemuxTheme.typography
-    val countLabel = if (line.messages == 1L) "1 message" else "${line.messages} messages"
-    val said = line.latest?.let { "${ChatWords.formatHandle(it.name)}: ${it.text}" }.orEmpty()
-    Column(modifier = modifier.fillMaxWidth().padding(top = 6.dp, bottom = 2.dp)) {
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            modifier =
-                Modifier
-                    .fillMaxWidth()
-                    .height(28.dp)
-                    .clickable {
-                        Haptics.treeFold(!open)
-                        onToggle()
-                    },
-        ) {
-            BrandMark(
-                vector = PhoneIcons.Chevron,
-                size = 10.dp,
-                tint = palette.inkDim,
-                modifier = Modifier.rotate(if (open) 90f else 0f),
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically) {
-                line.agents.forEach { agent ->
-                    val known = crew.agent(agent.agentId)
-                    AgentMarkIcon(
-                        provider = agent.cli,
-                        chief = known?.chief == true,
-                        sizeDp = 15f,
-                        face = known?.face,
-                    )
-                }
-                if (line.more > 0L) {
-                    Text(text = "+${line.more}", style = typography.ui(11f), color = palette.inkDim)
-                }
-            }
-            Text(text = countLabel, style = typography.ui(12.5f, FontWeight.SemiBold), color = palette.ink)
-            Text(
-                text = said,
-                style = typography.ui(12.5f),
-                color = palette.inkDim,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-            line.took?.let { tookMs ->
-                Text(text = formatRunTook(tookMs), style = typography.ui(12f), color = palette.inkDim)
-            }
-        }
-        if (open && !all && line.earlier > 0L) {
-            Text(
-                text = "Show ${line.earlier} earlier",
-                style = typography.ui(12f),
-                color = palette.inkDim,
-                modifier =
-                    Modifier
-                        .padding(start = 18.dp, top = 4.dp)
-                        .clickable(onClick = onShowAll),
-            )
-        }
-    }
-}
-
-private fun formatRunTook(ms: Long): String {
-    if (ms < 60_000L) return ChatWords.duration(ms.toDouble())
-    val mins = (ms / 60_000.0).roundToInt()
-    return if (mins < 60) "${mins}m" else "${mins / 60}h ${mins % 60}m"
-}
-
-@Composable
 fun AgentMarkIcon(
     provider: String,
     chief: Boolean,
     sizeDp: Float,
     modifier: Modifier = Modifier,
     face: AgentFace? = null,
+    agentId: String? = null,
+    name: String? = null,
     state: BuddyState = BuddyState.Idle,
     moves: Boolean = false,
 ) {
@@ -180,6 +100,8 @@ fun AgentMarkIcon(
         face = buddy,
         modifier = modifier,
         chief = chief,
+        agentId = agentId,
+        name = name,
         state = state,
         moves = moves,
         size = sizeDp.dp,
@@ -208,7 +130,7 @@ fun TaskNoticeRow(
             Modifier
                 .fillMaxWidth()
                 .then(if (summary != null) Modifier.clickable(onClick = onToggle) else Modifier)
-                .padding(start = 12.dp, top = 4.dp, bottom = 4.dp),
+                .padding(vertical = 4.dp),
     ) {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
             BrandMark(
@@ -240,7 +162,24 @@ fun TaskNoticeRow(
 }
 
 @Composable
-fun AgentNoticeRow(notice: AgentNotice) {
+fun AgentNoticeRow(
+    notice: AgentNotice,
+    ctx: TranscriptRowContext,
+) {
+    when {
+        notice.goal != null -> GoalMarkerRow(notice = notice, goal = notice.goal)
+        notice.overruled != null -> OverruledDecisionRow(overruled = notice.overruled, ctx = ctx)
+        notice.decided != null -> AgentDecidedRow(decided = notice.decided, ctx = ctx)
+        notice.week != null -> ChiefWeekRow(week = notice.week)
+        notice.ruleChange != null -> RuleChangeRow(line = notice.ruleChange)
+        notice.rule != null -> KeptRuleRow(rule = notice.rule)
+        notice.closedCard != null -> ClosedCardRow(closed = notice.closedCard, ctx = ctx)
+        else -> GenericAgentNoticeRow(notice)
+    }
+}
+
+@Composable
+private fun GenericAgentNoticeRow(notice: AgentNotice) {
     val palette = SikemuxTheme.palette
     val typography = SikemuxTheme.typography
     val tint =
@@ -252,7 +191,7 @@ fun AgentNoticeRow(notice: AgentNotice) {
     Row(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
-        modifier = Modifier.fillMaxWidth().padding(start = 12.dp, top = 4.dp, bottom = 4.dp),
+        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
     ) {
         BrandMark(
             vector = if (notice.severity == NoticeSeverity.INFO) PhoneIcons.Inbox else PhoneIcons.Warning,
@@ -284,7 +223,7 @@ fun AccountMoveRow(move: AccountMove) {
     Row(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
-        modifier = Modifier.fillMaxWidth().padding(start = 12.dp, top = 4.dp, bottom = 4.dp),
+        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
     ) {
         BrandMark(vector = PhoneIcons.User, size = 12.dp, tint = palette.inkDim)
         Text(text = "Moved to", style = typography.ui(12.5f), color = palette.inkDim)

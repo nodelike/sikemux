@@ -68,6 +68,7 @@ struct Transcript<Footer: View>: View {
         order.reserveCapacity(messages.count)
         var entries: [String: RowEntry] = [:]
         entries.reserveCapacity(messages.count)
+        var prevWasTeamLetter = false
         for (index, message) in messages.enumerated() {
             let run = runs[message.id]
             let fold = ShownRows.fold(message, { folds.isOpen(Folds.work($0), false) }, run)
@@ -88,6 +89,14 @@ struct Transcript<Footer: View>: View {
             if message.plainlySent {
                 look.followsOwn = index > 0 && messages[index - 1].plainlySent
                 look.followedByOwn = index + 1 < messages.count && messages[index + 1].plainlySent
+            }
+            let hasPlainLetter =
+                !fold.hidden && (message.letters?.contains { $0.kind != .answer && $0.trigger == nil } ?? false)
+            if hasPlainLetter {
+                look.followsTeamLetter = prevWasTeamLetter
+                prevWasTeamLetter = true
+            } else if !fold.hidden {
+                prevWasTeamLetter = false
             }
             self.look(message, &look)
             order.append(message.id)

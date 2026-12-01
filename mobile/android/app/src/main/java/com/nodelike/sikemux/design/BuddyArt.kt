@@ -261,12 +261,39 @@ fun BuddyFigure(
     }
 }
 
+enum class AgentSourceKind {
+    Sikemux,
+    Trigger,
+    Agent,
+}
+
+fun resolveAgentSource(
+    provider: String,
+    chief: Boolean = false,
+    agentId: String? = null,
+    name: String? = null,
+): AgentSourceKind {
+    if (chief) return AgentSourceKind.Sikemux
+    val normalizedProvider = provider.trim().lowercase(Locale.US)
+    val normalizedId = agentId?.trim()?.lowercase(Locale.US).orEmpty()
+    val normalizedName = name?.trim()?.trimStart('@')?.lowercase(Locale.US).orEmpty()
+    return when {
+        normalizedProvider == "sikemux" || normalizedId == "sikemux" || normalizedName == "sikemux" ->
+            AgentSourceKind.Sikemux
+        normalizedProvider == "trigger" || normalizedId == "trigger" ->
+            AgentSourceKind.Trigger
+        else -> AgentSourceKind.Agent
+    }
+}
+
 @Composable
 fun AgentBuddyMark(
     provider: String,
     face: BuddyFace?,
     modifier: Modifier = Modifier,
     chief: Boolean = false,
+    agentId: String? = null,
+    name: String? = null,
     state: BuddyState = BuddyState.Idle,
     moves: Boolean = false,
     faded: Boolean = false,
@@ -275,11 +302,20 @@ fun AgentBuddyMark(
 ) {
     val palette = SikemuxTheme.palette
     val contentModifier = if (faded) modifier.alpha(0.55f) else modifier
-    if (chief) {
-        Box(contentAlignment = Alignment.Center, modifier = contentModifier.size(size)) {
-            SikemuxMark(size = size * 0.9f, tint = palette.accent)
+    when (resolveAgentSource(provider = provider, chief = chief, agentId = agentId, name = name)) {
+        AgentSourceKind.Sikemux -> {
+            Box(contentAlignment = Alignment.Center, modifier = contentModifier.size(size)) {
+                SikemuxMark(size = size * 0.9f, tint = palette.accent)
+            }
+            return
         }
-        return
+        AgentSourceKind.Trigger -> {
+            Box(contentAlignment = Alignment.Center, modifier = contentModifier.size(size)) {
+                BrandMark(vector = PhoneIcons.Timer, size = logoSize * 0.85f, tint = palette.cmd)
+            }
+            return
+        }
+        AgentSourceKind.Agent -> Unit
     }
     if (face != null) {
         val hasArt = remember(face, state) { BuddyArt.drawing(face, state) != null }

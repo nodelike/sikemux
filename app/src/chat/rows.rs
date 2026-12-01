@@ -1624,7 +1624,6 @@ fn week_count(week: &ChiefWeek, looks: &Drawn) -> AnyElement {
 pub(super) fn notice_box(looks: &Drawn) -> Div {
     div()
         .min_h(px(26.))
-        .pl(SPACE_3)
         .flex()
         .items_center()
         .gap(SPACE_2)

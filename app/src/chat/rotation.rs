@@ -117,7 +117,6 @@ fn brief(rotation: &SessionRotation, looks: &Drawn, cx: &App) -> AnyElement {
             .into_any_element(),
     };
     div()
-        .ml(SPACE_3)
         .mt(SPACE_1)
         .mb(SPACE_2)
         .px(SPACE_3)

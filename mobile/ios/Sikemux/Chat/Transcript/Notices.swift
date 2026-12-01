@@ -6,9 +6,7 @@ struct NoticeLine<Content: View>: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) { content }
-            .padding(.vertical, 4)
-            .padding(.leading, 12)
-            .padding(.vertical, 2)
+            .padding(.vertical, 6)
             .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
@@ -575,62 +573,77 @@ struct FiredTrigger: View {
         let shown = context.folds.isOpen("\(id)/fired", false)
         let open = context.folds.isOpen("\(id)/request", false)
         VStack(alignment: .leading, spacing: 0) {
-            From(at: at, bubbled: shown) {
-                Button {
+            Button {
+                Haptics.select()
+                withAnimation(.easeOut(duration: 0.16)) {
                     context.folds.set("\(id)/fired", !shown)
-                } label: {
-                    HStack(spacing: 6) {
-                        IconView(icon: Icons.chevron, size: 10).foregroundStyle(palette.inkFaint).rotationEffect(
-                            .degrees(shown ? 90 : 0))
-                        IconView(icon: Icons.timer, size: 13).foregroundStyle(palette.cmd)
-                        Text(fired.title).font(Theme.ui(12.5, .semibold)).foregroundStyle(palette.ink).lineLimit(1)
-                    }
-                    .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(fired.title)
-                .accessibilityValue(shown ? "expanded" : "collapsed")
-            } content: {
-                Text(fired.prompt).sentWords(palette).textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
+            } label: {
+                HStack(spacing: 6) {
+                    IconView(icon: Icons.chevron, size: 10).foregroundStyle(palette.inkFaint).rotationEffect(
+                        .degrees(shown ? 90 : 0))
+                    IconView(icon: Icons.timer, size: 13).foregroundStyle(palette.cmd)
+                    Text(fired.title).font(Theme.ui(12.5, .semibold)).foregroundStyle(palette.ink).lineLimit(1)
+                    Spacer(minLength: 0)
+                    if let at {
+                        Text(ChatWords.clock(at)).font(Theme.ui(11.5)).monospacedDigit()
+                            .foregroundStyle(palette.inkFaint)
+                    }
+                }
+                .frame(minHeight: 24)
+                .contentShape(Rectangle())
             }
-            if shown, let request = fired.request {
-                Button {
-                    context.folds.set("\(id)/request", !open)
-                } label: {
-                    HStack(spacing: 6) {
-                        IconView(icon: Icons.chevron, size: 10).foregroundStyle(palette.inkFaint).rotationEffect(
-                            .degrees(open ? 90 : 0))
-                        Text(Self.summary(request)).font(Theme.mono(11)).foregroundStyle(palette.inkFaint).lineLimit(1)
-                    }
-                    .padding(.vertical, 4).padding(.horizontal, 8)
-                }
-                .buttonStyle(.plain)
-                .padding(.top, 6)
-                .accessibilityLabel("The request that fired it: \(Self.summary(request))")
-                if open {
-                    VStack(alignment: .leading, spacing: 8) {
-                        VStack(alignment: .leading, spacing: 0) {
-                            ForEach(request.headers, id: \.name) { header in
-                                Text("\(Text(header.name).foregroundStyle(palette.inkFaint)) \(header.value)")
-                                    .font(Theme.mono(11)).foregroundStyle(palette.ink).textSelection(.enabled)
+            .buttonStyle(.plain)
+            .accessibilityLabel(fired.title)
+            .accessibilityValue(shown ? "expanded" : "collapsed")
+            if shown {
+                LetterFrame {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(fired.prompt).sentWords(palette).textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if let request = fired.request {
+                            Button {
+                                context.folds.set("\(id)/request", !open)
+                            } label: {
+                                HStack(spacing: 6) {
+                                    IconView(icon: Icons.chevron, size: 10).foregroundStyle(palette.inkFaint)
+                                        .rotationEffect(.degrees(open ? 90 : 0))
+                                    Text(Self.summary(request)).font(Theme.mono(11)).foregroundStyle(palette.inkFaint)
+                                        .lineLimit(1)
+                                }
+                                .padding(.vertical, 4)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("The request that fired it: \(Self.summary(request))")
+                            if open {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    VStack(alignment: .leading, spacing: 0) {
+                                        ForEach(request.headers, id: \.name) { header in
+                                            Text(
+                                                "\(Text(header.name).foregroundStyle(palette.inkFaint)) \(header.value)"
+                                            )
+                                            .font(Theme.mono(11)).foregroundStyle(palette.ink)
+                                            .textSelection(.enabled)
+                                        }
+                                    }
+                                    if let tree = request.bodyTree {
+                                        LongText(
+                                            id: "\(id)/request/body", text: request.body, md: tree, live: false,
+                                            style: .prose(palette))
+                                    }
+                                }
+                                .padding(10)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(RoundedRectangle(cornerRadius: 8).fill(palette.raised))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 8).strokeBorder(
+                                        palette.border, lineWidth: 1 / scale)
+                                )
                             }
                         }
-                        if let tree = request.bodyTree {
-                            LongText(
-                                id: "\(id)/request/body", text: request.body, md: tree, live: false,
-                                style: .prose(palette))
-                        }
                     }
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(RoundedRectangle(cornerRadius: 8).fill(palette.raised))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8).strokeBorder(
-                            palette.border, lineWidth: 1 / scale)
-                    )
-                    .padding(.top, 4)
                 }
+                .padding(.top, 4)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)

@@ -1,5 +1,11 @@
 package com.nodelike.sikemux.chat.transcript
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -10,22 +16,17 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -45,6 +46,7 @@ internal fun LettersMessageRow(
     message: ChatMessage,
     letters: List<AgentLetter>,
     strip: MessageStrip?,
+    followsTeamLetter: Boolean,
     ctx: TranscriptRowContext,
     callbacks: MessageRowCallbacks,
 ) {
@@ -59,9 +61,10 @@ internal fun LettersMessageRow(
             MarkdownCallbacks(callbacks.onOpenUrl, callbacks.onOpenAgent, callbacks.onOpenHostImage)
         }
     val crew = remember(ctx.crew, message.named) { ctx.crew.naming(message.named.orEmpty()) }
+    var prevWasMessage = followsTeamLetter
 
     Column(
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
         modifier =
             Modifier
                 .fillMaxWidth()
@@ -69,11 +72,12 @@ internal fun LettersMessageRow(
                     Haptics.tabSwitch()
                     callbacks.onTapMessage(message)
                 }
-                .padding(top = 14.dp, bottom = 6.dp),
+                .padding(top = if (followsTeamLetter) 6.dp else 10.dp, bottom = 6.dp),
     ) {
         groups.forEach { group ->
             when (group) {
                 is LetterGroup.Answers -> {
+                    prevWasMessage = false
                     val first = group.answers.firstOrNull() ?: return@forEach
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
                         if (first.agentId != ctx.agentId) {
@@ -123,6 +127,7 @@ internal fun LettersMessageRow(
                     val letter = group.letter
                     val trigger = letter.trigger
                     if (trigger != null) {
+                        prevWasMessage = false
                         val foldKey = "${message.id}/letter/${group.at}/fired"
                         val open = ctx.isFoldOpen(foldKey, false)
                         FiredTriggerRow(
@@ -132,43 +137,34 @@ internal fun LettersMessageRow(
                             onToggle = { ctx.setFold(foldKey, !open) },
                         )
                     } else {
-                        Column(
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                            modifier = Modifier.fillMaxWidth(0.86f),
-                        ) {
-                            Row(
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
+                        val separated = prevWasMessage
+                        prevWasMessage = true
+                        LetterFrame(separated = separated) {
+                            Column(
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = Modifier.fillMaxWidth(),
                             ) {
-                                val sender = crew.agent(letter.agentId)
-                                AgentMarkIcon(
-                                    provider = letter.cli,
-                                    chief = sender?.chief == true,
-                                    sizeDp = 16f,
-                                    face = sender?.face,
-                                )
-                                Text(
-                                    text = ChatWords.formatHandle(letter.name),
-                                    style = typography.ui(12.5f, FontWeight.SemiBold),
-                                    color = palette.ink,
-                                )
-                                Spacer(modifier = Modifier.weight(1f))
-                                message.sentAt?.let {
-                                    Text(
-                                        text = ChatWords.clock(it),
-                                        style = typography.ui(11.5f),
-                                        color = palette.inkFaint,
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.fillMaxWidth().heightIn(min = 22.dp),
+                                ) {
+                                    LetterSenderPill(
+                                        agentId = letter.agentId,
+                                        provider = letter.cli,
+                                        name = letter.name,
+                                        crew = crew,
+                                        onOpenAgent = callbacks.onOpenAgent,
                                     )
+                                    Spacer(modifier = Modifier.weight(1f))
+                                    message.sentAt?.let {
+                                        Text(
+                                            text = ChatWords.clock(it),
+                                            style = typography.ui(11.5f),
+                                            color = palette.inkFaint,
+                                        )
+                                    }
                                 }
-                            }
-                            Box(
-                                modifier =
-                                    Modifier
-                                        .clip(theirShape)
-                                        .background(palette.composer)
-                                        .border(1.dp, palette.border.copy(alpha = 0.8f), theirShape)
-                                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                            ) {
                                 MarkdownRenderer(
                                     blocks = letter.tree?.blocks ?: plainBlocks(letter.text),
                                     style = ProseStyle(sizeSp = 14f, lineHeightSp = 22f, color = palette.ink),
@@ -199,12 +195,18 @@ private fun FiredTriggerRow(
 ) {
     val palette = SikemuxTheme.palette
     val typography = SikemuxTheme.typography
-    val shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp, bottomStart = 6.dp, bottomEnd = 16.dp)
-    Column(verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth(0.86f)) {
+    Column(modifier = Modifier.fillMaxWidth()) {
         Row(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.clickable(onClick = onToggle),
+            modifier =
+                Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 22.dp)
+                    .clickable {
+                        Haptics.treeFold(!open)
+                        onToggle()
+                    },
         ) {
             BrandMark(
                 vector = PhoneIcons.Chevron,
@@ -218,19 +220,17 @@ private fun FiredTriggerRow(
                 style = typography.ui(12.5f, FontWeight.SemiBold),
                 color = palette.ink,
                 maxLines = 1,
-                modifier = Modifier.weight(1f, fill = false),
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
             )
             atMs?.let { Text(text = ChatWords.clock(it), style = typography.ui(11.5f), color = palette.inkFaint) }
         }
-        if (open) {
-            Box(
-                modifier =
-                    Modifier
-                        .clip(shape)
-                        .background(palette.composer)
-                        .border(1.dp, palette.border.copy(alpha = 0.8f), shape)
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
-            ) {
+        AnimatedVisibility(
+            visible = open,
+            enter = expandVertically(tween(150)) + fadeIn(tween(120)),
+            exit = shrinkVertically(tween(120)) + fadeOut(tween(100)),
+        ) {
+            LetterFrame(modifier = Modifier.padding(top = 4.dp)) {
                 Text(text = trigger.prompt, style = typography.ui(14f), color = palette.ink)
             }
         }
@@ -249,7 +249,6 @@ internal fun SentInterAgentLine(
 ) {
     val palette = SikemuxTheme.palette
     val typography = SikemuxTheme.typography
-    val bubbleShape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp, bottomStart = 6.dp, bottomEnd = 16.dp)
     Column(modifier = Modifier.fillMaxWidth().padding(top = 6.dp, bottom = 2.dp)) {
         Row(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -290,17 +289,12 @@ internal fun SentInterAgentLine(
                 )
             }
         }
-        if (open) {
-            Box(
-                modifier =
-                    Modifier
-                        .padding(top = 6.dp)
-                        .fillMaxWidth(0.86f)
-                        .clip(bubbleShape)
-                        .background(palette.composer)
-                        .border(1.dp, palette.border.copy(alpha = 0.8f), bubbleShape)
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
-            ) {
+        AnimatedVisibility(
+            visible = open,
+            enter = expandVertically(tween(150)) + fadeIn(tween(120)),
+            exit = shrinkVertically(tween(120)) + fadeOut(tween(100)),
+        ) {
+            LetterFrame(modifier = Modifier.padding(top = 6.dp)) {
                 MarkdownRenderer(
                     blocks = sent.blocks,
                     style = ProseStyle(sizeSp = 14f, lineHeightSp = 22f, color = palette.ink),
@@ -308,66 +302,6 @@ internal fun SentInterAgentLine(
                     callbacks = mdCallbacks,
                 )
             }
-        }
-    }
-}
-
-@Composable
-internal fun MessageActionStrip(
-    strip: MessageStrip,
-    mine: Boolean,
-    onEdit: (() -> Unit)? = null,
-) {
-    val palette = SikemuxTheme.palette
-    val typography = SikemuxTheme.typography
-    val context = LocalContext.current
-    var copied by remember(strip.text) { mutableStateOf(false) }
-
-    Row(
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        modifier = Modifier.fillMaxWidth().height(26.dp).padding(top = 6.dp),
-    ) {
-        if (mine) Spacer(modifier = Modifier.weight(1f))
-        Box(
-            contentAlignment = Alignment.Center,
-            modifier =
-                Modifier
-                    .size(24.dp)
-                    .clip(RoundedCornerShape(7.dp))
-                    .clickable {
-                        copyToClipboard(context, strip.text, label = "Message")
-                        Haptics.copy()
-                        copied = true
-                    },
-        ) {
-            BrandMark(
-                vector = if (copied) PhoneIcons.Check else PhoneIcons.Copy,
-                size = 14.dp,
-                tint = if (copied) palette.live else palette.inkFaint,
-            )
-        }
-        if (onEdit != null) {
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier.size(24.dp).clip(RoundedCornerShape(7.dp)).clickable(onClick = onEdit),
-            ) {
-                BrandMark(vector = PhoneIcons.Pencil, size = 14.dp, tint = palette.inkFaint)
-            }
-        }
-        strip.at?.let { at ->
-            val label =
-                strip.took?.let { "${ChatWords.sent(at)} · took ${ChatWords.duration(it.toDouble())}" }
-                    ?: ChatWords.sent(at)
-            Text(text = label, style = typography.ui(11f), color = palette.inkDim)
-        }
-        if (!mine && strip.rate != null) {
-            Spacer(modifier = Modifier.weight(1f))
-            Text(
-                text = ChatWords.rate(strip.rate),
-                style = typography.mono(11f).copy(fontStyle = FontStyle.Italic),
-                color = palette.inkDim,
-            )
         }
     }
 }

@@ -53,6 +53,7 @@ data class RowLook(
     val teamId: String? = null,
     val teamOpen: Boolean = false,
     val teamAll: Boolean = false,
+    val followsTeamLetter: Boolean = false,
     val followsOwn: Boolean = false,
     val followedByOwn: Boolean = false,
     val strip: MessageStrip? = null,
@@ -158,25 +159,64 @@ object ShownRows {
             val fold = fold(message, { isOpen(FoldKeys.work(it), false) }, run)
             if (fold.hidden && fold.summary == null && run?.head == null) continue
             val baseLook =
-                RowLook(
-                    live = message.id == liveId,
-                    kept = fold.kept,
-                    hidden = fold.hidden,
-                    summary = fold.summary,
-                    workOpen = fold.summary?.let { isOpen(FoldKeys.work(it.id), false) } == true,
-                    team = run?.head,
-                    teamId = run?.id,
-                    teamOpen = run?.head?.let { isOpen(FoldKeys.team(run.id), false) } == true,
-                    teamAll = run?.head?.let { isOpen(FoldKeys.teamAll(run.id), false) } == true,
-                    followsOwn = message.plainlySent && index > 0 && messages[index - 1].plainlySent,
-                    followedByOwn =
-                        message.plainlySent && index + 1 < messages.size && messages[index + 1].plainlySent,
+                entryLook(
+                    messages = messages,
+                    index = index,
+                    liveId = liveId,
+                    run = run,
+                    fold = fold,
+                    runs = runs,
+                    isOpen = isOpen,
                 )
             out.add(ShownRowEntry(message = message, look = decorate(message, baseLook)))
         }
         return out
     }
+
+    private fun entryLook(
+        messages: List<ChatMessage>,
+        index: Int,
+        liveId: String?,
+        run: TeamRowState?,
+        fold: RowFoldState,
+        runs: Map<String, TeamRowState>,
+        isOpen: (String, Boolean) -> Boolean,
+    ): RowLook {
+        val message = messages[index]
+        val prev = messages.getOrNull(index - 1)
+        val next = messages.getOrNull(index + 1)
+        val teamHead = run?.head
+        return RowLook(
+            live = message.id == liveId,
+            kept = fold.kept,
+            hidden = fold.hidden,
+            summary = fold.summary,
+            workOpen = fold.summary?.let { isOpen(FoldKeys.work(it.id), false) } == true,
+            team = teamHead,
+            teamId = run?.id,
+            teamOpen = teamHead != null && isOpen(FoldKeys.team(run.id), false),
+            teamAll = teamHead != null && isOpen(FoldKeys.teamAll(run.id), false),
+            followsTeamLetter = followsPlainTeamLetter(prev, run, fold, runs, isOpen),
+            followsOwn = message.plainlySent && prev?.plainlySent == true,
+            followedByOwn = message.plainlySent && next?.plainlySent == true,
+        )
+    }
+
+    private fun followsPlainTeamLetter(
+        prev: ChatMessage?,
+        run: TeamRowState?,
+        fold: RowFoldState,
+        runs: Map<String, TeamRowState>,
+        isOpen: (String, Boolean) -> Boolean,
+    ): Boolean {
+        if (prev == null || run == null) return false
+        if (run.head != null || fold.hidden || !prev.hasPlainLetter()) return false
+        return !fold(prev, { id -> isOpen(FoldKeys.work(id), false) }, runs[prev.id]).hidden
+    }
 }
+
+internal fun ChatMessage.hasPlainLetter(): Boolean =
+    letters?.any { it.kind != LetterKind.ANSWER && it.trigger == null } == true
 
 object StripHelper {
     fun owner(
