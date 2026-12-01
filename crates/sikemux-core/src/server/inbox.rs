@@ -1799,8 +1799,8 @@ fn in_teams_ranked(agents: Vec<AgentShown>, leads: &HashMap<String, String>) -> 
             (activity_at(agent), agent.agent_id.as_str())
         });
         (
-            urgency,
             std::cmp::Reverse(latest),
+            urgency,
             std::cmp::Reverse(own_activity),
             id,
         )
@@ -2271,7 +2271,7 @@ mod tests {
     }
 
     #[test]
-    fn in_teams_ranked_sorts_globally_by_tree_urgency_and_recency() {
+    fn in_teams_ranked_sorts_globally_by_tree_recency_with_urgency_tiebreak() {
         let mut idle_old = agent_shown(
             "a-idle-sike".into(),
             "claude".into(),
@@ -2281,14 +2281,14 @@ mod tests {
         idle_old.project = Some("sikemux".into());
         idle_old.active_at = Some(500);
 
-        let mut blocked_other = agent_shown(
+        let mut blocked_stale = agent_shown(
             "a-blocked-miq".into(),
             "claude".into(),
             "Blocked marketingiq".into(),
             AgentStatus::Blocked,
         );
-        blocked_other.project = Some("marketingiq".into());
-        blocked_other.active_at = Some(100);
+        blocked_stale.project = Some("marketingiq".into());
+        blocked_stale.active_at = Some(100);
 
         let mut parent_idle = agent_shown(
             "a-parent".into(),
@@ -2327,7 +2327,7 @@ mod tests {
                 parent_idle,
                 child_idle,
                 child_working,
-                blocked_other,
+                blocked_stale,
             ],
             &leads,
         );
@@ -2338,12 +2338,49 @@ mod tests {
         assert_eq!(
             ids,
             vec![
-                "a-blocked-miq",
                 "a-parent",
                 "a-child-working",
                 "a-child-idle",
                 "a-idle-sike",
+                "a-blocked-miq",
             ]
         );
+    }
+
+    #[test]
+    fn in_teams_ranked_puts_just_messaged_working_chat_above_stale_open_asks() {
+        let mut chief_miq = agent_shown(
+            "c-miq".into(),
+            "claude".into(),
+            "@Chief marketingiq".into(),
+            AgentStatus::Blocked,
+        );
+        chief_miq.project = Some("marketingiq".into());
+        chief_miq.active_at = Some(2_000);
+
+        let mut bakugo = agent_shown(
+            "a-bakugo".into(),
+            "claude".into(),
+            "Storage cleanup".into(),
+            AgentStatus::Blocked,
+        );
+        bakugo.project = Some("sikemux".into());
+        bakugo.active_at = Some(1_000);
+
+        let mut chief_sikemux = agent_shown(
+            "c-sikemux".into(),
+            "claude".into(),
+            "@Chief sikemux".into(),
+            AgentStatus::Working,
+        );
+        chief_sikemux.project = Some("sikemux".into());
+        chief_sikemux.active_at = Some(10_000);
+
+        let ordered = in_teams_ranked(vec![chief_miq, bakugo, chief_sikemux], &HashMap::new());
+        let ids: Vec<&str> = ordered
+            .iter()
+            .map(|agent| agent.agent_id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["c-sikemux", "c-miq", "a-bakugo"]);
     }
 }

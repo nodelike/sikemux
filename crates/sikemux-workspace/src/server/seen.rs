@@ -204,10 +204,10 @@ impl Seen {
 
     /// The person wrote to the agent themselves.
     pub fn person_wrote(&self, agent_id: &str) {
-        self.state
-            .locked()
-            .person_at
-            .insert(agent_id.to_owned(), epoch_ms());
+        let mut state = self.state.locked();
+        let now = epoch_ms();
+        state.person_at.insert(agent_id.to_owned(), now);
+        state.active_at.insert(agent_id.to_owned(), now);
     }
 
     pub fn person_at(&self, agent_id: &str) -> Option<u64> {
@@ -293,6 +293,10 @@ mod tests {
         seen.used_tool("a");
         assert!(seen.active_at("a").is_some_and(|at| at > 1));
         assert!(seen.tool_at("a").is_some_and(|at| at > 1));
+        long_ago(&seen);
+        seen.person_wrote("a");
+        assert!(seen.active_at("a").is_some_and(|at| at > 1));
+        assert!(seen.person_at("a").is_some_and(|at| at > 1));
         assert_eq!(seen.active_at("b"), None);
     }
 

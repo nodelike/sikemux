@@ -352,7 +352,7 @@ fn merged(lists: Vec<Vec<AgentRow>>) -> Vec<AgentRow> {
                 let activity = team.iter().map(AgentRow::activity_at).max().unwrap_or(0);
                 Some((at, urgency, activity))
             })
-            .min_by_key(|&(at, urgency, activity)| (urgency, std::cmp::Reverse(activity), at))
+            .min_by_key(|&(at, urgency, activity)| (std::cmp::Reverse(activity), urgency, at))
             .map(|(at, _, _)| at);
         let Some(at) = next else {
             return rows;

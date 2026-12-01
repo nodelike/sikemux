@@ -575,10 +575,7 @@ struct UnifiedHome: View {
         }
 
         struct RankedEntry {
-            let urgency: Int
-            let activity: Int
-            let emptyChief: Bool
-            let seq: Int
+            let rank: AgentTree.TeamRank
             let team: UnifiedTeam
         }
 
@@ -602,8 +599,10 @@ struct UnifiedHome: View {
                 id: group.key, host: primary.host, project: primary.project, chief: chief, items: sortedLed)
             rankedEntries.append(
                 RankedEntry(
-                    urgency: urgency, activity: activity, emptyChief: chief == nil && sortedLed.isEmpty,
-                    seq: seq, team: team))
+                    rank: AgentTree.TeamRank(
+                        activity: activity, emptyChief: chief == nil && sortedLed.isEmpty,
+                        urgency: urgency, seq: seq),
+                    team: team))
             seq += 1
         }
 
@@ -616,17 +615,14 @@ struct UnifiedHome: View {
                 host: nil, project: nil, chief: nil, items: subtree.items)
             rankedEntries.append(
                 RankedEntry(
-                    urgency: subtree.rollup.urgency, activity: subtree.rollup.activity, emptyChief: false,
-                    seq: seq, team: team))
+                    rank: AgentTree.TeamRank(
+                        activity: subtree.rollup.activity, emptyChief: false,
+                        urgency: subtree.rollup.urgency, seq: seq),
+                    team: team))
             seq += 1
         }
 
-        rankedEntries.sort { lhs, rhs in
-            if lhs.urgency != rhs.urgency { return lhs.urgency < rhs.urgency }
-            if lhs.activity != rhs.activity { return lhs.activity > rhs.activity }
-            if lhs.emptyChief != rhs.emptyChief { return !lhs.emptyChief && rhs.emptyChief }
-            return lhs.seq < rhs.seq
-        }
+        rankedEntries.sort { $0.rank < $1.rank }
         let teams = rankedEntries.map(\.team)
 
         var distinctProjects = Set(foldedGroups.map(\.key))

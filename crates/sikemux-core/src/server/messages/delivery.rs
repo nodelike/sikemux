@@ -515,6 +515,7 @@ pub(crate) fn person_wrote(core: &Core, agent_id: &str) {
     core.inbox().may_start(agent_id);
     core.harness().questions.steered(agent_id);
     let_go(core, agent_id);
+    core.changed(What::View);
 }
 
 /// Someone wrote to the agent, so it may take turns of its own again, and what waited goes on.

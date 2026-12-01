@@ -121,9 +121,9 @@ internal fun buildGlobalTeams(
     }
     return entries
         .sortedWith(
-            compareBy<RankedTeamEntry> { it.urgency }
-                .thenByDescending { it.activity }
+            compareByDescending<RankedTeamEntry> { it.activity }
                 .thenBy { it.emptyChief }
+                .thenBy { it.urgency }
                 .thenBy { it.seq },
         )
         .map { it.team }
@@ -175,8 +175,8 @@ private fun subtreeIndexComparator(
     items: List<UnifiedItem>,
     rollups: Array<TreeRollup>,
 ): Comparator<Int> =
-    compareBy<Int> { rollups[it].urgency }
-        .thenByDescending { rollups[it].activity }
+    compareByDescending<Int> { rollups[it].activity }
+        .thenBy { rollups[it].urgency }
         .thenByDescending { items[it].activityAt() }
         .thenBy { items[it].id }
 

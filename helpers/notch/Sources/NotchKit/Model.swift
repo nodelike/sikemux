@@ -291,8 +291,8 @@ extension DeviceView {
         func comesBefore(_ lhs: Int, _ rhs: Int) -> Bool {
             let a = rollups[lhs] ?? (3, 0)
             let b = rollups[rhs] ?? (3, 0)
-            if a.0 != b.0 { return a.0 < b.0 }
             if a.1 != b.1 { return a.1 > b.1 }
+            if a.0 != b.0 { return a.0 < b.0 }
             let ownA = activityAt(rows[lhs])
             let ownB = activityAt(rows[rhs])
             if ownA != ownB { return ownA > ownB }

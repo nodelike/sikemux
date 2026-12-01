@@ -128,6 +128,20 @@ enum AgentTree {
         let items: [Item]
     }
 
+    struct TeamRank: Comparable {
+        let activity: Int
+        let emptyChief: Bool
+        let urgency: Int
+        let seq: Int
+
+        static func < (lhs: Self, rhs: Self) -> Bool {
+            if lhs.activity != rhs.activity { return lhs.activity > rhs.activity }
+            if lhs.emptyChief != rhs.emptyChief { return !lhs.emptyChief && rhs.emptyChief }
+            if lhs.urgency != rhs.urgency { return lhs.urgency < rhs.urgency }
+            return lhs.seq < rhs.seq
+        }
+    }
+
     static func urgencyRank(group: AgentGroup, turn: TurnState?, unread: Bool, failed: Bool) -> Int {
         if group == .blocked || turn?.state == .needsYou { return 0 }
         if group == .working || turn?.state == .working || turn?.state == .waiting { return 1 }
@@ -206,8 +220,8 @@ enum AgentTree {
         func comesBefore(_ lhs: Int, _ rhs: Int) -> Bool {
             let a = rollups[lhs] ?? Rollup(urgency: 3, activity: 0)
             let b = rollups[rhs] ?? Rollup(urgency: 3, activity: 0)
-            if a.urgency != b.urgency { return a.urgency < b.urgency }
             if a.activity != b.activity { return a.activity > b.activity }
+            if a.urgency != b.urgency { return a.urgency < b.urgency }
             if activities[lhs] != activities[rhs] { return activities[lhs] > activities[rhs] }
             return ids[lhs] < ids[rhs]
         }

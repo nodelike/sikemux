@@ -145,9 +145,9 @@ enum FeedTree {
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct TreeSortKey {
-    urgency: u8,
     activity: std::cmp::Reverse<u64>,
     empty_chief: bool,
+    urgency: u8,
     seq: usize,
 }
 
@@ -475,8 +475,8 @@ fn split_ranked_trees(rows: Vec<AgentRow>) -> Vec<RankedTree> {
             .get(ix)
             .map_or((0, ""), |row| (row.activity_at(), row.id.as_str()));
         (
-            urgency,
             std::cmp::Reverse(latest),
+            urgency,
             std::cmp::Reverse(own_activity),
             id,
         )

@@ -29,7 +29,7 @@ import org.junit.jupiter.api.Test
 
 class UnifiedTreeBuilderTest {
     @Test
-    fun `interleaves projects globally by tree urgency and recency while keeping chief-led trees nested`() {
+    fun `interleaves projects globally by tree recency while keeping chief-led trees nested`() {
         val swishx =
             makeProject(
                 id = "p-swishx",
@@ -129,21 +129,20 @@ class UnifiedTreeBuilderTest {
 
         val result = buildUnifiedTeams(listOf(makeHost("throne", "throne", view)))
 
-        // Blocked sikemux chief -> Blocked marketingiq chief -> Working swishx chief (via child rollup) -> Idle sikemux own
         assertEquals(
-            listOf("sikemux", "marketingiq", "swishx", null),
+            listOf(null, "sikemux", "marketingiq", "swishx"),
             result.teams.map { it.project?.name },
         )
         assertTrue(result.multiProject)
 
-        val sikeTeam = result.teams.first()
+        val ownTeam = result.teams.first()
+        assertEquals(listOf("a-sike-own"), ownTeam.items.map { it.id })
+        assertEquals("sikemux", ownTeam.items.first().projectName)
+
+        val sikeTeam = result.teams[1]
         val split = byStarter(sikeTeam.items)
         assertEquals(listOf("a-sike-1", "a-sike-sub"), split.led.map { it.id })
         assertTrue(split.own.isEmpty())
-
-        val ownTeam = result.teams.last()
-        assertEquals(listOf("a-sike-own"), ownTeam.items.map { it.id })
-        assertEquals("sikemux", ownTeam.items.first().projectName)
 
         val placed = layoutTree(split.led, UnifiedItem::asLeaf, rootDepth = 1, folded = emptySet())
         assertEquals(
@@ -156,7 +155,7 @@ class UnifiedTreeBuilderTest {
     }
 
     @Test
-    fun `hoists idle parent tree when descendant needs you and keeps single-project clean`() {
+    fun `hoists idle parent tree by descendant recency and keeps single-project clean`() {
         val sikemux = makeProject(id = "p-sike", name = "sikemux", chief = "c-sike", agents = 3)
         val miq = makeProject(id = "p-miq", name = "marketingiq", chief = "c-miq", agents = 1)
         val view =
@@ -192,12 +191,95 @@ class UnifiedTreeBuilderTest {
 
         val all = buildSingleHostTeams(makeHost("throne", "throne", view), scope = null, provider = "all")
         assertTrue(all.multiProject)
-        assertEquals(listOf("own:throne:a-parent", "p-miq", "p-sike"), all.teams.map { it.id })
-        assertEquals(listOf("a-parent", "a-child"), all.teams.first().items.map { it.id })
+        assertEquals(listOf("p-miq", "own:throne:a-parent", "p-sike"), all.teams.map { it.id })
+        assertEquals(listOf("a-parent", "a-child"), all.teams[1].items.map { it.id })
 
         val scoped = buildSingleHostTeams(makeHost("throne", "throne", view), scope = sikemux, provider = "all")
         assertFalse(scoped.multiProject)
         assertEquals(listOf("p-sike"), scoped.teams.map { it.id })
+    }
+
+    @Test
+    fun `ranks just-messaged working chief above stale multi-day open asks and rolls up child activity`() {
+        val dayMs = 86_400_000L
+        val now = 100 * dayMs
+        val sikemux =
+            makeProject(
+                id = "p-sikemux",
+                name = "sikemux",
+                standing = ProjectStanding.AT_WORK,
+                chief = "c-sikemux",
+                agents = 2,
+            )
+        val miq =
+            makeProject(
+                id = "p-miq",
+                name = "marketingiq",
+                standing = ProjectStanding.NEEDS_YOU,
+                chief = "c-miq",
+                agents = 2,
+            )
+
+        val view =
+            makeView(
+                projects = listOf(miq, sikemux),
+                agents =
+                    listOf(
+                        makeAgent(
+                            agentId = "c-miq",
+                            title = "@Chief",
+                            chief = true,
+                            project = "p-miq",
+                            group = AgentGroup.BLOCKED,
+                            activeAt = now - 5 * dayMs,
+                        ),
+                        makeAgent(
+                            agentId = "a-soujiro",
+                            title = "Stale worker",
+                            name = "Soujiro",
+                            project = "p-miq",
+                            lead = "c-miq",
+                            group = AgentGroup.WORKING,
+                            activeAt = now - 5 * dayMs,
+                        ),
+                        makeAgent(
+                            agentId = "a-bakugo",
+                            title = "Storage cleanup",
+                            name = "Bakugo",
+                            project = "p-sikemux",
+                            group = AgentGroup.BLOCKED,
+                            activeAt = now - 6 * dayMs,
+                        ),
+                        makeAgent(
+                            agentId = "c-sikemux",
+                            title = "@Chief",
+                            chief = true,
+                            project = "p-sikemux",
+                            group = AgentGroup.WORKING,
+                            activeAt = now,
+                        ),
+                    ),
+            )
+
+        val result = buildUnifiedTeams(listOf(makeHost("throne", "throne", view)))
+        assertEquals(
+            listOf("throne:p-sikemux", "throne:p-miq", "own:throne:a-bakugo"),
+            result.teams.map { it.id },
+        )
+
+        val childActiveView =
+            makeView(
+                projects = listOf(miq, sikemux),
+                agents =
+                    view.inbox.agents.map { agent ->
+                        if (agent.agentId == "a-soujiro") agent.copy(activeAt = now + 1_000L) else agent
+                    },
+            )
+        val rolledUp = buildUnifiedTeams(listOf(makeHost("throne", "throne", childActiveView)))
+        assertEquals(
+            listOf("throne:p-miq", "throne:p-sikemux", "own:throne:a-bakugo"),
+            rolledUp.teams.map { it.id },
+        )
     }
 
     @Test

@@ -212,10 +212,7 @@ struct DeviceAgents: View {
         }
 
         struct RankedEntry {
-            let urgency: Int
-            let activity: Int
-            let emptyChief: Bool
-            let seq: Int
+            let rank: AgentTree.TeamRank
             let team: Team
         }
 
@@ -234,8 +231,10 @@ struct DeviceAgents: View {
             }
             rankedEntries.append(
                 RankedEntry(
-                    urgency: urgency, activity: activity, emptyChief: chief == nil && sortedLed.isEmpty,
-                    seq: seq, team: Team(id: project.id, project: project, items: sortedLed)))
+                    rank: AgentTree.TeamRank(
+                        activity: activity, emptyChief: chief == nil && sortedLed.isEmpty,
+                        urgency: urgency, seq: seq),
+                    team: Team(id: project.id, project: project, items: sortedLed)))
             seq += 1
         }
 
@@ -244,17 +243,14 @@ struct DeviceAgents: View {
         for subtree in ownSubtrees {
             rankedEntries.append(
                 RankedEntry(
-                    urgency: subtree.rollup.urgency, activity: subtree.rollup.activity, emptyChief: false,
-                    seq: seq, team: Team(id: "own:\(subtree.rootId)", project: nil, items: subtree.items)))
+                    rank: AgentTree.TeamRank(
+                        activity: subtree.rollup.activity, emptyChief: false,
+                        urgency: subtree.rollup.urgency, seq: seq),
+                    team: Team(id: "own:\(subtree.rootId)", project: nil, items: subtree.items)))
             seq += 1
         }
 
-        rankedEntries.sort { lhs, rhs in
-            if lhs.urgency != rhs.urgency { return lhs.urgency < rhs.urgency }
-            if lhs.activity != rhs.activity { return lhs.activity > rhs.activity }
-            if lhs.emptyChief != rhs.emptyChief { return !lhs.emptyChief && rhs.emptyChief }
-            return lhs.seq < rhs.seq
-        }
+        rankedEntries.sort { $0.rank < $1.rank }
 
         var distinctProjects = Set(shown.map(\.id))
         for item in open {
