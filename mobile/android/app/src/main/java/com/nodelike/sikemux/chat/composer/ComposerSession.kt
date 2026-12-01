@@ -1,6 +1,8 @@
 package com.nodelike.sikemux.chat.composer
 
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.Stable
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -28,14 +30,13 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 import uniffi.sikemux_mobile.ConnectionInterface
 
-// Where the composer's chat stands, as the chat screen reads it from the host.
+@Immutable
 data class ComposerChatState(
     val head: ChatHead,
     val attached: Boolean,
     val busy: Boolean,
 )
 
-// What the composer and the docks above it ask of a chat: its draft, what it sent, and the calls it makes.
 @Stable
 class ComposerSession(
     val core: String,
@@ -44,7 +45,7 @@ class ComposerSession(
     val draft: ComposerDraft,
     val outbox: Outbox,
     private val connection: () -> ConnectionInterface?,
-    private val state: () -> ComposerChatState?,
+    private val state: State<ComposerChatState?>,
     private val onSideChat: (String) -> Unit,
 ) {
     var notice by mutableStateOf<String?>(null)
@@ -56,7 +57,7 @@ class ComposerSession(
     private var summarise by mutableStateOf<Boolean?>(null)
     private val chosen = mutableStateMapOf<String, String>()
 
-    val head: ChatHead? get() = state()?.head
+    val head: ChatHead? get() = state.value?.head
 
     val permissions: List<PermissionAsk> get() = head?.permissions.orEmpty().filterNot { it.requestId in answering }
 
@@ -66,10 +67,12 @@ class ComposerSession(
     val expiredCache: ExpiredCache?
         get() = head?.expiredCache?.let { cache -> summarise?.let { cache.copy(summarise = it) } ?: cache }
 
+    fun showsStop(sendable: Boolean): Boolean = !sendable && head?.running == true
+
     // The picker as the person last set it here, before the host says so.
     fun picked(picker: ConfigPicker?): ConfigPicker? = picker?.let { it.copy(current = chosen[it.id] ?: it.current) }
 
-    private val online: Boolean get() = connection()?.isOpen() == true && state()?.attached == true
+    private val online: Boolean get() = connection()?.isOpen() == true && state.value?.attached == true
 
     // Shows the message at once, behind the running turn when there is one or into it when `steers`, and puts its files
     // on the host before sending it. Answers whether the composer can let it go.
@@ -87,7 +90,7 @@ class ComposerSession(
         }
         val message = draft.takeOut(text)
         val running = head?.running == true
-        if (state()?.busy == true || outbox.sending) {
+        if (state.value?.busy == true || outbox.sending) {
             queue(message, steers && running)
         } else {
             outbox.deliver(message.text, message.files, named = message.named, steers = steers)

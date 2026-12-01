@@ -76,20 +76,20 @@ internal fun ComposerBar(
                 },
             )
         }
-        if (sendable || head?.running != true) {
-            SendCircle(
-                busy = uploading,
-                dim = !sendable,
-                onClick = onSend,
-                onLongClick = if (sendable && !uploading) onStashPrompt else null,
-            )
-        } else {
+        if (session.showsStop(sendable)) {
             StopButton(
                 onClick = {
                     haptics.askDeny()
                     session.cancel()
                 },
                 enabled = !session.stoppingTurn,
+            )
+        } else {
+            SendCircle(
+                busy = uploading,
+                dim = !sendable,
+                onClick = onSend,
+                onLongClick = if (sendable && !uploading) onStashPrompt else null,
             )
         }
     }

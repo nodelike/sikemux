@@ -144,6 +144,8 @@ internal fun ChatScreenBody(
                             onFailedTurn = session::failedTurn,
                             onMoveAccount = session::moveToAccount,
                             onHandOff = session::handOff,
+                            crew = header.crew,
+                            onOpenAgent = rowCallbacks.onOpenAgent,
                             face = header.face,
                             faceMotion = header.faceMotion,
                         )

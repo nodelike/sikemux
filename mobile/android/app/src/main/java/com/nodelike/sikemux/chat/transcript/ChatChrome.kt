@@ -115,6 +115,8 @@ internal fun TranscriptFooterBody(
     onFailedTurn: (FailedTurnAction) -> Unit,
     onMoveAccount: (String) -> Unit,
     onHandOff: (String) -> Unit,
+    crew: TranscriptCrew = TranscriptCrew.Empty,
+    onOpenAgent: (String) -> Unit = {},
     face: AgentFace? = null,
     faceMotion: Boolean = false,
 ) {
@@ -125,6 +127,7 @@ internal fun TranscriptFooterBody(
             state.permissions.isEmpty() -> ChatWords.doing(rows.head.activity)
             else -> null
         }
+    val waiting = rows.head.turn?.takeIf { it.state == TurnPhase.WAITING }?.wait
     Column(modifier = Modifier.fillMaxWidth().padding(bottom = 28.dp)) {
         if (rows.head.queued.isNotEmpty()) QueuedMessagesFooter(rows.head.queued)
         if (activity != null) {
@@ -136,6 +139,8 @@ internal fun TranscriptFooterBody(
                 face = face,
                 moves = faceMotion,
             )
+        } else if (waiting != null) {
+            WaitingTurnLine(wait = waiting, crew = crew, onOpenAgent = onOpenAgent)
         }
         TroubleSection(
             rows = rows,

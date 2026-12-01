@@ -3,12 +3,14 @@ package com.nodelike.sikemux.app
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import com.nodelike.sikemux.asks.waiting
@@ -74,7 +76,16 @@ internal fun ChatHostScreen(
             }
         }
     val outbox = rememberChatOutbox(core, agentId, scope, container, live, chatSession)
-    val composerSession = rememberComposerSession(core, agentId, scope, draft, outbox, live, chatSession, container)
+    val composerChatState =
+        rememberUpdatedState<ComposerChatState?>(
+            ComposerChatState(
+                head = chatState.rows.head,
+                attached = chatState.attached == ChatAttached.Live,
+                busy = chatState.rows.running,
+            ),
+        )
+    val composerSession =
+        rememberComposerSession(core, agentId, scope, draft, outbox, live, composerChatState, container)
     val mentions =
         remember(core, agentId, draft) {
             MentionSearch(agentId, draft, scope, { live.connection }, { live.currentSnapshot.view })
@@ -250,10 +261,10 @@ private fun rememberComposerSession(
     draft: ComposerDraft,
     outbox: Outbox,
     live: HostLive,
-    chatSession: ChatSession,
+    chatState: State<ComposerChatState?>,
     container: AppContainer,
 ): ComposerSession =
-    remember(core, agentId, draft, outbox) {
+    remember(core, agentId, draft, outbox, chatState) {
         ComposerSession(
             core = core,
             agentId = agentId,
@@ -261,10 +272,7 @@ private fun rememberComposerSession(
             draft = draft,
             outbox = outbox,
             connection = { live.connection },
-            state = {
-                val current = chatSession.state.value
-                ComposerChatState(current.rows.head, current.attached == ChatAttached.Live, current.rows.running)
-            },
+            state = chatState,
             onSideChat = { sideId -> container.router.push(Route.Chat(core, sideId)) },
         )
     }

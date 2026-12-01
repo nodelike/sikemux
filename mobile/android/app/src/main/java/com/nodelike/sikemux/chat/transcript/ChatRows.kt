@@ -37,19 +37,43 @@ data class ChatRows(
 
     fun mergeHead(set: JsonElement): ChatRows {
         val changed = set as? JsonObject ?: return this
-        val nextFields = LinkedHashMap(headFields)
+        val candidate = LinkedHashMap(headFields)
         for ((key, value) in changed) {
-            if (value is JsonNull) {
-                nextFields.remove(key)
-            } else {
-                nextFields[key] = value
+            applyHeadField(candidate, key, value)
+        }
+        decodeHead(candidate)?.let { decoded ->
+            return copy(headFields = candidate, head = decoded)
+        }
+        var keptFields = LinkedHashMap(headFields)
+        var keptHead = head
+        var updated = false
+        for ((key, value) in changed) {
+            val step = LinkedHashMap(keptFields)
+            applyHeadField(step, key, value)
+            val decoded = decodeHead(step)
+            if (decoded != null) {
+                keptFields = step
+                keptHead = decoded
+                updated = true
             }
         }
-        val decoded =
-            runCatching { WireJson.decodeFromJsonElement<ChatHead>(JsonObject(nextFields)) }.getOrNull()
-                ?: head
-        return copy(headFields = nextFields, head = decoded)
+        return if (updated) copy(headFields = keptFields, head = keptHead) else this
     }
+
+    private fun applyHeadField(
+        fields: MutableMap<String, JsonElement>,
+        key: String,
+        value: JsonElement,
+    ) {
+        if (value is JsonNull && key != "setup") {
+            fields.remove(key)
+        } else {
+            fields[key] = value
+        }
+    }
+
+    private fun decodeHead(fields: Map<String, JsonElement>): ChatHead? =
+        runCatching { WireJson.decodeFromJsonElement<ChatHead>(JsonObject(fields)) }.getOrNull()
 
     fun withHead(edit: (ChatHead) -> ChatHead): ChatRows {
         val nextHead = edit(head)

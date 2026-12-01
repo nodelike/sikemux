@@ -17,6 +17,10 @@ import com.nodelike.sikemux.core.NamedAgent
 import com.nodelike.sikemux.core.PartTree
 import com.nodelike.sikemux.core.PermissionMode
 import com.nodelike.sikemux.core.SentChipKind
+import com.nodelike.sikemux.core.TurnPhase
+import com.nodelike.sikemux.core.TurnState
+import com.nodelike.sikemux.core.TurnWait
+import com.nodelike.sikemux.core.TurnWaitKind
 import com.nodelike.sikemux.core.WireJson
 import com.nodelike.sikemux.core.WorkFold
 import kotlinx.coroutines.CoroutineScope
@@ -25,6 +29,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import org.junit.jupiter.api.Assertions.assertEquals
@@ -311,5 +316,57 @@ class FeedTest {
         assertFalse(mapped[0].second)
         assertEquals("alpha", textPart.text.substring(mapped[1].first.start, mapped[1].first.end))
         assertTrue(mapped[1].second)
+    }
+
+    @Test
+    fun `mergeHead clears running on TurnPhase WAITING even with null setup or bad sibling field`() {
+        val start = ChatRows.fromView(ChatView(head = head(running = true), rows = emptyList()))
+        assertTrue(start.running)
+
+        val waitingTurn =
+            TurnState(
+                state = TurnPhase.WAITING,
+                since = 2_000L,
+                wait =
+                    TurnWait(
+                        kind = TurnWaitKind.AGENT,
+                        what = "Marik",
+                        startedAt = 2_000L,
+                        agent = "agent-marik",
+                        agents = listOf("agent-marik", "agent-hakkai"),
+                    ),
+            )
+        val waitingJson = WireJson.encodeToJsonElement(TurnState.serializer(), waitingTurn)
+        val afterNullSetup =
+            start.mergeHead(
+                JsonObject(
+                    mapOf(
+                        "running" to JsonPrimitive(false),
+                        "activity" to JsonNull,
+                        "setup" to JsonNull,
+                        "turn" to waitingJson,
+                    ),
+                ),
+            )
+        assertFalse(afterNullSetup.running)
+        assertEquals(TurnPhase.WAITING, afterNullSetup.head.turn?.state)
+        assertEquals(JsonNull, afterNullSetup.head.setup)
+
+        val afterBadField =
+            start.mergeHead(
+                JsonObject(
+                    mapOf(
+                        "running" to JsonPrimitive(false),
+                        "commands" to JsonPrimitive("not-a-list"),
+                        "turn" to waitingJson,
+                    ),
+                ),
+            )
+        assertFalse(afterBadField.running)
+        assertEquals(TurnPhase.WAITING, afterBadField.head.turn?.state)
+
+        val next = afterBadField.mergeHead(JsonObject(mapOf("title" to JsonPrimitive("Still healthy"))))
+        assertFalse(next.running)
+        assertEquals("Still healthy", next.head.title)
     }
 }
