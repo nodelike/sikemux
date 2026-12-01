@@ -49,11 +49,7 @@ data class PairedDevice(
         get() = channel?.label()
 
     val kind: HostKind
-        get() {
-            hostKind?.takeIf { it != HostKind.UNKNOWN }?.let { return it }
-            val hostModel = model?.takeIf { it.isNotBlank() } ?: return HostKind.LAPTOP
-            return if (hostModel.contains("book", ignoreCase = true)) HostKind.LAPTOP else HostKind.SERVER
-        }
+        get() = hostKind?.takeIf { it != HostKind.UNKNOWN } ?: HostKind.LAPTOP
 }
 
 fun BuildChannel.label(): String? =

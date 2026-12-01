@@ -90,7 +90,7 @@ struct HostSignInScreen: View {
             Nav(back: "Back", onBack: { step = .enter }, title: { EmptyView() }, end: { EmptyView() })
             ScrollView(showsIndicators: false) {
                 Prompt(
-                    icon: host.platform == .linux ? Icons.desktop : Icons.laptop,
+                    icon: Icons.laptop,
                     title: String(localized: "Add \(host.name) to your account?"),
                     detail: String(
                         localized:

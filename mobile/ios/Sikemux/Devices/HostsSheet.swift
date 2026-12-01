@@ -33,7 +33,6 @@ struct HostsSheet: View {
                 HostManageBody(
                     device: managing,
                     accountName: onAccount?.name,
-                    accountPlatform: onAccount?.platform,
                     onBack: { mode = .list },
                     onClose: onClose)
             } else if mode == .pair {
@@ -67,7 +66,6 @@ struct HostsSheet: View {
                         HostSheetRow(
                             device: device,
                             accountName: onAccount?.name,
-                            accountPlatform: onAccount?.platform,
                             offAccount: listed && onAccount == nil,
                             selected: selected,
                             divided: index > 0,
@@ -151,7 +149,6 @@ private struct HostSheetRow: View {
     @Environment(\.palette) private var palette
     let device: PairedDevice
     let accountName: String?
-    let accountPlatform: Platform?
     let offAccount: Bool
     let selected: Bool
     let divided: Bool
@@ -175,15 +172,14 @@ private struct HostSheetRow: View {
         let meta = [version, accessNote, state].compactMap { $0 }.joined(separator: " · ")
         let name = accountName.flatMap { $0.isEmpty ? nil : $0 } ?? device.displayName
         let hostKind = resolveHostKind(
-            viewKind: live.view?.hostKind, infoKind: live.host?.kind, savedKind: device.hostKind,
-            platform: accountPlatform, model: device.model)
+            viewKind: live.view?.hostKind, infoKind: live.host?.kind, savedKind: device.hostKind)
 
         HStack(spacing: 0) {
             Button(action: onSelect) {
                 HStack(spacing: 12) {
                     IconView(icon: hostKind.icon, size: 22)
                         .foregroundStyle(
-                            showOnline || connecting ? hostKind.tint(in: palette) : palette.tertiary
+                            showOnline || connecting ? palette.host : palette.tertiary
                         )
                         .frame(width: 28, height: 28)
                         .overlay(alignment: .bottomTrailing) {
@@ -247,7 +243,6 @@ private struct HostManageBody: View {
     @Environment(\.palette) private var palette
     let device: PairedDevice
     let accountName: String?
-    let accountPlatform: Platform?
     let onBack: () -> Void
     let onClose: () -> Void
     @State private var forget = Forgetting()
@@ -257,8 +252,7 @@ private struct HostManageBody: View {
         let status = HostStatus(live, device: device)
         let name = accountName.flatMap { $0.isEmpty ? nil : $0 } ?? device.displayName
         let hostKind = resolveHostKind(
-            viewKind: live.view?.hostKind, infoKind: live.host?.kind, savedKind: device.hostKind,
-            platform: accountPlatform, model: device.model)
+            viewKind: live.view?.hostKind, infoKind: live.host?.kind, savedKind: device.hostKind)
         let detail = [
             hostVersionLabel(device),
             device.access == .watch ? String(localized: "Watch only") : nil,
@@ -284,7 +278,7 @@ private struct HostManageBody: View {
                 Color.clear.frame(width: 36, height: 36)
             }
             VStack(spacing: 10) {
-                PromptGlyph(icon: hostKind.icon, small: true, tint: hostKind.tint(in: palette))
+                PromptGlyph(icon: hostKind.icon, small: true, tint: palette.host)
                 Text(detail).metaStyle(palette).multilineTextAlignment(.center).lineLimit(2)
             }
             .padding(.vertical, 6)

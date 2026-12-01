@@ -176,11 +176,10 @@ private fun PendingLinksSection(
     val palette = SikemuxTheme.palette
     SectionLabel(text = "Asking to link")
     pendingLinks.forEach { request ->
-        val icon = if (request.platform == "linux") PhoneIcons.DrawnDesktop else PhoneIcons.Laptop
         ListRow(
             title = request.name.ifBlank { "A host" },
             detail = "${platformDisplayName(request.platform)} · from your account",
-            mark = { BrandMark(vector = icon, size = 18.dp, tint = palette.ink) },
+            mark = { BrandMark(vector = PhoneIcons.Laptop, size = 18.dp, tint = palette.ink) },
         )
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s2),
@@ -219,7 +218,7 @@ private fun LinkedHostsSection(
                 else -> null
             }
         val detail = listOfNotNull(platformDisplayName(link.platform), reach, agentsPart).joinToString(" · ")
-        val icon = if (link.platform == "linux") PhoneIcons.DrawnDesktop else PhoneIcons.Laptop
+        val icon = hostKindIcon(resolveHostKind(infoKind = link.kind))
         ListRow(
             title = link.name,
             detail = detail,

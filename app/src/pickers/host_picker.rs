@@ -158,7 +158,7 @@ impl HostPicker {
                 let kind = self
                     .bench
                     .upgrade()
-                    .map_or(sikemux_view::device::HostKind::Server, |bench| {
+                    .map_or(sikemux_view::device::HostKind::default(), |bench| {
                         bench.read(cx).host_kind_at(&copy.place)
                     });
                 let glyph =
@@ -217,7 +217,7 @@ impl HostPicker {
                 let kind = self
                     .bench
                     .upgrade()
-                    .map_or(sikemux_view::device::HostKind::Server, |bench| {
+                    .map_or(sikemux_view::device::HostKind::default(), |bench| {
                         bench.read(cx).host_kind_by_key(host)
                     });
                 row.when(!reached, |row| row.opacity(0.45))

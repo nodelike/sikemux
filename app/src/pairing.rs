@@ -496,9 +496,7 @@ pub fn overlay(
                 .gap(SPACE_3H)
                 .child(tile(match asker {
                     Some(Asker::Host) => {
-                        crate::hosts::host_icon(sikemux_view::device::HostKind::from_platform(
-                            waiting.as_ref().map(|(_, req)| req.platform.as_str()),
-                        ))
+                        crate::hosts::host_icon(sikemux_view::device::HostKind::default())
                     }
                     Some(Asker::App) => Icon::Terminal,
                     _ => Icon::Phone,

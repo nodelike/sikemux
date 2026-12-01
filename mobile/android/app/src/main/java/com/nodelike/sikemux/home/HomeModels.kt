@@ -52,7 +52,7 @@ data class AccountHostInfo(
     val platform: DevicePlatform? = null,
 ) {
     val hostKind: HostKind
-        get() = resolveHostKind(platform = platform)
+        get() = HostKind.LAPTOP
 }
 
 @Immutable
@@ -92,7 +92,6 @@ data class UnifiedHostEntry(
             viewKind = snapshot.view?.hostKind,
             infoKind = snapshot.hostInfo?.kind,
             savedKind = device.hostKind,
-            model = device.model,
         ),
 ) {
     val view: DeviceView? get() = snapshot.view
@@ -104,27 +103,11 @@ fun resolveHostKind(
     viewKind: HostKind? = null,
     infoKind: HostKind? = null,
     savedKind: HostKind? = null,
-    platform: DevicePlatform? = null,
-    model: String? = null,
-): HostKind {
-    val fromCore =
-        viewKind?.takeIf { it != HostKind.UNKNOWN }
-            ?: infoKind?.takeIf { it != HostKind.UNKNOWN }
-            ?: savedKind?.takeIf { it != HostKind.UNKNOWN }
-    if (fromCore != null) return fromCore
-    val hostModel = model?.takeIf { it.isNotBlank() }
-    if (platform != null && platform != DevicePlatform.Unknown) {
-        return when {
-            platform != DevicePlatform.Macos -> HostKind.SERVER
-            hostModel != null && !hostModel.contains("book", ignoreCase = true) -> HostKind.SERVER
-            else -> HostKind.LAPTOP
-        }
-    }
-    if (hostModel != null) {
-        return if (hostModel.contains("book", ignoreCase = true)) HostKind.LAPTOP else HostKind.SERVER
-    }
-    return HostKind.LAPTOP
-}
+): HostKind =
+    viewKind?.takeIf { it != HostKind.UNKNOWN }
+        ?: infoKind?.takeIf { it != HostKind.UNKNOWN }
+        ?: savedKind?.takeIf { it != HostKind.UNKNOWN }
+        ?: HostKind.LAPTOP
 
 @Immutable
 data class HostActivityCounts(

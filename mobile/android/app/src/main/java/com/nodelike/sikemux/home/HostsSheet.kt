@@ -303,7 +303,7 @@ private fun HostSheetAvatar(entry: UnifiedHostEntry) {
         DeviceKindIcon(
             kind = entry.hostKind,
             size = 22.dp,
-            tint = if (active) hostKindTint(entry.hostKind, palette) else palette.tertiary,
+            tint = if (active) palette.host else palette.tertiary,
         )
         Box(
             modifier =

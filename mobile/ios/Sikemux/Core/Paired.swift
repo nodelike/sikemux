@@ -37,8 +37,7 @@ struct PairedDevice: Codable, Hashable, Identifiable {
 
     var kind: HostKind {
         if let hostKind, hostKind != .unknown { return hostKind }
-        guard let model, !model.isEmpty else { return .laptop }
-        return model.localizedCaseInsensitiveContains("book") ? .laptop : .server
+        return .laptop
     }
 }
 

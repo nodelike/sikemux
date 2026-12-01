@@ -91,11 +91,7 @@ impl<'a> Listed<'a> {
         if let Some(row) = self.row {
             return row.kind;
         }
-        if self.is_this() {
-            HostKind::from_platform(Some(std::env::consts::OS))
-        } else {
-            HostKind::Server
-        }
+        HostKind::default()
     }
 
     /// The agents its core lists open, with those it keeps asleep or ended.

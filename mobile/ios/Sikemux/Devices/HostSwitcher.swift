@@ -86,8 +86,7 @@ struct HostSwitcher: View {
             let onAccount = accountHosts.first { $0.key == device.core }
             let label = onAccount.map(\.name).flatMap { $0.isEmpty ? nil : $0 } ?? device.displayName
             let hostKind = resolveHostKind(
-                viewKind: live.view?.hostKind, infoKind: live.host?.kind, savedKind: device.hostKind,
-                platform: onAccount?.platform, model: device.model)
+                viewKind: live.view?.hostKind, infoKind: live.host?.kind, savedKind: device.hostKind)
             entries.append(
                 HostPillEntry(
                     core: device.core, label: label, hostKind: hostKind, dotState: dotState,
@@ -169,7 +168,7 @@ private struct HostPill: View {
         } label: {
             HStack(spacing: 4) {
                 IconView(icon: hostKind.icon, size: 12)
-                    .foregroundStyle(hostKind.tint(in: palette))
+                    .foregroundStyle(palette.host)
                 Text(label)
                     .font(Theme.ui(13, .medium))
                     .foregroundStyle(selected ? palette.ink : palette.secondary)

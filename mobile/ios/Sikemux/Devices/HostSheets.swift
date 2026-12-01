@@ -28,7 +28,7 @@ struct ForgetSheet: View {
     var body: some View {
         VStack(spacing: 12) {
             VStack(spacing: 12) {
-                PromptGlyph(icon: device.kind.icon, small: true, tint: device.kind.tint(in: palette))
+                PromptGlyph(icon: device.kind.icon, small: true, tint: palette.host)
                 Text(device.displayName)
                     .font(Theme.ui(17, .semibold))
                     .tracking(-0.35)

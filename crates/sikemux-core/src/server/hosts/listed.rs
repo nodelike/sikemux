@@ -44,9 +44,7 @@ pub(crate) fn rows(core: &Core) -> Vec<HostRow> {
             let ssh = installed.get(&link.id).cloned().filter(|alias| {
                 super::probe::reached(core, alias).is_none_or(|reached| reached == link.id)
             });
-            let kind = link
-                .kind
-                .unwrap_or_else(|| HostKind::from_platform(Some(&link.platform)));
+            let kind = link.kind.unwrap_or_default();
             let mut row = HostRow {
                 setup: ssh.as_ref().and_then(|alias| setups.remove(alias)),
                 ssh: ssh.clone(),

@@ -288,20 +288,9 @@ pub enum FoundBy {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum HostKind {
-    Laptop,
     #[default]
+    Laptop,
     Server,
-}
-
-impl HostKind {
-    /// Fallback when a linked host's own kind has not been heard yet.
-    pub fn from_platform(platform: Option<&str>) -> Self {
-        if platform.is_some_and(|platform| platform.eq_ignore_ascii_case("macos")) {
-            Self::Laptop
-        } else {
-            Self::Server
-        }
-    }
 }
 
 /// The computer a core runs on, as a person would recognise it.
@@ -327,7 +316,7 @@ pub struct HostInfo {
 
 #[cfg(test)]
 mod tests {
-    use super::AccountInfo;
+    use super::{AccountInfo, HostInfo, HostKind};
 
     #[test]
     fn an_older_linked_host_account_still_reads() {
@@ -335,5 +324,20 @@ mod tests {
             serde_json::from_str(r#"{"name":"n","email":null,"pictureHash":null}"#).unwrap();
         assert!(!account.staff);
         assert!(account.flags.is_empty());
+    }
+
+    #[test]
+    fn an_older_host_without_kind_defaults_to_laptop() {
+        let info: HostInfo = serde_json::from_str(
+            r#"{"name":"nexus","model":"ThinkPad","version":"0.6.4","channel":"nightly","home":"/home/u"}"#,
+        )
+        .unwrap();
+        assert_eq!(info.kind, HostKind::Laptop);
+
+        let server: HostInfo = serde_json::from_str(
+            r#"{"name":"prod","model":"vServer","kind":"server","version":"0.6.4","channel":"nightly","home":"/root"}"#,
+        )
+        .unwrap();
+        assert_eq!(server.kind, HostKind::Server);
     }
 }

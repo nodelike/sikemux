@@ -395,9 +395,7 @@ pub(crate) fn views(core: &Core) -> Vec<LinkedHost> {
         .links()
         .into_iter()
         .map(|link| {
-            let kind = link.kind.unwrap_or_else(|| {
-                sikemux_view::device::HostKind::from_platform(Some(&link.platform))
-            });
+            let kind = link.kind.unwrap_or_default();
             LinkedHost {
                 connected: core.hosts().connected(&link.id).is_some(),
                 agents: team.iter().filter(|agent| agent.host == link.id).count(),

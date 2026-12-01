@@ -28,7 +28,6 @@ import com.nodelike.sikemux.design.BuddyArt
 import com.nodelike.sikemux.design.BuddyFace
 import com.nodelike.sikemux.design.BuddyState
 import com.nodelike.sikemux.design.PhoneIcons
-import com.nodelike.sikemux.design.SikemuxPalette
 import com.nodelike.sikemux.design.SikemuxTheme
 import java.time.Instant
 import java.time.ZoneId
@@ -219,17 +218,8 @@ internal fun buddyStateOf(
 
 fun hostKindIcon(kind: HostKind): ImageVector =
     when (kind) {
-        HostKind.LAPTOP -> PhoneIcons.Laptop
-        HostKind.SERVER, HostKind.UNKNOWN -> PhoneIcons.Server
-    }
-
-fun hostKindTint(
-    kind: HostKind,
-    palette: SikemuxPalette,
-): Color =
-    when (kind) {
-        HostKind.LAPTOP -> palette.host
-        HostKind.SERVER, HostKind.UNKNOWN -> palette.ssh
+        HostKind.SERVER -> PhoneIcons.Server
+        HostKind.LAPTOP, HostKind.UNKNOWN -> PhoneIcons.Laptop
     }
 
 @Composable
@@ -237,7 +227,7 @@ fun DeviceKindIcon(
     kind: HostKind,
     modifier: Modifier = Modifier,
     size: Dp = 20.dp,
-    tint: Color = hostKindTint(kind, SikemuxTheme.palette),
+    tint: Color = SikemuxTheme.palette.host,
 ) {
     BrandMark(vector = hostKindIcon(kind), size = size, tint = tint, modifier = modifier)
 }

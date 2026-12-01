@@ -341,8 +341,6 @@ private fun buildHostEntries(
                 viewKind = snapshot.view?.hostKind,
                 infoKind = snapshot.hostInfo?.kind,
                 savedKind = device.hostKind,
-                platform = accountHost?.platform,
-                model = device.model,
             )
         UnifiedHostEntry(device.core, name, device, snapshot, status, showOnline, connecting, hostKind)
     }

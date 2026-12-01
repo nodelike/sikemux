@@ -111,7 +111,7 @@ fun AccountHostCard(
                 DeviceKindIcon(
                     kind = host.hostKind,
                     size = 22.dp,
-                    tint = if (failure != null) palette.tertiary else hostKindTint(host.hostKind, palette),
+                    tint = if (failure != null) palette.tertiary else palette.host,
                 )
                 Box(
                     modifier =

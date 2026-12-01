@@ -299,7 +299,7 @@ impl Workbench {
         if let Some(stats) = &self.feeds.this.stats {
             return stats.about.kind;
         }
-        HostKind::from_platform(Some(std::env::consts::OS))
+        HostKind::default()
     }
 
     pub fn host_kind_by_key(&self, key: &str) -> HostKind {
@@ -315,7 +315,7 @@ impl Workbench {
             .hosts
             .iter()
             .find(|host| host.id.as_deref() == Some(key))
-            .map_or(HostKind::Server, |host| host.kind)
+            .map_or(HostKind::default(), |host| host.kind)
     }
 
     pub fn host_kind_at(&self, place: &Place) -> HostKind {

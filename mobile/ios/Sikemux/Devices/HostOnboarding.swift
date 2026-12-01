@@ -27,7 +27,7 @@ struct AccountHostCard: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 14) {
                 IconView(icon: hostKind.icon, size: 26)
-                    .foregroundStyle(failure == nil ? hostKind.tint(in: palette) : palette.tertiary)
+                    .foregroundStyle(failure == nil ? palette.host : palette.tertiary)
                     .frame(width: 34, height: 34)
                     .overlay(alignment: .bottomTrailing) {
                         Circle()
