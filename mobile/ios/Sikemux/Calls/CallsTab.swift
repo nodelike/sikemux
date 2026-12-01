@@ -17,20 +17,19 @@ struct AskListRow: View {
             .compactMap { $0 }
             .joined(separator: " · ")
         Button(action: onOpen) {
-            HStack(alignment: .top, spacing: 10) {
+            HStack(alignment: .center, spacing: 10) {
                 AskerMark(
                     agentId: call.asker.agentId, provider: call.asker.cli,
                     chief: call.asker.chief == true, asking: true
                 )
                 .frame(width: 24, height: 24)
-                .padding(.top, 1)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(CallWords.headline(call))
+                    Text(CallWords.title(call))
                         .font(Theme.ui(15, .medium))
                         .tracking(-0.15)
                         .foregroundStyle(palette.ink)
-                        .lineLimit(2)
-                        .multilineTextAlignment(.leading)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                     if !subtitle.isEmpty {
                         Text(subtitle)
                             .font(Theme.meta)
@@ -43,7 +42,6 @@ struct AskListRow: View {
                     .font(Theme.ui(12.5))
                     .monospacedDigit()
                     .foregroundStyle(palette.warn)
-                    .padding(.top, 2)
                     .fixedSize()
             }
             .padding(.horizontal, 4)
@@ -71,7 +69,7 @@ struct SnoozedAskRow: View {
                     )
                     .frame(width: 20, height: 20)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(CallWords.headline(call))
+                        Text(CallWords.title(call))
                             .font(Theme.ui(14))
                             .foregroundStyle(palette.inkDim)
                             .lineLimit(1)

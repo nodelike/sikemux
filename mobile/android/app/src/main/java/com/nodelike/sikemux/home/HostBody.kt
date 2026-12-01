@@ -1,5 +1,6 @@
 package com.nodelike.sikemux.home
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -47,6 +48,7 @@ fun HostBody(
     callbacks: HomeCallbacks,
     modifier: Modifier = Modifier,
     initialTab: HomeTab = HomeTab.Agents,
+    backEnabled: Boolean = true,
     asksTabContent: (@Composable (core: String, scope: ProjectInfo?) -> Unit)? = null,
     artifactsTabContent: (@Composable (core: String, scope: ProjectInfo?) -> Unit)? = null,
 ) {
@@ -69,6 +71,7 @@ fun HostBody(
         onCloseSearch = onCloseSearch,
         callbacks = callbacks,
         initialTab = initialTab,
+        backEnabled = backEnabled,
         asksTabContent = asksTabContent,
         artifactsTabContent = artifactsTabContent,
         modifier = modifier,
@@ -86,6 +89,7 @@ private fun HostBodyLoaded(
     onCloseSearch: () -> Unit,
     callbacks: HomeCallbacks,
     initialTab: HomeTab,
+    backEnabled: Boolean,
     asksTabContent: (@Composable (core: String, scope: ProjectInfo?) -> Unit)?,
     artifactsTabContent: (@Composable (core: String, scope: ProjectInfo?) -> Unit)?,
     modifier: Modifier = Modifier,
@@ -106,6 +110,18 @@ private fun HostBodyLoaded(
     val reduced = SikemuxTheme.reducedMotion
     val pagerState = rememberPagerState(initialPage = initialTab.ordinal, pageCount = { HomeTab.entries.size })
     var programmaticPage by remember(entry.core) { mutableStateOf<Int?>(null) }
+
+    fun selectTab(tab: HomeTab) {
+        programmaticPage = tab.ordinal
+        scope.launch {
+            if (reduced) {
+                pagerState.scrollToPage(tab.ordinal)
+            } else {
+                pagerState.animateScrollToPage(tab.ordinal, animationSpec = SikemuxMotion.snappy(false))
+            }
+        }
+    }
+
     LaunchedEffect(initialTab) {
         if (pagerState.currentPage != initialTab.ordinal) {
             programmaticPage = initialTab.ordinal
@@ -137,9 +153,15 @@ private fun HostBodyLoaded(
                 callbacks.onOpenChat(c, a, find)
             },
             onClose = onCloseSearch,
+            backEnabled = backEnabled,
             modifier = modifier,
         )
         return
+    }
+
+    BackHandler(enabled = backEnabled && !pickingProject && pagerState.currentPage != HomeTab.Agents.ordinal) {
+        haptics.tabSwitch()
+        selectTab(HomeTab.Agents)
     }
 
     val openAsksCount = remember(view, projectScope) { projectScope?.calls?.toInt() ?: openCallsOf(view).size }
@@ -178,16 +200,7 @@ private fun HostBodyLoaded(
             selectedTab = HomeTab.entries[pagerState.currentPage],
             openAsksCount = openAsksCount,
             indicatorPosition = pagerState.currentPage + pagerState.currentPageOffsetFraction,
-            onSelect = { tab ->
-                programmaticPage = tab.ordinal
-                scope.launch {
-                    if (reduced) {
-                        pagerState.scrollToPage(tab.ordinal)
-                    } else {
-                        pagerState.animateScrollToPage(tab.ordinal, animationSpec = SikemuxMotion.snappy(false))
-                    }
-                }
-            },
+            onSelect = ::selectTab,
             modifier = Modifier.padding(horizontal = SikemuxSpace.s4, vertical = SikemuxSpace.s1),
         )
         HostBodyPager(

@@ -168,7 +168,7 @@ private fun CallFoldHeader(
                     }
                     withStyle(SpanStyle(color = palette.inkFaint)) { append(" · ") }
                     withStyle(SpanStyle(color = palette.secondary)) {
-                        append(CallWords.newest(CallWords.headline(newest)))
+                        append(CallWords.newest(CallWords.title(newest)))
                     }
                 }
             Text(
@@ -219,7 +219,7 @@ private fun CallRowItem(
     ) {
         lead()
         Text(
-            text = CallWords.headline(call),
+            text = CallWords.title(call),
             style = typography.ui(13.5f),
             color = palette.ink,
             maxLines = 1,

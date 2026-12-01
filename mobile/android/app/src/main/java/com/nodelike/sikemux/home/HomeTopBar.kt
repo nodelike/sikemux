@@ -152,6 +152,7 @@ internal fun HomePanesContainer(
     foldedStore: FoldedGroupsStore,
     toast: AwayToastController,
     initialTab: HomeTab,
+    backEnabled: Boolean,
     callbacks: HomeCallbacks,
     onCloseSearch: () -> Unit,
     asksTabContent: (@Composable (hosts: List<UnifiedHostEntry>, singleCore: String?, scope: ProjectInfo?) -> Unit)?,
@@ -177,6 +178,7 @@ internal fun HomePanesContainer(
             onCloseSearch = onCloseSearch,
             callbacks = callbacks,
             initialTab = initialTab,
+            backEnabled = backEnabled,
             asksTabContent = singleAsksSlot,
             artifactsTabContent = singleArtifactsSlot,
             modifier = modifier,
@@ -196,6 +198,7 @@ internal fun HomePanesContainer(
                 toast = toast,
                 callbacks = callbacks,
                 initialTab = initialTab,
+                backEnabled = backEnabled && selectedCore == null,
                 asksTabContent = asksTabContent?.let { slot -> { list -> slot(list, null, null) } },
                 artifactsTabContent = artifactsTabContent?.let { slot -> { list -> slot(list, null, null) } },
             )
@@ -215,6 +218,7 @@ internal fun HomePanesContainer(
                     onCloseSearch = onCloseSearch,
                     callbacks = callbacks,
                     initialTab = initialTab,
+                    backEnabled = backEnabled && active,
                     asksTabContent = singleAsksSlot,
                     artifactsTabContent = singleArtifactsSlot,
                 )

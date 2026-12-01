@@ -35,7 +35,7 @@ struct CallRows: View {
                                 + Text(" · ")
                                 .font(Theme.ui(13.5))
                                 .foregroundStyle(palette.inkFaint)
-                                + Text(CallWords.newest(CallWords.headline(newest)))
+                                + Text(CallWords.newest(CallWords.title(newest)))
                                 .font(Theme.ui(13.5))
                                 .foregroundStyle(palette.secondary))
                                 .lineLimit(1)
@@ -73,7 +73,7 @@ struct CallRows: View {
         } label: {
             HStack(spacing: 8) {
                 leading
-                Text(CallWords.headline(call))
+                Text(CallWords.title(call))
                     .font(Theme.ui(13.5))
                     .foregroundStyle(opens ? palette.ink : palette.secondary)
                     .lineLimit(1)

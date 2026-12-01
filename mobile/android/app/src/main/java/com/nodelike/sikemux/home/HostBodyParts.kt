@@ -22,6 +22,7 @@ import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.nodelike.sikemux.asks.CallWords
 import com.nodelike.sikemux.core.AccountHostDescriptor
 import com.nodelike.sikemux.core.DeviceView
 import com.nodelike.sikemux.core.HostJoinState
@@ -205,7 +206,7 @@ internal fun DefaultSingleHostAsksTab(
     Column(modifier = Modifier.fillMaxSize().padding(horizontal = SikemuxSpace.s4, vertical = SikemuxSpace.s2)) {
         openCalls.forEach { call ->
             ListRow(
-                title = call.headline ?: call.question,
+                title = CallWords.title(call),
                 name = call.asker.name,
                 place = view.workspace.projects.firstOrNull { it.path == call.project }?.name,
                 mark = {

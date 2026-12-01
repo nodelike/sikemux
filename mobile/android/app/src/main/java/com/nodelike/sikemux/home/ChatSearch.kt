@@ -1,5 +1,6 @@
 package com.nodelike.sikemux.home
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -69,8 +70,13 @@ fun ChatSearch(
     onOpenChat: (core: String, agentId: String, pendingFind: FoundLine?) -> Unit,
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
+    backEnabled: Boolean = true,
 ) {
     val haptics = LocalHaptics.current
+    BackHandler(enabled = backEnabled) {
+        haptics.tabSwitch()
+        onClose()
+    }
     val scope = rememberCoroutineScope()
     val focusRequester = remember { FocusRequester() }
 

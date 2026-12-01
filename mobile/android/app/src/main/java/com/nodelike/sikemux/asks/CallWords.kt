@@ -32,8 +32,17 @@ object CallWords {
 
     fun newest(question: String): String = "Newest: $question"
 
+    fun title(call: PersonCall): String =
+        call.title
+            ?.let(::stripCallMarkdown)
+            ?.takeIf { it.isNotEmpty() }
+            ?: headline(call)
+
     fun headline(call: PersonCall): String =
-        call.headline?.takeIf { it.isNotEmpty() } ?: stripCallMarkdown(call.question)
+        call.headline
+            ?.let(::stripCallMarkdown)
+            ?.takeIf { it.isNotEmpty() }
+            ?: stripCallMarkdown(call.question)
 
     fun pageTitle(call: PersonCall): String = call.title?.trim()?.takeIf { it.isNotEmpty() } ?: "@${call.asker.name}"
 

@@ -159,7 +159,7 @@ private fun SnoozedAskRow(
         }
         Column(verticalArrangement = Arrangement.spacedBy(2.dp), modifier = Modifier.weight(1f)) {
             Text(
-                text = CallWords.headline(ask.call),
+                text = CallWords.title(ask.call),
                 style = typography.ui(14f),
                 color = palette.inkDim,
                 maxLines = 1,
@@ -207,7 +207,7 @@ private fun AskRow(
     val subtitle = listOfNotNull(ask.projectName?.takeIf { it.isNotBlank() }, asker).joinToString(" · ")
     Row(
         horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s2h),
-        verticalAlignment = Alignment.Top,
+        verticalAlignment = Alignment.CenterVertically,
         modifier =
             Modifier
                 .fillMaxWidth()
@@ -215,7 +215,7 @@ private fun AskRow(
                 .clickable(role = Role.Button, onClick = onClick)
                 .padding(horizontal = SikemuxSpace.s1, vertical = SikemuxSpace.s3),
     ) {
-        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(top = 1.dp).size(24.dp)) {
+        Box(contentAlignment = Alignment.Center, modifier = Modifier.size(24.dp)) {
             AskerMark(ask.call.asker, face = ask.askerFace, asking = true, moves = ask.faceMotion)
         }
         Column(
@@ -223,10 +223,10 @@ private fun AskRow(
             modifier = Modifier.weight(1f),
         ) {
             Text(
-                text = CallWords.headline(ask.call),
+                text = CallWords.title(ask.call),
                 style = typography.row,
                 color = palette.ink,
-                maxLines = 2,
+                maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
             if (subtitle.isNotEmpty()) {
@@ -244,7 +244,6 @@ private fun AskRow(
             style = typography.ui(12.5f).copy(fontFeatureSettings = "tnum"),
             color = palette.warn,
             maxLines = 1,
-            modifier = Modifier.padding(top = 2.dp),
         )
     }
 }

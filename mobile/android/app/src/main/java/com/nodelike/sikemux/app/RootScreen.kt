@@ -161,7 +161,15 @@ private fun RouteContent(
     Box(Modifier.fillMaxSize()) {
         Box(if (overlay) Modifier.fillMaxSize().clearAndSetSemantics {} else Modifier.fillMaxSize()) {
             CompositionLocalProvider(LocalAnimationsActive provides (parentAnimations && !overlay)) {
-                HomeRoute(container, activity, signedIn, showcaseMode, activeTab, updateState)
+                HomeRoute(
+                    container = container,
+                    activity = activity,
+                    signedIn = signedIn,
+                    showcaseMode = showcaseMode,
+                    activeTab = activeTab,
+                    updateState = updateState,
+                    backEnabled = !overlay && !anySheetOpen,
+                )
             }
         }
         OverlayRouteContainer(
@@ -262,6 +270,7 @@ private fun HomeRoute(
     showcaseMode: Boolean,
     activeTab: HomeTab,
     updateState: UpdateState,
+    backEnabled: Boolean,
 ) {
     val accountHostsState =
         remember(signedIn, showcaseMode) {
@@ -301,6 +310,7 @@ private fun HomeRoute(
         updateState = updateState,
         dismissedUpdateVersionCode = dismissedUpdateVersionCode,
         initialTab = activeTab,
+        backEnabled = backEnabled,
         asksTabContent = { _, singleCore, project ->
             CallsTab(
                 store = container.callStore,

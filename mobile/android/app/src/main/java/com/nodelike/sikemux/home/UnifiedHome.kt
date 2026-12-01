@@ -1,5 +1,6 @@
 package com.nodelike.sikemux.home
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,6 +21,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import com.nodelike.sikemux.asks.CallWords
 import com.nodelike.sikemux.core.AccountHostDescriptor
 import com.nodelike.sikemux.core.HostJoinState
 import com.nodelike.sikemux.core.HostJoins
@@ -50,14 +52,28 @@ fun UnifiedHome(
     callbacks: HomeCallbacks,
     modifier: Modifier = Modifier,
     initialTab: HomeTab = HomeTab.Agents,
+    backEnabled: Boolean = true,
     asksTabContent: (@Composable (hosts: List<UnifiedHostEntry>) -> Unit)? = null,
     artifactsTabContent: (@Composable (hosts: List<UnifiedHostEntry>) -> Unit)? = null,
 ) {
+    val haptics = LocalHaptics.current
     val scope = rememberCoroutineScope()
     val nowMs = rememberMinuteClockMs()
     val reduced = SikemuxTheme.reducedMotion
     val pagerState = rememberPagerState(initialPage = initialTab.ordinal, pageCount = { HomeTab.entries.size })
     var programmaticPage by remember { mutableStateOf<Int?>(null) }
+
+    fun selectTab(tab: HomeTab) {
+        programmaticPage = tab.ordinal
+        scope.launch {
+            if (reduced) {
+                pagerState.scrollToPage(tab.ordinal)
+            } else {
+                pagerState.animateScrollToPage(tab.ordinal, animationSpec = SikemuxMotion.snappy(false))
+            }
+        }
+    }
+
     androidx.compose.runtime.LaunchedEffect(initialTab) {
         if (pagerState.currentPage != initialTab.ordinal) {
             programmaticPage = initialTab.ordinal
@@ -73,6 +89,10 @@ fun UnifiedHome(
             programmaticPage = null
             false
         }
+    }
+    BackHandler(enabled = backEnabled && pagerState.currentPage != HomeTab.Agents.ordinal) {
+        haptics.tabSwitch()
+        selectTab(HomeTab.Agents)
     }
     var refreshing by remember { mutableStateOf(false) }
 
@@ -101,16 +121,7 @@ fun UnifiedHome(
             selectedTab = HomeTab.entries[pagerState.currentPage],
             openAsksCount = totalOpenAsks,
             indicatorPosition = pagerState.currentPage + pagerState.currentPageOffsetFraction,
-            onSelect = { tab ->
-                programmaticPage = tab.ordinal
-                scope.launch {
-                    if (reduced) {
-                        pagerState.scrollToPage(tab.ordinal)
-                    } else {
-                        pagerState.animateScrollToPage(tab.ordinal, animationSpec = SikemuxMotion.snappy(false))
-                    }
-                }
-            },
+            onSelect = ::selectTab,
             modifier = Modifier.padding(horizontal = SikemuxSpace.s4, vertical = SikemuxSpace.s1),
         )
 
@@ -299,7 +310,7 @@ private fun DefaultUnifiedAsksTab(
                 host.view?.workspace?.projects?.firstOrNull { it.path == call.project }?.name
                     ?: call.project.substringAfterLast('/')
             ListRow(
-                title = call.headline ?: call.question,
+                title = CallWords.title(call),
                 name = call.asker.name,
                 place = project,
                 mark = {

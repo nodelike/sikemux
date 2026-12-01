@@ -283,11 +283,25 @@ enum CallWords {
     /// The agent whose chat shows `call`.
     static func desk(_ call: PersonCall) -> String { call.shownIn?.first ?? call.asker.agentId }
 
-    /// The question where one line shows.
+    static func title(_ call: PersonCall) -> String {
+        if let raw = call.title {
+            let clean = plainLine(raw)
+            if !clean.isEmpty { return clean }
+        }
+        return headline(call)
+    }
+
     static func headline(_ call: PersonCall) -> String {
-        if let headline = call.headline, !headline.isEmpty { return headline }
+        if let raw = call.headline {
+            let clean = plainLine(raw)
+            if !clean.isEmpty { return clean }
+        }
+        return plainLine(call.question)
+    }
+
+    private static func plainLine(_ text: String) -> String {
         let first =
-            call.question.split(whereSeparator: \.isNewline)
+            text.split(whereSeparator: \.isNewline)
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .first { !$0.isEmpty && !$0.hasPrefix("```") } ?? ""
         let stripped = first.replacingOccurrences(of: "^#{1,6}\\s+", with: "", options: .regularExpression)
