@@ -24,13 +24,7 @@ export interface ChunkCipherRange {
 export interface ChunkedAssetCipher {
     encryptChunk(chunkIndex: number, isFinal: boolean, plain: Uint8Array): Promise<Uint8Array<ArrayBuffer>>;
     decryptChunk(chunkIndex: number, isFinal: boolean, cipher: Uint8Array): Promise<Uint8Array<ArrayBuffer> | null>;
-    decryptRange(
-        plainSize: number,
-        chunkSize: number,
-        start: number,
-        end: number,
-        cipherSlice: Uint8Array,
-    ): Promise<Uint8Array<ArrayBuffer> | null>;
+    decryptRange(plainSize: number, chunkSize: number, start: number, end: number, cipherSlice: Uint8Array): Promise<Uint8Array<ArrayBuffer> | null>;
 }
 
 export function chunkCount(plainSize: number, chunkSize = CHUNK_PLAIN_BYTES): number {
@@ -41,12 +35,7 @@ export function chunkedCipherSize(plainSize: number, chunkSize = CHUNK_PLAIN_BYT
     return plainSize + chunkCount(plainSize, chunkSize) * CHUNK_TAG_BYTES;
 }
 
-export function chunkCipherRange(
-    plainSize: number,
-    chunkSize: number,
-    start: number,
-    end: number,
-): ChunkCipherRange | null {
+export function chunkCipherRange(plainSize: number, chunkSize: number, start: number, end: number): ChunkCipherRange | null {
     if (plainSize <= 0 || chunkSize <= 0 || start < 0 || start > end || end >= plainSize) return null;
     const totalChunks = chunkCount(plainSize, chunkSize);
     const totalCipher = chunkedCipherSize(plainSize, chunkSize);
@@ -54,8 +43,7 @@ export function chunkCipherRange(
     const firstChunk = Math.floor(start / chunkSize);
     const lastChunk = Math.floor(end / chunkSize);
     const cipherStart = firstChunk * cipherChunkBytes;
-    const cipherEnd =
-        lastChunk + 1 === totalChunks ? totalCipher - 1 : (lastChunk + 1) * cipherChunkBytes - 1;
+    const cipherEnd = lastChunk + 1 === totalChunks ? totalCipher - 1 : (lastChunk + 1) * cipherChunkBytes - 1;
     return { firstChunk, lastChunk, cipherStart, cipherEnd };
 }
 
@@ -74,10 +62,7 @@ export function assetChunkCipher(link: ShareLink, assetId: string): ChunkedAsset
             (32 + NONCE_PREFIX_BYTES) * 8,
         );
         const derived = new Uint8Array(bits);
-        const key = await crypto.subtle.importKey("raw", derived.subarray(0, 32), "AES-GCM", false, [
-            "encrypt",
-            "decrypt",
-        ]);
+        const key = await crypto.subtle.importKey("raw", derived.subarray(0, 32), "AES-GCM", false, ["encrypt", "decrypt"]);
         const noncePrefix = derived.slice(32, 32 + NONCE_PREFIX_BYTES);
         return { key, noncePrefix };
     })();
@@ -94,11 +79,7 @@ export function assetChunkCipher(link: ShareLink, assetId: string): ChunkedAsset
     const makeAad = (chunkIndex: number, isFinal: boolean): Uint8Array<ArrayBuffer> =>
         encoder.encode(`sikemux-share-chunk|v2|${link.id}|${assetId}|${chunkIndex}|${isFinal ? 1 : 0}`);
 
-    const decryptChunk = async (
-        chunkIndex: number,
-        isFinal: boolean,
-        cipher: Uint8Array,
-    ): Promise<Uint8Array<ArrayBuffer> | null> => {
+    const decryptChunk = async (chunkIndex: number, isFinal: boolean, cipher: Uint8Array): Promise<Uint8Array<ArrayBuffer> | null> => {
         if (cipher.byteLength < CHUNK_TAG_BYTES) return null;
         try {
             const { key, noncePrefix } = await derivedPromise;
@@ -146,11 +127,7 @@ export function assetChunkCipher(link: ShareLink, assetId: string): ChunkedAsset
             for (let chunkIndex = range.firstChunk; chunkIndex <= range.lastChunk; chunkIndex += 1) {
                 const isFinal = chunkIndex + 1 === totalChunks;
                 const chunkCipherLen = isFinal ? cipherSlice.byteLength - cipherOffset : cipherChunkBytes;
-                const plainChunk = await decryptChunk(
-                    chunkIndex,
-                    isFinal,
-                    cipherSlice.subarray(cipherOffset, cipherOffset + chunkCipherLen),
-                );
+                const plainChunk = await decryptChunk(chunkIndex, isFinal, cipherSlice.subarray(cipherOffset, cipherOffset + chunkCipherLen));
                 if (!plainChunk) return null;
                 cipherOffset += chunkCipherLen;
                 const chunkPlainStart = chunkIndex * chunkSize;
