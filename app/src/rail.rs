@@ -1160,29 +1160,35 @@ fn faces(agents: &[AgentRow], cx: &App) -> impl IntoElement {
         })
 }
 
-/// How a project's open agents stand together on every host that holds it: amber while the core
-/// says it needs the person, else as each core rolls its agents up; none while all are idle.
+/// How a project's open agents stand together on every host that holds it: at work while any of
+/// them works, else amber while the core says it needs the person, else done; none while all idle.
 fn rollup(bench: &Workbench, folded: &Folded, cx: &App) -> Option<gpui_kit::AnyElement> {
     let key = format!("project:{}", folded.key());
+    let working = (folded.copies.iter()).any(|copy| {
+        bench.view_at(&copy.place).is_some_and(|view| {
+            (view.inbox.agents.iter()).any(|agent| {
+                agent.group == AgentGroup::Working
+                    && agent.project.as_deref() == Some(copy.project.as_str())
+            })
+        })
+    });
+    if working {
+        return ui::status_mark(&key, AgentStatus::Working, cx);
+    }
     let needs_you = (folded.copies.iter())
         .filter_map(|copy| bench.project_on(&copy.place, &copy.project))
         .any(|project| project.standing == ProjectStanding::NeedsYou);
     if needs_you {
         return ui::status_mark(&key, AgentStatus::Blocked, cx);
     }
-    let group = (folded.copies.iter())
-        .filter_map(|copy| {
-            let view = bench.view_at(&copy.place)?;
-            Some(view.inbox.projects.get(&copy.project)?.group)
+    let done = (folded.copies.iter()).any(|copy| {
+        bench.view_at(&copy.place).is_some_and(|view| {
+            (view.inbox.projects.get(&copy.project))
+                .is_some_and(|rolled| rolled.group == AgentGroup::Done)
         })
-        .filter(|group| *group != AgentGroup::Blocked)
-        .min();
-    let status = match group {
-        Some(AgentGroup::Working) => AgentStatus::Working,
-        Some(AgentGroup::Done) => AgentStatus::Done,
-        _ => return None,
-    };
-    ui::status_mark(&key, status, cx)
+    });
+    done.then(|| ui::status_mark(&key, AgentStatus::Done, cx))
+        .flatten()
 }
 
 /// Compact sync/changes pill shown on folded (inactive) project headers in the rail.
