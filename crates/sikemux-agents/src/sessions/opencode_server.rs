@@ -379,7 +379,8 @@ mod tests {
             let script_path = dir.join("fake-opencode.ps1");
             let lock_escaped = lock.to_string_lossy().replace('\'', "''");
             let script = format!(
-                "$lock = '{lock_escaped}'\n\
+                "Import-Module Microsoft.PowerShell.Utility,Microsoft.PowerShell.Management -ErrorAction SilentlyContinue\n\
+                 $lock = '{lock_escaped}'\n\
                  New-Item -ItemType Directory -Path $lock -ErrorAction Stop | Out-Null\n\
                  Start-Sleep -Milliseconds 120\n\
                  Remove-Item -Path $lock -Force\n\

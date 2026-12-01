@@ -6,6 +6,12 @@ use sikemux_process::vars;
 use crate::error::{PtyError, PtyResult};
 use crate::launch::{LaunchKind, PtyContext};
 
+/// Explicitly loads Windows PowerShell 5.1's standard modules before a command runs.
+/// With `-NoProfile`, implicit module discovery on Windows 11 can stall 20-60s on
+/// common commands like `echo` or `Start-Sleep`, while explicit `Import-Module` takes ~100ms.
+pub const WINDOWS_POWERSHELL_PRELOAD: &str =
+    "Import-Module Microsoft.PowerShell.Utility,Microsoft.PowerShell.Management -ErrorAction SilentlyContinue";
+
 /// Has `shell` run `startup` first, as a shell argument rather than PTY input: text
 /// sent to readline shows in the terminal, and multi-line commands are fragile there.
 /// With `stay`, the person's shell then takes over, so they always land at a usable
@@ -20,11 +26,16 @@ pub fn configure_startup(
     cmd.env(vars::SHELL, shell);
     match detect_shell_kind(shell) {
         Some(ShellKind::PowerShell) => {
+            let preload = if is_windows_powershell(shell) {
+                format!("{WINDOWS_POWERSHELL_PRELOAD}\n")
+            } else {
+                String::new()
+            };
             let script = if stay {
-                startup.to_string()
+                format!("{preload}{startup}")
             } else {
                 format!(
-                    "$global:LASTEXITCODE = 0\n{startup}\nif (-not $?) {{ if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }} else {{ exit 1 }} }}\nif ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\nexit 0"
+                    "{preload}$global:LASTEXITCODE = 0\n{startup}\nif (-not $?) {{ if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }} else {{ exit 1 }} }}\nif ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\nexit 0"
                 )
             };
             if stay {
@@ -190,6 +201,14 @@ pub fn detect_shell_kind(shell: &str) -> Option<ShellKind> {
     }
 }
 
+fn is_windows_powershell(shell: &str) -> bool {
+    let Some(name) = shell.rsplit(['/', '\\']).next() else {
+        return false;
+    };
+    let name = name.to_ascii_lowercase();
+    matches!(name.as_str(), "powershell" | "powershell.exe")
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TaskShellPlatform {
     Unix,
@@ -208,6 +227,11 @@ fn task_shell_arguments(
     platform: TaskShellPlatform,
 ) -> PtyResult<Vec<String>> {
     if matches!(detect_shell_kind(shell), Some(ShellKind::PowerShell)) {
+        let script = if is_windows_powershell(shell) {
+            format!("{WINDOWS_POWERSHELL_PRELOAD}; {command}")
+        } else {
+            command.into()
+        };
         return Ok(vec![
             "-NoLogo".into(),
             "-NoProfile".into(),
@@ -215,7 +239,7 @@ fn task_shell_arguments(
             "-InputFormat".into(),
             "None".into(),
             "-Command".into(),
-            command.into(),
+            script,
         ]);
     }
     if platform == TaskShellPlatform::Unix
@@ -540,6 +564,51 @@ mod tests {
         );
     }
 
+    #[test]
+    fn windows_powershell_tasks_preload_core_modules() {
+        let mut ps5 = CommandBuilder::new("powershell.exe");
+        configure_task_command(
+            &mut ps5,
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+            "echo ok",
+        )
+        .expect("configure Windows PowerShell task");
+        let ps5_args: Vec<String> = ps5
+            .get_argv()
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        let ps5_command = ps5_args.last().expect("command arg");
+        assert!(ps5_command.starts_with(super::WINDOWS_POWERSHELL_PRELOAD));
+        assert!(ps5_command.ends_with("; echo ok"));
+
+        let mut pwsh = CommandBuilder::new("pwsh.exe");
+        configure_task_command(
+            &mut pwsh,
+            r"C:\Program Files\PowerShell\7\pwsh.exe",
+            "echo ok",
+        )
+        .expect("configure PowerShell 7 task");
+        let pwsh_args: Vec<String> = pwsh
+            .get_argv()
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(pwsh_args.last().map(String::as_str), Some("echo ok"));
+
+        let mut startup_ps5 = CommandBuilder::new("powershell.exe");
+        super::configure_startup(&mut startup_ps5, "powershell.exe", "echo ok", false, false);
+        let startup_args: Vec<String> = startup_ps5
+            .get_argv()
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(startup_args
+            .last()
+            .expect("startup command")
+            .starts_with(super::WINDOWS_POWERSHELL_PRELOAD));
+    }
+
     #[cfg(windows)]
     #[test]
     fn powershell_task_streams_output_without_cursor_query_handshake() {
@@ -557,8 +626,12 @@ mod tests {
         })
         .expect("open task pty");
         let mut command = CommandBuilder::new("powershell.exe");
-        configure_task_command(&mut command, "powershell.exe", "echo sikemux smoke ok")
-            .expect("configure powershell task");
+        configure_task_command(
+            &mut command,
+            "powershell.exe",
+            "Start-Sleep -Milliseconds 100; echo 'sikemux smoke ok'; Start-Sleep -Seconds 2",
+        )
+        .expect("configure powershell task");
         let mut reader = pair.master.try_clone_reader().expect("clone reader");
         let mut child = pair
             .slave
@@ -576,21 +649,43 @@ mod tests {
             }
         });
 
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let ready_deadline = Instant::now() + Duration::from_secs(10);
+        let mut output = Vec::new();
+        loop {
+            let left = ready_deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                let _ = child.kill();
+                panic!(
+                    "powershell task did not stream output within 10s; output: {:?}",
+                    String::from_utf8_lossy(&output)
+                );
+            }
+            if let Ok(chunk) = rx.recv_timeout(left.min(Duration::from_millis(100))) {
+                output.extend_from_slice(&chunk);
+                if String::from_utf8_lossy(&output).contains("sikemux smoke ok") {
+                    break;
+                }
+            }
+        }
+        assert!(
+            child.try_wait().expect("poll powershell task").is_none(),
+            "output should arrive before the trailing sleep exits"
+        );
+
+        let exit_deadline = Instant::now() + Duration::from_secs(10);
         let status = loop {
             if let Some(status) = child.try_wait().expect("poll powershell task") {
                 break status;
             }
             assert!(
-                Instant::now() < deadline,
+                Instant::now() < exit_deadline,
                 "powershell task hung without exiting"
             );
             std::thread::sleep(Duration::from_millis(50));
         };
         drop(pair.master);
 
-        let mut output = Vec::new();
-        while let Ok(chunk) = rx.recv_timeout(Duration::from_secs(2)) {
+        while let Ok(chunk) = rx.recv_timeout(Duration::from_millis(250)) {
             output.extend_from_slice(&chunk);
         }
         let text = String::from_utf8_lossy(&output);

@@ -217,8 +217,9 @@ fn check_install_platform(
 fn installer_command(script: &str) -> sikemux_process::command::AsyncCommand {
     #[cfg(windows)]
     {
+        let preload = sikemux_pty::shell::WINDOWS_POWERSHELL_PRELOAD;
         let wrapped = format!(
-            "$ProgressPreference = 'SilentlyContinue'\n$ErrorActionPreference = 'Stop'\n$global:LASTEXITCODE = 0\ntry {{\n{script}\n}} catch {{\n[Console]::Error.WriteLine($_)\nif ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }} else {{ exit 1 }}\n}}\nif (-not $?) {{ if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }} else {{ exit 1 }} }}\nif ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\nexit 0"
+            "{preload}\n$ProgressPreference = 'SilentlyContinue'\n$ErrorActionPreference = 'Stop'\n$global:LASTEXITCODE = 0\ntry {{\n{script}\n}} catch {{\n[Console]::Error.WriteLine($_)\nif ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }} else {{ exit 1 }}\n}}\nif (-not $?) {{ if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }} else {{ exit 1 }} }}\nif ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\nexit 0"
         );
         let mut command = Command::into_async(user_environment::agent_command("powershell.exe"));
         command.args([
