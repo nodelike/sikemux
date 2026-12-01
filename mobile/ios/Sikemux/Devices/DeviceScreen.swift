@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// One host: its agents, terminals and the calls it puts to the person, scoped to a project, with New chat for a phone with full access.
+/// One host: its agents, calls and artifacts, scoped to a project, with New chat for a phone with full access.
 struct DeviceScreen: View {
     let core: String
     var linkedTab: Route.DeviceTab?
@@ -198,7 +198,7 @@ struct DeviceBody: View {
                         DeviceAgents(
                             core: core, view: view, scope: scope, provider: provider,
                             full: device?.access == .full,
-                            hostName: hostName, onTab: switchTo,
+                            hostName: hostName,
                             onHold: device?.access == .full ? { held = $0 } : nil
                         )
                         .padding(.horizontal, 16)
@@ -294,11 +294,6 @@ struct DeviceBody: View {
     /// The title opens the project picker when there is something to pick.
     static func pickable(_ view: DeviceView, device: PairedDevice?) -> Bool {
         !view.workspace.projects.isEmpty || providers(view, view.project(id: device?.project)).count > 1
-    }
-
-    private func switchTo(_ next: Route.DeviceTab) {
-        if next != tab { Haptics.select() }
-        tab = next
     }
 
     private func scopeTo(_ project: String?) {

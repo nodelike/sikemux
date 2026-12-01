@@ -30,7 +30,6 @@ enum class HomeTab(
     val label: String,
 ) {
     Agents("agents", "Agents"),
-    Terminals("terminals", "Terminals"),
     Asks("calls", "Asks"),
     Artifacts("pages", "Artifacts"),
     ;
@@ -38,7 +37,6 @@ enum class HomeTab(
     companion object {
         fun fromKey(key: String?): HomeTab =
             when (key) {
-                "terminals" -> Terminals
                 "calls", "asks" -> Asks
                 "pages", "artifacts" -> Artifacts
                 else -> Agents

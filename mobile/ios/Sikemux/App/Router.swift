@@ -2,10 +2,10 @@ import Foundation
 import Observation
 
 /// Every screen the app opens, named as the Android app's routes are. Links and notifications name them by path:
-/// `/device/<core>?tab=terminals`, `/device/<core>/chat/<agent>`, `/device/<core>/new?project=…`.
+/// `/device/<core>?tab=calls`, `/device/<core>/chat/<agent>`, `/device/<core>/new?project=…`.
 enum Route: Hashable {
     enum DeviceTab: String {
-        case agents, terminals, recent, calls, artifacts
+        case agents, recent, calls, artifacts
     }
 
     case device(core: String, tab: DeviceTab? = nil)

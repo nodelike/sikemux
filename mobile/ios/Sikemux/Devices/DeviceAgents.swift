@@ -10,7 +10,6 @@ struct DeviceAgents: View {
     let provider: String?
     let full: Bool
     let hostName: String
-    let onTab: (Route.DeviceTab) -> Void
     /// Opens an agent's snooze sheet; absent for a phone that can only watch.
     let onHold: ((String) -> Void)?
 
@@ -301,7 +300,7 @@ struct DeviceAgents: View {
                         fold: fold, teamNeedsYou: shutNeedsYou)
                 } else {
                     TerminalAgentRow(
-                        shown: agent, now: now, onOpen: { onTab(.terminals) }, onHold: onHold, lead: lead,
+                        shown: agent, now: now, onHold: onHold, lead: lead,
                         projectTag: projectTag, fold: fold, teamNeedsYou: shutNeedsYou)
                 }
             }
@@ -362,7 +361,6 @@ struct ChatRow: View {
 struct TerminalAgentRow: View {
     let shown: AgentShown
     let now: Date
-    let onOpen: () -> Void
     let onHold: (() -> Void)?
     var lead: String?
     var projectTag: String? = nil
@@ -382,7 +380,7 @@ struct TerminalAgentRow: View {
         let dim = away || shown.settledAt != nil
         return Row(
             title: shown.title, name: away ? nil : shown.name, lead: lead, inlinePlace: projectTag, dim: dim,
-            onPress: onOpen, onLongPress: onHold,
+            onLongPress: onHold,
             mark: {
                 AskerMark(
                     agentId: shown.agentId, provider: shown.cli, chief: shown.chief == true, turn: shown.turn
@@ -584,68 +582,5 @@ private struct Recent: View {
                 note = (problem(error), true)
             }
         }
-    }
-}
-
-/// The host's terminals, by project.
-struct Terminals: View {
-    @Environment(\.palette) private var palette
-    let view: DeviceView
-    let scope: ProjectInfo?
-
-    var body: some View {
-        var order: [String] = []
-        var groups: [String: [SessionInfo]] = [:]
-        for session in view.sessions where scope == nil || session.project == scope?.id {
-            let project = view.project(id: session.project)?.name ?? String(localized: "Other")
-            if groups[project] == nil { order.append(project) }
-            groups[project, default: []].append(session)
-        }
-        return VStack(spacing: 0) {
-            if order.isEmpty {
-                EmptyState(
-                    icon: Icons.terminal,
-                    text: scope.map { String(localized: "No terminals in \($0.name).") }
-                        ?? String(localized: "No terminals open."))
-            }
-            ForEach(order, id: \.self) { project in
-                if scope == nil { SectionLabel(project) } else { Color.clear.frame(height: 8) }
-                Rows { ForEach(groups[project] ?? [], id: \.id) { TerminalRow(session: $0) } }
-            }
-        }
-    }
-}
-
-private struct TerminalRow: View {
-    @Environment(\.palette) private var palette
-    @Environment(\.hostCore) private var core
-    let session: SessionInfo
-
-    var body: some View {
-        Row(
-            title: title, name: session.task == nil ? session.agentName : nil,
-            detailText: Text(detail).font(Theme.mono(12)), dim: !session.running,
-            mark: {
-                IconView(icon: Icons.terminal, size: 15)
-                    .foregroundStyle(session.running ? palette.live : palette.tertiary)
-            },
-            end: {
-                if session.running {
-                    if session.task != nil { Working() } else { Circle().fill(palette.live).frame(width: 7, height: 7) }
-                }
-            })
-    }
-
-    private var title: String {
-        if let task = session.task { return task.label }
-        if session.agentName != nil { return session.title ?? Catalog.label(session.agentType ?? "agent", core: core) }
-        return session.agentType ?? String(localized: "Terminal")
-    }
-
-    private var detail: String {
-        if let task = session.task { return task.command }
-        if session.running { return String(localized: "Running") }
-        if let signal = session.exit?.signal { return String(localized: "stopped by \(signal)") }
-        return session.exit?.code.map { String(localized: "exited \($0)") } ?? String(localized: "exited")
     }
 }

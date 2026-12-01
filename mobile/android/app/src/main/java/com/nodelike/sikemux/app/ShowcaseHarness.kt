@@ -66,7 +66,6 @@ internal object ShowcaseHarness {
             "new_chat", "new-chat" ->
                 Triple(Route.NewChat(core = core, projectId = "proj-sikemux"), HomeTab.Agents, false)
             "settings", "account" -> Triple(Route.Home, HomeTab.Agents, true)
-            "terminals" -> Triple(Route.Home, HomeTab.Terminals, false)
             "asks" -> Triple(Route.Home, HomeTab.Asks, false)
             "artifacts" -> Triple(Route.Home, HomeTab.Artifacts, false)
             else -> Triple(Route.Home, HomeTab.Agents, false)

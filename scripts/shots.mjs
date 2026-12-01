@@ -359,7 +359,7 @@ function androidSteps() {
   sim attach
   sim install ${relative(here, join(androidApps, "after.apk"))}
   sim launch com.nodelike.sikemux.mobile.dev
-  (or pass showcase extras via ShowcaseHarness: --ez showcase true --es showcase_scene home|chat|asks|artifacts|terminals|settings)
+  (or pass showcase extras via ShowcaseHarness: --ez showcase true --es showcase_scene home|chat|asks|artifacts|settings)
   sim screenshot, saving the picture as ${relative(here, join(out, "after"))}/<name>.jpg
 then run this again with --compare for compare.html; a picture keeps its name across commits to have a before.`);
 }

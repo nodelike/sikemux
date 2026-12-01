@@ -5,7 +5,6 @@ let homeDockClearance: CGFloat = bottomGap + 96
 
 enum HomeDockTab: Int, CaseIterable, Hashable, Identifiable {
     case agents
-    case terminals
     case calls
     case artifacts
 
@@ -14,7 +13,6 @@ enum HomeDockTab: Int, CaseIterable, Hashable, Identifiable {
     init(route: Route.DeviceTab) {
         switch route {
         case .agents, .recent: self = .agents
-        case .terminals: self = .terminals
         case .calls: self = .calls
         case .artifacts: self = .artifacts
         }
@@ -23,7 +21,6 @@ enum HomeDockTab: Int, CaseIterable, Hashable, Identifiable {
     var routeTab: Route.DeviceTab {
         switch self {
         case .agents: .agents
-        case .terminals: .terminals
         case .calls: .calls
         case .artifacts: .artifacts
         }
@@ -32,7 +29,6 @@ enum HomeDockTab: Int, CaseIterable, Hashable, Identifiable {
     var title: String {
         switch self {
         case .agents: String(localized: "Agents")
-        case .terminals: String(localized: "Terminals")
         case .calls: CallWords.calls
         case .artifacts: ArtifactWords.artifacts
         }
@@ -41,19 +37,17 @@ enum HomeDockTab: Int, CaseIterable, Hashable, Identifiable {
     var icon: IconDef {
         switch self {
         case .agents: Icons.agents
-        case .terminals: Icons.terminal
         case .calls: Icons.bell
         case .artifacts: Icons.presentation
         }
     }
 }
 
-struct HomeTabDeck<Agents: View, Terminals: View, Calls: View, Artifacts: View>: View {
+struct HomeTabDeck<Agents: View, Calls: View, Artifacts: View>: View {
     @Environment(\.accessibilityReduceMotion) private var still
     @Binding var tab: Route.DeviceTab
     let openAsksCount: Int
     @ViewBuilder let agents: (_ active: Bool) -> Agents
-    @ViewBuilder let terminals: (_ active: Bool) -> Terminals
     @ViewBuilder let calls: (_ active: Bool) -> Calls
     @ViewBuilder let artifacts: (_ active: Bool) -> Artifacts
 
@@ -205,11 +199,7 @@ struct HomeFloatingDock: View {
                 let segment = geo.size.width / count
                 let clamped = min(max(progress, 0), count - 1)
                 Capsule()
-                    .fill(palette.accent.opacity(0.16))
-                    .overlay(
-                        Capsule()
-                            .strokeBorder(palette.accent.opacity(0.26), lineWidth: 1)
-                    )
+                    .fill(palette.active)
                     .frame(width: segment, height: geo.size.height)
                     .offset(x: clamped * segment)
             }
@@ -241,7 +231,7 @@ struct HomeFloatingDock: View {
             VStack(spacing: 2.5) {
                 ZStack(alignment: .topTrailing) {
                     IconView(icon: item.icon, size: 19)
-                        .foregroundStyle(selected ? palette.accent : palette.tertiary)
+                        .foregroundStyle(selected ? palette.ink : palette.tertiary)
                         .frame(width: 20, height: 20)
                     if item == .calls && openAsksCount > 0 {
                         asksBadge(openAsksCount)

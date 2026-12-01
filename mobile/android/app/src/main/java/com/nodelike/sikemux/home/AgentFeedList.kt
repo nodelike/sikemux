@@ -43,7 +43,6 @@ internal fun AgentFeedList(
     refreshing: Boolean,
     onRefresh: () -> Unit,
     onOpenChat: (core: String, agentId: String) -> Unit,
-    onOpenTerminals: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val haptics = LocalHaptics.current
@@ -162,7 +161,6 @@ internal fun AgentFeedList(
                         toast = toast,
                         nowMs = nowMs,
                         onOpenChat = onOpenChat,
-                        onOpenTerminals = onOpenTerminals,
                         onHoldAgent = { core, agent -> snoozing = core to agent },
                         onResumeRecent = ::resumeRecent,
                         onShowMoreRecent = { showAllRecent = true },

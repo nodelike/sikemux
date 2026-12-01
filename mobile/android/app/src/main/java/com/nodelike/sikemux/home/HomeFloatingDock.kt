@@ -181,8 +181,7 @@ fun HomeFloatingDock(
                         .width(segmentWidth)
                         .fillMaxHeight()
                         .clip(CircleShape)
-                        .background(palette.accent.copy(alpha = 0.16f))
-                        .border(1.dp, palette.accent.copy(alpha = 0.26f), CircleShape),
+                        .background(palette.active),
             )
 
             Row(modifier = Modifier.fillMaxSize()) {
@@ -234,7 +233,7 @@ private fun DockTabItem(
             BrandMark(
                 vector = tab.icon(),
                 size = 19.dp,
-                tint = if (selected) palette.accent else palette.tertiary,
+                tint = if (selected) palette.ink else palette.tertiary,
             )
             if (badgeCount > 0) {
                 AsksCountBadge(
@@ -288,7 +287,6 @@ private fun AsksCountBadge(
 private fun HomeTab.icon(): ImageVector =
     when (this) {
         HomeTab.Agents -> PhoneIcons.Agents
-        HomeTab.Terminals -> PhoneIcons.Terminal
         HomeTab.Asks -> PhoneIcons.Bell
         HomeTab.Artifacts -> PhoneIcons.Presentation
     }

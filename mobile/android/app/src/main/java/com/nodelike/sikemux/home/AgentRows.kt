@@ -110,7 +110,6 @@ private fun ChatAgentRowEnd(
 fun TerminalAgentRow(
     shown: AgentShown,
     nowMs: Long,
-    onOpenTerminals: () -> Unit,
     modifier: Modifier = Modifier,
     onHold: (() -> Unit)? = null,
     leadName: String? = null,
@@ -131,10 +130,7 @@ fun TerminalAgentRow(
         leadName = leadName,
         place = projectTag,
         dim = snoozed || settled,
-        onClick = {
-            haptics.tabSwitch()
-            onOpenTerminals()
-        },
+        onClick = null,
         onLongClick =
             onHold?.let {
                 {
@@ -246,7 +242,7 @@ private fun AgentRowFrame(
     agentName: String?,
     leadName: String?,
     dim: Boolean,
-    onClick: () -> Unit,
+    onClick: (() -> Unit)?,
     onLongClick: (() -> Unit)?,
     mark: @Composable () -> Unit,
     end: @Composable () -> Unit,
@@ -264,6 +260,7 @@ private fun AgentRowFrame(
     val primaryLabel = title?.takeIf { it.isNotBlank() } ?: handle.orEmpty()
     val trailingName = if (title != null && title.isNotBlank()) handle else null
     val shape = RoundedCornerShape(SikemuxRadius.rowPress)
+    val clickable = onClick != null || onLongClick != null
 
     Row(
         verticalAlignment = Alignment.CenterVertically,
@@ -277,12 +274,18 @@ private fun AgentRowFrame(
                     .weight(1f)
                     .defaultMinSize(minHeight = if (subtitle == null) 40.dp else 44.dp)
                     .clip(shape)
-                    .background(if (pressed) palette.active else Color.Transparent)
-                    .combinedClickable(
-                        interactionSource = interaction,
-                        indication = null,
-                        onClick = onClick,
-                        onLongClick = onLongClick,
+                    .background(if (pressed && clickable) palette.active else Color.Transparent)
+                    .then(
+                        if (clickable) {
+                            Modifier.combinedClickable(
+                                interactionSource = interaction,
+                                indication = null,
+                                onClick = onClick ?: {},
+                                onLongClick = onLongClick,
+                            )
+                        } else {
+                            Modifier
+                        },
                     )
                     .padding(horizontal = SikemuxSpace.s2, vertical = SikemuxSpace.s1h),
         ) {

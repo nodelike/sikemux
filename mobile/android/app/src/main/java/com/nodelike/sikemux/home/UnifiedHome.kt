@@ -35,8 +35,6 @@ import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.design.WorkingSquares
 import com.nodelike.sikemux.haptics.LocalHaptics
-import com.nodelike.sikemux.terminals.TerminalHostInput
-import com.nodelike.sikemux.terminals.UnifiedTerminalsTab
 import kotlinx.coroutines.launch
 
 @Composable
@@ -100,11 +98,6 @@ fun UnifiedHome(
     val recentItems = remember(hosts) { collectUnifiedRecent(hosts) }
     val reachState = remember(hosts, unpaired, joinStates) { resolveUnifiedReachState(hosts, unpaired, joinStates) }
 
-    val terminalInputs =
-        remember(hosts) {
-            hosts.map { TerminalHostInput(core = it.core, name = it.name, view = it.view, stale = it.stale) }
-        }
-
     fun triggerRefresh() {
         refreshing = true
         retryAllHosts(hosts, unpaired, joinStates, hub, hostJoins)
@@ -135,17 +128,7 @@ fun UnifiedHome(
                     refreshing = refreshing,
                     onRefresh = ::triggerRefresh,
                     onOpenChat = { c, a -> callbacks.onOpenChat(c, a, null) },
-                    onOpenTerminals = {
-                        scope.launch { pagerState.scrollToPage(HomeTab.Terminals.ordinal) }
-                    },
                 )
-            HomeTab.Terminals -> {
-                UnifiedTerminalsTab(
-                    hosts = terminalInputs,
-                    refreshing = refreshing,
-                    onRefresh = ::triggerRefresh,
-                )
-            }
             HomeTab.Asks -> {
                 if (asksTabContent != null) {
                     asksTabContent(hosts)
@@ -220,7 +203,6 @@ private fun UnifiedAgentsPage(
     refreshing: Boolean,
     onRefresh: () -> Unit,
     onOpenChat: (core: String, agentId: String) -> Unit,
-    onOpenTerminals: () -> Unit,
 ) {
     val haptics = LocalHaptics.current
     when (reachState) {
@@ -267,7 +249,6 @@ private fun UnifiedAgentsPage(
                 refreshing = refreshing,
                 onRefresh = onRefresh,
                 onOpenChat = onOpenChat,
-                onOpenTerminals = onOpenTerminals,
             )
     }
 }

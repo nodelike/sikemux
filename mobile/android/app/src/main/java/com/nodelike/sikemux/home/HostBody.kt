@@ -29,7 +29,6 @@ import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxMotion
 import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.haptics.LocalHaptics
-import com.nodelike.sikemux.terminals.SingleHostTerminalsTab
 import kotlinx.coroutines.launch
 
 @Composable
@@ -258,7 +257,6 @@ private fun HostBodyPager(
     artifactsTabContent: (@Composable (core: String, scope: ProjectInfo?) -> Unit)?,
     modifier: Modifier = Modifier,
 ) {
-    val scope = rememberCoroutineScope()
     val emptyAgents = if (projectScope != null) "No agents in ${projectScope.name}." else "No agents running."
     HomeTabDeck(
         pagerState = pagerState,
@@ -281,17 +279,6 @@ private fun HostBodyPager(
                     refreshing = refreshing,
                     onRefresh = onRefresh,
                     onOpenChat = { c, a -> callbacks.onOpenChat(c, a, null) },
-                    onOpenTerminals = { scope.launch { pagerState.scrollToPage(HomeTab.Terminals.ordinal) } },
-                )
-            HomeTab.Terminals ->
-                SingleHostTerminalsTab(
-                    core = entry.core,
-                    hostName = entry.name,
-                    view = view,
-                    scope = projectScope,
-                    refreshing = refreshing,
-                    onRefresh = onRefresh,
-                    stale = entry.stale,
                 )
             HomeTab.Asks ->
                 if (asksTabContent != null) {

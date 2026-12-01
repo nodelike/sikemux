@@ -60,7 +60,7 @@ private struct HostRecentItem: Identifiable {
 
 /// Unified cross-device Home ("All" mode when 2+ hosts are paired): draws the desktop tab rail's All Projects tree
 /// across every paired host (folded projects ranked by standing, @Chief headers with host badges, collapsible
-/// parent-child agent trees, snoozed, and recent), plus Terminals, open Asks, and Artifacts.
+/// parent-child agent trees, snoozed, and recent), plus open Asks and Artifacts.
 struct UnifiedHome: View {
     @Environment(\.palette) private var palette
     @Environment(\.accessibilityReduceMotion) private var still
@@ -91,11 +91,6 @@ struct UnifiedHome: View {
                         agentsTab(
                             hosts: hosts, now: now,
                             facesByCore: facesByCore, crewByCore: crewByCore)
-                    }
-                },
-                terminals: { _ in
-                    tabScroll(hosts: hosts, isArtifacts: false) {
-                        UnifiedTerminals(hosts: hosts)
                     }
                 },
                 calls: { _ in
@@ -334,10 +329,6 @@ struct UnifiedHome: View {
                 } else {
                     TerminalAgentRow(
                         shown: agent, now: now,
-                        onOpen: {
-                            Haptics.select()
-                            tab = .terminals
-                        },
                         onHold: onHold, lead: lead, projectTag: projectTag,
                         fold: fold, teamNeedsYou: shutNeedsYou)
                 }
@@ -675,79 +666,6 @@ struct UnifiedHome: View {
                 resumeNote = (problem(error), true)
             }
         }
-    }
-}
-
-private struct UnifiedTerminals: View {
-    @Environment(\.palette) private var palette
-    let hosts: [HostData]
-
-    private struct TerminalEntry: Identifiable {
-        let host: HostData
-        let session: SessionInfo
-        var id: String { "\(host.core):\(session.id)" }
-    }
-
-    var body: some View {
-        var order: [String] = []
-        var groups: [String: [TerminalEntry]] = [:]
-        for host in hosts {
-            guard let view = host.view else { continue }
-            for session in view.sessions {
-                let project = view.project(id: session.project)?.name ?? String(localized: "Other")
-                if groups[project] == nil { order.append(project) }
-                groups[project, default: []].append(TerminalEntry(host: host, session: session))
-            }
-        }
-
-        return VStack(spacing: 0) {
-            if order.isEmpty {
-                EmptyState(icon: Icons.terminal, text: String(localized: "No terminals open."))
-            }
-            ForEach(order, id: \.self) { project in
-                let items = groups[project] ?? []
-                SectionLabel(project)
-                Rows {
-                    ForEach(items) { entry in
-                        terminalRow(host: entry.host, session: entry.session)
-                    }
-                }
-            }
-        }
-    }
-
-    private func terminalRow(host: HostData, session: SessionInfo) -> some View {
-        let title: String = {
-            if let task = session.task { return task.label }
-            if session.agentName != nil {
-                return session.title ?? Catalog.label(session.agentType ?? "agent", core: host.core)
-            }
-            return session.agentType ?? String(localized: "Terminal")
-        }()
-        let detail: String = {
-            if let task = session.task { return task.command }
-            if session.running { return String(localized: "Running") }
-            if let signal = session.exit?.signal { return String(localized: "stopped by \(signal)") }
-            return session.exit?.code.map { String(localized: "exited \($0)") } ?? String(localized: "exited")
-        }()
-        return Row(
-            title: title, name: session.task == nil ? session.agentName : nil,
-            detailText: Text(detail).font(Theme.mono(12)), dim: !session.running,
-            mark: {
-                IconView(icon: Icons.terminal, size: 15)
-                    .foregroundStyle(session.running ? palette.live : palette.tertiary)
-            },
-            end: {
-                if session.running {
-                    if session.task != nil {
-                        Working()
-                    } else {
-                        Circle().fill(palette.live).frame(width: 7, height: 7)
-                    }
-                }
-            }
-        )
-        .opacity(host.stale ? 0.55 : 1)
     }
 }
 
