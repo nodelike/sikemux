@@ -2304,3 +2304,90 @@ async fn always_allow_deploys_only_covers_ordinary_deploys() {
         assert_eq!(ship::take_back(&core, "agent", &call.id), Some(Ok(())));
     }
 }
+
+/// Deleting stale feature branches with `git push origin --delete ...` in a repo that deploys
+/// docs from `main` via `.github/workflows/docs.yml` must pass without asking to "Change The
+/// docs.yml workflow on GitHub", while deleting `main` asks to delete it without showing HEAD's
+/// commit subject, and a real docs deploy uses lowercase "the docs.yml workflow on GitHub".
+#[test]
+fn deleting_stale_branches_does_not_trigger_ci_push_deploy_gate() {
+    let dir = repo();
+    let (cwd, project) = work_of(&dir);
+    git(&cwd, &["checkout", "main"]);
+    let workflows = cwd.join(".github/workflows");
+    std::fs::create_dir_all(&workflows).unwrap();
+    std::fs::write(
+        workflows.join("docs.yml"),
+        include_str!("../../../../../.github/workflows/docs.yml"),
+    )
+    .unwrap();
+    std::fs::create_dir_all(cwd.join("docs-site")).unwrap();
+    std::fs::write(cwd.join("docs-site/index.md"), "docs\n").unwrap();
+    git(&cwd, &["add", "."]);
+    git(
+        &cwd,
+        &[
+            "commit",
+            "-m",
+            "Add shared attachment composer to mobile Asks and Artifacts",
+        ],
+    );
+    git(&cwd, &["push", "origin", "main"]);
+
+    for branch in [
+        "feat/lead-one-piece-work-under-2",
+        "feat/project-settings",
+        "shots/pr-188",
+    ] {
+        git(&cwd, &["checkout", "-b", branch, "main"]);
+        git(&cwd, &["push", "-u", "origin", branch]);
+    }
+    git(&cwd, &["checkout", "main"]);
+
+    let core = core_at(None, &project, found::in_files(&cwd));
+    let push = |what: &str| Ship {
+        kind: ShipKind::Push,
+        what: what.to_owned(),
+        target: None,
+    };
+
+    for safe in [
+        "git push origin --delete feat/lead-one-piece-work-under-2 feat/project-settings shots/pr-188",
+        "git push origin :feat/lead-one-piece-work-under-2",
+        "git push -d origin feat/project-settings",
+        "git push origin feat/lead-one-piece-work-under-2 feat/project-settings",
+    ] {
+        assert!(
+            run(&core, push(safe), &cwd).is_ok_and(|deploy| deploy.is_none()),
+            "{safe} should pass without gating"
+        );
+    }
+    assert!(open_calls(&core).is_empty());
+
+    assert!(run(&core, push("git push origin --delete main"), &cwd).is_err());
+    let delete_call = open_calls(&core).remove(0);
+    assert_eq!(delete_call.question, "Delete main on GitHub?");
+    assert_eq!(delete_call.options[0].label, "Delete the ref");
+    assert_eq!(delete_call.context, None);
+    assert_eq!(
+        ship::take_back(&core, "agent", &delete_call.id),
+        Some(Ok(()))
+    );
+
+    std::fs::write(cwd.join("docs-site/index.md"), "updated docs\n").unwrap();
+    git(&cwd, &["commit", "-am", "Update docs landing copy"]);
+    assert!(run(&core, push("git push origin main"), &cwd).is_err());
+    let deploy_call = open_calls(&core).remove(0);
+    assert_eq!(
+        deploy_call.question,
+        "Change the docs.yml workflow on GitHub with this work?"
+    );
+    assert_eq!(
+        deploy_call.options[0].label,
+        "Change the docs.yml workflow on GitHub"
+    );
+    assert_eq!(
+        deploy_call.context.as_deref(),
+        Some("The work's latest commit: Update docs landing copy")
+    );
+}

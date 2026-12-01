@@ -618,31 +618,53 @@ fn read(
                 push::may_reach_project(&ship.what, cwd),
             ),
         };
-        let (push_branch, push_files) = match &api_lands {
-            Some(Lands::Branch { name }) => {
-                let branch = (name != "HEAD").then(|| name.clone());
-                (branch, None)
-            }
-            Some(_) => (None, None),
-            None => push::pushed_branch_and_files(&ship.what, cwd),
+        let pushed_refs = match &api_lands {
+            Some(Lands::Branch { name }) if name != "HEAD" => Some(push::Pushed {
+                updates: vec![(name.clone(), None)],
+                deletes: Vec::new(),
+            }),
+            Some(_) => None,
+            None => push::pushed(&ship.what, cwd),
         };
-        let ci_deploy = |root: &str| {
-            places::ci_push_deploy(
-                core,
-                root,
-                Path::new(root),
-                push_branch.as_deref(),
-                push_files.as_deref(),
-            )
-        };
-        let from_ci = || {
-            from.iter()
-                .find_map(|root| ci_deploy(root).map(|wf| (root.clone(), wf)))
+        let from_ci = |include_deletes: bool| {
+            from.iter().find_map(|root| {
+                let wf = match &pushed_refs {
+                    None => places::ci_push_deploy(core, root, Path::new(root), None, None),
+                    Some(pushed) => pushed
+                        .updates
+                        .iter()
+                        .find_map(|(branch, files)| {
+                            places::ci_push_deploy(
+                                core,
+                                root,
+                                Path::new(root),
+                                Some(branch.as_str()),
+                                files.as_deref(),
+                            )
+                        })
+                        .or_else(|| {
+                            include_deletes
+                                .then(|| {
+                                    pushed.deletes.iter().find_map(|branch| {
+                                        places::ci_push_deploy(
+                                            core,
+                                            root,
+                                            Path::new(root),
+                                            Some(branch.as_str()),
+                                            None,
+                                        )
+                                    })
+                                })
+                                .flatten()
+                        }),
+                };
+                wf.map(|wf| (root.clone(), wf))
+            })
         };
         let published = |root: &str| tag_places(core, root) || releases_on_tags(core, root);
         if api_lands == Some(Lands::Unread)
             && (from_one(&|root| published(root) || on_vercel(root)).is_some()
-                || from_ci().is_some())
+                || from_ci(true).is_some())
         {
             return Err(
                 "Not run: Sikemux can't read which branch or tag this changes. Put it in the command, or in a file given with --input or @, and run it again."
@@ -651,7 +673,7 @@ fn read(
         }
         match reach {
             Reach::Branches => {
-                if let Some((deployed, wf)) = from_ci() {
+                if let Some((deployed, wf)) = from_ci(false) {
                     project = deployed;
                     ship = to_workflow(ship, wf);
                 } else {
@@ -662,7 +684,7 @@ fn read(
                 if let Some(deployed) = from_one(&on_vercel) {
                     project = deployed;
                     ship = to_vercel(ship);
-                } else if let Some((deployed, wf)) = from_ci() {
+                } else if let Some((deployed, wf)) = from_ci(true) {
                     project = deployed;
                     ship = to_workflow(ship, wf);
                 }
@@ -677,7 +699,7 @@ fn read(
                 }
                 sends = push::tag_commits(&names, &pushed_in);
                 let deployed = from_one(&on_vercel);
-                let ci_deployed = may_reach_project.then(from_ci).flatten();
+                let ci_deployed = may_reach_project.then(|| from_ci(true)).flatten();
                 plain = (!tool && !names.is_empty())
                     .then(|| push::one_tag(&ship.what, cwd))
                     .flatten();

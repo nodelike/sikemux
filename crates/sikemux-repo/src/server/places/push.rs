@@ -367,56 +367,10 @@ pub fn may_reach_project(what: &str, cwd: &Path) -> bool {
 /// where all of it lands when its refs can't be told apart.
 fn reaches(what: &str, cwd: &Path) -> Result<(Vec<Reach>, bool), Reach> {
     let unknown = || Err(Reach::Tags(Vec::new()));
-    let words: Vec<&str> = what.split_whitespace().collect();
-    let Some((_, rest)) = words.split_first().filter(|(program, _)| is_git(program)) else {
+    let Some((positional, tags, deleting)) = parse_push_args(what) else {
         return unknown();
     };
-    let mut rest = rest;
-    while let ["-C", _, after @ ..] = rest {
-        rest = after;
-    }
     let cwd = &run_in(what, cwd);
-    let Some(("push", args)) = rest.split_first().map(|(push, args)| (*push, args)) else {
-        return unknown();
-    };
-    let mut positional: Vec<&str> = Vec::new();
-    let mut tags = false;
-    let mut deleting = false;
-    let mut at = 0;
-    while let Some(arg) = args.get(at) {
-        at += 1;
-        match *arg {
-            "-o" | "--push-option" | "--receive-pack" | "--exec" => at += 1,
-            "--tags" | "--follow-tags" => tags = true,
-            "--delete" => deleting = true,
-            arg if arg.starts_with("--recurse-submodules=") => {
-                if !arg.ends_with("=no") && !arg.ends_with("=check") {
-                    return unknown();
-                }
-            }
-            arg if arg.starts_with("--") => {
-                let name = arg.split_once('=').map_or(arg, |(name, _)| name);
-                let valued = arg.contains('=');
-                let known = SWITCHES.contains(&name)
-                    || (valued && VALUED.contains(&name))
-                    || name == "--force-with-lease";
-                if !known {
-                    return unknown();
-                }
-            }
-            arg if arg.starts_with('-') => {
-                let letters = arg.get(1..).unwrap_or_default();
-                if letters.starts_with('o') {
-                    continue;
-                }
-                if !letters.chars().all(|letter| "funqv46d".contains(letter)) {
-                    return unknown();
-                }
-                deleting |= letters.contains('d');
-            }
-            arg => positional.push(arg),
-        }
-    }
     let (remote, refspecs) = match positional.split_first() {
         Some((remote, refspecs)) => ((*remote).to_owned(), refspecs.to_vec()),
         None => match push_remote(cwd) {
@@ -455,6 +409,60 @@ fn reaches(what: &str, cwd: &Path) -> Result<(Vec<Reach>, bool), Reach> {
             .collect(),
     };
     Ok((reaches, tags || config_on("push.followTags", cwd)))
+}
+
+fn parse_push_args(what: &str) -> Option<(Vec<&str>, bool, bool)> {
+    let words: Vec<&str> = what.split_whitespace().collect();
+    let (_, mut rest) = words.split_first().filter(|(program, _)| is_git(program))?;
+    while let ["-C", _, after @ ..] = rest {
+        rest = after;
+    }
+    let ("push", args) = rest.split_first().map(|(push, args)| (*push, args))? else {
+        return None;
+    };
+    let mut positional: Vec<&str> = Vec::new();
+    let mut tags = false;
+    let mut deleting = false;
+    let mut at = 0;
+    while let Some(arg) = args.get(at) {
+        at += 1;
+        match *arg {
+            "-o" | "--push-option" | "--receive-pack" | "--exec" => at += 1,
+            "--tags" | "--follow-tags" => tags = true,
+            "--delete" => deleting = true,
+            "--" => {
+                positional.extend(args.get(at..).unwrap_or_default().iter().copied());
+                break;
+            }
+            arg if arg.starts_with("--recurse-submodules=") => {
+                if !arg.ends_with("=no") && !arg.ends_with("=check") {
+                    return None;
+                }
+            }
+            arg if arg.starts_with("--") => {
+                let name = arg.split_once('=').map_or(arg, |(name, _)| name);
+                let valued = arg.contains('=');
+                let known = SWITCHES.contains(&name)
+                    || (valued && VALUED.contains(&name))
+                    || name == "--force-with-lease";
+                if !known {
+                    return None;
+                }
+            }
+            arg if arg.starts_with('-') => {
+                let letters = arg.get(1..).unwrap_or_default();
+                if letters.starts_with('o') {
+                    continue;
+                }
+                if !letters.chars().all(|letter| "funqv46d".contains(letter)) {
+                    return None;
+                }
+                deleting |= letters.contains('d');
+            }
+            arg => positional.push(arg),
+        }
+    }
+    Some((positional, tags, deleting))
 }
 
 /// The pull request a `gh pr merge` merges, as its words name it.
@@ -643,66 +651,157 @@ impl Merging {
     }
 }
 
-/// The target branch and changed files of the git push `what` run from `cwd`, when readable.
-pub fn pushed_branch_and_files(what: &str, cwd: &Path) -> (Option<String>, Option<Vec<String>>) {
+/// Branches updated and deleted by a `git push`, when readable.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Pushed {
+    pub updates: Vec<(String, Option<Vec<String>>)>,
+    pub deletes: Vec<String>,
+}
+
+/// The branches updated (with changed files) and deleted by the git push `what` run from `cwd`,
+/// when readable. Returns `None` when the push can touch branches it doesn't spell out.
+pub fn pushed(what: &str, cwd: &Path) -> Option<Pushed> {
     let cwd = &run_in(what, cwd);
-    let Some((options, positional)) = push_words(what) else {
-        return (None, None);
-    };
-    let many = ["--all", "--branches", "--mirror", "--tags"];
-    if options.iter().any(|option| many.contains(option)) {
-        return (None, None);
+    let (positional, tags, deleting) = parse_push_args(what)?;
+    if tags {
+        return None;
     }
     let (remote, refspecs) = match positional.split_first() {
         Some((remote, refspecs)) => ((*remote).to_owned(), refspecs.to_vec()),
-        None => match push_remote(cwd) {
-            Some(remote) => (remote, Vec::new()),
-            None => return (None, None),
-        },
+        None => (push_remote(cwd)?, Vec::new()),
     };
-    let (source, branch) = match refspecs.as_slice() {
-        [] => ("HEAD".to_owned(), pushed_to(cwd)),
-        [spec] => {
-            let spec = spec.trim_start_matches('+');
-            if spec.contains('*') {
-                return (None, None);
+    if config_on(&format!("remote.{remote}.mirror"), cwd) {
+        return None;
+    }
+    let git = || Git::quick(cwd);
+    let is_ref = |full: &str| {
+        git()
+            .trimmed(&["show-ref", "--verify", "--quiet", full])
+            .is_ok()
+    };
+    let diff_files = |branch: &str, source: &str| -> Option<Vec<String>> {
+        let base = format!("refs/remotes/{remote}/{branch}");
+        git()
+            .trimmed(&["diff", "--name-only", &format!("{base}..{source}")])
+            .ok()
+            .map(|out| {
+                out.lines()
+                    .filter(|line| !line.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
+    };
+    let is_tag_ref = |name: &str| name.starts_with("refs/tags/") || name.starts_with("tags/");
+    fn strip_branch(name: &str) -> &str {
+        name.strip_prefix("refs/heads/")
+            .or_else(|| name.strip_prefix("heads/"))
+            .unwrap_or(name)
+    }
+    let mut out = Pushed::default();
+    if refspecs.is_empty() {
+        if deleting || config(&format!("remote.{remote}.push"), cwd).is_some() {
+            return None;
+        }
+        let default = config("push.default", cwd).unwrap_or_default();
+        if default == "matching" {
+            return None;
+        }
+        if default == "nothing" {
+            return Some(out);
+        }
+        let branch = pushed_to(cwd)?;
+        let files = diff_files(&branch, "HEAD");
+        out.updates.push((branch, files));
+        return Some(out);
+    }
+    let has_remote_push = config(&format!("remote.{remote}.push"), cwd).is_some();
+    for spec in refspecs {
+        let spec = spec.trim_start_matches('+');
+        if spec.contains('*') {
+            return None;
+        }
+        if deleting {
+            if is_tag_ref(spec) || outside_branches_and_tags(spec) {
+                continue;
             }
-            match spec.split_once(':') {
-                Some(("", _)) => return (None, None),
-                Some((src, dst)) => {
-                    let dst = dst
-                        .strip_prefix("refs/heads/")
-                        .or_else(|| dst.strip_prefix("heads/"))
-                        .unwrap_or(dst);
-                    (src.to_owned(), Some(dst.to_owned()))
+            if !spec.starts_with("refs/")
+                && is_ref(&format!("refs/tags/{spec}"))
+                && !is_ref(&format!("refs/remotes/{remote}/{spec}"))
+            {
+                continue;
+            }
+            let branch = strip_branch(spec);
+            if branch.is_empty() || branch.starts_with("refs/") {
+                return None;
+            }
+            out.deletes.push(branch.to_owned());
+            continue;
+        }
+        match spec.split_once(':') {
+            Some(("", dst)) => {
+                if dst.is_empty() {
+                    return None;
                 }
-                None if matches!(spec, "HEAD" | "@") => ("HEAD".to_owned(), pushed_to(cwd)),
-                None => {
-                    let branch = spec
-                        .strip_prefix("refs/heads/")
-                        .or_else(|| spec.strip_prefix("heads/"))
-                        .unwrap_or(spec);
-                    (spec.to_owned(), Some(branch.to_owned()))
+                if is_tag_ref(dst) || outside_branches_and_tags(dst) {
+                    continue;
                 }
+                if !dst.starts_with("refs/")
+                    && is_ref(&format!("refs/tags/{dst}"))
+                    && !is_ref(&format!("refs/remotes/{remote}/{dst}"))
+                {
+                    continue;
+                }
+                let branch = strip_branch(dst);
+                if branch.starts_with("refs/") {
+                    return None;
+                }
+                out.deletes.push(branch.to_owned());
+            }
+            Some((src, dst)) => {
+                if dst.is_empty() {
+                    return None;
+                }
+                if is_tag_ref(dst) || outside_branches_and_tags(dst) {
+                    continue;
+                }
+                let branch = strip_branch(dst);
+                if branch.starts_with("refs/") {
+                    return None;
+                }
+                let files = diff_files(branch, src);
+                out.updates.push((branch.to_owned(), files));
+            }
+            None => {
+                if has_remote_push {
+                    return None;
+                }
+                if matches!(spec, "HEAD" | "@") {
+                    let branch = pushed_to(cwd)?;
+                    let files = diff_files(&branch, "HEAD");
+                    out.updates.push((branch, files));
+                    continue;
+                }
+                if is_tag_ref(spec) || outside_branches_and_tags(spec) {
+                    continue;
+                }
+                if !spec.starts_with("refs/")
+                    && is_ref(&format!("refs/tags/{spec}"))
+                    && !is_ref(&format!("refs/heads/{spec}"))
+                {
+                    continue;
+                }
+                let upstream = upstream_of(spec, cwd);
+                let dst = upstream.as_deref().unwrap_or(spec);
+                let branch = strip_branch(dst);
+                if branch.starts_with("refs/") {
+                    return None;
+                }
+                let files = diff_files(branch, spec);
+                out.updates.push((branch.to_owned(), files));
             }
         }
-        _ => return (None, None),
-    };
-    let Some(branch) = branch else {
-        return (None, None);
-    };
-    let base = format!("refs/remotes/{remote}/{branch}");
-    let git = Git::quick(cwd);
-    let files = git
-        .trimmed(&["diff", "--name-only", &format!("{base}..{source}")])
-        .ok()
-        .map(|out| {
-            out.lines()
-                .filter(|line| !line.is_empty())
-                .map(str::to_owned)
-                .collect()
-        });
-    (Some(branch), files)
+    }
+    Some(out)
 }
 
 /// The `owner/name` repository a `git push` targets, when its remote resolves to a hosted git URL.
@@ -1033,6 +1132,10 @@ fn push_words(what: &str) -> Option<(Vec<&str>, Vec<&str>)> {
             "-o" | "--push-option" | "--receive-pack" | "--exec" => {
                 words.next();
             }
+            "--" => {
+                positional.extend(words);
+                break;
+            }
             word if word.starts_with('-') => options.push(word),
             word => positional.push(word),
         }
@@ -1060,9 +1163,12 @@ pub fn destination(what: &str, cwd: &Path) -> String {
 /// The refs the push `what` deletes, as the person names them, when deleting is all it does.
 pub fn deletes(what: &str) -> Option<Vec<String>> {
     let (options, refspecs) = refspecs(what).filter(|(_, refspecs)| !refspecs.is_empty())?;
-    let flagged = options
-        .iter()
-        .any(|arg| *arg == "--delete" || (!arg.starts_with("--") && arg.contains('d')));
+    let flagged = options.iter().any(|arg| {
+        *arg == "--delete"
+            || arg
+                .strip_prefix('-')
+                .is_some_and(|letters| !letters.starts_with(['-', 'o']) && letters.contains('d'))
+    });
     let named = |name: &str| match (name.strip_prefix("refs/tags/"))
         .or_else(|| name.strip_prefix("tags/"))
     {
@@ -1414,5 +1520,55 @@ pub mod tests {
             reached(&dir, "git push dokku@apps.example.net:shop feature"),
             Reach::Deploy { tool, .. } if tool == "Dokku"
         ));
+    }
+
+    #[test]
+    fn pushed_separates_branch_deletes_and_multi_branch_updates() {
+        let dir = checkout();
+        let work = dir.path().join("work");
+        for branch in [
+            "feat/lead-one-piece-work-under-2",
+            "feat/project-settings",
+            "shots/pr-188",
+        ] {
+            git(&work, &["checkout", "-b", branch, "main"]);
+            git(&work, &["push", "-u", "origin", branch]);
+        }
+        git(&work, &["checkout", "main"]);
+
+        let multi_delete = pushed(
+            "git push origin --delete feat/lead-one-piece-work-under-2 feat/project-settings shots/pr-188",
+            &work,
+        )
+        .unwrap();
+        assert!(multi_delete.updates.is_empty());
+        assert_eq!(
+            multi_delete.deletes,
+            vec![
+                "feat/lead-one-piece-work-under-2",
+                "feat/project-settings",
+                "shots/pr-188",
+            ]
+        );
+
+        let short_delete = pushed("git push -d origin feature", &work).unwrap();
+        assert!(short_delete.updates.is_empty());
+        assert_eq!(short_delete.deletes, vec!["feature"]);
+
+        let colon_delete = pushed("git push origin :feature", &work).unwrap();
+        assert!(colon_delete.updates.is_empty());
+        assert_eq!(colon_delete.deletes, vec!["feature"]);
+
+        let multi_push =
+            pushed("git push origin feat/project-settings shots/pr-188", &work).unwrap();
+        assert!(multi_push.deletes.is_empty());
+        let branches: Vec<&str> = multi_push
+            .updates
+            .iter()
+            .map(|(branch, _)| branch.as_str())
+            .collect();
+        assert_eq!(branches, vec!["feat/project-settings", "shots/pr-188"]);
+
+        assert_eq!(deletes("git push -odisable origin feature"), None);
     }
 }

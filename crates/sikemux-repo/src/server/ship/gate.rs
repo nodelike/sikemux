@@ -196,21 +196,42 @@ impl Asking<'_> {
     /// The places it asks about, by name: "A", "A or B", "A, B or C". Places of two projects
     /// that share a name are told apart by their project's folder.
     fn named(&self) -> String {
+        self.format_named(str::to_owned)
+    }
+
+    fn named_in_sentence(&self) -> String {
+        self.format_named(in_sentence)
+    }
+
+    fn format_named(&self, format: impl Fn(&str) -> String) -> String {
         let shared = |name: &str| {
             let named = (self.among.iter()).filter(|asker| asker.place.name() == name);
             named.count() > 1
         };
         let names: Vec<String> = (self.among.iter())
-            .map(|asker| match shared(asker.place.name()) {
-                true => format!("{} in {}", asker.place.name(), folder(&asker.project)),
-                false => asker.place.name().to_owned(),
+            .map(|asker| {
+                let name = format(asker.place.name());
+                match shared(asker.place.name()) {
+                    true => format!("{name} in {}", folder(&asker.project)),
+                    false => name,
+                }
             })
             .collect();
         match names.split_last() {
-            None => self.place.name().to_owned(),
+            None => format(self.place.name()),
             Some((only, [])) => only.clone(),
             Some((last, others)) => format!("{} or {last}", others.join(", ")),
         }
+    }
+}
+
+fn in_sentence(name: &str) -> String {
+    if let Some(rest) = name.strip_prefix("The ") {
+        format!("the {rest}")
+    } else if let Some(rest) = name.strip_prefix("A ") {
+        format!("a {rest}")
+    } else {
+        name.to_owned()
     }
 }
 
@@ -252,8 +273,16 @@ pub(super) fn call_for(
 ) -> Raise {
     let name = core.names().name_or_id(agent_id);
     let named = asking.map_or_else(|| place.name().to_owned(), Asking::named);
+    let named_here = asking.map_or_else(|| in_sentence(place.name()), Asking::named_in_sentence);
+    let place_here = in_sentence(place.name());
     let of_others = asking.is_some_and(|asking| !asking.among.is_empty());
-    let subject = (ship.kind == ShipKind::Deploy)
+    let is_git_push = ship
+        .what
+        .split_whitespace()
+        .next()
+        .is_some_and(|program| program.rsplit('/').next() == Some("git"));
+    let deleted = is_git_push.then(|| push::deletes(&ship.what)).flatten();
+    let subject = (ship.kind == ShipKind::Deploy && deleted.is_none())
         .then(|| Git::quick(cwd).trimmed(&["log", "-1", "--format=%s"]).ok())
         .flatten()
         .filter(|subject| !subject.is_empty());
@@ -264,41 +293,38 @@ pub(super) fn call_for(
         let (owner, name) = credential::owner_and_name(&remote)?;
         Some(format!("{owner}/{name}"))
     };
-    let is_git_push = ship
-        .what
-        .split_whitespace()
-        .next()
-        .is_some_and(|program| program.rsplit('/').next() == Some("git"));
-    let tag = match (&ship.target, push::deletes(&ship.what)) {
-        (Some(Target::Tag { .. }), Some(deleted)) if is_git_push => {
-            let repo = here().unwrap_or_else(|| "GitHub".to_owned());
-            let counted = counted(&deleted);
-            let tags = match deleted.len() > NAMED_AT_MOST {
+    let tag = match (&ship.target, deleted.as_deref()) {
+        (_, Some(deleted)) if is_git_push => {
+            let repo = push::target_repo(&ship.what, cwd)
+                .or_else(here)
+                .unwrap_or_else(|| "GitHub".to_owned());
+            let counted = counted(deleted);
+            let refs = match deleted.len() > NAMED_AT_MOST {
                 true => counted.clone(),
                 false => deleted.join(", "),
             };
             Some((
-                format!("Delete {tags} on {repo}"),
+                format!("Delete {refs} on {repo}"),
                 format!("Delete {counted}"),
             ))
         }
         (Some(Target::Tag { name }), None) if is_git_push && !name.is_empty() => Some((
-            format!("Publish {name} to {named}"),
+            format!("Publish {name} to {named_here}"),
             "Publish the tag".to_owned(),
         )),
         (Some(Target::Tag { .. }), None) if is_git_push => Some((
             match push::named_refs(&ship.what) {
                 refs if refs > 1 => {
-                    format!("Run this push of {refs} refs, which may send tags to {named}")
+                    format!("Run this push of {refs} refs, which may send tags to {named_here}")
                 }
-                _ => format!("Run this push, which may send tags to {named}"),
+                _ => format!("Run this push, which may send tags to {named_here}"),
             },
             "Run this push".to_owned(),
         )),
         _ => None,
     };
     let write = tag
-        .or_else(|| github_release_write(&ship.what, &named))
+        .or_else(|| github_release_write(&ship.what, &named_here))
         .or_else(|| github_write(&ship.what, here).map(|said| (said.clone(), said)));
     let on_vercel = matches!(
         ship.target.as_ref().map(Target::bare),
@@ -334,11 +360,11 @@ pub(super) fn call_for(
     });
     let question = match &write {
         // A question that names a repository still says whose production it waits on.
-        Some((write, _)) if of_others && !write.contains(&named) => {
-            format!("{write}, which changes {named}?")
+        Some((write, _)) if of_others && !write.contains(&named_here) => {
+            format!("{write}, which changes {named_here}?")
         }
         Some((write, _)) => format!("{write}?"),
-        None => format!("Change {named} with this work?"),
+        None => format!("Change {named_here} with this work?"),
     };
     let option = |id: &str, label: String| CallOption {
         id: id.to_owned(),
@@ -366,7 +392,7 @@ pub(super) fn call_for(
                         || match (of_others, once) {
                             (true, true) => "Run it once".to_owned(),
                             (true, false) => "Run it".to_owned(),
-                            (false, _) => format!("Change {}", place.name()),
+                            (false, _) => format!("Change {place_here}"),
                         },
                         |(_, button)| button,
                     ),
@@ -380,7 +406,7 @@ pub(super) fn call_for(
                     )),
                     ..option(
                         FROM_NOW_ON,
-                        format!("Change {}, and from now on just tell me", place.name()),
+                        format!("Change {place_here}, and from now on just tell me"),
                     )
                 }),
             asking
@@ -395,12 +421,11 @@ pub(super) fn call_for(
                 .filter(|asking| asking.always)
                 .map(|_| CallOption {
                     detail: Some(format!(
-                        "Agents deploy to {} without asking from now on, and you're told each time. Releases, forced pushes and anything that isn't a deploy still wait for you. Set it back to Mine on the Playbook's Places.",
-                        place.name()
+                        "Agents deploy to {place_here} without asking from now on, and you're told each time. Releases, forced pushes and anything that isn't a deploy still wait for you. Set it back to Mine on the Playbook's Places."
                     )),
                     ..option(
                         ALWAYS,
-                        format!("Change {}, and always allow deploys there", place.name()),
+                        format!("Change {place_here}, and always allow deploys there"),
                     )
                 }),
             Some(option(person_calls::HOLD_REFUSE, "Not now".to_owned())),
@@ -611,6 +636,7 @@ pub(super) fn gate(
     } = &asking;
     let once = *once;
     let named = asking.named();
+    let named_here = asking.named_in_sentence();
     if let Some(no) = refused_about(core, project, key) {
         let answered = no.answer.as_ref().map_or(0, |answer| answer.at);
         let spoke = core.ship().spoke_at(agent_id);
@@ -620,7 +646,7 @@ pub(super) fn gate(
             .any(|answer| said_yes(answer.option.as_deref()) && answer.at > answered);
         if spoke.is_none_or(|spoke| spoke <= answered) && !yes_since {
             return Err(format!(
-                "Not yet: the person said no to changing {named} with this work, until the work changes or they tell you otherwise."
+                "Not yet: the person said no to changing {named_here} with this work, until the work changes or they tell you otherwise."
             ));
         }
     }
@@ -659,7 +685,7 @@ pub(super) fn gate(
         Ok(id) => id,
         Err(why) => {
             return Err(format!(
-                "Waits for the person: `{}` changes {named}, a production place, but Sikemux couldn't put the call to them ({why}). Don't run it; try again in a moment.",
+                "Waits for the person: `{}` changes {named_here}, a production place, but Sikemux couldn't put the call to them ({why}). Don't run it; try again in a moment.",
                 ship.what
             ))
         }
@@ -693,7 +719,7 @@ pub(super) fn gate(
         (false, false) => "this command from this folder until the end of that turn",
     };
     let mut said = format!(
-        "Waits for the person's yes: `{}` changes {named}, a production place. You will hear their answer; a yes covers {covers}. Running anything else there withdraws this call, so put every change you need there in one command. Go on with other work meanwhile.",
+        "Waits for the person's yes: `{}` changes {named_here}, a production place. You will hear their answer; a yes covers {covers}. Running anything else there withdraws this call, so put every change you need there in one command. Go on with other work meanwhile.",
         ship.what
     );
     if let Some(why) = why {
@@ -915,6 +941,7 @@ pub async fn gate_answered(core: &Arc<Core>, call: &PersonCall, typed: Option<St
     }
     let asked = call.question.lines().next().unwrap_or_default();
     let place = (call.place.as_ref()).map_or("the place", |place| place.name.as_str());
+    let place_here = in_sentence(place);
     let action = call.action.as_deref().unwrap_or("it");
     let mut text = match option.as_deref() {
         Some(FROM_NOW_ON) => format!(
@@ -922,7 +949,7 @@ pub async fn gate_answered(core: &Arc<Core>, call: &PersonCall, typed: Option<St
             asked
         ),
         Some(ALWAYS) if always => format!(
-            "The person said yes on the call \"{}\", and to let deploys to {place} run from now on, telling them of each; a release, a forced push or anything that isn't a deploy still asks there. Run `{action}` again now.",
+            "The person said yes on the call \"{}\", and to let deploys to {place_here} run from now on, telling them of each; a release, a forced push or anything that isn't a deploy still asks there. Run `{action}` again now.",
             asked
         ),
         Some(ALLOW_TARGET) if allowed_target => {
@@ -930,7 +957,7 @@ pub async fn gate_answered(core: &Arc<Core>, call: &PersonCall, typed: Option<St
                 .place
                 .as_ref()
                 .and_then(|place| place.target_label.as_deref())
-                .unwrap_or(place);
+                .unwrap_or(&place_here);
             format!(
                 "The person said yes on the call \"{asked}\", and to always allow {target} from now on. Run `{action}` again now."
             )
@@ -944,11 +971,11 @@ pub async fn gate_answered(core: &Arc<Core>, call: &PersonCall, typed: Option<St
             asked
         ),
         _ if said_yes(option.as_deref()) => format!(
-            "The person said yes on the call \"{}\". Run `{action}` again now; the yes covers this work's deploy to {place} until the end of this turn.",
+            "The person said yes on the call \"{}\". Run `{action}` again now; the yes covers this work's deploy to {place_here} until the end of this turn.",
             asked
         ),
         _ => format!(
-            "The person said no on the call \"{}\": {place} stays as it is with this work.",
+            "The person said no on the call \"{}\": {place_here} stays as it is with this work.",
             asked
         ),
     };
