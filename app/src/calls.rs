@@ -39,7 +39,7 @@ mod page;
 mod prose;
 pub(crate) mod reply;
 pub(crate) use page::{project_of, waiting_on_desk, Foot, Page};
-pub(crate) use prose::{install, plain_line};
+pub(crate) use prose::{install, plain_line, plain_name};
 
 /// Whether agent `agent`'s chat lists `call`, as the core places it.
 pub(crate) fn listed_in(call: &PersonCall, agent: &str) -> bool {

@@ -39,6 +39,9 @@ pub struct MemoryUpdateParams {
     /// Pins or unpins the entry in Tier 1 briefs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pinned: Option<bool>,
+    /// Marks or unmarks the entry as sensitive/private in the UI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensitive: Option<bool>,
     /// Marks an earlier entry as superseded by this one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supersedes: Option<u64>,

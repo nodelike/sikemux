@@ -246,6 +246,24 @@ pub fn standing(core: &Core, project: &str) -> Vec<Decision> {
         .unwrap_or_default()
 }
 
+/// The project's decisions (standing and overruled, excluding superseded), newest first.
+pub fn all_decisions(core: &Core, project: &str) -> Vec<Decision> {
+    let state = core.boards().state.locked();
+    let mut decisions: Vec<Decision> = (state.of(project))
+        .map(|board| {
+            board
+                .decided
+                .decisions
+                .iter()
+                .filter(|decision| decision.superseded_by.is_none())
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    decisions.sort_by_key(|decision| std::cmp::Reverse(decision.learned.at));
+    decisions
+}
+
 /// A code-anchored staleness update for a single standing decision.
 pub type DecisionAnchorUpdate = (
     u64,

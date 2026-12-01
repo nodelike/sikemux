@@ -49,7 +49,7 @@ pub fn of(kind: PaneKind) -> Kind {
         PaneKind::Files => kind_of(Icon::File, t!("Files"), WhenSaved, false),
         PaneKind::Git => kind_of(Icon::Git, t!("Changes"), Always, true),
         PaneKind::Desk => kind_of(Icon::PanelRight, t!("Desk"), Never, false),
-        PaneKind::ProjectSettings => kind_of(Icon::Book, t!("Playbook"), Never, true),
+        PaneKind::ProjectSettings => kind_of(Icon::Home, t!("Home"), Never, true),
         PaneKind::InstallSikemux => kind_of(Icon::Server, "Sikemux", Never, true),
         PaneKind::Stash => kind_of(Icon::Stack, t!("Stash"), Never, true),
         PaneKind::Hosts => kind_of(Icon::Gauge, t!("Devices"), Never, true),

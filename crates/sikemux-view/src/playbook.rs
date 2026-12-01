@@ -22,6 +22,9 @@ pub struct Playbook {
     /// Background memory consolidation state and reversible dream log.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dreaming: Option<DreamState>,
+    /// Project decisions (standing and overruled), newest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decisions: Vec<crate::slice::Decision>,
 }
 
 /// A rule or knowledge Sikemux keeps, as the Playbook lists it.
@@ -30,6 +33,8 @@ pub struct Playbook {
 pub struct Entry {
     pub id: u64,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub was: Option<String>,
     pub learned: Learned,
     /// Knowledge of how things are, rather than a rule.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

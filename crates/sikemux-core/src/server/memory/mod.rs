@@ -627,6 +627,7 @@ pub(crate) fn revision(core: &Core) -> u64 {
 pub(crate) fn decision_changed(core: &Core, project: &str, line: String) {
     let key = core.memory().state.locked().key_of(project);
     core.memory().record_change(Some(key), line);
+    core.changed(What::Read(Topic::Playbook));
 }
 
 /// Returns `(current_rev, delta)` for `project` since `since_rev`, emitting only the lines that
@@ -1102,6 +1103,7 @@ fn change(
         && check.is_none()
         && !update.drop_check
         && update.pinned.is_none()
+        && update.sensitive.is_none()
         && update.supersedes.is_none();
     if now_check::is_set_aside(core, project, id) {
         return match only_id {
@@ -1162,13 +1164,21 @@ fn change(
     if let Some(rule) = held.rules.iter_mut().find(|rule| rule.id == id) {
         let rule_change =
             wrong.is_none() && about.is_none() && check.is_none() && !update.drop_check;
-        if !rule_change || (saying == 0 && update.pinned.is_none() && update.supersedes.is_none()) {
+        if !rule_change
+            || (saying == 0
+                && update.pinned.is_none()
+                && update.sensitive.is_none()
+                && update.supersedes.is_none())
+        {
             return Err(format!(
                 "#{id} is a rule: correct it with text, pin/unpin it, supersede another, or retire it"
             ));
         }
         if let Some(pin) = update.pinned {
             rule.pinned = pin;
+        }
+        if let Some(sensitive) = update.sensitive {
+            rule.sensitive = sensitive;
         }
         if let Some(old_id) = update.supersedes {
             if old_id == id {
@@ -1329,6 +1339,7 @@ fn change(
             && check.is_none()
             && !update.drop_check
             && update.pinned.is_none()
+            && update.sensitive.is_none()
             && update.supersedes.is_none()
         {
             return Err(
@@ -1368,6 +1379,9 @@ fn change(
         }
         if let Some(pin) = update.pinned {
             known.pinned = pin;
+        }
+        if let Some(sensitive) = update.sensitive {
+            known.sensitive = sensitive;
         }
         if let Some(old_id) = update.supersedes {
             if old_id == id {
@@ -1580,6 +1594,7 @@ pub(crate) fn for_playbook(core: &Core, project: &str, peer: &Peer) -> (Vec<Entr
             let kept = Entry {
                 id: rule.id,
                 text: rule.text.clone(),
+                was: rule.was.clone(),
                 learned: rule.learned.clone(),
                 knowledge: false,
                 stale: rule.learned.agent.is_some() && rule.stale.is_some(),
@@ -1617,6 +1632,7 @@ pub(crate) fn for_playbook(core: &Core, project: &str, peer: &Peer) -> (Vec<Entr
             let kept = Entry {
                 id: known.id,
                 text: known.text.clone(),
+                was: known.was.clone(),
                 learned: known.learned.clone(),
                 knowledge: true,
                 stale: known.stale.is_some(),
@@ -2201,6 +2217,7 @@ pub(crate) async fn tool_update(
             check: given.check,
             drop_check: given.drop_check,
             pinned: given.pinned,
+            sensitive: None,
             supersedes: given.supersedes,
         };
         amend(&core, &project, update, learned(&core, Some(&agent)))?;
@@ -2711,6 +2728,7 @@ pub(crate) fn retire_persons_rule(
         kept: false,
         words: None,
         pinned: None,
+        sensitive: None,
         supersedes: None,
     };
     change(core, project, update, learned(core, None))

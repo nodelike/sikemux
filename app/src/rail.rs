@@ -1082,8 +1082,8 @@ fn project_menu(
             Some(front) => {
                 let front = front.clone();
                 popup.item(
-                    PopupMenuItem::new(t!("Playbook"))
-                        .icon(Icon::Book)
+                    PopupMenuItem::new(t!("Project Home"))
+                        .icon(Icon::Home)
                         .on_click(act(Rc::new(move |bench: &mut Workbench| {
                             bench.open_copy_settings(&front)
                         }))),
@@ -1431,15 +1431,15 @@ fn surfaces(
     let playbook = crate::workbench::actions::FocusPlaybook::ID;
     let playbook = tree_row(
         "surface-playbook".into(),
-        Icon::Book,
-        n!("Playbook"),
+        Icon::Home,
+        n!("Home"),
         front == Some(PaneKind::ProjectSettings),
         true,
         keymap::hint(playbook, cx),
         cx,
     )
     .clicks(move |_, window, cx| keymap::dispatch(playbook, window, cx));
-    let playbook = keyed.row("surface-playbook", t!("Playbook"), playbook, cx);
+    let playbook = keyed.row("surface-playbook", t!("Home"), playbook, cx);
     div()
         .flex()
         .flex_col()

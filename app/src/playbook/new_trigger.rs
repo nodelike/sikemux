@@ -11,8 +11,7 @@ use sikemux_calls::call;
 use sikemux_calls::triggers::{AddTriggerParams, TriggerOn, TriggerWakes};
 use sikemux_view::chat::TriggerWhen;
 
-use super::automation::{sentence, WEEKDAYS};
-use super::said;
+use super::settings::{sentence, WEEKDAYS};
 use crate::icons::Icon;
 use crate::settings::rows;
 use crate::theme::{
@@ -535,8 +534,4 @@ fn add(bench: &mut Workbench, folder: &str, cx: &mut Context<Workbench>) {
         },
         cx,
     );
-}
-
-pub(super) fn said_by_you(at: u64) -> String {
-    t!("You set this up · {day}", day = said::day(at))
 }

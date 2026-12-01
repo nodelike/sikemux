@@ -14,10 +14,6 @@ use crate::core::ChatAsk;
 use crate::theme::{self, Tokens, SPACE_1, TEXT_2XS_H, TEXT_LG};
 use crate::workbench::Workbench;
 
-/// The group a row joins so its quiet actions show while the pointer is over it.
-pub(super) const ROW: &str = "playbook-row";
-
-/// A moment in an agent's chat, which Open jumps to.
 #[derive(Clone)]
 pub(crate) struct Moment {
     agent: String,
@@ -89,7 +85,6 @@ impl Action {
     }
 }
 
-/// The line: `words`, then Open when `moment` is known, then `actions`, all parted by dots.
 pub(super) fn line(
     id: impl Into<SharedString>,
     words: impl Into<SharedString>,
@@ -98,74 +93,8 @@ pub(super) fn line(
     this: &Entity<Workbench>,
     cx: &App,
 ) -> AnyElement {
-    drawn(
-        id.into(),
-        words.into(),
-        moment,
-        actions,
-        Form::Wrapped,
-        this,
-        cx,
-    )
-}
-
-/// The line as it looks at rest, with links that take no clicks, for a row that swaps it for
-/// [`one_line`] while the pointer is over it.
-pub(super) fn resting(
-    id: impl Into<SharedString>,
-    words: impl Into<SharedString>,
-    moment: Option<Moment>,
-    actions: Vec<Action>,
-    this: &Entity<Workbench>,
-    cx: &App,
-) -> AnyElement {
-    drawn(
-        id.into(),
-        words.into(),
-        moment,
-        actions,
-        Form::Resting,
-        this,
-        cx,
-    )
-}
-
-/// The same line kept to one, its words cut short with an ellipsis where they don't fit.
-pub(super) fn one_line(
-    id: impl Into<SharedString>,
-    words: impl Into<SharedString>,
-    moment: Option<Moment>,
-    actions: Vec<Action>,
-    this: &Entity<Workbench>,
-    cx: &App,
-) -> AnyElement {
-    drawn(
-        id.into(),
-        words.into(),
-        moment,
-        actions,
-        Form::OneLine,
-        this,
-        cx,
-    )
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Form {
-    Wrapped,
-    Resting,
-    OneLine,
-}
-
-fn drawn(
-    id: SharedString,
-    words: SharedString,
-    moment: Option<Moment>,
-    actions: Vec<Action>,
-    form: Form,
-    this: &Entity<Workbench>,
-    cx: &App,
-) -> AnyElement {
+    let id = id.into();
+    let words = words.into();
     let t = Tokens::get(cx).clone();
     let open = moment.map(|moment| {
         Action::new(t!("Open"), move |bench, cx| {
@@ -174,33 +103,24 @@ fn drawn(
     });
     let link = |at: usize, action: Action| {
         let (this, act) = (this.clone(), action.act.clone());
-        let word = div().text_color(t.text_secondary).child(action.label);
-        let word = match form {
-            Form::Resting => word.into_any_element(),
-            Form::Wrapped | Form::OneLine => word
-                .id(SharedString::from(format!("{id}-{at}")))
-                .hover(|word| word.text_color(t.text_primary))
-                .clicks(move |_, _: &mut Window, cx| {
-                    this.update(cx, |bench, cx| act(bench, cx));
-                })
-                .into_any_element(),
-        };
+        let word = div()
+            .id(SharedString::from(format!("{id}-{at}")))
+            .text_color(t.text_secondary)
+            .hover(|word| word.text_color(t.text_primary))
+            .clicks(move |_, _: &mut Window, cx| {
+                this.update(cx, |bench, cx| act(bench, cx));
+            })
+            .child(action.label);
         div().flex().flex_none().gap(SPACE_1).child("·").child(word)
     };
-    let one_line = form == Form::OneLine;
-    let line = div().flex().gap(SPACE_1);
-    let line = match one_line {
-        true => line.overflow_x_hidden(),
-        false => line.flex_wrap(),
-    };
-    let words = div().min_w_0().child(words);
-    line.text_size(theme::ui_text(TEXT_2XS_H))
+    div()
+        .flex()
+        .flex_wrap()
+        .gap(SPACE_1)
+        .text_size(theme::ui_text(TEXT_2XS_H))
         .line_height(theme::ui_text(TEXT_LG))
         .text_color(t.text_tertiary)
-        .child(match one_line {
-            true => words.truncate(),
-            false => words,
-        })
+        .child(div().min_w_0().child(words))
         .children(
             open.into_iter()
                 .chain(actions)
