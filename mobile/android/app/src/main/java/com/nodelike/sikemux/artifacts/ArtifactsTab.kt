@@ -35,7 +35,6 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.nodelike.sikemux.core.formatAgeShort
-import com.nodelike.sikemux.design.InlinePill
 import com.nodelike.sikemux.design.ListRow
 import com.nodelike.sikemux.design.LocalAnimationsActive
 import com.nodelike.sikemux.design.PhoneIcons
@@ -54,7 +53,6 @@ data class ArtifactHosts(
     val projectName: String? = null,
 ) {
     val keys: List<ArtifactListKey> get() = names.keys.sorted().map { ArtifactListKey(it, project) }
-    val showsHost: Boolean get() = names.size > 1
 }
 
 @Immutable
@@ -133,7 +131,7 @@ fun ArtifactsTab(
         when {
             empty && !shelf.loaded -> Notice(ArtifactWords.LOADING_LIST, Modifier.weight(1f))
             empty -> Notice(emptyWords(shelf, hosts, query), Modifier.weight(1f))
-            else -> Shelf(shelf, hosts, nowMs, onOpen, Modifier.weight(1f))
+            else -> Shelf(shelf, nowMs, onOpen, Modifier.weight(1f))
         }
     }
 }
@@ -153,7 +151,6 @@ private fun emptyWords(
 @Composable
 private fun Shelf(
     shelf: ArtifactShelf,
-    hosts: ArtifactHosts,
     nowMs: Long,
     onOpen: (ArtifactItem) -> Unit,
     modifier: Modifier,
@@ -172,7 +169,7 @@ private fun Shelf(
                 SectionLabel(text = section.title, count = items.size)
             }
             items(items, key = { it.key }, contentType = { "artifact" }) { item ->
-                ArtifactRow(item, hosts.names[item.core].takeIf { hosts.showsHost }, nowMs) {
+                ArtifactRow(item, nowMs) {
                     Haptics.tabSwitch()
                     onOpen(item)
                 }
@@ -184,7 +181,6 @@ private fun Shelf(
 @Composable
 private fun ArtifactRow(
     item: ArtifactItem,
-    hostName: String?,
     nowMs: Long,
     onClick: () -> Unit,
 ) {
@@ -205,16 +201,10 @@ private fun ArtifactRow(
             )
         },
         end = {
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s1h),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                hostName?.let { InlinePill(label = it, textSizeSp = HOST_TAG_SP) }
-                if (item.shared != null) {
-                    Icon(PhoneIcons.Link, null, tint = palette.accent, modifier = Modifier.size(14.dp))
-                } else if (item.life == ArtifactLife.Kept) {
-                    Icon(PhoneIcons.Pin, null, tint = palette.secondary, modifier = Modifier.size(14.dp))
-                }
+            if (item.shared != null) {
+                Icon(PhoneIcons.Link, null, tint = palette.accent, modifier = Modifier.size(14.dp))
+            } else if (item.life == ArtifactLife.Kept) {
+                Icon(PhoneIcons.Pin, null, tint = palette.secondary, modifier = Modifier.size(14.dp))
             }
         },
     )
@@ -267,4 +257,3 @@ private fun Notice(
 
 private const val SEARCH_DEBOUNCE_MS = 180L
 private const val AGE_TICK_MS = 60_000L
-private const val HOST_TAG_SP = 11.5f

@@ -48,7 +48,6 @@ struct DeviceAgents: View {
                                     teamNeedsYou: chiefShut && ledNeedsYou
                                 )
                                 .modifier(TreeLines(open: !placed.isEmpty))
-                                .needsYou(chiefFoldId, shown?.group == .blocked || (chiefShut && ledNeedsYou))
                             }
                             ForEach(placed, id: \.item.id) {
                                 row($0, folds: true, needingAbove: needingAbove, showProject: false, now: now)
@@ -308,7 +307,6 @@ struct DeviceAgents: View {
             }
         }
         .modifier(TreeLines(depth: placed.depth, lines: placed.lines, open: placed.open))
-        .needsYou(item.id, item.agent?.group == .blocked || shutNeedsYou)
     }
 }
 
@@ -320,7 +318,6 @@ struct ChatRow: View {
     let onHold: (() -> Void)?
     var lead: String?
     var projectTag: String? = nil
-    var hostTag: String? = nil
     /// How many hang below it, when it has a team to fold.
     var fold: Int?
     var teamNeedsYou = false
@@ -337,7 +334,7 @@ struct ChatRow: View {
         let away = shown.snoozedUntil != nil
         let dim = away || shown.settledAt != nil
         return Row(
-            title: shown.title, name: away ? nil : shown.name, lead: lead, place: projectTag, dim: dim,
+            title: shown.title, name: away ? nil : shown.name, lead: lead, inlinePlace: projectTag, dim: dim,
             onPress: { Router.shared.push(.chat(core: core, agent: shown.agentId)) },
             onLongPress: onHold,
             mark: {
@@ -347,7 +344,6 @@ struct ChatRow: View {
                 .opacity(dim ? 0.55 : 1)
             },
             end: {
-                if let hostTag { HostTag(name: hostTag) }
                 if let until = shown.snoozedUntil.map(Format.date(millis:)) {
                     WakeTime(at: until, now: now)
                 } else {
@@ -370,7 +366,6 @@ struct TerminalAgentRow: View {
     let onHold: (() -> Void)?
     var lead: String?
     var projectTag: String? = nil
-    var hostTag: String? = nil
     var fold: Int?
     var teamNeedsYou = false
 
@@ -386,7 +381,7 @@ struct TerminalAgentRow: View {
         let away = shown.snoozedUntil != nil
         let dim = away || shown.settledAt != nil
         return Row(
-            title: shown.title, name: away ? nil : shown.name, lead: lead, place: projectTag, dim: dim,
+            title: shown.title, name: away ? nil : shown.name, lead: lead, inlinePlace: projectTag, dim: dim,
             onPress: onOpen, onLongPress: onHold,
             mark: {
                 AskerMark(
@@ -395,7 +390,6 @@ struct TerminalAgentRow: View {
                 .opacity(dim ? 0.55 : 1)
             },
             end: {
-                if let hostTag { HostTag(name: hostTag) }
                 if let until = shown.snoozedUntil.map(Format.date(millis:)) {
                     WakeTime(at: until, now: now)
                 } else {
@@ -477,7 +471,7 @@ struct WorkerRow: View {
         return Row(
             title: worker.titled == true ? worker.title : nil, name: worker.name, lead: lead,
             host: reachable ? worker.host : "\(worker.host) · \(String(localized: "Out of reach").lowercased())",
-            place: projectTag,
+            inlinePlace: projectTag,
             dim: !reachable,
             onPress: {
                 if paired {

@@ -126,7 +126,7 @@ internal fun ChatHostScreen(
     val device = container.hub.device(core)
     val provider = info?.provider ?: shownAgent?.cli ?: "agent"
     val composerChat =
-        remember(provider, hostSnap, device, chatState.rows.head.capabilities, stash.fresh.size) {
+        remember(provider, hostSnap, device, chatState.rows.head.capabilities) {
             val launcher = view?.workspace?.launchers?.firstOrNull { it.provider == provider }
             ComposerChat(
                 provider = provider,
@@ -137,7 +137,6 @@ internal fun ChatHostScreen(
                 offline = !hostSnap.isOpen,
                 agents = view?.workspace?.launchers.orEmpty().map { it.provider }.distinct(),
                 recent = launcher?.recentModels.orEmpty(),
-                freshInStash = stash.fresh.size,
             )
         }
     val outboxOverlay = rememberOutboxOverlay(outbox)

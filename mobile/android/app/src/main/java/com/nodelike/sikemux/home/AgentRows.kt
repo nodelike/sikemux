@@ -30,8 +30,6 @@ import androidx.compose.ui.unit.dp
 import com.nodelike.sikemux.core.AgentShown
 import com.nodelike.sikemux.core.RemoteAgent
 import com.nodelike.sikemux.core.TurnPhase
-import com.nodelike.sikemux.design.BrandMark
-import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxRadius
 import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
@@ -46,7 +44,6 @@ fun ChatAgentRow(
     onHold: (() -> Unit)? = null,
     leadName: String? = null,
     projectTag: String? = null,
-    hostTag: String? = null,
     foldCount: Int? = null,
     foldOpen: Boolean = true,
     onToggleFold: (() -> Unit)? = null,
@@ -86,7 +83,7 @@ fun ChatAgentRow(
                 moves = faceMotion,
             )
         },
-        end = { ChatAgentRowEnd(shown, nowMs, hostTag, teamNeedsYou) },
+        end = { ChatAgentRowEnd(shown, nowMs, teamNeedsYou) },
         after = foldAfter(foldCount, foldOpen, onToggleFold),
     )
 }
@@ -95,10 +92,8 @@ fun ChatAgentRow(
 private fun ChatAgentRowEnd(
     shown: AgentShown,
     nowMs: Long,
-    hostTag: String?,
     teamNeedsYou: Boolean,
 ) {
-    if (hostTag != null) HostTag(name = hostTag)
     val wakeAt = shown.snoozedUntil
     if (wakeAt != null) {
         WakeTime(atMs = wakeAt, nowMs = nowMs)
@@ -120,7 +115,6 @@ fun TerminalAgentRow(
     onHold: (() -> Unit)? = null,
     leadName: String? = null,
     projectTag: String? = null,
-    hostTag: String? = null,
     foldCount: Int? = null,
     foldOpen: Boolean = true,
     onToggleFold: (() -> Unit)? = null,
@@ -161,7 +155,6 @@ fun TerminalAgentRow(
             )
         },
         end = {
-            if (hostTag != null) HostTag(name = hostTag)
             val wakeAt = shown.snoozedUntil
             if (wakeAt != null) {
                 WakeTime(atMs = wakeAt, nowMs = nowMs)
@@ -282,7 +275,7 @@ private fun AgentRowFrame(
             modifier =
                 Modifier
                     .weight(1f)
-                    .defaultMinSize(minHeight = if (subtitle == null && place == null) 38.dp else 44.dp)
+                    .defaultMinSize(minHeight = if (subtitle == null) 40.dp else 44.dp)
                     .clip(shape)
                     .background(if (pressed) palette.active else Color.Transparent)
                     .combinedClickable(
@@ -307,21 +300,7 @@ private fun AgentRowFrame(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                if (place != null) {
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        BrandMark(vector = PhoneIcons.Folder, size = 11.dp, tint = palette.live)
-                        Text(
-                            text = if (subtitle != null) "$place · $subtitle" else place,
-                            style = typography.ui(11.5f),
-                            color = palette.tertiary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                } else if (subtitle != null) {
+                if (subtitle != null) {
                     Text(
                         text = subtitle,
                         style = typography.ui(12f),
@@ -335,6 +314,16 @@ private fun AgentRowFrame(
                 horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s1h),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                if (place != null) {
+                    Text(
+                        text = place,
+                        style = typography.ui(11.5f),
+                        color = palette.inkFaint,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.widthIn(max = 72.dp),
+                    )
+                }
                 if (leadName != null) {
                     Text(
                         text = "${atHandle(leadName)} ›",
@@ -350,7 +339,7 @@ private fun AgentRowFrame(
                         color = palette.tertiary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.widthIn(max = 110.dp),
+                        modifier = Modifier.widthIn(max = 96.dp),
                     )
                 }
                 end()

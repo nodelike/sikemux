@@ -49,7 +49,7 @@ internal fun RenderFeedRow(
     when (row) {
         AgentFeedRow.AwayBanner -> AwayNoteBanner(controller = toast)
         is AgentFeedRow.ChiefHeader ->
-            ChiefFeedRow(row, hostCount, hub, foldedStore, nowMs, onOpenChat)
+            ChiefFeedRow(row, hub, foldedStore, nowMs, onOpenChat)
         is AgentFeedRow.TreeAgent ->
             TreeAgentFeedRow(
                 row,
@@ -73,7 +73,6 @@ internal fun RenderFeedRow(
                     nowMs = nowMs,
                     resuming = resumingKey == row.item.key,
                     projectName = row.item.projectName,
-                    hostTag = if (hostCount > 1) row.item.host.name else null,
                     onResume = { onResumeRecent(row.item) },
                 )
             }
@@ -94,13 +93,11 @@ internal fun RenderFeedRow(
 @Composable
 private fun ChiefFeedRow(
     row: AgentFeedRow.ChiefHeader,
-    hostCount: Int,
     hub: Hub,
     foldedStore: FoldedGroupsStore,
     nowMs: Long,
     onOpenChat: (core: String, agentId: String) -> Unit,
 ) {
-    val hostTag = if (hostCount > 1) row.host.name else null
     Box(modifier = if (row.host.stale) Modifier.alpha(0.6f) else Modifier) {
         TreeLines(open = row.open) {
             ChiefRow(
@@ -115,7 +112,6 @@ private fun ChiefFeedRow(
                 foldOpen = row.foldOpen,
                 onToggleFold = row.foldId?.let { id -> { foldedStore.toggle(teamFoldKey(id)) } },
                 teamNeedsYou = row.teamNeedsYou,
-                hostTag = hostTag,
             )
         }
     }
@@ -141,8 +137,6 @@ private fun TreeAgentFeedRow(
     val foldOpen = entry.id !in teamFolded
     val teamNeedsYou = hasFold && !foldOpen && entry.id in needingAbove
     val leadName = placed.leadApart?.let(names::get)
-    val rowHostTag =
-        if (shouldShowHostTag(hostCount, entry.host.core, row.teamHostCore)) entry.host.name else null
     val toggleFold: (() -> Unit)? = if (hasFold) ({ foldedStore.toggle(teamFoldKey(entry.id)) }) else null
 
     val faceMotion = entry.host.view?.faceStyle?.motion ?: true
@@ -172,7 +166,6 @@ private fun TreeAgentFeedRow(
                         onHold = if (entry.host.full) ({ onHoldAgent(entry.host.core, entry.agent) }) else null,
                         leadName = leadName,
                         projectTag = row.projectTag,
-                        hostTag = rowHostTag,
                         foldCount = if (hasFold) placed.below else null,
                         foldOpen = foldOpen,
                         onToggleFold = toggleFold,
@@ -188,7 +181,6 @@ private fun TreeAgentFeedRow(
                         onHold = if (entry.host.full) ({ onHoldAgent(entry.host.core, entry.agent) }) else null,
                         leadName = leadName,
                         projectTag = row.projectTag,
-                        hostTag = rowHostTag,
                         foldCount = if (hasFold) placed.below else null,
                         foldOpen = foldOpen,
                         onToggleFold = toggleFold,

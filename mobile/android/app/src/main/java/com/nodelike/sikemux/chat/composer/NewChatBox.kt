@@ -35,7 +35,6 @@ internal fun NewChatBox(
     sendable: Boolean,
     parts: NewChatParts,
     onAttach: () -> Unit,
-    onStash: () -> Unit,
     onModel: () -> Unit,
     onStart: () -> Unit,
     onHoldStart: () -> Unit,
@@ -62,29 +61,20 @@ internal fun NewChatBox(
         parts.input(state, NEW_CHAT_PLACEHOLDER, !state.starting)
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s0),
+            horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s1),
             modifier = Modifier.fillMaxWidth().padding(top = SikemuxSpace.s1),
         ) {
-            val canAdd = !state.starting && state.room > 0
+            val canAdd = !state.starting
             IconActionButton(
                 onClick = {
                     haptics.select()
                     onAttach()
                 },
-                contentDescription = "Add photos or files",
+                contentDescription = "Add photos, files or stash",
                 enabled = canAdd,
                 tint = palette.inkDim,
                 modifier = Modifier.size(width = 32.dp, height = 34.dp).alpha(if (canAdd) 1f else 0.4f),
             ) { BrandMark(PhoneIcons.Plus, size = 17.dp) }
-            IconActionButton(
-                onClick = {
-                    haptics.select()
-                    onStash()
-                },
-                contentDescription = "Stash",
-                tint = palette.inkDim,
-                modifier = Modifier.size(width = 32.dp, height = 34.dp),
-            ) { BrandMark(PhoneIcons.Stash, size = 17.dp) }
             if (launcher != null) {
                 parts.yolo(
                     state.mode(launcher) ?: launcher.permissionMode,

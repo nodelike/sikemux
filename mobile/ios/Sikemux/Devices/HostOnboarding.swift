@@ -1,27 +1,6 @@
 import SwiftUI
 import UIKit
 
-/// Subtle host tag pill shown on unified cross-host rows when 2+ hosts are paired.
-struct HostTag: View {
-    @Environment(\.palette) private var palette
-    let name: String
-
-    var body: some View {
-        Text(name)
-            .font(Theme.ui(10, .medium))
-            .foregroundStyle(palette.secondary)
-            .lineLimit(1)
-            .frame(maxWidth: 88)
-            .padding(.horizontal, 5)
-            .padding(.vertical, 1.5)
-            .background(RoundedRectangle(cornerRadius: 4, style: .continuous).fill(palette.overlay))
-            .overlay(
-                RoundedRectangle(cornerRadius: 4, style: .continuous).strokeBorder(palette.border, lineWidth: 1)
-            )
-            .fixedSize()
-    }
-}
-
 /// A card dims a little under a finger.
 struct CardPress: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {

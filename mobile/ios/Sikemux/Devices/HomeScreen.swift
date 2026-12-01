@@ -170,7 +170,7 @@ struct HomeScreen: View {
             }
             .padding(.leading, 16)
             .padding(.trailing, 8)
-            .frame(height: 54)
+            .frame(height: 48)
 
             HostSwitcher(
                 devices: devices, accountHosts: accountHosts.hosts, unpaired: unpaired, selectedCore: nil,
@@ -292,7 +292,7 @@ private struct ScopedHostHome: View {
             }
             .padding(.leading, 16)
             .padding(.trailing, 8)
-            .frame(height: 54)
+            .frame(height: 48)
 
             if many {
                 HostSwitcher(
@@ -352,7 +352,7 @@ private struct UnpairedHostHome: View {
             }
             .padding(.leading, 16)
             .padding(.trailing, 8)
-            .frame(height: 54)
+            .frame(height: 48)
 
             HostSwitcher(
                 devices: devices, accountHosts: accountHosts, unpaired: unpaired, selectedCore: selectedCore,

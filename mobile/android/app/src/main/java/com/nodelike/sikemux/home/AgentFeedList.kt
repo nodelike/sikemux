@@ -3,7 +3,6 @@ package com.nodelike.sikemux.home
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -17,7 +16,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
@@ -73,7 +71,6 @@ internal fun AgentFeedList(
         remember(
             stableTeams,
             treeResult.snoozed,
-            treeResult.needingAbove,
             teamFolded,
             snoozedFolded,
             recentItems,
@@ -86,7 +83,6 @@ internal fun AgentFeedList(
                 FeedBuildInput(
                     teams = stableTeams,
                     snoozed = treeResult.snoozed,
-                    needingAbove = treeResult.needingAbove,
                     teamFolded = teamFolded,
                     snoozedFolded = snoozedFolded,
                     mixedProjects = showProjectLabels,
@@ -97,9 +93,6 @@ internal fun AgentFeedList(
                 ),
             )
         }
-
-    val needingRowIndices = remember(rows) { collectNeedingIndices(rows) }
-    val offscreen = rememberOffscreenNeedsYou(listState = listState, needingRowIndices = needingRowIndices)
 
     fun resumeRecent(item: RecentFeedItem) {
         if (resumingKey != null) return
@@ -175,19 +168,6 @@ internal fun AgentFeedList(
                 }
             }
         }
-
-        NeedsYouChip(
-            count = offscreen.aboveCount,
-            up = true,
-            onClick = { offscreen.nearestAbove?.let { scope.launch { listState.animateScrollToItem(it) } } },
-            modifier = Modifier.align(Alignment.TopCenter).padding(top = SikemuxSpace.s2),
-        )
-        NeedsYouChip(
-            count = offscreen.belowCount,
-            up = false,
-            onClick = { offscreen.nearestBelow?.let { scope.launch { listState.animateScrollToItem(it) } } },
-            modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = SikemuxSpace.s3),
-        )
     }
 
     val snoozingPair = snoozing

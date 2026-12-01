@@ -1,6 +1,5 @@
 package com.nodelike.sikemux.chat.composer
 
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -8,13 +7,11 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
@@ -24,11 +21,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.nodelike.sikemux.core.CatalogAgent
@@ -108,45 +101,6 @@ object ContextFill {
         val (scale, unit) = units.firstOrNull { count >= it.first } ?: return count.roundToInt().toString()
         val shown = (count / scale * 10).roundToInt() / 10.0
         return (if (shown % 1.0 == 0.0) shown.toLong().toString() else shown.toString()) + unit
-    }
-}
-
-// How much of the context window the chat has used, as the Mac's composer rings it. While the chat is to be summarised
-// before its next message, it turns the accent and says how many tokens that covers.
-@Composable
-fun ContextRing(
-    usage: ContextUsage,
-    brand: Color?,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-    summarising: Long? = null,
-) {
-    val palette = SikemuxTheme.palette
-    val share = ContextFill.share(usage)
-    val fill = if (summarising != null) palette.accent else ContextFill.color(usage, brand, palette)
-    Row(
-        horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
-        verticalAlignment = Alignment.CenterVertically,
-        modifier =
-            modifier
-                .defaultMinSize(minWidth = 30.dp, minHeight = 34.dp)
-                .pressFill(17.dp, onClick = onClick)
-                .padding(horizontal = if (summarising != null) 8.dp else 0.dp)
-                .semantics { contentDescription = "Context window ${(share * 100).roundToInt()}% used" },
-    ) {
-        Canvas(Modifier.size(12.2.dp)) {
-            val stroke = 1.8.dp.toPx()
-            drawCircle(palette.border, style = Stroke(stroke))
-            drawArc(fill, -90f, 360f * share, useCenter = false, style = Stroke(stroke, cap = StrokeCap.Round))
-        }
-        if (summarising != null) {
-            Text(
-                ContextFill.tokens(summarising.toDouble()),
-                style = SikemuxTheme.typography.mono(12f),
-                color = palette.accent,
-                maxLines = 1,
-            )
-        }
     }
 }
 

@@ -108,7 +108,6 @@ fun NewChatScreen(
     parts: NewChatParts,
     onSessionCreated: (hostId: String, sessionId: String, first: NewChatStarted) -> Unit,
     onAttach: () -> Unit,
-    onStash: () -> Unit,
     onStashPrompt: (NewChatKept) -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
@@ -153,7 +152,7 @@ fun NewChatScreen(
     ) {
         NewChatHeader(state, launcher, accounts.size > 1, parts, onBack) { sheet = NewChatSheet.Account }
         NewChatBody(state, workspace, launcher, project, blocked, parts, Modifier.weight(1f))
-        NewChatBox(state, launcher, sendable, parts, onAttach, onStash, { sheet = NewChatSheet.Model }, ::start) {
+        NewChatBox(state, launcher, sendable, parts, onAttach, { sheet = NewChatSheet.Model }, ::start) {
             if (state.stashable) onStashPrompt(state.takeForStash())
         }
         if (project != null) NewChatPlace(state, hostName, project) { sheet = NewChatSheet.Project }

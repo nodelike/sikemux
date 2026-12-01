@@ -1,13 +1,10 @@
 import Photos
 import SwiftUI
 
-/// Where a message's photos and files come from: the camera, the newest photos in a grid that opens into the whole
-/// library, or the Files app; or, opened from the composer's Stash button, the stash.
+/// Where a message's photos, files and stash items come from.
 struct AttachSheet: ViewModifier {
     @Environment(\.palette) private var palette
     @Binding var shown: Bool
-    /// Opens on the stash rather than the photos and files.
-    let stash: Bool
     /// How many more files the message takes.
     let room: Int
     let onAttach: ([Attachment]) -> Void
@@ -45,7 +42,7 @@ struct AttachSheet: ViewModifier {
                                 prompt()
                             }
                         },
-                        onBack: { shown = false },
+                        onBack: { withAnimation(.snappy) { stashing = false } },
                         onClose: { shown = false }
                     )
                     .overlay(alignment: .bottom) {
@@ -64,9 +61,9 @@ struct AttachSheet: ViewModifier {
                 if now {
                     full = false
                     chosen = []
-                    stashing = stash
+                    stashing = false
                     stashChosen = []
-                    if !stash { library.open() }
+                    library.open()
                 } else {
                     library.close()
                 }
@@ -96,6 +93,7 @@ struct AttachSheet: ViewModifier {
                 .padding(.bottom, 6)
             } else {
                 tiles
+                stashActions
             }
             if library.access == .limited {
                 HStack {
@@ -143,9 +141,10 @@ struct AttachSheet: ViewModifier {
     }
 
     private var tiles: some View {
-        HStack(spacing: 10) {
-            tile(Icons.camera, "Camera") { leave { try await Pick.camera() } }
-            tile(Icons.image, "Photos") {
+        let disabled = room <= 0
+        return HStack(spacing: 10) {
+            tile(Icons.camera, "Camera", disabled: disabled) { leave { try await Pick.camera() } }
+            tile(Icons.image, "Photos", disabled: disabled) {
                 if library.sees {
                     withAnimation(.snappy) { full = true }
                 } else if library.canAsk {
@@ -155,17 +154,69 @@ struct AttachSheet: ViewModifier {
                     leave { try await Pick.photos(limit: room) }
                 }
             }
-            tile(Icons.file, "Files") {
+            tile(Icons.file, "Files", disabled: disabled) {
                 let room = room
                 leave { try await Pick.files(limit: room) }
             }
         }
         .padding(.horizontal, 4)
         .padding(.top, 2)
-        .frame(height: 96, alignment: .top)
+        .padding(.bottom, 10)
     }
 
-    private func tile(_ icon: IconDef, _ label: String, _ action: @escaping () -> Void) -> some View {
+    private var stashActions: some View {
+        let fresh = StashStore.shared.new.count
+        return VStack(spacing: 0) {
+            Hairline(color: palette.border)
+            Button {
+                Haptics.select()
+                withAnimation(.snappy) { stashing = true }
+            } label: {
+                HStack(spacing: 10) {
+                    IconView(icon: Icons.stack, size: 17).foregroundStyle(palette.secondary)
+                    Text("From stash")
+                        .font(Theme.ui(15, .medium))
+                        .foregroundStyle(palette.ink)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if fresh > 0 {
+                        Text("\(fresh)")
+                            .font(Theme.ui(12, .semibold))
+                            .monospacedDigit()
+                            .foregroundStyle(palette.accent)
+                    }
+                    IconView(icon: Icons.chevron, size: 13).foregroundStyle(palette.tertiary)
+                }
+                .padding(.horizontal, 6)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(RowPressStyle())
+            if let onStashPrompt {
+                Hairline(color: palette.border)
+                Button {
+                    Haptics.select()
+                    shown = false
+                    onStashPrompt()
+                } label: {
+                    HStack(spacing: 10) {
+                        IconView(icon: Icons.stack, size: 17).foregroundStyle(palette.secondary)
+                        Text("Stash this prompt")
+                            .font(Theme.ui(15, .medium))
+                            .foregroundStyle(palette.ink)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .padding(.horizontal, 6)
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(RowPressStyle())
+            }
+            Hairline(color: palette.border)
+        }
+        .padding(.bottom, 10)
+    }
+
+    private func tile(_ icon: IconDef, _ label: String, disabled: Bool = false, _ action: @escaping () -> Void) -> some View {
         Button(action: action) {
             VStack(spacing: 6) {
                 IconView(icon: icon, size: 20)
@@ -177,9 +228,11 @@ struct AttachSheet: ViewModifier {
                             palette.border, lineWidth: 1))
                 Text(LocalizedStringKey(label)).font(Theme.ui(12.5, .medium)).foregroundStyle(palette.secondary)
             }
+            .opacity(disabled ? 0.4 : 1)
             .contentShape(Rectangle())
         }
         .buttonStyle(PressFade())
+        .disabled(disabled)
         .accessibilityLabel(label)
     }
 
@@ -342,12 +395,12 @@ private struct PhotoCell: View {
 extension View {
     /// The attach sheet over this view while `shown` holds.
     func attachSheet(
-        shown: Binding<Bool>, stash: Bool, room: Int, onAttach: @escaping ([Attachment]) -> Void,
+        shown: Binding<Bool>, room: Int, onAttach: @escaping ([Attachment]) -> Void,
         onStash: @escaping ([StashItem]) -> Void, onStashPrompt: (() -> Void)?, onProblem: @escaping (String) -> Void
     ) -> some View {
         modifier(
             AttachSheet(
-                shown: shown, stash: stash, room: room, onAttach: onAttach, onStash: onStash,
+                shown: shown, room: room, onAttach: onAttach, onStash: onStash,
                 onStashPrompt: onStashPrompt, onProblem: onProblem
             ))
     }

@@ -15,7 +15,6 @@ import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -41,8 +40,6 @@ import com.nodelike.sikemux.core.PhoneCall
 import com.nodelike.sikemux.core.ProjectInfo
 import com.nodelike.sikemux.core.TurnPhase
 import com.nodelike.sikemux.core.problemOf
-import com.nodelike.sikemux.design.BrandMark
-import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxRadius
 import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
@@ -69,7 +66,6 @@ fun ChiefRow(
     foldOpen: Boolean = true,
     onToggleFold: (() -> Unit)? = null,
     teamNeedsYou: Boolean = false,
-    hostTag: String? = null,
 ) {
     val palette = SikemuxTheme.palette
     val haptics = LocalHaptics.current
@@ -114,7 +110,7 @@ fun ChiefRow(
             modifier =
                 Modifier
                     .weight(1f)
-                    .defaultMinSize(minHeight = if (subtitle == null) 38.dp else 48.dp)
+                    .defaultMinSize(minHeight = if (subtitle == null) 40.dp else 48.dp)
                     .clip(shape)
                     .background(if (pressed) palette.active else Color.Transparent)
                     .combinedClickable(
@@ -142,16 +138,14 @@ fun ChiefRow(
                 AgentFaceMark(provider = shown?.cli ?: "claude", chief = true, size = 20.dp)
             }
             ChiefLabelColumn(
+                projectName = if (mixed) project.name else null,
                 subtitle = subtitle,
                 isError = refused != null,
                 modifier = Modifier.weight(1f),
             )
             ChiefRowEnd(
-                project = project,
                 shown = shown,
-                mixed = mixed,
                 nowMs = nowMs,
-                hostTag = hostTag,
                 opening = opening,
                 canTakeOver = awaySince != null && fullAccess,
                 teamNeedsYou = teamNeedsYou,
@@ -215,6 +209,7 @@ private fun dispatchChiefOpen(
 
 @Composable
 private fun ChiefLabelColumn(
+    projectName: String?,
     subtitle: String?,
     isError: Boolean,
     modifier: Modifier = Modifier,
@@ -222,7 +217,10 @@ private fun ChiefLabelColumn(
     val palette = SikemuxTheme.palette
     val typography = SikemuxTheme.typography
     Column(verticalArrangement = Arrangement.spacedBy(1.dp), modifier = modifier) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s2),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             Text(
                 text = CHIEF_HANDLE,
                 style = typography.rowCompact,
@@ -230,13 +228,16 @@ private fun ChiefLabelColumn(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            Text(
-                text = "  $CHIEF_ROLE",
-                style = typography.ui(13.5f),
-                color = palette.tertiary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            if (projectName != null) {
+                Text(
+                    text = projectName,
+                    style = typography.ui(13f),
+                    color = palette.tertiary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+            }
         }
         if (subtitle != null) {
             Text(
@@ -252,11 +253,8 @@ private fun ChiefLabelColumn(
 
 @Composable
 private fun ChiefRowEnd(
-    project: ProjectInfo,
     shown: AgentShown?,
-    mixed: Boolean,
     nowMs: Long,
-    hostTag: String?,
     opening: Boolean,
     canTakeOver: Boolean,
     teamNeedsYou: Boolean,
@@ -268,25 +266,6 @@ private fun ChiefRowEnd(
         horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s1h),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        if (mixed) {
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.widthIn(max = 110.dp),
-            ) {
-                BrandMark(vector = PhoneIcons.Folder, size = 11.dp, tint = palette.live)
-                Text(
-                    text = project.name,
-                    style = typography.ui(12f),
-                    color = palette.tertiary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        }
-        if (hostTag != null) {
-            HostTag(name = hostTag)
-        }
         when {
             opening -> WorkingSquares()
             canTakeOver -> {

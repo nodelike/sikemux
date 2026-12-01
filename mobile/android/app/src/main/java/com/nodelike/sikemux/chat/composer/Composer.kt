@@ -56,7 +56,6 @@ data class ComposerChat(
     // The agents the host can start, each once, for handing the chat over.
     val agents: List<String> = emptyList(),
     val recent: List<RecentModel> = emptyList(),
-    val freshInStash: Int = 0,
 )
 
 // What the chat screen draws in and around the composer, and what it does when asked.
@@ -213,7 +212,6 @@ private fun Writing(
             chat = chat,
             sendable = sendable,
             onAdd = { adding = true },
-            onPickFromStash = slots.onPickFromStash,
             onConfigure = {
                 configuring = true
                 session.readModels()

@@ -37,7 +37,6 @@ struct HostSwitcher: View {
                             HostPill(
                                 label: entry.label,
                                 dotState: entry.dotState,
-                                workingCount: entry.workingCount,
                                 selected: selectedCore == entry.core,
                                 onSelect: { onSelect(entry.core) },
                                 onManage: {
@@ -59,11 +58,8 @@ struct HostSwitcher: View {
                     IconView(icon: Icons.more, size: 16)
                         .foregroundStyle(palette.tertiary)
                         .frame(width: 32, height: 32)
-                        .background(
-                            RoundedRectangle(cornerRadius: 9, style: .continuous).fill(palette.raised.opacity(0.72))
-                        )
                         .overlay(
-                            RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(
                                 palette.border, lineWidth: 1)
                         )
                         .contentShape(Rectangle())
@@ -88,10 +84,9 @@ struct HostSwitcher: View {
             let dotState: HostDotState = showOnline ? .online : connecting ? .connecting : .offline
             let onAccount = accountHosts.first { $0.key == device.core }
             let label = onAccount.map(\.name).flatMap { $0.isEmpty ? nil : $0 } ?? device.displayName
-            let working = showOnline ? hostActivityCounts(live.view).working : 0
             entries.append(
                 HostPillEntry(
-                    core: device.core, label: label, dotState: dotState, workingCount: working,
+                    core: device.core, label: label, dotState: dotState,
                     device: device, order: entries.count))
         }
         for host in unpaired {
@@ -100,7 +95,7 @@ struct HostSwitcher: View {
             entries.append(
                 HostPillEntry(
                     core: host.key, label: host.name, dotState: isJoining ? .connecting : .offline,
-                    workingCount: 0, device: nil, order: entries.count))
+                    device: nil, order: entries.count))
         }
         return entries.sorted { ($0.dotState.rawValue, $0.order) < ($1.dotState.rawValue, $1.order) }
     }
@@ -114,14 +109,14 @@ struct HostSwitcher: View {
             Text("All")
                 .font(Theme.ui(13, .medium))
                 .foregroundStyle(on ? palette.ink : palette.secondary)
-                .padding(.horizontal, 11)
+                .padding(.horizontal, 9)
                 .frame(minHeight: 32)
                 .background(
-                    RoundedRectangle(cornerRadius: 9, style: .continuous).fill(
-                        on ? palette.active : palette.raised.opacity(0.72))
+                    RoundedRectangle(cornerRadius: 10, style: .continuous).fill(
+                        on ? palette.active : .clear)
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(
                         on ? palette.borderStrong : palette.border, lineWidth: 1)
                 )
                 .contentShape(Rectangle())
@@ -141,7 +136,6 @@ private struct HostPillEntry: Identifiable {
     let core: String
     let label: String
     let dotState: HostDotState
-    let workingCount: Int
     let device: PairedDevice?
     let order: Int
 
@@ -152,7 +146,6 @@ private struct HostPill: View {
     @Environment(\.palette) private var palette
     let label: String
     let dotState: HostDotState
-    let workingCount: Int
     let selected: Bool
     let onSelect: () -> Void
     let onManage: () -> Void
@@ -167,28 +160,22 @@ private struct HostPill: View {
                 onSelect()
             }
         } label: {
-            HStack(spacing: 6) {
+            HStack(spacing: 5) {
                 Circle().fill(dotColor).frame(width: 7, height: 7)
                 Text(label)
                     .font(Theme.ui(13, .medium))
                     .foregroundStyle(selected ? palette.ink : palette.secondary)
                     .lineLimit(1)
                     .frame(maxWidth: 140)
-                if workingCount > 0 {
-                    Text("\(workingCount)")
-                        .font(Theme.ui(11, .semibold))
-                        .monospacedDigit()
-                        .foregroundStyle(palette.live)
-                }
             }
-            .padding(.horizontal, 11)
+            .padding(.horizontal, 9)
             .frame(minHeight: 32)
             .background(
-                RoundedRectangle(cornerRadius: 9, style: .continuous).fill(
-                    selected ? palette.active : palette.raised.opacity(0.72))
+                RoundedRectangle(cornerRadius: 10, style: .continuous).fill(
+                    selected ? palette.active : .clear)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(
+                RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(
                     selected ? palette.borderStrong : palette.border, lineWidth: 1)
             )
             .contentShape(Rectangle())

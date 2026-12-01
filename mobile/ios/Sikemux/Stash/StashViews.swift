@@ -54,34 +54,6 @@ struct StashFace: View {
 
 }
 
-/// The composer's way into the stash, counting what came in since the person last looked.
-struct StashButton: View {
-    @Environment(\.palette) private var palette
-    let action: () -> Void
-
-    var body: some View {
-        let fresh = StashStore.shared.new.count
-        Button(action: action) {
-            HStack(spacing: 4) {
-                IconView(icon: Icons.stack, size: 16).foregroundStyle(fresh > 0 ? palette.ink : palette.inkDim)
-                if fresh > 0 {
-                    Text(fresh > 99 ? "99+" : "\(fresh)")
-                        .font(Theme.ui(10.5, .semibold)).monospacedDigit()
-                        .foregroundStyle(palette.ground)
-                        .padding(.horizontal, 5)
-                        .frame(minWidth: 17, minHeight: 16)
-                        .background(Capsule().fill(palette.accent))
-                }
-            }
-            .padding(.horizontal, 6)
-            .frame(minWidth: 32, minHeight: 34)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(StashPress())
-        .accessibilityLabel(fresh > 0 ? "Stash, \(fresh) new" : "Stash")
-    }
-}
-
 private struct StashPress: ButtonStyle {
     @Environment(\.palette) private var palette
 

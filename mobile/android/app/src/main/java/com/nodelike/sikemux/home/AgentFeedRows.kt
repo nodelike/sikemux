@@ -38,7 +38,6 @@ internal sealed interface AgentFeedRow {
         val foldCount: Int?,
         val foldOpen: Boolean,
         val teamNeedsYou: Boolean,
-        val needsYouMark: Boolean,
     ) : AgentFeedRow {
         override val contentType: String = "chief"
     }
@@ -47,8 +46,6 @@ internal sealed interface AgentFeedRow {
         override val key: String,
         val placed: PlacedRow<UnifiedItem>,
         val folds: Boolean,
-        val teamHostCore: String?,
-        val needsYouMark: Boolean,
         val projectTag: String? = null,
     ) : AgentFeedRow {
         override val contentType: String = "tree"
@@ -88,7 +85,6 @@ internal sealed interface AgentFeedRow {
 internal data class FeedBuildInput(
     val teams: List<UnifiedTeam>,
     val snoozed: List<UnifiedItem>,
-    val needingAbove: Set<String>,
     val teamFolded: Set<String>,
     val snoozedFolded: Boolean,
     val mixedProjects: Boolean,
@@ -105,7 +101,7 @@ internal fun buildFeedRows(input: FeedBuildInput): List<AgentFeedRow> {
     val hasTeams = input.teams.any { it.project != null || it.items.isNotEmpty() }
     if (hasTeams) {
         input.teams.forEach { team ->
-            appendSingleTeamRows(rows, team, input.teamFolded, input.needingAbove, input.mixedProjects)
+            appendSingleTeamRows(rows, team, input.teamFolded, input.mixedProjects)
         }
     }
 
@@ -133,8 +129,6 @@ private fun appendSnoozedRows(
                     key = "s:${entry.item.host.core}:${entry.item.id}",
                     placed = entry,
                     folds = false,
-                    teamHostCore = null,
-                    needsYouMark = false,
                 ),
             )
         }
@@ -164,7 +158,6 @@ private fun appendSingleTeamRows(
     rows: MutableList<AgentFeedRow>,
     team: UnifiedTeam,
     teamFolded: Set<String>,
-    needingAbove: Set<String>,
     mixedProjects: Boolean,
 ) {
     val split = if (team.project != null) byStarter(team.items) else StarterSplit(emptyList(), team.items)
@@ -193,18 +186,14 @@ private fun appendSingleTeamRows(
                 foldCount = if (split.led.isNotEmpty()) split.led.size else null,
                 foldOpen = !chiefShut,
                 teamNeedsYou = foldedNeedsYou,
-                needsYouMark = team.chief?.group == AgentGroup.BLOCKED || foldedNeedsYou,
             ),
         )
     }
-    appendPlacedTreeRows(rows, placedLed, team.host?.core, teamFolded, needingAbove, showProject = false)
+    appendPlacedTreeRows(rows, placedLed, showProject = false)
     val placedOwn = layoutTree(split.own, UnifiedItem::asLeaf, rootDepth = 0, folded = teamFolded)
     appendPlacedTreeRows(
         rows,
         placedOwn,
-        team.host?.core,
-        teamFolded,
-        needingAbove,
         showProject = mixedProjects && team.project == null,
     )
 }
@@ -212,20 +201,14 @@ private fun appendSingleTeamRows(
 private fun appendPlacedTreeRows(
     rows: MutableList<AgentFeedRow>,
     placed: List<PlacedRow<UnifiedItem>>,
-    teamHostCore: String?,
-    teamFolded: Set<String>,
-    needingAbove: Set<String>,
     showProject: Boolean,
 ) {
     for (entry in placed) {
-        val foldedNeeds = entry.below > 0 && entry.item.id in teamFolded && entry.item.id in needingAbove
         rows.add(
             AgentFeedRow.TreeAgent(
                 key = "t:${entry.item.host.core}:${entry.item.id}",
                 placed = entry,
                 folds = true,
-                teamHostCore = teamHostCore,
-                needsYouMark = entry.item.agent?.group == AgentGroup.BLOCKED || foldedNeeds,
                 projectTag = if (showProject && entry.depth == 0) entry.item.projectName else null,
             ),
         )

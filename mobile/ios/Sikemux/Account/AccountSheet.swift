@@ -62,9 +62,13 @@ struct AccountSheet: View {
     var body: some View {
         VStack(spacing: 0) {
             head
+            Hairline(color: palette.border)
             phone
+            Hairline(color: palette.border)
             NotificationsRow()
+            Hairline(color: palette.border)
             LockRow()
+            Hairline(color: palette.border)
             SwitchRow(icon: Icons.shield, title: "Share crash reports", isOn: Bindable(CrashReports.shared).on) {
                 Text(Self.crashReports).font(Theme.meta).foregroundStyle(palette.tertiary).lineLimit(1)
             }
@@ -150,11 +154,9 @@ struct AccountSheet: View {
                     .buttonStyle(PressFade())
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .frame(minHeight: 52)
-        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(palette.raised))
-        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(palette.border, lineWidth: 1))
+        .padding(.horizontal, 8)
+        .padding(.vertical, 8)
+        .frame(minHeight: 50)
     }
 
     /// Takes the phone off the account first, so hosts hear of it; when that fails, asks before leaving it there.

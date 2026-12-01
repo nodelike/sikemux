@@ -28,6 +28,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -41,19 +42,17 @@ import com.nodelike.sikemux.core.PairedDevice
 import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxMotion
-import com.nodelike.sikemux.design.SikemuxRadius
 import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.haptics.LocalHaptics
 
-private val HOST_PILL_SHAPE = RoundedCornerShape(SikemuxRadius.rowPress)
+private val HOST_PILL_SHAPE = RoundedCornerShape(10.dp)
 
 @Immutable
 private data class HostSwitcherItem(
     val core: String,
     val label: String,
     val dotState: HostDotState,
-    val workingCount: Int,
     val device: PairedDevice?,
 )
 
@@ -90,7 +89,6 @@ fun HostSwitcher(
                     label = "All",
                     selected = selectedCore == null,
                     statusDot = null,
-                    workingCount = 0,
                     onClick = {
                         if (selectedCore != null) haptics.hostPill()
                         onSelect(null)
@@ -103,7 +101,6 @@ fun HostSwitcher(
                     label = item.label,
                     selected = selectedCore == item.core,
                     statusDot = item.dotState,
-                    workingCount = item.workingCount,
                     onClick = {
                         if (selectedCore != item.core) haptics.hostPill()
                         onSelect(item.core)
@@ -127,7 +124,6 @@ fun HostSwitcher(
                     .padding(start = SikemuxSpace.s1, end = SikemuxSpace.s4)
                     .size(32.dp)
                     .clip(HOST_PILL_SHAPE)
-                    .background(palette.raised.copy(alpha = 0.72f))
                     .border(1.dp, palette.border, HOST_PILL_SHAPE)
                     .clickable(
                         role = Role.Button,
@@ -162,13 +158,11 @@ private fun buildHostSwitcherItems(
                 entry.connecting -> HostDotState.Connecting
                 else -> HostDotState.Offline
             }
-        val working = if (entry.showOnline) hostActivityCounts(entry.view).working else 0
         items.add(
             HostSwitcherItem(
                 core = entry.core,
                 label = entry.name,
                 dotState = dotState,
-                workingCount = working,
                 device = entry.device,
             ),
         )
@@ -185,7 +179,6 @@ private fun buildHostSwitcherItems(
                 core = host.key,
                 label = host.name,
                 dotState = dotState,
-                workingCount = 0,
                 device = null,
             ),
         )
@@ -199,7 +192,6 @@ private fun HostSwitcherPill(
     label: String,
     selected: Boolean,
     statusDot: HostDotState?,
-    workingCount: Int,
     onClick: () -> Unit,
     onLongClick: (() -> Unit)?,
 ) {
@@ -216,7 +208,7 @@ private fun HostSwitcherPill(
         )
 
     Row(
-        horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s1h),
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
         verticalAlignment = Alignment.CenterVertically,
         modifier =
             Modifier
@@ -227,7 +219,7 @@ private fun HostSwitcherPill(
                     scaleY = s
                 }
                 .clip(HOST_PILL_SHAPE)
-                .background(if (selected) palette.active else palette.raised.copy(alpha = 0.72f))
+                .background(if (selected) palette.active else Color.Transparent)
                 .border(1.dp, if (selected) palette.borderStrong else palette.border, HOST_PILL_SHAPE)
                 .combinedClickable(
                     role = Role.Tab,
@@ -236,7 +228,7 @@ private fun HostSwitcherPill(
                     onClick = onClick,
                     onLongClick = onLongClick,
                 )
-                .padding(horizontal = 11.dp)
+                .padding(horizontal = 9.dp)
                 .semantics { this.selected = selected },
     ) {
         if (statusDot != null) {
@@ -256,13 +248,5 @@ private fun HostSwitcherPill(
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.widthIn(max = 140.dp),
         )
-        if (workingCount > 0) {
-            Text(
-                text = workingCount.toString(),
-                style = typography.ui(11f, FontWeight.SemiBold).copy(fontFeatureSettings = "tnum"),
-                color = palette.live,
-                maxLines = 1,
-            )
-        }
     }
 }

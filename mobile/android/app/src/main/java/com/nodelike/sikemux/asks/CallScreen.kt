@@ -39,6 +39,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.nodelike.sikemux.core.CallKind
 import com.nodelike.sikemux.core.CallState
 import com.nodelike.sikemux.core.HostFiles
+import com.nodelike.sikemux.design.BrandMark
+import com.nodelike.sikemux.design.IconActionButton
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxRadius
 import com.nodelike.sikemux.design.SikemuxSpace
@@ -167,18 +169,11 @@ private fun CallHeader(
     val typography = SikemuxTheme.typography
     Row(
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s2),
-        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = SikemuxSpace.s2),
+        horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s1),
+        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 6.dp),
     ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier =
-                Modifier
-                    .clickable(role = Role.Button, onClick = onBack)
-                    .padding(horizontal = SikemuxSpace.s1h, vertical = SikemuxSpace.s2),
-        ) {
-            Icon(PhoneIcons.Back, contentDescription = null, tint = palette.accent, modifier = Modifier.size(20.dp))
-            Text(text = CallWords.BACK, style = typography.ui(16f), color = palette.accent)
+        IconActionButton(onClick = onBack, contentDescription = CallWords.BACK, tint = palette.ink) {
+            BrandMark(vector = PhoneIcons.Back, size = 18.dp)
         }
         Text(
             text = title,

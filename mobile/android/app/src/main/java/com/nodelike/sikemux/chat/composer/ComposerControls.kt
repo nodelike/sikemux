@@ -11,11 +11,9 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -115,50 +113,6 @@ fun StopButton(
                 .semantics { contentDescription = "Stop" },
     ) {
         Box(Modifier.size(10.dp).clip(RoundedCornerShape(2.dp)).background(palette.ground))
-    }
-}
-
-// The composer's way into the stash, counting what came in since the person last looked.
-@Composable
-fun StashButton(
-    fresh: Int,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val palette = SikemuxTheme.palette
-    Row(
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        modifier =
-            modifier
-                .defaultMinSize(minWidth = 32.dp, minHeight = 34.dp)
-                .pressFill(7.dp, onClick = onClick)
-                .padding(horizontal = 6.dp)
-                .semantics { contentDescription = if (fresh > 0) "Stash, $fresh new" else "Stash" },
-    ) {
-        Icon(
-            PhoneIcons.Stash,
-            contentDescription = null,
-            tint = if (fresh > 0) palette.ink else palette.inkDim,
-            modifier = Modifier.size(16.dp),
-        )
-        if (fresh > 0) {
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier =
-                    Modifier
-                        .defaultMinSize(minWidth = 17.dp, minHeight = 16.dp)
-                        .clip(CircleShape)
-                        .background(palette.accent)
-                        .padding(horizontal = 5.dp),
-            ) {
-                Text(
-                    if (fresh > 99) "99+" else "$fresh",
-                    style = SikemuxTheme.typography.ui(10.5f, FontWeight.SemiBold),
-                    color = palette.ground,
-                )
-            }
-        }
     }
 }
 

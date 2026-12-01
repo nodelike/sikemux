@@ -76,7 +76,6 @@ fun UnifiedHome(
     }
     var refreshing by remember { mutableStateOf(false) }
 
-    val showHostTags = hosts.size > 1
     val totalOpenAsks = remember(hosts) { hosts.sumOf { openCallsOf(it.view).size } }
     val treeResult = remember(hosts) { buildUnifiedTeams(hosts) }
     val recentItems = remember(hosts) { collectUnifiedRecent(hosts) }
@@ -144,7 +143,6 @@ fun UnifiedHome(
                     HomeTab.Terminals -> {
                         UnifiedTerminalsTab(
                             hosts = terminalInputs,
-                            showHostTags = showHostTags,
                             refreshing = refreshing,
                             onRefresh = ::triggerRefresh,
                         )
@@ -155,7 +153,6 @@ fun UnifiedHome(
                         } else {
                             DefaultUnifiedAsksTab(
                                 hosts = hosts,
-                                showHostTags = showHostTags,
                                 nowMs = nowMs,
                                 onOpenAsk = callbacks.onOpenAsk,
                             )
@@ -281,7 +278,6 @@ private fun UnifiedAgentsPage(
 @Composable
 private fun DefaultUnifiedAsksTab(
     hosts: List<UnifiedHostEntry>,
-    showHostTags: Boolean,
     nowMs: Long,
     onOpenAsk: (core: String, callId: String) -> Unit,
 ) {
@@ -317,7 +313,6 @@ private fun DefaultUnifiedAsksTab(
                     )
                 },
                 end = {
-                    if (showHostTags) HostTag(name = host.name)
                     Text(
                         text = formatAgeShort(call.raisedAt, nowMs),
                         style = SikemuxTheme.typography.ui(12f).copy(fontFeatureSettings = "tnum"),

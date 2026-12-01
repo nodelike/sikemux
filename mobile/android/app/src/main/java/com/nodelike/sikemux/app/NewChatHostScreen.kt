@@ -138,7 +138,6 @@ internal fun NewChatHostScreen(
                 container.router.replaceTop(Route.Chat(core = hostId, agentId = sessionId))
             },
             onAttach = { attachOpen = true },
-            onStash = { stashOpen = true },
             onStashPrompt = stashPrompt,
             onBack = onBack,
         )

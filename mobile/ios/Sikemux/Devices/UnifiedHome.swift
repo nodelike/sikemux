@@ -79,7 +79,6 @@ struct UnifiedHome: View {
 
     var body: some View {
         let hosts = buildHosts()
-        let showHostTags = hosts.count > 1
         let openCallsTotal = hosts.reduce(0) { $0 + ($1.view?.calls ?? []).filter { $0.state == .open }.count }
         let facesByCore = Dictionary(uniqueKeysWithValues: hosts.map { ($0.core, Faces($0.view)) })
         let crewByCore = Dictionary(uniqueKeysWithValues: hosts.map { ($0.core, Crew($0.view)) })
@@ -97,7 +96,7 @@ struct UnifiedHome: View {
                         let isAgents = tab != .terminals && tab != .calls && tab != .artifacts
                         tabScroll(hosts: hosts, isArtifacts: false) {
                             agentsTab(
-                                hosts: hosts, now: now, showHostTags: showHostTags,
+                                hosts: hosts, now: now,
                                 facesByCore: facesByCore, crewByCore: crewByCore)
                         }
                         .opacity(isAgents ? 1 : 0)
@@ -108,7 +107,7 @@ struct UnifiedHome: View {
                     if visitedTabs.contains(.terminals) || tab == .terminals {
                         let isTerminals = tab == .terminals
                         tabScroll(hosts: hosts, isArtifacts: false) {
-                            UnifiedTerminals(hosts: hosts, showHostTags: showHostTags)
+                            UnifiedTerminals(hosts: hosts)
                         }
                         .opacity(isTerminals ? 1 : 0)
                         .allowsHitTesting(isTerminals)
@@ -119,7 +118,7 @@ struct UnifiedHome: View {
                         let isCalls = tab == .calls
                         tabScroll(hosts: hosts, isArtifacts: false) {
                             UnifiedCalls(
-                                hosts: hosts, now: now, showHostTags: showHostTags, facesByCore: facesByCore)
+                                hosts: hosts, now: now, facesByCore: facesByCore)
                         }
                         .opacity(isCalls ? 1 : 0)
                         .allowsHitTesting(isCalls)
@@ -130,7 +129,7 @@ struct UnifiedHome: View {
                         let isArtifacts = tab == .artifacts
                         tabScroll(hosts: hosts, isArtifacts: true) {
                             UnifiedArtifacts(
-                                hosts: hosts, now: now, showHostTags: showHostTags, active: isArtifacts)
+                                hosts: hosts, now: now, active: isArtifacts)
                         }
                         .opacity(isArtifacts ? 1 : 0)
                         .allowsHitTesting(isArtifacts)
@@ -184,7 +183,7 @@ struct UnifiedHome: View {
 
     @ViewBuilder
     private func agentsTab(
-        hosts: [HostData], now: Date, showHostTags: Bool,
+        hosts: [HostData], now: Date,
         facesByCore: [String: Faces?], crewByCore: [String: Crew?]
     ) -> some View {
         let data = collectAgents(hosts: hosts)
@@ -217,8 +216,7 @@ struct UnifiedHome: View {
                         ChiefRow(
                             core: host.core, project: project, shown: team.chief, mixed: data.multiProject, now: now,
                             foldId: led.isEmpty ? nil : chiefFoldId, foldCount: led.isEmpty ? nil : led.count,
-                            teamNeedsYou: chiefShut && ledNeedsYou,
-                            hostTag: showHostTags ? host.name : nil
+                            teamNeedsYou: chiefShut && ledNeedsYou
                         )
                         .modifier(TreeLines(open: !placed.isEmpty))
                         .opacity(host.stale ? 0.55 : 1)
@@ -227,16 +225,16 @@ struct UnifiedHome: View {
                     }
                     ForEach(placed, id: \.item.id) { entry in
                         treeRow(
-                            entry, folds: true, teamHostCore: team.host?.core, names: data.names,
-                            needingAbove: data.needingAbove, now: now, showHostTags: showHostTags,
+                            entry, folds: true, names: data.names,
+                            needingAbove: data.needingAbove, now: now,
                             showProject: false,
                             facesByCore: facesByCore, crewByCore: crewByCore)
                     }
                     let apart = AgentTree.tree(own, id: \.id, lead: \.lead, root: 0, folded: folded)
                     ForEach(apart, id: \.item.id) { entry in
                         treeRow(
-                            entry, folds: true, teamHostCore: team.host?.core, names: data.names,
-                            needingAbove: data.needingAbove, now: now, showHostTags: showHostTags,
+                            entry, folds: true, names: data.names,
+                            needingAbove: data.needingAbove, now: now,
                             showProject: data.multiProject && team.project == nil,
                             facesByCore: facesByCore, crewByCore: crewByCore)
                     }
@@ -256,8 +254,8 @@ struct UnifiedHome: View {
         AwayGroup(label: String(localized: "Snoozed"), fold: .snoozed, count: away.count) {
             ForEach(away, id: \.item.id) { entry in
                 treeRow(
-                    entry, folds: false, teamHostCore: nil, names: data.names,
-                    needingAbove: [], now: now, showHostTags: showHostTags,
+                    entry, folds: false, names: data.names,
+                    needingAbove: [], now: now,
                     showProject: false,
                     facesByCore: facesByCore, crewByCore: crewByCore)
             }
@@ -272,16 +270,13 @@ struct UnifiedHome: View {
                         onPress: { resumeRecent(host: item.host, chat: item.chat) },
                         mark: { AgentMark(provider: item.chat.provider, size: 20) },
                         end: {
-                            HStack(spacing: 6) {
-                                if showHostTags { HostTag(name: item.host.name) }
-                                if resuming == item.id {
-                                    Working()
-                                } else {
-                                    Text(Format.age(Format.date(millis: item.chat.activeAt), now: now))
-                                        .font(Theme.ui(12))
-                                        .monospacedDigit()
-                                        .foregroundStyle(palette.tertiary)
-                                }
+                            if resuming == item.id {
+                                Working()
+                            } else {
+                                Text(Format.age(Format.date(millis: item.chat.activeAt), now: now))
+                                    .font(Theme.ui(12))
+                                    .monospacedDigit()
+                                    .foregroundStyle(palette.tertiary)
                             }
                         }
                     )
@@ -342,8 +337,8 @@ struct UnifiedHome: View {
 
     @ViewBuilder
     private func treeRow(
-        _ placed: AgentTree.Placed<UnifiedItem>, folds: Bool, teamHostCore: String?,
-        names: [String: String], needingAbove: Set<String>, now: Date, showHostTags: Bool,
+        _ placed: AgentTree.Placed<UnifiedItem>, folds: Bool,
+        names: [String: String], needingAbove: Set<String>, now: Date,
         showProject: Bool,
         facesByCore: [String: Faces?], crewByCore: [String: Crew?]
     ) -> some View {
@@ -351,8 +346,6 @@ struct UnifiedHome: View {
         let lead = placed.leadApart.flatMap { names[$0] }
         let fold = folds && placed.below > 0 ? placed.below : nil
         let shutNeedsYou = fold != nil && Folded.shared.teams.contains(item.id) && needingAbove.contains(item.id)
-        let rowHostTag: String? =
-            showHostTags && (teamHostCore == nil || item.host.core != teamHostCore) ? item.host.name : nil
         let projectTag: String? = showProject && placed.depth == 0 ? item.projectName : nil
         let onHold: (() -> Void)? = item.host.full ? { snoozing = (item.host.core, item.id) } : nil
 
@@ -363,7 +356,7 @@ struct UnifiedHome: View {
                 if agent.session == nil {
                     ChatRow(
                         core: item.host.core, shown: agent, now: now, onHold: onHold, lead: lead,
-                        projectTag: projectTag, hostTag: rowHostTag, fold: fold, teamNeedsYou: shutNeedsYou)
+                        projectTag: projectTag, fold: fold, teamNeedsYou: shutNeedsYou)
                 } else {
                     TerminalAgentRow(
                         shown: agent, now: now,
@@ -372,7 +365,7 @@ struct UnifiedHome: View {
                             tab = .terminals
                         },
                         onHold: onHold, lead: lead, projectTag: projectTag,
-                        hostTag: rowHostTag, fold: fold, teamNeedsYou: shutNeedsYou)
+                        fold: fold, teamNeedsYou: shutNeedsYou)
                 }
             }
         }
@@ -714,7 +707,6 @@ struct UnifiedHome: View {
 private struct UnifiedTerminals: View {
     @Environment(\.palette) private var palette
     let hosts: [HostData]
-    let showHostTags: Bool
 
     private struct TerminalEntry: Identifiable {
         let host: HostData
@@ -740,24 +732,17 @@ private struct UnifiedTerminals: View {
             }
             ForEach(order, id: \.self) { project in
                 let items = groups[project] ?? []
-                let uniqueCores = Set(items.map(\.host.core))
-                let singleHost = uniqueCores.count == 1 ? items.first?.host : nil
-                SectionLabel(text: project) {
-                    if showHostTags, let singleHost {
-                        HostTag(name: singleHost.name)
-                    }
-                }
+                SectionLabel(project)
                 Rows {
                     ForEach(items) { entry in
-                        terminalRow(
-                            host: entry.host, session: entry.session, showRowHost: showHostTags && singleHost == nil)
+                        terminalRow(host: entry.host, session: entry.session)
                     }
                 }
             }
         }
     }
 
-    private func terminalRow(host: HostData, session: SessionInfo, showRowHost: Bool) -> some View {
+    private func terminalRow(host: HostData, session: SessionInfo) -> some View {
         let title: String = {
             if let task = session.task { return task.label }
             if session.agentName != nil {
@@ -779,14 +764,11 @@ private struct UnifiedTerminals: View {
                     .foregroundStyle(session.running ? palette.live : palette.tertiary)
             },
             end: {
-                HStack(spacing: 6) {
-                    if showRowHost { HostTag(name: host.name) }
-                    if session.running {
-                        if session.task != nil {
-                            Working()
-                        } else {
-                            Circle().fill(palette.live).frame(width: 7, height: 7)
-                        }
+                if session.running {
+                    if session.task != nil {
+                        Working()
+                    } else {
+                        Circle().fill(palette.live).frame(width: 7, height: 7)
                     }
                 }
             }
@@ -799,7 +781,6 @@ private struct UnifiedCalls: View {
     @Environment(\.palette) private var palette
     let hosts: [HostData]
     let now: Date
-    let showHostTags: Bool
     let facesByCore: [String: Faces?]
 
     private struct CallEntry: Identifiable {
@@ -818,32 +799,19 @@ private struct UnifiedCalls: View {
             if open.isEmpty {
                 EmptyState(icon: Icons.message, text: CallWords.noCalls)
             } else {
-                Rows {
-                    ForEach(open) { entry in
-                        Row(
-                            title: CallWords.headline(entry.call), place: projectName(entry),
-                            onPress: { Router.shared.push(.call(core: entry.host.core, call: entry.call.id)) },
-                            mark: {
-                                AskerMark(
-                                    agentId: entry.call.asker.agentId, provider: entry.call.asker.cli,
-                                    chief: entry.call.asker.chief == true, asking: true)
-                            },
-                            end: {
-                                HStack(spacing: 6) {
-                                    if showHostTags { HostTag(name: entry.host.name) }
-                                    Text(Format.age(Format.date(millis: entry.call.raisedAt), now: now))
-                                        .monospacedDigit()
-                                        .foregroundStyle(palette.warn)
-                                }
-                                .font(Theme.ui(12.5))
-                                .fixedSize()
-                            }
-                        )
+                VStack(spacing: 0) {
+                    ForEach(Array(open.enumerated()), id: \.element.id) { index, entry in
+                        if index > 0 {
+                            Hairline(color: palette.border).padding(.leading, 38)
+                        }
+                        AskListRow(call: entry.call, project: projectName(entry), now: now) {
+                            Router.shared.push(.call(core: entry.host.core, call: entry.call.id))
+                        }
                         .opacity(entry.host.stale ? 0.55 : 1)
                         .environment(\.faces, facesByCore[entry.host.core] ?? nil)
                     }
                 }
-                .padding(.top, 10)
+                .padding(.top, 4)
             }
         }
     }
@@ -858,7 +826,6 @@ private struct UnifiedArtifacts: View {
     @Environment(\.palette) private var palette
     let hosts: [HostData]
     let now: Date
-    let showHostTags: Bool
     let active: Bool
     @State private var query = ""
     @FocusState private var searching: Bool
@@ -986,8 +953,7 @@ private struct UnifiedArtifacts: View {
                     .foregroundStyle(item.shared != nil ? palette.accent : palette.secondary)
             },
             end: {
-                HStack(spacing: 6) {
-                    if showHostTags { HostTag(name: entry.host.name) }
+                Group {
                     if item.shared != nil || item.life.isKept {
                         IconView(icon: ArtifactIcons.pinFilled, size: 13).foregroundStyle(palette.accent)
                     } else if case .goes(let at) = item.life {

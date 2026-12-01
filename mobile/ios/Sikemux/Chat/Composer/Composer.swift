@@ -27,7 +27,7 @@ struct Composer: View {
     /// Where the chat runs, said quietly under the box.
     var place: ChatPlaceInfo?
 
-    @State private var adding: Adding?
+    @State private var adding = false
     @State private var configuring = false
     @State private var focused = false
     @State private var mentions: MentionSearch?
@@ -138,7 +138,7 @@ struct Composer: View {
                 tokens: draft.tokens, placeholder: placeholder, editable: !uploading, focus: focus,
                 onFocus: { focused = $0 }, attachments: attachments, core: core
             )
-            bar(rows: rows, sendable: sendable, uploading: uploading, room: room)
+            bar(rows: rows, sendable: sendable, uploading: uploading)
         }
         .padding(8)
         .background(composerShape.fill(palette.composer))
@@ -160,8 +160,7 @@ struct Composer: View {
             including: text.isEmpty && onRecent != nil ? .all : .subviews
         )
         .attachSheet(
-            shown: Binding(get: { adding != nil }, set: { if !$0 { adding = nil } }),
-            stash: adding == .stash, room: room,
+            shown: $adding, room: room,
             onAttach: { session.attach($0, at: focus.caret) },
             onStash: { fromStash($0) },
             onStashPrompt: sendable && !uploading ? { stashPrompt() } : nil,
@@ -186,27 +185,25 @@ struct Composer: View {
         }
     }
 
-    private func bar(rows: ChatRows, sendable: Bool, uploading: Bool, room: Int) -> some View {
+    private func bar(rows: ChatRows, sendable: Bool, uploading: Bool) -> some View {
         let model =
             Self.label(rows.model)
             ?? rows.modelsUnread.map {
                 $0.kind == .signIn ? String(localized: "Signed out") : String(localized: "No models")
             }
         let effort = Self.label(rows.effort)
-        return HStack(spacing: 2) {
+        return HStack(spacing: 4) {
             Button {
-                adding = .files
+                adding = true
             } label: {
                 IconView(icon: Icons.plus, size: 17).foregroundStyle(palette.inkDim).frame(width: 32, height: 34)
                     .contentShape(Circle())
             }
             .buttonStyle(ActiveFill(radius: 17))
-            .disabled(uploading || room <= 0)
-            .opacity(uploading || room <= 0 ? 0.4 : 1)
-            .accessibilityLabel("Add photos or files")
+            .disabled(uploading)
+            .opacity(uploading ? 0.4 : 1)
+            .accessibilityLabel("Add photos, files or stash")
             .fixedSize()
-            StashButton { adding = .stash }
-                .fixedSize()
             YoloToggle(
                 core: core, mode: session.permissionMode, provider: provider,
                 locked: modeLocked, onToggle: session.setPermissionMode, work: rows.sessionMode,

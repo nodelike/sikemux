@@ -19,8 +19,6 @@ struct ChiefRow: View {
     var foldCount: Int?
     /// A hidden agent inside this folded team needs the person.
     var teamNeedsYou = false
-    /// Host badge shown on the project header when viewing All across multiple hosts.
-    var hostTag: String? = nil
     @State private var opening = false
     @State private var refused: String?
     /// The row is on screen, so the chat it asked for may open over it.
@@ -41,21 +39,12 @@ struct ChiefRow: View {
     private func row<After: View>(@ViewBuilder after: () -> After) -> some View {
         let away = project.chiefHome?.awaySince
         return Row(
-            title: CallWords.chief, host: homeTag, aside: CallWords.chiefRole,
+            title: CallWords.chief, host: homeTag, aside: mixed ? project.name : nil,
             detail: refused ?? away.map { CallWords.outOfReach(ChatWords.clock($0, now: now)) },
             onPress: open,
             mark: { AskerMark(agentId: shown?.agentId ?? "", provider: shown?.cli ?? "", chief: true) },
             end: {
                 HStack(spacing: 6) {
-                    if mixed {
-                        HStack(spacing: 4) {
-                            IconView(icon: Icons.folder, size: 11).foregroundStyle(palette.live)
-                            Text(project.name).font(Theme.ui(12)).foregroundStyle(palette.tertiary).lineLimit(1)
-                        }
-                    }
-                    if let hostTag {
-                        HostTag(name: hostTag)
-                    }
                     if opening {
                         Working()
                     } else if away != nil && Hub.shared.device(core)?.access == .full {

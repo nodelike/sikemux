@@ -2,7 +2,6 @@ package com.nodelike.sikemux.design
 
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
@@ -274,7 +273,6 @@ fun SwitchListRow(
 ) {
     val palette = SikemuxTheme.palette
     val typography = SikemuxTheme.typography
-    val shape = RoundedCornerShape(SikemuxRadius.rowPress)
 
     Row(
         horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s3),
@@ -282,12 +280,8 @@ fun SwitchListRow(
         modifier =
             modifier
                 .fillMaxWidth()
-                .padding(top = SikemuxSpace.s2)
-                .defaultMinSize(minHeight = 52.dp)
-                .clip(shape)
-                .background(palette.raised)
-                .border(1.dp, palette.border, shape)
-                .padding(horizontal = SikemuxSpace.s2h, vertical = SikemuxSpace.s1h),
+                .defaultMinSize(minHeight = 50.dp)
+                .padding(horizontal = SikemuxSpace.s2, vertical = SikemuxSpace.s1h),
     ) {
         if (icon != null) {
             CompositionLocalProvider(LocalContentColor provides palette.secondary) {

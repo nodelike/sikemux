@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// A boxed row in a sheet with a switch at its end, as the account sheet's settings are drawn.
+/// A flat row in a sheet with a switch at its end, separated by hairlines.
 struct SwitchRow<Detail: View>: View {
     @Environment(\.palette) private var palette
     let icon: IconDef
@@ -22,18 +22,9 @@ struct SwitchRow<Detail: View>: View {
                 .tint(palette.live)
                 .disabled(disabled)
         }
-        .rowBox(palette)
-    }
-}
-
-extension View {
-    fileprivate func rowBox(_ palette: Palette) -> some View {
-        padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .frame(minHeight: 52)
-            .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(palette.raised))
-            .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(palette.border, lineWidth: 1))
-            .padding(.top, 8)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 8)
+        .frame(minHeight: 50)
     }
 }
 

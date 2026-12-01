@@ -65,6 +65,8 @@ struct Row<Mark: View, End: View, After: View>: View {
     var detailText: Text?
     /// The project the row belongs to, marked with the folder the Mac's rail puts beside it.
     var place: String?
+    /// Quiet inline project label placed on the same line beside the handle for compact one-line agent rows.
+    var inlinePlace: String?
     var under: String?
     var underText: Text?
     var dim = false
@@ -134,7 +136,7 @@ struct Row<Mark: View, End: View, After: View>: View {
                         .layoutPriority(aside == nil ? 0 : 1)
                     if let aside {
                         Text("  \(aside)")
-                            .font(Theme.ui(14.5))
+                            .font(Theme.ui(13))
                             .foregroundStyle(palette.tertiary)
                             .lineLimit(1)
                     }
@@ -158,8 +160,15 @@ struct Row<Mark: View, End: View, After: View>: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            if named != nil || lead != nil || host != nil || End.self != EmptyView.self {
+            if inlinePlace != nil || named != nil || lead != nil || host != nil || End.self != EmptyView.self {
                 HStack(spacing: 6) {
+                    if let inlinePlace {
+                        Text(inlinePlace)
+                            .font(Theme.ui(11.5))
+                            .foregroundStyle(palette.inkFaint)
+                            .lineLimit(1)
+                            .frame(maxWidth: 72, alignment: .trailing)
+                    }
                     if let host {
                         IconView(icon: Icons.laptop, size: 11)
                             .foregroundStyle(palette.host)
@@ -177,7 +186,7 @@ struct Row<Mark: View, End: View, After: View>: View {
                             .font(Theme.ui(11.5))
                             .foregroundStyle(palette.tertiary)
                             .lineLimit(1)
-                            .frame(maxWidth: 110, alignment: .trailing)
+                            .frame(maxWidth: 96, alignment: .trailing)
                     }
                     end
                 }
@@ -186,7 +195,7 @@ struct Row<Mark: View, End: View, After: View>: View {
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 6)
-        .frame(minHeight: oneLine ? 36 : 48)
+        .frame(minHeight: oneLine ? 40 : 48)
         .contentShape(Rectangle())
     }
 }
@@ -195,13 +204,14 @@ extension Row where After == EmptyView {
     init(
         title: String? = nil, folder: Bool = false, name: String? = nil, lead: String? = nil, host: String? = nil,
         aside: String? = nil, detail: String? = nil,
-        detailText: Text? = nil, place: String? = nil, under: String? = nil, underText: Text? = nil, dim: Bool = false,
+        detailText: Text? = nil, place: String? = nil, inlinePlace: String? = nil, under: String? = nil,
+        underText: Text? = nil, dim: Bool = false,
         detailLines: Int = 1, onPress: (() -> Void)? = nil, onLongPress: (() -> Void)? = nil,
         @ViewBuilder mark: () -> Mark, @ViewBuilder end: () -> End
     ) {
         self.init(
             title: title, folder: folder, name: name, lead: lead, host: host, aside: aside, detail: detail,
-            detailText: detailText, place: place,
+            detailText: detailText, place: place, inlinePlace: inlinePlace,
             under: under,
             underText: underText, dim: dim,
             detailLines: detailLines, onPress: onPress, onLongPress: onLongPress, mark: mark, end: end,

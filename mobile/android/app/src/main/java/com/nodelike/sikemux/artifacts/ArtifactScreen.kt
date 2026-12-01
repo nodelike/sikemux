@@ -4,7 +4,6 @@ import android.widget.Toast
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -29,12 +28,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.nodelike.sikemux.design.ActionButton
+import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.IconActionButton
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.ShimmerText
@@ -125,17 +124,10 @@ private fun ArtifactHeader(
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s1),
-        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = SikemuxSpace.s2),
+        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 6.dp),
     ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier =
-                Modifier
-                    .clickable(role = Role.Button, onClick = onBack)
-                    .padding(horizontal = SikemuxSpace.s1h, vertical = SikemuxSpace.s2),
-        ) {
-            Icon(PhoneIcons.Back, contentDescription = null, tint = palette.accent, modifier = Modifier.size(20.dp))
-            Text(text = ArtifactWords.BACK, style = typography.ui(16f), color = palette.accent)
+        IconActionButton(onClick = onBack, contentDescription = ArtifactWords.BACK, tint = palette.ink) {
+            BrandMark(vector = PhoneIcons.Back, size = 18.dp)
         }
         Text(
             text = item.title.ifBlank { ArtifactWords.ARTIFACT },

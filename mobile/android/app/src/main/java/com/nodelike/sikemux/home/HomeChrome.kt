@@ -42,7 +42,6 @@ import androidx.compose.ui.unit.dp
 import com.nodelike.sikemux.design.AccountAvatar
 import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.LocalAnimationsActive
-import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxRadius
 import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
@@ -108,7 +107,6 @@ fun HostTabs(
                 .fillMaxWidth()
                 .height(38.dp)
                 .clip(TABS_OUTER_SHAPE)
-                .background(palette.raised.copy(alpha = 0.82f))
                 .border(1.dp, palette.border, TABS_OUTER_SHAPE)
                 .padding(3.dp),
     ) {
@@ -126,23 +124,9 @@ fun HostTabs(
         Row(modifier = Modifier.fillMaxSize()) {
             HomeTab.entries.forEach { tab ->
                 val isSelected = tab == selectedTab
-                val icon =
-                    when (tab) {
-                        HomeTab.Agents -> PhoneIcons.Agent
-                        HomeTab.Terminals -> PhoneIcons.Terminal
-                        HomeTab.Asks -> PhoneIcons.Message
-                        HomeTab.Artifacts -> PhoneIcons.Presentation
-                    }
-                val tint =
-                    when (tab) {
-                        HomeTab.Agents -> palette.accent
-                        HomeTab.Terminals -> palette.warn
-                        HomeTab.Asks -> palette.warn
-                        HomeTab.Artifacts -> palette.live
-                    }
 
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
                     verticalAlignment = Alignment.CenterVertically,
                     modifier =
                         Modifier
@@ -161,30 +145,20 @@ fun HostTabs(
                             .padding(horizontal = 4.dp)
                             .semantics { selected = isSelected },
                 ) {
-                    BrandMark(vector = icon, size = 14.dp, tint = tint)
                     Text(
                         text = tab.label,
-                        style = typography.ui(12.5f, if (isSelected) FontWeight.SemiBold else FontWeight.Medium),
-                        color = if (isSelected) palette.ink else palette.secondary,
+                        style = typography.ui(13f, FontWeight.Medium),
+                        color = if (isSelected) palette.ink else palette.tertiary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                     if (tab == HomeTab.Asks && openAsksCount > 0) {
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier =
-                                Modifier
-                                    .clip(CircleShape)
-                                    .background(palette.warn.copy(alpha = 0.22f))
-                                    .padding(horizontal = 5.dp, vertical = 1.dp),
-                        ) {
-                            Text(
-                                text = openAsksCount.toString(),
-                                style = typography.ui(10.5f, FontWeight.SemiBold).copy(fontFeatureSettings = "tnum"),
-                                color = palette.warn,
-                                maxLines = 1,
-                            )
-                        }
+                        Text(
+                            text = openAsksCount.toString(),
+                            style = typography.ui(12f, FontWeight.SemiBold).copy(fontFeatureSettings = "tnum"),
+                            color = palette.warn,
+                            maxLines = 1,
+                        )
                     }
                 }
             }

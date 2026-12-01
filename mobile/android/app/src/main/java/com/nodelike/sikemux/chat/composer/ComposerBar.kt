@@ -13,7 +13,6 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.unit.dp
 import com.nodelike.sikemux.core.ConfigPicker
 import com.nodelike.sikemux.core.FailureKind
-import com.nodelike.sikemux.core.LIMITS
 import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.IconActionButton
 import com.nodelike.sikemux.design.PhoneIcons
@@ -21,14 +20,12 @@ import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.haptics.LocalHaptics
 
-// The row under the box: attach, stash, YOLO, model and effort, context, and send or stop.
 @Composable
 internal fun ComposerBar(
     session: ComposerSession,
     chat: ComposerChat,
     sendable: Boolean,
     onAdd: () -> Unit,
-    onPickFromStash: (() -> Unit)?,
     onConfigure: () -> Unit,
     onSend: () -> Unit,
     onStashPrompt: () -> Unit,
@@ -37,13 +34,13 @@ internal fun ComposerBar(
     val haptics = LocalHaptics.current
     val head = session.head
     val uploading = session.draft.uploading
-    val canAdd = !uploading && session.draft.attachments.size < LIMITS.MAX_ATTACHMENTS.toInt()
+    val canAdd = !uploading
     val model =
         label(session.picked(head?.model))
             ?: head?.modelsUnread?.let { if (it.kind == FailureKind.SIGN_IN) "Signed out" else "No models" }
     Row(
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(2.dp),
+        horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s1),
         modifier = Modifier.fillMaxWidth().padding(top = SikemuxSpace.s1),
     ) {
         IconActionButton(
@@ -51,20 +48,11 @@ internal fun ComposerBar(
                 haptics.select()
                 onAdd()
             },
-            contentDescription = "Add photos or files",
+            contentDescription = "Add photos, files or stash",
             enabled = canAdd,
             tint = palette.inkDim,
             modifier = Modifier.size(width = 32.dp, height = 34.dp).alpha(if (canAdd) 1f else DISABLED_ALPHA),
         ) { BrandMark(PhoneIcons.Plus, size = 17.dp) }
-        if (onPickFromStash != null) {
-            StashButton(
-                fresh = chat.freshInStash,
-                onClick = {
-                    haptics.select()
-                    onPickFromStash()
-                },
-            )
-        }
         YoloToggle(
             mode = session.permissionMode,
             canSwitch = chat.catalog.firstOrNull { it.type == chat.provider }?.bypass ?: true,
@@ -88,17 +76,6 @@ internal fun ComposerBar(
                 },
             )
         }
-        head?.usage?.let { usage ->
-            ContextRing(
-                usage = usage,
-                brand = AgentLooks.ringBrand(chat.catalog, chat.provider),
-                onClick = {
-                    haptics.select()
-                    onConfigure()
-                },
-                summarising = session.expiredCache?.takeIf { it.summarise }?.tokens,
-            )
-        }
         if (sendable || head?.running != true) {
             SendCircle(
                 busy = uploading,
@@ -120,7 +97,6 @@ internal fun ComposerBar(
 
 private const val DISABLED_ALPHA = 0.4f
 
-// The name of the value a picker holds, or the value itself when its choices do not list it.
 private fun label(picker: ConfigPicker?): String? {
     if (picker == null) return null
     return picker.choices.firstOrNull { it.value == picker.current }?.label ?: picker.current.ifEmpty { null }

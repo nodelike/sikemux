@@ -132,7 +132,6 @@ fun SingleHostTerminalsTab(
     ) {
         TerminalsListContent(
             groups = groups,
-            showHostTags = false,
             hideProjectHeaders = scope != null,
             emptyText = if (scope != null) "No terminals in ${scope.name}." else "No terminals open.",
         )
@@ -143,7 +142,6 @@ fun SingleHostTerminalsTab(
 @Composable
 fun UnifiedTerminalsTab(
     hosts: List<TerminalHostInput>,
-    showHostTags: Boolean,
     refreshing: Boolean,
     onRefresh: () -> Unit,
     modifier: Modifier = Modifier,
@@ -161,7 +159,6 @@ fun UnifiedTerminalsTab(
     ) {
         TerminalsListContent(
             groups = groups,
-            showHostTags = showHostTags,
             hideProjectHeaders = false,
             emptyText = "No terminals open.",
         )
@@ -171,7 +168,6 @@ fun UnifiedTerminalsTab(
 @Composable
 private fun TerminalsListContent(
     groups: List<TerminalGroup>,
-    showHostTags: Boolean,
     hideProjectHeaders: Boolean,
     emptyText: String,
 ) {
@@ -216,15 +212,7 @@ private fun TerminalsListContent(
                 }
             } else {
                 item(key = "hdr:${group.projectName}", contentType = "header") {
-                    SectionLabel(
-                        text = group.projectName,
-                        action =
-                            if (showHostTags && group.singleHostName != null) {
-                                { TerminalHostChip(name = group.singleHostName) }
-                            } else {
-                                null
-                            },
-                    )
+                    SectionLabel(text = group.projectName)
                 }
             }
             items(
@@ -234,7 +222,6 @@ private fun TerminalsListContent(
             ) { entry ->
                 TerminalRow(
                     session = entry.session,
-                    hostTag = if (showHostTags && group.singleHostName == null) entry.hostName else null,
                     stale = entry.stale,
                     modifier = Modifier.fillMaxWidth().padding(vertical = 1.dp),
                 )

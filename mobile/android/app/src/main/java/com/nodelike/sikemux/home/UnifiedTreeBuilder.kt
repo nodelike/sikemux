@@ -56,12 +56,6 @@ fun projectStandingRank(project: ProjectInfo): Int =
         ProjectStanding.AT_REST, ProjectStanding.UNKNOWN, null -> 2
     }
 
-fun shouldShowHostTag(
-    hostCount: Int,
-    rowHostCore: String,
-    teamHostCore: String? = null,
-): Boolean = hostCount > 1 && (teamHostCore == null || rowHostCore != teamHostCore)
-
 fun byStarter(items: List<UnifiedItem>): StarterSplit {
     if (items.isEmpty()) return StarterSplit(emptyList(), emptyList())
     val byId = items.associateBy { it.id }

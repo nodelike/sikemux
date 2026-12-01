@@ -19,7 +19,7 @@ struct NewChatScreen: View {
 }
 
 private struct NewChatContent: View {
-    enum SheetShown { case model, project, settings, attach, stash }
+    enum SheetShown { case model, project, settings, attach }
 
     /// What the screen held when it was left, so coming back to it finds it as it was.
     struct Kept: Codable {
@@ -218,8 +218,8 @@ private struct NewChatContent: View {
         }
         .onDisappear { if sending == nil { keep() } }
         .attachSheet(
-            shown: Binding(get: { sheet == .attach || sheet == .stash }, set: { if !$0 { sheet = nil } }),
-            stash: sheet == .stash, room: WireLimits.maxAttachments - attachments.count,
+            shown: Binding(get: { sheet == .attach }, set: { if !$0 { sheet = nil } }),
+            room: WireLimits.maxAttachments - attachments.count,
             onAttach: attach, onStash: { fromStash($0) }, onStashPrompt: stashable ? { stashPrompt() } : nil,
             onProblem: { problem = $0 }
         )
@@ -270,8 +270,7 @@ private struct NewChatContent: View {
                     text: $draft, tokens: ImageTags.tokens(in: draft, count: attachments.count), placeholder: Self.idle,
                     editable: !starting, focus: focus, focusOnShow: true, onFocus: { focused = $0 },
                     attachments: attachments)
-                HStack(spacing: 2) {
-                    let room = WireLimits.maxAttachments - attachments.count
+                HStack(spacing: 4) {
                     Button {
                         sheet = .attach
                     } label: {
@@ -280,12 +279,10 @@ private struct NewChatContent: View {
                         ).contentShape(Circle())
                     }
                     .buttonStyle(RowPressStyle())
-                    .disabled(starting || room <= 0)
-                    .opacity(starting || room <= 0 ? 0.4 : 1)
-                    .accessibilityLabel("Add photos or files")
+                    .disabled(starting)
+                    .opacity(starting ? 0.4 : 1)
+                    .accessibilityLabel("Add photos, files or stash")
                     .fixedSize()
-                    StashButton { sheet = .stash }
-                        .fixedSize()
                     if let launcher {
                         YoloToggle(
                             core: core, mode: chosenMode ?? launcher.permissionMode, provider: launcher.provider,

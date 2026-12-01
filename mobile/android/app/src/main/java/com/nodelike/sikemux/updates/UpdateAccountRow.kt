@@ -1,12 +1,9 @@
 package com.nodelike.sikemux.updates
 
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -15,14 +12,12 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.unit.dp
 import com.nodelike.sikemux.BuildConfig
 import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.ListRow
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxChip
-import com.nodelike.sikemux.design.SikemuxRadius
 import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.haptics.LocalHaptics
@@ -34,9 +29,7 @@ fun UpdateAccountRow(
     onAction: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val palette = SikemuxTheme.palette
     val haptics = LocalHaptics.current
-    val shape = RoundedCornerShape(SikemuxRadius.rowPress)
 
     var wasReady by remember { mutableStateOf(state is UpdateState.ReadyToInstall) }
     val isReady = state is UpdateState.ReadyToInstall
@@ -47,24 +40,7 @@ fun UpdateAccountRow(
         wasReady = isReady
     }
 
-    val borderColor =
-        when (state) {
-            is UpdateState.Available -> palette.borderSelected
-            is UpdateState.ReadyToInstall -> palette.live.copy(alpha = 0.45f)
-            is UpdateState.Error -> palette.danger.copy(alpha = 0.45f)
-            else -> palette.border
-        }
-
-    Column(
-        modifier =
-            modifier
-                .fillMaxWidth()
-                .padding(top = SikemuxSpace.s2)
-                .clip(shape)
-                .background(palette.raised)
-                .border(1.dp, borderColor, shape)
-                .padding(horizontal = SikemuxSpace.s1, vertical = SikemuxSpace.s0),
-    ) {
+    Column(modifier = modifier.fillMaxWidth()) {
         UpdateAccountRowContent(
             state = state,
             onCheckUpdates = {

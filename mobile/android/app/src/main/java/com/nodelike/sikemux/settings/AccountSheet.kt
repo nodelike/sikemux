@@ -1,7 +1,5 @@
 package com.nodelike.sikemux.settings
 
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -9,7 +7,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -23,7 +20,6 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -34,10 +30,10 @@ import com.nodelike.sikemux.design.AccountAvatar
 import com.nodelike.sikemux.design.ActionButton
 import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.ButtonKind
+import com.nodelike.sikemux.design.Hairline
 import com.nodelike.sikemux.design.ListRow
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxChip
-import com.nodelike.sikemux.design.SikemuxRadius
 import com.nodelike.sikemux.design.SikemuxSheet
 import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
@@ -96,19 +92,21 @@ fun AccountSheet(
 
     SikemuxSheet(onDismissRequest = onClose) {
         Header(profile)
+        Hairline()
         PhoneRow(phone, registration, actions::retryRegistration)
-        CardRow {
-            ListRow(
-                title = "Notifications",
-                onClick = {
-                    engine.tabSwitch()
-                    onNotifications()
-                },
-                mark = { BrandMark(PhoneIcons.Bell, tint = SikemuxTheme.palette.secondary) },
-                end = { BrandMark(PhoneIcons.Chevron, size = 14.dp, tint = SikemuxTheme.palette.tertiary) },
-            )
-        }
+        Hairline()
+        ListRow(
+            title = "Notifications",
+            onClick = {
+                engine.tabSwitch()
+                onNotifications()
+            },
+            mark = { BrandMark(PhoneIcons.Bell, tint = SikemuxTheme.palette.secondary) },
+            end = { BrandMark(PhoneIcons.Chevron, size = 14.dp, tint = SikemuxTheme.palette.tertiary) },
+        )
+        Hairline()
         LockRow(store = lock)
+        Hairline()
         SwitchListRow(
             title = "Haptics",
             checked = hapticsOn,
@@ -119,6 +117,7 @@ fun AccountSheet(
             icon = { BrandMark(PhoneIcons.Tap) },
         )
         if (crashReports.offered) {
+            Hairline()
             SwitchListRow(
                 title = "Send crash reports",
                 checked = sharing,
@@ -130,6 +129,7 @@ fun AccountSheet(
                 detail = { Meta("What broke and on which phone; never your chats or name.") },
             )
         }
+        Hairline()
         UpdateAccountRow(
             state = update,
             onCheckUpdates = onCheckUpdates,
@@ -209,15 +209,13 @@ private fun PhoneRow(
     retry: () -> Unit,
 ) {
     val failed = registration as? Registration.Failed
-    CardRow {
-        ListRow(
-            title = phone?.name ?: "This phone",
-            detail = phone?.let { "This phone · ${it.shortKey}" } ?: "This phone",
-            mark = { BrandMark(PhoneIcons.Phone, tint = SikemuxTheme.palette.secondary) },
-            end = failed?.let { { SikemuxChip(title = "Try again", onClick = retry, busy = it.retrying) } },
-            after = failed?.let { { Meta("Not on your account yet: ${it.problem}", danger = true) } },
-        )
-    }
+    ListRow(
+        title = phone?.name ?: "This phone",
+        detail = phone?.let { "This phone · ${it.shortKey}" } ?: "This phone",
+        mark = { BrandMark(PhoneIcons.Phone, tint = SikemuxTheme.palette.secondary) },
+        end = failed?.let { { SikemuxChip(title = "Try again", onClick = retry, busy = it.retrying) } },
+        after = failed?.let { { Meta("Not on your account yet: ${it.problem}", danger = true) } },
+    )
 }
 
 @Composable
