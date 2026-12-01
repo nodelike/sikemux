@@ -66,6 +66,16 @@ Set a rule once and every agent follows it—whether it's **Claude Code**, **Cod
 </tr>
 <tr>
 <td width="44%" valign="middle">
+<h3>One Memory, Every Agent</h3>
+<p>Rules, Decisions, and Knowledge live in one Playbook shared across Claude Code, Codex, Antigravity, and OpenCode—surviving compaction, restarts, and handoffs, with quiet background Dreaming (<em>Nightly</em>) to merge duplicates and retire stale notes.</p>
+<p><a href="https://docs.sikemux.com/agents/memory">Memory</a> · <a href="https://docs.sikemux.com/agents/playbook">Playbook →</a></p>
+</td>
+<td width="56%" valign="middle">
+<a href="https://docs.sikemux.com/agents/memory"><img src="docs/assets/readme/memory.webp" alt="Playbook Rules view with the quiet Dreaming strip, personal and project rules, @Chief promotion offers, and code-anchored staleness pills shared across every harness" width="100%"></a>
+</td>
+</tr>
+<tr>
+<td width="44%" valign="middle">
 <h3>Chat UI or Raw Terminal</h3>
 <p>Flip any Claude Code or Codex session between Sikemux's clean Chat UI and the agent's own native terminal TUI in one click—your unsent draft and full conversation come right along with you.</p>
 <p><a href="https://docs.sikemux.com/agents/chats#gui-and-tui">Docs →</a></p>
