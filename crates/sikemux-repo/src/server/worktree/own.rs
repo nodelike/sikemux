@@ -10,7 +10,7 @@ use super::warm::is_cargo_output;
 use crate::git::Git;
 
 const MADE_HERE: &str = "sikemux-made";
-const REBUILT_FOLDERS: [&str; 40] = [
+const REBUILT_FOLDERS: [&str; 43] = [
     "target",
     "node_modules",
     "dist",
@@ -32,6 +32,9 @@ const REBUILT_FOLDERS: [&str; 40] = [
     "coverage",
     ".nyc_output",
     ".gradle",
+    ".kotlin",
+    ".cxx",
+    "jniLibs",
     "Pods",
     "Carthage",
     "DerivedData",
@@ -56,6 +59,7 @@ const REBUILT_MARKS: [&str; 2] = ["CACHEDIR.TAG", "pyvenv.cfg"];
 const REBUILT_FILES: [&str; 2] = [".DS_Store", "next-env.d.ts"];
 const BUILD_INFO: &str = ".tsbuildinfo";
 const GENERATED: &str = ".generated.";
+const XCFRAMEWORK: &str = ".xcframework";
 
 pub fn mark(tree: &Path) -> Result<(), String> {
     let record = git_folder(tree).ok_or("git keeps no record of the new worktree")?;
@@ -117,7 +121,7 @@ fn lost_with(main: &Path, tree: &Path, inside: &Path) -> std::io::Result<Option<
 fn rebuilt(path: &Path, folder: bool) -> bool {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     if folder {
-        return REBUILT_FOLDERS.contains(&&*name);
+        return REBUILT_FOLDERS.contains(&&*name) || name.ends_with(XCFRAMEWORK);
     }
     REBUILT_FILES.contains(&&*name) || name.ends_with(BUILD_INFO) || name.contains(GENERATED)
 }
@@ -160,4 +164,77 @@ fn read_chunk(file: &mut File, buf: &mut [u8]) -> std::io::Result<usize> {
         }
     }
     Ok(filled)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::worktree::cut;
+
+    fn write_file(path: &Path, text: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn mobile_rebuilt_outputs_do_not_keep_a_landed_worktree() {
+        let parent = tempfile::tempdir().unwrap();
+        let main = parent.path().join("app");
+        std::fs::create_dir(&main).unwrap();
+        write_file(
+            &main.join(".gitignore"),
+            ".env\n__pycache__/\n*.pyc\nmobile/ios/*.xcframework/\n",
+        );
+        write_file(
+            &main.join("mobile/android/.gitignore"),
+            ".gradle/\n.kotlin/\n.cxx/\napp/src/main/jniLibs/\nlocal.properties\n",
+        );
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["add", "."],
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "-m",
+                "base",
+            ],
+        ] {
+            Git::quick(&main).trimmed(args).unwrap();
+        }
+        write_file(&main.join(".env"), "KEY=main");
+
+        let (_, tree) = cut(&main, "feat/mobile-build", "HEAD").unwrap();
+        assert!(made_here(&tree));
+        for (rel, content) in [
+            (
+                "mobile/android/app/src/main/jniLibs/arm64-v8a/libsikemux_mobile.so",
+                "so",
+            ),
+            (
+                "mobile/android/.kotlin/sessions/kotlin-compiler.salive",
+                "cache",
+            ),
+            ("mobile/android/app/.cxx/Debug/build.ninja", "ninja"),
+            ("mobile/ios/SikemuxCore.xcframework/Info.plist", "plist"),
+            ("app/ci/__pycache__/desk-checks.cpython-312.pyc", "pyc"),
+            (".env", "KEY=main"),
+        ] {
+            write_file(&tree.join(rel), content);
+        }
+
+        assert_eq!(only_here(&main, &tree).unwrap(), None);
+
+        write_file(
+            &tree.join("mobile/android/local.properties"),
+            "sdk.dir=/sdk",
+        );
+        assert_eq!(
+            only_here(&main, &tree).unwrap(),
+            Some(PathBuf::from("mobile/android/local.properties"))
+        );
+    }
 }
