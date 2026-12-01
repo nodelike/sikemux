@@ -112,6 +112,7 @@ crate::calls! {
     "changeOutside" ChangeOutside (crate::outside::OutsideChange) -> crate::outside::OutsideView;
     "keepPasted" KeepPasted (crate::attachments::KeepPastedParams) -> crate::attachments::Kept;
     "page" ReadPage (crate::harness::PageParams) -> crate::harness::PageHtml;
+    "pageAsset" ReadPageAsset (crate::harness::PageAssetParams) -> crate::harness::PageAsset;
     "pages" ListPages (crate::harness::PagesParams) -> Vec<crate::harness::ListedPage>;
     "keepPage" KeepPage (crate::harness::KeepPageParams) -> ();
     "sharePage" SharePage (crate::harness::SharePageParams) -> crate::harness::PageShare;

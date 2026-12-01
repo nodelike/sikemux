@@ -1,5 +1,6 @@
 package com.nodelike.sikemux.artifacts
 
+import android.webkit.WebResourceResponse
 import androidx.compose.runtime.Stable
 import com.nodelike.sikemux.core.KeptView
 import com.nodelike.sikemux.core.ListedPage
@@ -24,6 +25,7 @@ import java.util.concurrent.atomic.AtomicLong
 private data class CachedHtml(
     val versions: Long,
     val html: String,
+    val lazyAssets: Boolean = false,
 )
 
 @Stable
@@ -31,6 +33,7 @@ class ArtifactStore(
     private val source: ArtifactSource,
     private val kept: KeptView,
     private val scope: CoroutineScope,
+    private val chunkCache: ArtifactChunkCache? = null,
     private val clockMs: () -> Long = System::currentTimeMillis,
     private val staleMs: Long = STALE_MS,
     private val readTimeoutMs: Long = READ_TIMEOUT_MS,
@@ -107,18 +110,34 @@ class ArtifactStore(
             if (shown == null) flow.value = ArtifactPage.Failed(problem)
             return
         }
-        val read = ArtifactPage.Ready(html, doc.page?.versions ?: versions ?: 0L)
+        val lazyAssets = doc.lazyAssets == true
+        val read = ArtifactPage.Ready(html, doc.page?.versions ?: versions ?: 0L, lazyAssets)
         if (read != shown) {
             flow.value = read
             kept.saveCached(
                 htmlDiskKey(core, id),
-                CachedHtml(read.versions, html),
+                CachedHtml(read.versions, html, lazyAssets),
                 CachedHtml.serializer(),
                 HTML_MAX_BYTES,
             )
         }
         doc.page?.let { record(ArtifactItem.of(core, it)) }
     }
+
+    fun serveAsset(
+        core: String,
+        pageId: String,
+        asset: String,
+        rangeHeader: String?,
+    ): WebResourceResponse =
+        ArtifactAssetResponder.respond(
+            host = core,
+            pageId = pageId,
+            asset = asset,
+            rangeHeader = rangeHeader,
+            source = source,
+            cache = chunkCache,
+        )
 
     private suspend fun shownOrCached(
         flow: MutableStateFlow<ArtifactPage>,
@@ -127,7 +146,7 @@ class ArtifactStore(
     ): ArtifactPage.Ready? {
         (flow.value as? ArtifactPage.Ready)?.let { return it }
         val cached = kept.loadCached(htmlDiskKey(core, id), CachedHtml.serializer()) ?: return null
-        return ArtifactPage.Ready(cached.html, cached.versions).also { flow.value = it }
+        return ArtifactPage.Ready(cached.html, cached.versions, cached.lazyAssets).also { flow.value = it }
     }
 
     fun keep(

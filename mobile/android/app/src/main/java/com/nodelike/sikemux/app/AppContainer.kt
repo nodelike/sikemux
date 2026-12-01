@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.Context
 import androidx.compose.runtime.Stable
 import com.nodelike.sikemux.BuildConfig
+import com.nodelike.sikemux.artifacts.ArtifactChunkCache
 import com.nodelike.sikemux.artifacts.ArtifactStore
 import com.nodelike.sikemux.artifacts.HubArtifactSource
 import com.nodelike.sikemux.asks.CallStore
@@ -142,7 +143,8 @@ internal class AppContainer(
         )
 
     val hostFiles = HostFiles(File(context.cacheDir, "host-files"), hub, appScope)
-    val artifactStore = ArtifactStore(HubArtifactSource(hub), keptView, appScope)
+    val artifactChunkCache = ArtifactChunkCache(File(context.cacheDir, "artifact-chunks"))
+    val artifactStore = ArtifactStore(HubArtifactSource(hub), keptView, appScope, artifactChunkCache)
     val callStore =
         CallStore(
             hub = hub,

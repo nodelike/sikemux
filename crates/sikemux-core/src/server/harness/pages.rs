@@ -8,7 +8,9 @@ use crate::server::parts::Parts;
 use crate::server::remote_state::RemoteParts;
 use crate::server::serving::ServeParts;
 use crate::server::share::page::{PutError, Sharing, SIGNED_OUT_PROBLEM};
-pub use sikemux_calls::harness::{KeepPageParams, ListedPage, PageHtml, PageParams, PagesParams};
+pub use sikemux_calls::harness::{
+    KeepPageParams, ListedPage, PageAsset, PageAssetParams, PageHtml, PageParams, PagesParams,
+};
 use sikemux_calls::harness::{PageShare, SharePageParams};
 use sikemux_corekit::backoff::Backoff;
 use sikemux_process::clock::epoch_ms;
@@ -854,8 +856,11 @@ pub(crate) async fn read_page(core: &Core, params: PageParams) -> CoreResult<Pag
         use base64::Engine as _;
         let path = crate::pages::page_file(&dir, &params.id)
             .ok_or_else(|| CoreError::from("that page is gone"))?;
-        let html = if params.skip_html {
-            String::new()
+        let (html, lazy_assets) = if params.skip_html {
+            (String::new(), false)
+        } else if params.lazy_assets {
+            let lazy = crate::pages::read_lazy_html(&dir, &params.id).map_err(CoreError::from)?;
+            (lazy, true)
         } else {
             let raw = crate::pages::read_file_html(&path)
                 .map_err(|_| CoreError::from("that page is gone"))?;
@@ -867,9 +872,12 @@ pub(crate) async fn read_page(core: &Core, params: PageParams) -> CoreResult<Pag
                     crate::pages::MAX_STANDALONE_HTML_BYTES,
                 )
                 .map_err(CoreError::from)?;
-                crate::pages::network_closed(&crate::pages::prepare(&inlined), &[])
+                (
+                    crate::pages::network_closed(&crate::pages::prepare(&inlined), &[]),
+                    false,
+                )
             } else {
-                raw
+                (raw, false)
             }
         };
         let picture = if params.skip_picture {
@@ -889,6 +897,35 @@ pub(crate) async fn read_page(core: &Core, params: PageParams) -> CoreResult<Pag
             written_in: crate::pages::written_in(&dir, &params.id),
             desk,
             page,
+            lazy_assets,
+        })
+    })
+    .await
+}
+
+/// Streams a bounded byte range of an asset inside a kept page's folder or its referenced blobs.
+pub(crate) async fn read_page_asset(core: &Core, params: PageAssetParams) -> CoreResult<PageAsset> {
+    if !crate::pages::is_page_id(&params.id) {
+        return Err("that is not a page's id".into());
+    }
+    let data_dir = (core.config().data_dir.clone()).ok_or("this core keeps no pages")?;
+    let dir = data_dir.join(crate::pages::FOLDER);
+    blocking(move || {
+        use base64::Engine as _;
+        let chunk = crate::pages::read_page_asset(
+            &dir,
+            &params.id,
+            &params.asset,
+            params.offset,
+            params.length,
+        )
+        .map_err(CoreError::from)?;
+        Ok(PageAsset {
+            bytes_b64: base64::engine::general_purpose::STANDARD.encode(&chunk.bytes),
+            content_type: chunk.content_type,
+            offset: chunk.offset,
+            total_size: chunk.total_size,
+            etag: chunk.etag,
         })
     })
     .await
@@ -1284,5 +1321,117 @@ mod tests {
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id, page_id);
         assert_eq!(listed[0].life, sikemux_calls::harness::PageLife::Kept);
+    }
+
+    #[tokio::test]
+    async fn lazy_page_streams_media_chunks_beyond_standalone_cap_and_rejects_traversal() {
+        use base64::Engine as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::new(Default::default(), Some(dir.path())).unwrap();
+        let project = dir.path().join("proj");
+        std::fs::create_dir_all(&project).unwrap();
+
+        let video_len = 11 * 1024 * 1024;
+        let mut video = vec![0u8; video_len];
+        for (i, byte) in video.iter_mut().enumerate() {
+            *byte = (i % 251) as u8;
+        }
+        std::fs::write(project.join("reel.mp4"), &video).unwrap();
+        let src = project.join("showcase.html");
+        std::fs::write(&src, "<video src=\"reel.mp4\" controls></video>").unwrap();
+
+        let shown = show_page(
+            &core,
+            show_request(&project.to_string_lossy(), "agent-1", &src, "Showcase"),
+        )
+        .await
+        .unwrap();
+        let page_id = shown["page"]["id"].as_str().unwrap().to_owned();
+
+        // Standalone (0.2.0 store clients) still rejects >10 MiB media.
+        let standalone_err = read_page(
+            &core,
+            PageParams::new(&page_id).standalone().without_picture(),
+        )
+        .await
+        .err()
+        .expect("standalone must enforce 10 MiB cap");
+        assert!(standalone_err.to_string().contains("10 MiB"));
+
+        // Lazy mode returns immediately with relative media reference intact.
+        let lazy = read_page(
+            &core,
+            PageParams::new(&page_id).lazy_assets().without_picture(),
+        )
+        .await
+        .unwrap();
+        assert!(lazy.lazy_assets);
+        assert!(lazy.html.contains(&format!("{page_id}/0-reel.mp4")));
+        assert!(!lazy.html.contains(";base64,"));
+
+        // Stream chunks across offset boundaries and verify clamping + EOF.
+        let chunk0 = read_page_asset(
+            &core,
+            PageAssetParams {
+                id: page_id.clone(),
+                asset: "0-reel.mp4".into(),
+                offset: 0,
+                length: Some(4 * 1024 * 1024),
+            },
+        )
+        .await
+        .unwrap();
+        let decoded0 = base64::engine::general_purpose::STANDARD
+            .decode(&chunk0.bytes_b64)
+            .unwrap();
+        assert_eq!(decoded0.len(), 1024 * 1024);
+        assert_eq!(decoded0, video[..1024 * 1024]);
+        assert_eq!(chunk0.total_size, video_len as u64);
+        assert_eq!(chunk0.content_type, "video/mp4");
+
+        let tail_offset = (video_len - 128) as u64;
+        let tail = read_page_asset(
+            &core,
+            PageAssetParams {
+                id: page_id.clone(),
+                asset: "0-reel.mp4".into(),
+                offset: tail_offset,
+                length: Some(1024),
+            },
+        )
+        .await
+        .unwrap();
+        let decoded_tail = base64::engine::general_purpose::STANDARD
+            .decode(&tail.bytes_b64)
+            .unwrap();
+        assert_eq!(decoded_tail, video[tail_offset as usize..]);
+        assert_eq!(tail.etag, chunk0.etag);
+
+        let eof = read_page_asset(
+            &core,
+            PageAssetParams {
+                id: page_id.clone(),
+                asset: "0-reel.mp4".into(),
+                offset: video_len as u64,
+                length: Some(64),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(eof.bytes_b64.is_empty());
+
+        // Path traversal is rejected.
+        assert!(read_page_asset(
+            &core,
+            PageAssetParams {
+                id: page_id.clone(),
+                asset: "../etc/passwd".into(),
+                offset: 0,
+                length: Some(64),
+            },
+        )
+        .await
+        .is_err());
     }
 }

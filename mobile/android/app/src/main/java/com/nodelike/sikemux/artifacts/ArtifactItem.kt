@@ -97,8 +97,9 @@ sealed interface ArtifactPage {
     data class Ready(
         val html: String,
         val versions: Long,
+        val lazyAssets: Boolean = false,
     ) : ArtifactPage {
-        val htmlKey: Int = html.hashCode()
+        val htmlKey: Int = 31 * html.hashCode() + if (lazyAssets) 1 else 0
     }
 
     data class Failed(val problem: String) : ArtifactPage

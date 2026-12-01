@@ -175,6 +175,7 @@ calls! { core, client, method, params;
     "chatFile" = ChatFile: Watch, any_program => attachments::chat_file(&core, &client.peer, params).await?,
     "keepPasted" = KeepPasted: Full => attachments::keep_pasted(&core, params).await?,
     "page" = ReadPage: Watch, any_program => super::harness::read_page(&core, params).await?,
+    "pageAsset" = ReadPageAsset: Watch, any_program => super::harness::read_page_asset(&core, params).await?,
     "pages" = ListPages: Watch => super::harness::library(&core, params).await?,
     "keepPage" = KeepPage: Owner => super::harness::keep_page(&core, params).await?,
     "sharePage" = SharePage: Owner, signs("Share a page through a link."), counted => super::harness::share_page(&core, params).await?,

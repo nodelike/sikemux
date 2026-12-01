@@ -15,6 +15,9 @@ pub struct PageParams {
     /// Return self-contained, themed, CSP-locked HTML bounded for a remote WebView.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub standalone: bool,
+    /// Return CSP-locked HTML with `{id}/...` asset references intact for on-demand `pageAsset` streaming.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lazy_assets: bool,
 }
 
 impl PageParams {
@@ -25,6 +28,7 @@ impl PageParams {
             skip_html: false,
             skip_picture: false,
             standalone: false,
+            lazy_assets: false,
         }
     }
 
@@ -40,6 +44,11 @@ impl PageParams {
 
     pub fn standalone(mut self) -> Self {
         self.standalone = true;
+        self
+    }
+
+    pub fn lazy_assets(mut self) -> Self {
+        self.lazy_assets = true;
         self
     }
 }
@@ -68,6 +77,30 @@ pub struct PageHtml {
     /// Indexed metadata for the page, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page: Option<ListedPage>,
+    /// True when `html` was prepared for on-demand `pageAsset` streaming instead of inlining media.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lazy_assets: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PageAssetParams {
+    pub id: String,
+    pub asset: String,
+    #[serde(default)]
+    pub offset: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub length: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PageAsset {
+    pub bytes_b64: String,
+    pub content_type: String,
+    pub offset: u64,
+    pub total_size: u64,
+    pub etag: String,
 }
 
 /// A project's pages, or all projects' when `project` is empty, narrowed to those whose title

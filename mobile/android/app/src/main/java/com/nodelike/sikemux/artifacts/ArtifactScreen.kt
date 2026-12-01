@@ -92,7 +92,9 @@ fun ArtifactScreen(
             when (val current = page) {
                 is ArtifactPage.Ready ->
                     ArtifactWebView(
+                        pageId = item.id,
                         page = current,
+                        onLoadAsset = { asset, range -> store.serveAsset(item.core, item.id, asset, range) },
                         onShown = { revealed = true },
                         modifier = Modifier.fillMaxSize().graphicsLayer { alpha = revealAlpha.value },
                     )

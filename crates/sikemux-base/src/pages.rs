@@ -30,12 +30,16 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 const MIB: u64 = 1024 * 1024;
 const MAX_SOURCE_BYTES: u64 = 2 * MIB;
 const MAX_IMAGE_BYTES: u64 = 10 * MIB;
+const MAX_INLINE_IMAGE_BYTES: u64 = 2 * MIB;
+const MAX_INLINE_TOTAL_BYTES: usize = 8 * MIB as usize;
 /// Under the 16 MiB a connection to the core carries, so a reply can always fetch the page.
 const MAX_PAGE_BYTES: usize = 15 * MIB as usize;
 /// Plaintext HTML budget that fits inside the accounts server's 25 MiB sealed base64url limit.
 pub const MAX_SHARED_HTML_BYTES: usize = 19_600_000;
 /// Self-contained HTML budget for remote device rendering (safe under the 16 MiB wire frame limit).
 pub const MAX_STANDALONE_HTML_BYTES: usize = 10 * MIB as usize;
+/// Maximum raw bytes returned by a single `pageAsset` chunk (~1.33 MiB base64 JSON).
+pub const MAX_PAGE_ASSET_CHUNK_BYTES: u64 = MIB;
 const MAX_TITLE_CHARS: usize = 120;
 /// Enough of a page to hold its `<title>`, unless a big inlined font or picture comes first.
 const HEAD_BYTES: u64 = 64 * 1024;
@@ -491,6 +495,7 @@ pub fn build(
     };
     let folder = source.parent().unwrap_or(Path::new("/"));
     let mut inlined = HashMap::<String, String>::new();
+    let mut inlined_bytes = 0usize;
     let mut missing = Vec::new();
     let mut failure = None;
     let page = LOCAL_FILE.replace_all(&html, |found: &regex::Captures| {
@@ -518,15 +523,21 @@ pub fn build(
                 }
             }
         }
-        let read = match is_media(&path) {
-            true => match media {
+        let read = if is_media(&path) {
+            match media {
                 Some(media) => copy_media(&path, media, inlined.len()),
                 None => return found[0].to_owned(),
-            },
-            false => image_data(&path),
+            }
+        } else if let Some(media) = media.filter(|_| should_keep_external(&path, inlined_bytes)) {
+            copy_media(&path, media, inlined.len())
+        } else {
+            image_data(&path)
         };
         match read {
             Ok(Some(data)) => {
+                if data.starts_with("data:") {
+                    inlined_bytes = inlined_bytes.saturating_add(data.len());
+                }
                 inlined.insert(reference.to_owned(), data.clone());
                 format!("{open}{data}{close}")
             }
@@ -568,6 +579,21 @@ fn resolve(folder: &Path, reference: &str) -> PathBuf {
 fn is_media(path: &Path) -> bool {
     let kind = content_type(path);
     kind.starts_with("video/") || kind.starts_with("audio/")
+}
+
+fn should_keep_external(path: &Path, inlined_bytes: usize) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    let len = metadata.len();
+    if len > MAX_INLINE_IMAGE_BYTES {
+        return true;
+    }
+    let estimated_b64 = ((len as usize).saturating_add(2) / 3).saturating_mul(4);
+    inlined_bytes.saturating_add(estimated_b64) > MAX_INLINE_TOTAL_BYTES
 }
 
 /// Copies the video or sound at `path` into `media`, under a name no other file of the page
@@ -865,6 +891,18 @@ pub fn network_closed(html: &str, origins: &[String]) -> String {
     )
 }
 
+/// `html` locked down for a WebView that streams same-origin `{id}/...` assets via `pageAsset`
+/// while blocking all external network traffic.
+pub fn network_closed_lazy(html: &str) -> String {
+    let policy = "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; style-src 'unsafe-inline'; img-src 'self' sikemux-page: data: blob:; font-src 'self' sikemux-page: data: blob:; media-src 'self' sikemux-page: data: blob:; connect-src 'self' sikemux-page:; form-action 'none'; base-uri 'none'";
+    insert_head(
+        html,
+        &format!(
+            "<meta http-equiv=\"Content-Security-Policy\" content=\"{policy}\"><meta http-equiv=\"x-dns-prefetch-control\" content=\"off\">"
+        ),
+    )
+}
+
 /// A host UI panel (such as a Mod panel) wearing Sikemux's live theme, ahead of its own markup.
 pub fn themed_panel(html: &str, theme: &str, script: Option<&str>) -> String {
     let script = script.map_or_else(String::new, |script| format!("<script>{script}</script>"));
@@ -1027,6 +1065,328 @@ pub fn for_standalone(
     self_contain(dir, id, html, max_bytes, &STANDALONE_LIMIT)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PageAssetChunk {
+    pub bytes: Vec<u8>,
+    pub content_type: String,
+    pub offset: u64,
+    pub total_size: u64,
+    pub etag: String,
+}
+
+/// Validates a relative asset path under a page directory, decoding percent escapes and rejecting
+/// traversal, hidden entries, drive prefixes and control characters.
+pub fn safe_relative(asset: &str) -> Option<PathBuf> {
+    let path = asset.trim().split(['?', '#']).next().unwrap_or_default();
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.starts_with("//")
+        || path.contains(':')
+        || path.contains('\\')
+    {
+        return None;
+    }
+    let mut relative = PathBuf::new();
+    for segment in path.split('/') {
+        if segment.is_empty() {
+            return None;
+        }
+        let decoded = crate::http::percent_decode(segment)?;
+        if decoded.is_empty()
+            || decoded == "."
+            || decoded == ".."
+            || decoded.starts_with('.')
+            || decoded.contains('/')
+            || decoded.contains('\\')
+            || decoded.contains('\0')
+        {
+            return None;
+        }
+        relative.push(decoded);
+    }
+    (!relative.as_os_str().is_empty()).then_some(relative)
+}
+
+fn is_blob_hash(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn blob_mime_in_page(page_path: &Path, hash: &str) -> Option<String> {
+    let raw = read_raw_html_file(page_path).ok()?;
+    if !raw.contains(BLOB_MARKER) {
+        return None;
+    }
+    DATA_BLOB.captures_iter(&raw).find_map(|found| {
+        if &found[2] == hash {
+            Some(found[1].to_owned())
+        } else {
+            None
+        }
+    })
+}
+
+fn file_etag(metadata: &std::fs::Metadata) -> String {
+    let modified_ns = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0u128, |duration| duration.as_nanos());
+    format!("\"{:x}-{:x}\"", metadata.len(), modified_ns)
+}
+
+/// Reads page `id` for lazy remote streaming: keeps `{id}/...` media paths intact, rewrites
+/// dehydrated blobs into `{id}/blobs/<sha256>`, inlines small local scripts/styles beside the
+/// source, and locks down CSP without applying the standalone media size cap.
+pub fn read_lazy_html(dir: &Path, id: &str) -> Result<String, String> {
+    if !is_page_id(id) {
+        return Err("that is not a page's id".into());
+    }
+    let path = page_file(dir, id).ok_or_else(|| "that page is gone".to_owned())?;
+    let raw = read_raw_html_file(&path).map_err(|_| "that page is gone".to_owned())?;
+    let blob_root = blobs_dir(dir);
+    let rewritten = if raw.contains(BLOB_MARKER) {
+        DATA_BLOB
+            .replace_all(&raw, |found: &regex::Captures| {
+                let hash = &found[2];
+                if blob_root.join(hash).is_file() {
+                    format!("{id}/{BLOBS_FOLDER}/{hash}")
+                } else {
+                    found[0].to_owned()
+                }
+            })
+            .into_owned()
+    } else {
+        raw
+    };
+    let page = if let Some(folder) = written_in(dir, id) {
+        let mut total = rewritten.len();
+        inline_local_scripts_and_styles(
+            &rewritten,
+            &folder,
+            &mut total,
+            MAX_PAGE_BYTES,
+            &STANDALONE_LIMIT,
+        )?
+    } else {
+        rewritten
+    };
+    Ok(network_closed_lazy(&prepare(&page)))
+}
+
+/// Reads a bounded byte range of an asset strictly belonging to page `id`, clamping `length` to
+/// `MAX_PAGE_ASSET_CHUNK_BYTES` (1 MiB) and refusing any path traversal or unreferenced blobs.
+pub fn read_page_asset(
+    dir: &Path,
+    id: &str,
+    asset: &str,
+    offset: u64,
+    length: Option<u64>,
+) -> Result<PageAssetChunk, String> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    if !is_page_id(id) {
+        return Err("that is not a page's id".into());
+    }
+    let page_path = page_file(dir, id).ok_or_else(|| "that page is gone".to_owned())?;
+    let relative = safe_relative(asset).ok_or_else(|| "invalid asset path".to_owned())?;
+
+    let parts: Vec<&std::ffi::OsStr> = relative.iter().collect();
+    let (target, mime, fixed_etag) = match parts.as_slice() {
+        [first, second] if *first == BLOBS_FOLDER => {
+            let hash = second
+                .to_str()
+                .filter(|hash| is_blob_hash(hash))
+                .ok_or_else(|| "that asset is not found".to_owned())?;
+            let mime = blob_mime_in_page(&page_path, hash)
+                .ok_or_else(|| "that asset is not found".to_owned())?;
+            let canon_blobs = sikemux_process::files::real_path(blobs_dir(dir))
+                .map_err(|_| "that asset is not found".to_owned())?;
+            let canon_target = sikemux_process::files::real_path(canon_blobs.join(hash))
+                .map_err(|_| "that asset is not found".to_owned())?;
+            if !canon_target.starts_with(&canon_blobs) || !canon_target.is_file() {
+                return Err("that asset is not found".into());
+            }
+            (canon_target, mime, Some(format!("\"{hash}\"")))
+        }
+        _ => {
+            let canon_media = sikemux_process::files::real_path(media_folder(dir, id))
+                .map_err(|_| "that asset is not found".to_owned())?;
+            let canon_target = sikemux_process::files::real_path(canon_media.join(&relative))
+                .map_err(|_| "that asset is not found".to_owned())?;
+            if !canon_target.starts_with(&canon_media) || !canon_target.is_file() {
+                return Err("that asset is not found".into());
+            }
+            let named = content_type(&canon_target);
+            let mime = if named == "application/octet-stream" {
+                crate::http::mime_of(&canon_target)
+                    .unwrap_or(named)
+                    .to_owned()
+            } else {
+                named.to_owned()
+            };
+            (canon_target, mime, None)
+        }
+    };
+
+    let mut file =
+        std::fs::File::open(&target).map_err(|_| "that asset is not found".to_owned())?;
+    let metadata = file
+        .metadata()
+        .map_err(|_| "that asset is not found".to_owned())?;
+    let total_size = metadata.len();
+    let etag = fixed_etag.unwrap_or_else(|| file_etag(&metadata));
+    let want = length
+        .unwrap_or(MAX_PAGE_ASSET_CHUNK_BYTES)
+        .min(MAX_PAGE_ASSET_CHUNK_BYTES);
+
+    if offset >= total_size || want == 0 {
+        return Ok(PageAssetChunk {
+            bytes: Vec::new(),
+            content_type: mime,
+            offset,
+            total_size,
+            etag,
+        });
+    }
+
+    let to_read = want.min(total_size - offset);
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|error| format!("could not read asset: {error}"))?;
+    let mut bytes = Vec::with_capacity(to_read as usize);
+    file.take(to_read)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("could not read asset: {error}"))?;
+
+    Ok(PageAssetChunk {
+        bytes,
+        content_type: mime,
+        offset,
+        total_size,
+        etag,
+    })
+}
+
+fn inline_local_scripts_and_styles(
+    html: &str,
+    folder: &Path,
+    total: &mut usize,
+    max_bytes: usize,
+    limit: &InlineLimit,
+) -> Result<String, String> {
+    let mut failure: Option<String> = None;
+    let page = SCRIPT_SRC
+        .replace_all(html, |found: &regex::Captures| {
+            if failure.is_some() {
+                return found[0].to_owned();
+            }
+            let src = found
+                .get(2)
+                .or_else(|| found.get(3))
+                .map_or("", |m| m.as_str());
+            let Some(path) = safe_under(folder, src) else {
+                return found[0].to_owned();
+            };
+            let len = match std::fs::metadata(&path) {
+                Ok(meta) => meta.len() as usize,
+                Err(_) => return found[0].to_owned(),
+            };
+            if total.saturating_sub(found[0].len()).saturating_add(len) > max_bytes {
+                failure = Some(too_large_media(src, &path, limit));
+                return found[0].to_owned();
+            }
+            let text = match std::fs::read_to_string(&path) {
+                Ok(text) => CLOSING_SCRIPT.replace_all(&text, r"<\/script").into_owned(),
+                Err(error) => {
+                    failure = Some(format!("Could not read {src} to {}: {error}", limit.action));
+                    return found[0].to_owned();
+                }
+            };
+            let attrs = format!("{}{}", found[1].trim_end(), &found[4]);
+            let replaced = format!("<script{attrs}>{text}</script>");
+            let next = total
+                .saturating_sub(found[0].len())
+                .saturating_add(replaced.len());
+            if next > max_bytes {
+                failure = Some(too_large_media(src, &path, limit));
+                return found[0].to_owned();
+            }
+            *total = next;
+            replaced
+        })
+        .into_owned();
+    if let Some(error) = failure {
+        return Err(error);
+    }
+
+    let page = LINK_TAG
+        .replace_all(&page, |found: &regex::Captures| {
+            if failure.is_some() {
+                return found[0].to_owned();
+            }
+            let attrs = &found[1];
+            let mut is_stylesheet = false;
+            let mut href = None;
+            for attr in ATTR.captures_iter(attrs) {
+                let name = attr[1].to_ascii_lowercase();
+                let value = attr
+                    .get(2)
+                    .or_else(|| attr.get(3))
+                    .map_or("", |m| m.as_str());
+                if name == "rel"
+                    && value
+                        .split_whitespace()
+                        .any(|part| part.eq_ignore_ascii_case("stylesheet"))
+                {
+                    is_stylesheet = true;
+                } else if name == "href" {
+                    href = Some(value.to_owned());
+                }
+            }
+            let Some(href) = href.filter(|_| is_stylesheet) else {
+                return found[0].to_owned();
+            };
+            let Some(path) = safe_under(folder, &href) else {
+                return found[0].to_owned();
+            };
+            let len = match std::fs::metadata(&path) {
+                Ok(meta) => meta.len() as usize,
+                Err(_) => return found[0].to_owned(),
+            };
+            if total.saturating_sub(found[0].len()).saturating_add(len) > max_bytes {
+                failure = Some(too_large_media(&href, &path, limit));
+                return found[0].to_owned();
+            }
+            let text = match std::fs::read_to_string(&path) {
+                Ok(text) => CLOSING_STYLE.replace_all(&text, r"<\/style").into_owned(),
+                Err(error) => {
+                    failure = Some(format!(
+                        "Could not read {href} to {}: {error}",
+                        limit.action
+                    ));
+                    return found[0].to_owned();
+                }
+            };
+            let replaced = format!("<style>{text}</style>");
+            let next = total
+                .saturating_sub(found[0].len())
+                .saturating_add(replaced.len());
+            if next > max_bytes {
+                failure = Some(too_large_media(&href, &path, limit));
+                return found[0].to_owned();
+            }
+            *total = next;
+            replaced
+        })
+        .into_owned();
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    Ok(page)
+}
+
 fn self_contain(
     dir: &Path,
     id: &str,
@@ -1089,113 +1449,7 @@ fn self_contain(
     };
 
     // 2. Inline local scripts and stylesheets beside the page.
-    let page = SCRIPT_SRC
-        .replace_all(&page, |found: &regex::Captures| {
-            if failure.is_some() {
-                return found[0].to_owned();
-            }
-            let src = found
-                .get(2)
-                .or_else(|| found.get(3))
-                .map_or("", |m| m.as_str());
-            let Some(path) = safe_under(&folder, src) else {
-                return found[0].to_owned();
-            };
-            let len = match std::fs::metadata(&path) {
-                Ok(meta) => meta.len() as usize,
-                Err(_) => return found[0].to_owned(),
-            };
-            if total.saturating_sub(found[0].len()).saturating_add(len) > max_bytes {
-                failure = Some(too_large_media(src, &path, limit));
-                return found[0].to_owned();
-            }
-            let text = match std::fs::read_to_string(&path) {
-                Ok(text) => CLOSING_SCRIPT.replace_all(&text, r"<\/script").into_owned(),
-                Err(error) => {
-                    failure = Some(format!("Could not read {src} to {}: {error}", limit.action));
-                    return found[0].to_owned();
-                }
-            };
-            let attrs = format!("{}{}", found[1].trim_end(), &found[4]);
-            let replaced = format!("<script{attrs}>{text}</script>");
-            let next = total
-                .saturating_sub(found[0].len())
-                .saturating_add(replaced.len());
-            if next > max_bytes {
-                failure = Some(too_large_media(src, &path, limit));
-                return found[0].to_owned();
-            }
-            total = next;
-            replaced
-        })
-        .into_owned();
-    if let Some(error) = failure {
-        return Err(error);
-    }
-
-    let page = LINK_TAG
-        .replace_all(&page, |found: &regex::Captures| {
-            if failure.is_some() {
-                return found[0].to_owned();
-            }
-            let attrs = &found[1];
-            let mut is_stylesheet = false;
-            let mut href = None;
-            for attr in ATTR.captures_iter(attrs) {
-                let name = attr[1].to_ascii_lowercase();
-                let value = attr
-                    .get(2)
-                    .or_else(|| attr.get(3))
-                    .map_or("", |m| m.as_str());
-                if name == "rel"
-                    && value
-                        .split_whitespace()
-                        .any(|part| part.eq_ignore_ascii_case("stylesheet"))
-                {
-                    is_stylesheet = true;
-                } else if name == "href" {
-                    href = Some(value.to_owned());
-                }
-            }
-            let Some(href) = href.filter(|_| is_stylesheet) else {
-                return found[0].to_owned();
-            };
-            let Some(path) = safe_under(&folder, &href) else {
-                return found[0].to_owned();
-            };
-            let len = match std::fs::metadata(&path) {
-                Ok(meta) => meta.len() as usize,
-                Err(_) => return found[0].to_owned(),
-            };
-            if total.saturating_sub(found[0].len()).saturating_add(len) > max_bytes {
-                failure = Some(too_large_media(&href, &path, limit));
-                return found[0].to_owned();
-            }
-            let text = match std::fs::read_to_string(&path) {
-                Ok(text) => CLOSING_STYLE.replace_all(&text, r"<\/style").into_owned(),
-                Err(error) => {
-                    failure = Some(format!(
-                        "Could not read {href} to {}: {error}",
-                        limit.action
-                    ));
-                    return found[0].to_owned();
-                }
-            };
-            let replaced = format!("<style>{text}</style>");
-            let next = total
-                .saturating_sub(found[0].len())
-                .saturating_add(replaced.len());
-            if next > max_bytes {
-                failure = Some(too_large_media(&href, &path, limit));
-                return found[0].to_owned();
-            }
-            total = next;
-            replaced
-        })
-        .into_owned();
-    if let Some(error) = failure {
-        return Err(error);
-    }
+    let page = inline_local_scripts_and_styles(&page, &folder, &mut total, max_bytes, limit)?;
 
     // 3. Inline remaining relative media/tracks/images beside the page; refuse embedded local files
     // that a sandboxed copy cannot load.
@@ -1506,5 +1760,137 @@ mod tests {
         let refused =
             for_share(&kept, &nested.id, &nested_html, MAX_SHARED_HTML_BYTES).unwrap_err();
         assert!(refused.contains("child.html"), "{refused}");
+    }
+
+    #[test]
+    fn lazy_html_keeps_media_and_rewrites_dehydrated_blobs_without_size_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let kept = dir.path().join("kept");
+        let big_video = vec![0x42u8; (11 * MIB) as usize];
+        std::fs::write(dir.path().join("demo.mp4"), &big_video).unwrap();
+        let img: Vec<u8> = (0..4096u32).map(|i| ((i * 19 + 3) % 251) as u8).collect();
+        std::fs::write(dir.path().join("shot.png"), &img).unwrap();
+        let large_img = vec![0x89u8; (3 * MIB) as usize];
+        std::fs::write(dir.path().join("huge.png"), &large_img).unwrap();
+        let source = dir.path().join("gallery.html");
+        std::fs::write(
+            &source,
+            "<video src=\"demo.mp4\"></video><img src=\"shot.png\"><img src=\"huge.png\">",
+        )
+        .unwrap();
+
+        let page = publish(&kept, &source, "Gallery").unwrap();
+        let lazy = read_lazy_html(&kept, &page.id).unwrap();
+        assert!(lazy.contains(&format!("{}/0-demo.mp4", page.id)), "{lazy}");
+        assert!(lazy.contains(&format!("{}/2-huge.png", page.id)), "{lazy}");
+        assert!(lazy.contains(&format!("{}/blobs/", page.id)), "{lazy}");
+        assert!(!lazy.contains(";base64,"), "{lazy}");
+        assert!(lazy.contains("media-src 'self' sikemux-page: data: blob:"));
+        assert!(lazy.len() < 16 * 1024);
+
+        let raw_html = read_html(&kept, &page.id).unwrap();
+        assert!(
+            for_standalone(&kept, &page.id, &raw_html, MAX_STANDALONE_HTML_BYTES).is_err(),
+            "standalone path must still enforce 10 MiB cap for 0.2.0 clients"
+        );
+    }
+
+    #[test]
+    fn page_asset_chunks_clamps_handles_eof_and_blocks_traversal() {
+        let dir = tempfile::tempdir().unwrap();
+        let kept = dir.path().join("kept");
+        let payload: Vec<u8> = (0..(MAX_PAGE_ASSET_CHUNK_BYTES as usize + 512))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        std::fs::write(dir.path().join("clip.mp4"), &payload).unwrap();
+        let blob_img: Vec<u8> = (0..2048u32).map(|i| ((i * 7) % 251) as u8).collect();
+        std::fs::write(dir.path().join("card.png"), &blob_img).unwrap();
+        let source_a = dir.path().join("a.html");
+        std::fs::write(
+            &source_a,
+            "<video src=\"clip.mp4\"></video><img src=\"card.png\">",
+        )
+        .unwrap();
+        let page_a = publish(&kept, &source_a, "A").unwrap();
+
+        let other_img: Vec<u8> = (0..2048u32).map(|i| ((i * 13 + 1) % 251) as u8).collect();
+        std::fs::write(dir.path().join("secret.png"), &other_img).unwrap();
+        let source_b = dir.path().join("b.html");
+        std::fs::write(&source_b, "<img src=\"secret.png\">").unwrap();
+        let page_b = publish(&kept, &source_b, "B").unwrap();
+
+        // Clamped to 1 MiB even when caller asks for 10 MiB.
+        let first = read_page_asset(&kept, &page_a.id, "0-clip.mp4", 0, Some(10 * MIB)).unwrap();
+        assert_eq!(first.offset, 0);
+        assert_eq!(first.total_size, payload.len() as u64);
+        assert_eq!(first.bytes.len(), MAX_PAGE_ASSET_CHUNK_BYTES as usize);
+        assert_eq!(first.bytes, payload[..MAX_PAGE_ASSET_CHUNK_BYTES as usize]);
+        assert_eq!(first.content_type, "video/mp4");
+        assert!(!first.etag.is_empty());
+
+        // Second chunk reads remaining 512 bytes.
+        let second = read_page_asset(
+            &kept,
+            &page_a.id,
+            "0-clip.mp4",
+            MAX_PAGE_ASSET_CHUNK_BYTES,
+            Some(4096),
+        )
+        .unwrap();
+        assert_eq!(second.offset, MAX_PAGE_ASSET_CHUNK_BYTES);
+        assert_eq!(second.bytes.len(), 512);
+        assert_eq!(second.bytes, payload[MAX_PAGE_ASSET_CHUNK_BYTES as usize..]);
+        assert_eq!(second.etag, first.etag);
+
+        // Offset at or past EOF returns empty bytes cleanly.
+        let eof = read_page_asset(
+            &kept,
+            &page_a.id,
+            "0-clip.mp4",
+            payload.len() as u64,
+            Some(64),
+        )
+        .unwrap();
+        assert!(eof.bytes.is_empty());
+        assert_eq!(eof.total_size, payload.len() as u64);
+
+        // Dehydrated blob referenced by page A succeeds; blob from page B is denied for page A.
+        let hash_a = hex::encode(Sha256::digest(&blob_img));
+        let hash_b = hex::encode(Sha256::digest(&other_img));
+        let blob =
+            read_page_asset(&kept, &page_a.id, &format!("blobs/{hash_a}"), 0, Some(4096)).unwrap();
+        assert_eq!(blob.bytes, blob_img);
+        assert_eq!(blob.content_type, "image/png");
+        assert_eq!(blob.etag, format!("\"{hash_a}\""));
+        assert!(read_page_asset(&kept, &page_a.id, &format!("blobs/{hash_b}"), 0, None).is_err());
+        assert!(read_page_asset(&kept, &page_b.id, &format!("blobs/{hash_b}"), 0, None).is_ok());
+
+        // Path traversal & encoded traversal attempts are rejected.
+        for bad in [
+            "../secret.txt",
+            "%2e%2e/secret.txt",
+            "sub/%2e%2e/%2e%2e/etc/passwd",
+            "/etc/passwd",
+            "%2fetc%2fpasswd",
+            ".hidden",
+            "0-clip.mp4/../../x",
+            "a\\b",
+            "",
+        ] {
+            assert!(
+                read_page_asset(&kept, &page_a.id, bad, 0, Some(64)).is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
+
+        // Symlink inside page media folder escaping outside must be rejected.
+        #[cfg(unix)]
+        {
+            let outside = dir.path().join("outside.txt");
+            std::fs::write(&outside, b"top secret").unwrap();
+            let escape = media_folder(&kept, &page_a.id).join("escape.txt");
+            std::os::unix::fs::symlink(&outside, &escape).unwrap();
+            assert!(read_page_asset(&kept, &page_a.id, "escape.txt", 0, Some(64)).is_err());
+        }
     }
 }

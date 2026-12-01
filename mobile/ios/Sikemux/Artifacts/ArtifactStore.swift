@@ -100,12 +100,29 @@ struct ArtifactDocument: Decodable, Sendable {
     let writtenIn: String?
     let desk: String?
     let page: ArtifactItem?
+    let lazyAssets: Bool?
+}
+
+struct ArtifactAssetChunk: Decodable, Sendable {
+    let bytesB64: String
+    let contentType: String
+    let offset: UInt64
+    let totalSize: UInt64
+    let etag: String
 }
 
 struct CachedArtifactHtml: Codable, Equatable, Sendable {
     let html: String
     let versions: Int?
     let page: ArtifactItem?
+    let lazyAssets: Bool?
+
+    init(html: String, versions: Int?, page: ArtifactItem?, lazyAssets: Bool? = nil) {
+        self.html = html
+        self.versions = versions
+        self.page = page
+        self.lazyAssets = lazyAssets
+    }
 }
 
 enum ArtifactAPI {
@@ -114,10 +131,23 @@ enum ArtifactAPI {
         let words: String?
     }
 
+    private struct LazyReadParams: Encodable, Sendable {
+        let id: String
+        let lazyAssets: Bool
+        let skipPicture: Bool
+    }
+
     private struct ReadParams: Encodable, Sendable {
         let id: String
         let standalone: Bool
         let skipPicture: Bool
+    }
+
+    private struct AssetParams: Encodable, Sendable {
+        let id: String
+        let asset: String
+        let offset: UInt64
+        let length: UInt64
     }
 
     private struct ReadPictureParams: Encodable, Sendable {
@@ -152,8 +182,18 @@ enum ArtifactAPI {
     }
 
     static func read(_ connection: Connection, id: String) async throws -> ArtifactDocument {
-        let params = ReadParams(id: id, standalone: true, skipPicture: true)
-        return try await request(connection, method: "page", params: params)
+        let lazyParams = LazyReadParams(id: id, lazyAssets: true, skipPicture: true)
+        let doc: ArtifactDocument = try await request(connection, method: "page", params: lazyParams)
+        if doc.lazyAssets == true { return doc }
+        let standaloneParams = ReadParams(id: id, standalone: true, skipPicture: true)
+        return try await request(connection, method: "page", params: standaloneParams)
+    }
+
+    static func readAsset(
+        _ connection: Connection, id: String, asset: String, offset: UInt64, length: UInt64
+    ) async throws -> ArtifactAssetChunk {
+        let params = AssetParams(id: id, asset: asset, offset: offset, length: length)
+        return try await request(connection, method: "pageAsset", params: params)
     }
 
     static func readPicture(_ connection: Connection, id: String) async throws -> String? {
@@ -318,6 +358,7 @@ final class HostArtifacts {
     static func forget(_ core: String) {
         kept.removeValue(forKey: core)
         ArtifactDiskCache.forget(core: core)
+        Task { await ArtifactAssetCache.shared.forget(host: core) }
     }
 
     let core: String
@@ -462,7 +503,9 @@ final class HostArtifacts {
             }
         }
         if let doc = htmlCache[item.id] {
-            let updated = CachedArtifactHtml(html: doc.html, versions: item.versions, page: item)
+            let updated = CachedArtifactHtml(
+                html: doc.html, versions: item.versions, page: item, lazyAssets: doc.lazyAssets
+            )
             htmlCache[item.id] = updated
         }
     }

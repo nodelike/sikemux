@@ -18,6 +18,7 @@ private struct ArtifactViewer: View {
     let initialTitle: String?
 
     @State private var html: String?
+    @State private var lazyAssets = false
     @State private var item: ArtifactItem?
     @State private var fetching = false
     @State private var webFinished = false
@@ -48,7 +49,10 @@ private struct ArtifactViewer: View {
 
                 if let html {
                     ArtifactWebView(
+                        core: core,
+                        pageId: id,
                         html: html,
+                        lazyAssets: lazyAssets,
                         onFinish: { webFinished = true },
                         onFail: { message in
                             webFinished = true
@@ -118,6 +122,7 @@ private struct ArtifactViewer: View {
                 }
                 if let cached {
                     html = cached.html
+                    lazyAssets = cached.lazyAssets == true
                     if item == nil, let page = cached.page { item = page }
                     let expected = currentItem?.versions
                     if expected == nil || cached.versions == nil || cached.versions == expected {
@@ -201,13 +206,18 @@ private struct ArtifactViewer: View {
                 item = page
                 store.record(page)
             }
+            let isLazy = document.lazyAssets == true
             store.storeHtml(
                 id: id,
                 doc: CachedArtifactHtml(
-                    html: document.html, versions: document.page?.versions ?? currentItem?.versions, page: document.page
+                    html: document.html,
+                    versions: document.page?.versions ?? currentItem?.versions,
+                    page: document.page,
+                    lazyAssets: isLazy
                 ))
-            if html != document.html {
+            if html != document.html || lazyAssets != isLazy {
                 if !webFinished { webFinished = false }
+                lazyAssets = isLazy
                 html = document.html
             } else {
                 webFinished = true

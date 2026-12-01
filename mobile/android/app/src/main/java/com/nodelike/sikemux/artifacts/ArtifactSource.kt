@@ -4,6 +4,8 @@ import com.nodelike.sikemux.core.HostCallError
 import com.nodelike.sikemux.core.Hub
 import com.nodelike.sikemux.core.KeepPageParams
 import com.nodelike.sikemux.core.ListedPage
+import com.nodelike.sikemux.core.PageAsset
+import com.nodelike.sikemux.core.PageAssetParams
 import com.nodelike.sikemux.core.PageHtml
 import com.nodelike.sikemux.core.PageParams
 import com.nodelike.sikemux.core.PageShare
@@ -24,6 +26,15 @@ interface ArtifactSource {
         id: String,
         timeoutMs: Long,
     ): PageHtml
+
+    suspend fun readAsset(
+        core: String,
+        id: String,
+        asset: String,
+        offset: Long,
+        length: Long,
+        timeoutMs: Long,
+    ): PageAsset = throw UnsupportedOperationException("pageAsset is not implemented by this source")
 
     suspend fun keep(
         core: String,
@@ -54,10 +65,33 @@ class HubArtifactSource(
         core: String,
         id: String,
         timeoutMs: Long,
-    ): PageHtml =
-        connection(core).call(
+    ): PageHtml {
+        val conn = connection(core)
+        val lazy =
+            conn.call(
+                PhoneCall.Page,
+                PageParams(id = id, skipPicture = true, lazyAssets = true),
+                timeoutMs,
+            )
+        if (lazy.lazyAssets == true) return lazy
+        return conn.call(
             PhoneCall.Page,
             PageParams(id = id, skipPicture = true, standalone = true),
+            timeoutMs,
+        )
+    }
+
+    override suspend fun readAsset(
+        core: String,
+        id: String,
+        asset: String,
+        offset: Long,
+        length: Long,
+        timeoutMs: Long,
+    ): PageAsset =
+        connection(core).call(
+            PhoneCall.PageAsset,
+            PageAssetParams(id = id, asset = asset, offset = offset, length = length),
             timeoutMs,
         )
 
