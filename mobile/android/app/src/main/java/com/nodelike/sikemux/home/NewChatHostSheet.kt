@@ -91,7 +91,7 @@ internal fun HostManageBody(
                         .background(palette.raised)
                         .border(1.dp, palette.border, iconShape),
             ) {
-                DeviceKindIcon(kind = entry.device.kind, size = 24.dp, tint = palette.ink)
+                DeviceKindIcon(kind = entry.hostKind, size = 24.dp)
             }
             Text(
                 text = detail,

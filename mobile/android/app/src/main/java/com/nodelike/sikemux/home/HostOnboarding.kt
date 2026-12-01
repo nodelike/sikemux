@@ -109,9 +109,9 @@ fun AccountHostCard(
         ) {
             Box(contentAlignment = Alignment.Center, modifier = Modifier.size(34.dp)) {
                 DeviceKindIcon(
-                    kind = HostKind.Laptop,
+                    kind = host.hostKind,
                     size = 22.dp,
-                    tint = if (failure != null) palette.tertiary else palette.ink,
+                    tint = if (failure != null) palette.tertiary else hostKindTint(host.hostKind, palette),
                 )
                 Box(
                     modifier =
@@ -201,7 +201,7 @@ fun HostSlot(
                     .clip(RoundedCornerShape(SikemuxRadius.control))
                     .background(palette.active),
         ) {
-            DeviceKindIcon(kind = HostKind.Laptop, size = 22.dp, tint = palette.tertiary)
+            DeviceKindIcon(kind = HostKind.LAPTOP, size = 22.dp, tint = palette.tertiary)
         }
         Column(modifier = Modifier.weight(1f)) {
             Text(text = "Your host goes here", style = typography.row, color = palette.secondary, maxLines = 1)

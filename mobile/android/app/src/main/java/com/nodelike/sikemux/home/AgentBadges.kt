@@ -8,6 +8,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -27,6 +28,7 @@ import com.nodelike.sikemux.design.BuddyArt
 import com.nodelike.sikemux.design.BuddyFace
 import com.nodelike.sikemux.design.BuddyState
 import com.nodelike.sikemux.design.PhoneIcons
+import com.nodelike.sikemux.design.SikemuxPalette
 import com.nodelike.sikemux.design.SikemuxTheme
 import java.time.Instant
 import java.time.ZoneId
@@ -215,20 +217,29 @@ internal fun buddyStateOf(
     }
 }
 
+fun hostKindIcon(kind: HostKind): ImageVector =
+    when (kind) {
+        HostKind.LAPTOP -> PhoneIcons.Laptop
+        HostKind.SERVER, HostKind.UNKNOWN -> PhoneIcons.Server
+    }
+
+fun hostKindTint(
+    kind: HostKind,
+    palette: SikemuxPalette,
+): Color =
+    when (kind) {
+        HostKind.LAPTOP -> palette.host
+        HostKind.SERVER, HostKind.UNKNOWN -> palette.ssh
+    }
+
 @Composable
 fun DeviceKindIcon(
     kind: HostKind,
     modifier: Modifier = Modifier,
     size: Dp = 20.dp,
-    tint: Color = SikemuxTheme.palette.ink,
+    tint: Color = hostKindTint(kind, SikemuxTheme.palette),
 ) {
-    val vector =
-        when (kind) {
-            HostKind.Laptop -> PhoneIcons.Laptop
-            HostKind.Desktop -> PhoneIcons.DrawnDesktop
-            HostKind.Mini -> PhoneIcons.DrawnMini
-        }
-    BrandMark(vector = vector, size = size, tint = tint, modifier = modifier)
+    BrandMark(vector = hostKindIcon(kind), size = size, tint = tint, modifier = modifier)
 }
 
 private fun formatInLine(place: Long): String {

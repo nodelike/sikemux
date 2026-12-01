@@ -31,11 +31,12 @@ struct HostSwitcher: View {
             let entries = buildEntries()
             HStack(spacing: 0) {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
+                    HStack(spacing: 5) {
                         allPill
                         ForEach(entries) { entry in
                             HostPill(
                                 label: entry.label,
+                                hostKind: entry.hostKind,
                                 dotState: entry.dotState,
                                 selected: selectedCore == entry.core,
                                 onSelect: { onSelect(entry.core) },
@@ -84,9 +85,12 @@ struct HostSwitcher: View {
             let dotState: HostDotState = showOnline ? .online : connecting ? .connecting : .offline
             let onAccount = accountHosts.first { $0.key == device.core }
             let label = onAccount.map(\.name).flatMap { $0.isEmpty ? nil : $0 } ?? device.displayName
+            let hostKind = resolveHostKind(
+                viewKind: live.view?.hostKind, infoKind: live.host?.kind, savedKind: device.hostKind,
+                platform: onAccount?.platform, model: device.model)
             entries.append(
                 HostPillEntry(
-                    core: device.core, label: label, dotState: dotState,
+                    core: device.core, label: label, hostKind: hostKind, dotState: dotState,
                     device: device, order: entries.count))
         }
         for host in unpaired {
@@ -94,7 +98,8 @@ struct HostSwitcher: View {
                 if case .joining = HostJoins.shared.states[host.key] { true } else { false }
             entries.append(
                 HostPillEntry(
-                    core: host.key, label: host.name, dotState: isJoining ? .connecting : .offline,
+                    core: host.key, label: host.name, hostKind: host.hostKind,
+                    dotState: isJoining ? .connecting : .offline,
                     device: nil, order: entries.count))
         }
         return entries.sorted { ($0.dotState.rawValue, $0.order) < ($1.dotState.rawValue, $1.order) }
@@ -135,6 +140,7 @@ private enum HostDotState: Int {
 private struct HostPillEntry: Identifiable {
     let core: String
     let label: String
+    let hostKind: HostKind
     let dotState: HostDotState
     let device: PairedDevice?
     let order: Int
@@ -145,6 +151,7 @@ private struct HostPillEntry: Identifiable {
 private struct HostPill: View {
     @Environment(\.palette) private var palette
     let label: String
+    let hostKind: HostKind
     let dotState: HostDotState
     let selected: Bool
     let onSelect: () -> Void
@@ -160,15 +167,17 @@ private struct HostPill: View {
                 onSelect()
             }
         } label: {
-            HStack(spacing: 5) {
-                Circle().fill(dotColor).frame(width: 7, height: 7)
+            HStack(spacing: 4) {
+                IconView(icon: hostKind.icon, size: 12)
+                    .foregroundStyle(hostKind.tint(in: palette))
                 Text(label)
                     .font(Theme.ui(13, .medium))
                     .foregroundStyle(selected ? palette.ink : palette.secondary)
                     .lineLimit(1)
                     .frame(maxWidth: 140)
+                Circle().fill(dotColor).frame(width: 5.5, height: 5.5)
             }
-            .padding(.horizontal, 9)
+            .padding(.horizontal, 7)
             .frame(minHeight: 32)
             .background(
                 RoundedRectangle(cornerRadius: 10, style: .continuous).fill(

@@ -334,8 +334,17 @@ private fun buildHostEntries(
         val status = summarizeHostStatus(snapshot, device)
         val showOnline = status.online || (status.stale && snapshot.quietReconnect)
         val connecting = !showOnline && status.connecting && status.problem == null
-        val name = accountByKey[device.core]?.name?.takeIf { it.isNotBlank() } ?: device.displayName
-        UnifiedHostEntry(device.core, name, device, snapshot, status, showOnline, connecting)
+        val accountHost = accountByKey[device.core]
+        val name = accountHost?.name?.takeIf { it.isNotBlank() } ?: device.displayName
+        val hostKind =
+            resolveHostKind(
+                viewKind = snapshot.view?.hostKind,
+                infoKind = snapshot.hostInfo?.kind,
+                savedKind = device.hostKind,
+                platform = accountHost?.platform,
+                model = device.model,
+            )
+        UnifiedHostEntry(device.core, name, device, snapshot, status, showOnline, connecting, hostKind)
     }
 }
 

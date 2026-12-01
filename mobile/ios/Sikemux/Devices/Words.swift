@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 
 /// The host's words for its projects and what runs in them, as every device screen names them.
 extension DeviceView {
@@ -66,12 +67,46 @@ final class Folded {
     }
 }
 
-extension PairedDevice.Kind {
+extension HostKind {
     var icon: IconDef {
         switch self {
         case .laptop: Icons.laptop
-        case .desktop: Icons.desktop
-        case .mini: Icons.mini
+        case .server, .unknown: Icons.server
         }
+    }
+
+    func tint(in palette: Palette) -> Color {
+        switch self {
+        case .laptop: palette.host
+        case .server, .unknown: palette.ssh
+        }
+    }
+}
+
+func resolveHostKind(
+    viewKind: HostKind? = nil,
+    infoKind: HostKind? = nil,
+    savedKind: HostKind? = nil,
+    platform: Platform? = nil,
+    model: String? = nil
+) -> HostKind {
+    if let viewKind, viewKind != .unknown { return viewKind }
+    if let infoKind, infoKind != .unknown { return infoKind }
+    if let savedKind, savedKind != .unknown { return savedKind }
+    let hostModel = model.flatMap { $0.isEmpty ? nil : $0 }
+    if let platform, platform != .unknown {
+        if platform != .macos { return .server }
+        if let hostModel, !hostModel.localizedCaseInsensitiveContains("book") { return .server }
+        return .laptop
+    }
+    if let hostModel {
+        return hostModel.localizedCaseInsensitiveContains("book") ? .laptop : .server
+    }
+    return .laptop
+}
+
+extension WireDevice {
+    var hostKind: HostKind {
+        resolveHostKind(platform: platform)
     }
 }

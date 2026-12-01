@@ -23,10 +23,11 @@ struct AccountHostCard: View {
             failure?.title
             ?? (asking
                 ? String(localized: "Waiting for \(host.name) to allow this phone") : String(localized: "Connecting…"))
+        let hostKind = host.hostKind
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 14) {
-                IconView(icon: Icons.laptop, size: 26)
-                    .foregroundStyle(failure == nil ? palette.ink : palette.tertiary)
+                IconView(icon: hostKind.icon, size: 26)
+                    .foregroundStyle(failure == nil ? hostKind.tint(in: palette) : palette.tertiary)
                     .frame(width: 34, height: 34)
                     .overlay(alignment: .bottomTrailing) {
                         Circle()

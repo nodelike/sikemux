@@ -11,13 +11,6 @@ import kotlinx.serialization.encodeToString
 import java.io.File
 
 @Immutable
-enum class HostKind {
-    Laptop,
-    Desktop,
-    Mini,
-}
-
-@Immutable
 @Serializable
 data class PairedBackdropImage(
     val id: String,
@@ -40,6 +33,7 @@ data class PairedDevice(
     val pairedAt: Long,
     val name: String? = null,
     val model: String? = null,
+    val hostKind: HostKind? = null,
     val channel: BuildChannel? = null,
     val version: String? = null,
     val project: String? = null,
@@ -56,12 +50,9 @@ data class PairedDevice(
 
     val kind: HostKind
         get() {
-            val hostModel = model ?: return HostKind.Laptop
-            return when {
-                hostModel.contains("macbook", ignoreCase = true) -> HostKind.Laptop
-                hostModel.contains("mini", ignoreCase = true) -> HostKind.Mini
-                else -> HostKind.Desktop
-            }
+            hostKind?.takeIf { it != HostKind.UNKNOWN }?.let { return it }
+            val hostModel = model?.takeIf { it.isNotBlank() } ?: return HostKind.LAPTOP
+            return if (hostModel.contains("book", ignoreCase = true)) HostKind.LAPTOP else HostKind.SERVER
         }
 }
 

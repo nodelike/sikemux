@@ -10,11 +10,12 @@ struct PromptGlyph: View {
     let icon: IconDef
     var tone: PromptTone = .neutral
     var small = false
+    var tint: Color? = nil
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: small ? 12 : 18, style: .continuous)
         IconView(icon: icon, size: small ? 20 : 34)
-            .foregroundStyle(tone == .danger ? palette.danger : small ? palette.secondary : palette.ink)
+            .foregroundStyle(tint ?? (tone == .danger ? palette.danger : small ? palette.secondary : palette.ink))
             .frame(width: small ? 44 : 76, height: small ? 44 : 76)
             .background(shape.fill(tone == .danger ? palette.danger.opacity(0.08) : palette.raised))
             .overlay(

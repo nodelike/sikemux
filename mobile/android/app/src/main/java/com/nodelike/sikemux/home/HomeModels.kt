@@ -2,9 +2,11 @@ package com.nodelike.sikemux.home
 
 import androidx.compose.runtime.Immutable
 import com.nodelike.sikemux.asks.waiting
+import com.nodelike.sikemux.auth.DevicePlatform
 import com.nodelike.sikemux.core.BuildChannel
 import com.nodelike.sikemux.core.DeviceView
 import com.nodelike.sikemux.core.FoundLine
+import com.nodelike.sikemux.core.HostKind
 import com.nodelike.sikemux.core.HostSnapshot
 import com.nodelike.sikemux.core.HostStatusSummary
 import com.nodelike.sikemux.core.PairedDevice
@@ -49,7 +51,11 @@ data class AccountHostInfo(
     val key: String,
     val name: String,
     val channel: BuildChannel? = null,
-)
+    val platform: DevicePlatform? = null,
+) {
+    val hostKind: HostKind
+        get() = resolveHostKind(platform = platform)
+}
 
 @Immutable
 data class AccountHostsState(
@@ -83,10 +89,43 @@ data class UnifiedHostEntry(
     val status: HostStatusSummary,
     val showOnline: Boolean,
     val connecting: Boolean,
+    val hostKind: HostKind =
+        resolveHostKind(
+            viewKind = snapshot.view?.hostKind,
+            infoKind = snapshot.hostInfo?.kind,
+            savedKind = device.hostKind,
+            model = device.model,
+        ),
 ) {
     val view: DeviceView? get() = snapshot.view
     val stale: Boolean get() = !showOnline && snapshot.view != null
     val full: Boolean get() = device.access == com.nodelike.sikemux.core.DeviceAccess.FULL
+}
+
+fun resolveHostKind(
+    viewKind: HostKind? = null,
+    infoKind: HostKind? = null,
+    savedKind: HostKind? = null,
+    platform: DevicePlatform? = null,
+    model: String? = null,
+): HostKind {
+    val fromCore =
+        viewKind?.takeIf { it != HostKind.UNKNOWN }
+            ?: infoKind?.takeIf { it != HostKind.UNKNOWN }
+            ?: savedKind?.takeIf { it != HostKind.UNKNOWN }
+    if (fromCore != null) return fromCore
+    val hostModel = model?.takeIf { it.isNotBlank() }
+    if (platform != null && platform != DevicePlatform.Unknown) {
+        return when {
+            platform != DevicePlatform.Macos -> HostKind.SERVER
+            hostModel != null && !hostModel.contains("book", ignoreCase = true) -> HostKind.SERVER
+            else -> HostKind.LAPTOP
+        }
+    }
+    if (hostModel != null) {
+        return if (hostModel.contains("book", ignoreCase = true)) HostKind.LAPTOP else HostKind.SERVER
+    }
+    return HostKind.LAPTOP
 }
 
 @Immutable

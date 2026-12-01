@@ -115,6 +115,10 @@ class Hub(
                 rawChanged: Boolean,
                 fresh: Boolean,
             ) {
+                val viewKind = view.hostKind?.takeIf { it != HostKind.UNKNOWN }
+                if (viewKind != null && device(core)?.hostKind != viewKind) {
+                    scope.launch(mainDispatcher) { update(core) { it.copy(hostKind = viewKind) } }
+                }
                 if (rawChanged || fresh) keptView.saveView(core, view, rawJson)
                 hooks.onViewReceived(core, view, fresh)
             }
@@ -312,15 +316,23 @@ class Hub(
     ) {
         val known = device(core) ?: return
         val access = info.access ?: known.access
+        val hostKind = info.kind?.takeIf { it != HostKind.UNKNOWN } ?: known.hostKind
         val changed =
             known.model != info.model ||
                 known.channel != info.channel ||
                 known.version != info.version ||
-                known.access != access
+                known.access != access ||
+                known.hostKind != hostKind
         if (!changed) return
         scope.launch(mainDispatcher) {
             update(core) {
-                it.copy(access = access, model = info.model, channel = info.channel, version = info.version)
+                it.copy(
+                    access = access,
+                    model = info.model,
+                    channel = info.channel,
+                    version = info.version,
+                    hostKind = hostKind,
+                )
             }
         }
     }

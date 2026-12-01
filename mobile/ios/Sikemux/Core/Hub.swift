@@ -477,13 +477,15 @@ final class Hub {
         found.host = host
         let known = device(found.core)
         let access = host.access ?? known?.access
+        let hostKind = host.kind.flatMap { $0 == .unknown ? nil : $0 } ?? known?.hostKind
         guard
             known?.model != host.model || known?.channel != host.channel || known?.version != host.version
-                || known?.access != access
+                || known?.access != access || known?.hostKind != hostKind
         else { return }
         await update(found.core) {
             if let access { $0.access = access }
             $0.model = host.model
+            $0.hostKind = hostKind
             $0.channel = host.channel
             $0.version = host.version
         }
@@ -510,6 +512,10 @@ final class Hub {
         }
         if rawChanged {
             KeptView.shared.save(found.core, view: view)
+        }
+        if let viewKind = view.hostKind, viewKind != .unknown, device(found.core)?.hostKind != viewKind {
+            let core = found.core
+            Task { await update(core) { $0.hostKind = viewKind } }
         }
     }
 

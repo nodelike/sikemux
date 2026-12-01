@@ -38,6 +38,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.nodelike.sikemux.core.HostJoinState
+import com.nodelike.sikemux.core.HostKind
 import com.nodelike.sikemux.core.PairedDevice
 import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.PhoneIcons
@@ -47,11 +48,18 @@ import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.haptics.LocalHaptics
 
 private val HOST_PILL_SHAPE = RoundedCornerShape(10.dp)
+private val HOST_STRIP_GAP = 5.dp
+private val HOST_PILL_INNER_GAP = 4.dp
+private val HOST_PILL_HORIZONTAL_PADDING = 7.dp
+private val ALL_PILL_HORIZONTAL_PADDING = 9.dp
+private val HOST_PILL_ICON_SIZE = 12.dp
+private val HOST_PILL_DOT_SIZE = 5.5.dp
 
 @Immutable
 private data class HostSwitcherItem(
     val core: String,
     val label: String,
+    val hostKind: HostKind,
     val dotState: HostDotState,
     val device: PairedDevice?,
 )
@@ -80,7 +88,7 @@ fun HostSwitcher(
         modifier = modifier.fillMaxWidth().padding(bottom = SikemuxSpace.s2),
     ) {
         LazyRow(
-            horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s1h),
+            horizontalArrangement = Arrangement.spacedBy(HOST_STRIP_GAP),
             contentPadding = PaddingValues(start = SikemuxSpace.s4, end = SikemuxSpace.s2),
             modifier = Modifier.weight(1f),
         ) {
@@ -88,6 +96,7 @@ fun HostSwitcher(
                 HostSwitcherPill(
                     label = "All",
                     selected = selectedCore == null,
+                    hostKind = null,
                     statusDot = null,
                     onClick = {
                         if (selectedCore != null) haptics.hostPill()
@@ -100,6 +109,7 @@ fun HostSwitcher(
                 HostSwitcherPill(
                     label = item.label,
                     selected = selectedCore == item.core,
+                    hostKind = item.hostKind,
                     statusDot = item.dotState,
                     onClick = {
                         if (selectedCore != item.core) haptics.hostPill()
@@ -162,6 +172,7 @@ private fun buildHostSwitcherItems(
             HostSwitcherItem(
                 core = entry.core,
                 label = entry.name,
+                hostKind = entry.hostKind,
                 dotState = dotState,
                 device = entry.device,
             ),
@@ -178,6 +189,7 @@ private fun buildHostSwitcherItems(
             HostSwitcherItem(
                 core = host.key,
                 label = host.name,
+                hostKind = host.hostKind,
                 dotState = dotState,
                 device = null,
             ),
@@ -191,6 +203,7 @@ private fun buildHostSwitcherItems(
 private fun HostSwitcherPill(
     label: String,
     selected: Boolean,
+    hostKind: HostKind?,
     statusDot: HostDotState?,
     onClick: () -> Unit,
     onLongClick: (() -> Unit)?,
@@ -206,9 +219,11 @@ private fun HostSwitcherPill(
             animationSpec = SikemuxMotion.tactile(reduced),
             label = "hostPillScale",
         )
+    val horizontalPadding =
+        if (hostKind != null) HOST_PILL_HORIZONTAL_PADDING else ALL_PILL_HORIZONTAL_PADDING
 
     Row(
-        horizontalArrangement = Arrangement.spacedBy(5.dp),
+        horizontalArrangement = Arrangement.spacedBy(HOST_PILL_INNER_GAP),
         verticalAlignment = Alignment.CenterVertically,
         modifier =
             Modifier
@@ -228,17 +243,11 @@ private fun HostSwitcherPill(
                     onClick = onClick,
                     onLongClick = onLongClick,
                 )
-                .padding(horizontal = 9.dp)
+                .padding(horizontal = horizontalPadding)
                 .semantics { this.selected = selected },
     ) {
-        if (statusDot != null) {
-            val dotColor =
-                when (statusDot) {
-                    HostDotState.Online -> palette.live
-                    HostDotState.Connecting -> palette.warn
-                    HostDotState.Offline -> palette.danger
-                }
-            StatusDot(color = dotColor, size = 7.dp)
+        if (hostKind != null) {
+            DeviceKindIcon(kind = hostKind, size = HOST_PILL_ICON_SIZE)
         }
         Text(
             text = label,
@@ -248,5 +257,14 @@ private fun HostSwitcherPill(
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.widthIn(max = 140.dp),
         )
+        if (statusDot != null) {
+            val dotColor =
+                when (statusDot) {
+                    HostDotState.Online -> palette.live
+                    HostDotState.Connecting -> palette.warn
+                    HostDotState.Offline -> palette.danger
+                }
+            StatusDot(color = dotColor, size = HOST_PILL_DOT_SIZE)
+        }
     }
 }

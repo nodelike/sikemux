@@ -301,9 +301,9 @@ private fun HostSheetAvatar(entry: UnifiedHostEntry) {
     val active = entry.showOnline || entry.connecting
     Box(contentAlignment = Alignment.Center, modifier = Modifier.size(32.dp)) {
         DeviceKindIcon(
-            kind = entry.device.kind,
+            kind = entry.hostKind,
             size = 22.dp,
-            tint = if (active) palette.ink else palette.tertiary,
+            tint = if (active) hostKindTint(entry.hostKind, palette) else palette.tertiary,
         )
         Box(
             modifier =

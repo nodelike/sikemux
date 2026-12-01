@@ -278,7 +278,14 @@ private fun HomeRoute(
                 AccountHostsState(loaded = showcaseMode, accountLabel = if (showcaseMode) "Demo" else null)
             } else {
                 AccountHostsState(
-                    hosts = signedIn.hosts.hosts.map { AccountHostInfo(it.key, it.name ?: it.key.take(8)) },
+                    hosts =
+                        signedIn.hosts.hosts.map {
+                            AccountHostInfo(
+                                key = it.key,
+                                name = it.name.takeIf(String::isNotBlank) ?: it.key.take(8),
+                                platform = it.platform,
+                            )
+                        },
                     loaded = signedIn.hosts.loaded,
                     problem = signedIn.hosts.problem,
                     accountLabel = signedIn.profile.name,
