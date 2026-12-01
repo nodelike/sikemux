@@ -42,6 +42,9 @@ internal fun RenderFeedRow(
     nowMs: Long,
     onOpenChat: (core: String, agentId: String) -> Unit,
     onHoldAgent: (core: String, shown: AgentShown) -> Unit,
+    revealedCloseKey: String?,
+    onRevealCloseChange: (rowKey: String, revealed: Boolean) -> Unit,
+    onRequestCloseAgent: (CloseAgentTarget) -> Unit,
     onResumeRecent: (RecentFeedItem) -> Unit,
     onShowMoreRecent: () -> Unit,
 ) {
@@ -61,6 +64,9 @@ internal fun RenderFeedRow(
                 nowMs,
                 onOpenChat,
                 onHoldAgent,
+                revealedCloseKey,
+                onRevealCloseChange,
+                onRequestCloseAgent,
             )
         is AgentFeedRow.SnoozedHeader -> SnoozedHeaderRow(row, foldedStore)
         AgentFeedRow.RecentHeader -> SectionLabel(text = "Recent")
@@ -127,6 +133,9 @@ private fun TreeAgentFeedRow(
     nowMs: Long,
     onOpenChat: (core: String, agentId: String) -> Unit,
     onHoldAgent: (core: String, shown: AgentShown) -> Unit,
+    revealedCloseKey: String?,
+    onRevealCloseChange: (rowKey: String, revealed: Boolean) -> Unit,
+    onRequestCloseAgent: (CloseAgentTarget) -> Unit,
 ) {
     val placed = row.placed
     val entry = placed.item
@@ -135,54 +144,63 @@ private fun TreeAgentFeedRow(
     val teamNeedsYou = hasFold && !foldOpen && entry.id in needingAbove
     val leadName = placed.leadApart?.let(names::get)
     val toggleFold: (() -> Unit)? = if (hasFold) ({ foldedStore.toggle(teamFoldKey(entry.id)) }) else null
+    val closeTarget = resolveCloseAgentTarget(rowKey = row.key, entry = entry, hub = hub)
 
     val faceMotion = entry.host.view?.faceStyle?.motion ?: true
-    Box(modifier = if (entry.host.stale) Modifier.alpha(0.6f) else Modifier) {
-        TreeLines(depth = placed.depth, lines = placed.lines, open = placed.open) {
-            when {
-                entry.worker != null -> {
-                    WorkerAgentRow(
-                        worker = entry.worker,
-                        nowMs = nowMs,
-                        paired = hub.device(entry.worker.hostId) != null,
-                        showHostTag = hostCount > 1,
-                        onOpenChat = onOpenChat,
-                        leadName = leadName,
-                        projectTag = row.projectTag,
-                        foldCount = if (hasFold) placed.below else null,
-                        foldOpen = foldOpen,
-                        onToggleFold = toggleFold,
-                        faceMotion = faceMotion,
-                    )
-                }
-                entry.agent != null && entry.agent.session == null -> {
-                    ChatAgentRow(
-                        shown = entry.agent,
-                        nowMs = nowMs,
-                        onOpen = { onOpenChat(entry.host.core, entry.agent.agentId) },
-                        onHold = if (entry.host.full) ({ onHoldAgent(entry.host.core, entry.agent) }) else null,
-                        leadName = leadName,
-                        projectTag = row.projectTag,
-                        foldCount = if (hasFold) placed.below else null,
-                        foldOpen = foldOpen,
-                        onToggleFold = toggleFold,
-                        teamNeedsYou = teamNeedsYou,
-                        faceMotion = faceMotion,
-                    )
-                }
-                entry.agent != null -> {
-                    TerminalAgentRow(
-                        shown = entry.agent,
-                        nowMs = nowMs,
-                        onHold = if (entry.host.full) ({ onHoldAgent(entry.host.core, entry.agent) }) else null,
-                        leadName = leadName,
-                        projectTag = row.projectTag,
-                        foldCount = if (hasFold) placed.below else null,
-                        foldOpen = foldOpen,
-                        onToggleFold = toggleFold,
-                        teamNeedsYou = teamNeedsYou,
-                        faceMotion = faceMotion,
-                    )
+    SwipeToCloseAgentRow(
+        rowKey = row.key,
+        enabled = closeTarget != null,
+        revealed = revealedCloseKey == row.key,
+        onRevealChange = { revealed -> onRevealCloseChange(row.key, revealed) },
+        onRequestClose = { closeTarget?.let(onRequestCloseAgent) },
+    ) {
+        Box(modifier = if (entry.host.stale) Modifier.alpha(0.6f) else Modifier) {
+            TreeLines(depth = placed.depth, lines = placed.lines, open = placed.open) {
+                when {
+                    entry.worker != null -> {
+                        WorkerAgentRow(
+                            worker = entry.worker,
+                            nowMs = nowMs,
+                            paired = hub.device(entry.worker.hostId) != null,
+                            showHostTag = hostCount > 1,
+                            onOpenChat = onOpenChat,
+                            leadName = leadName,
+                            projectTag = row.projectTag,
+                            foldCount = if (hasFold) placed.below else null,
+                            foldOpen = foldOpen,
+                            onToggleFold = toggleFold,
+                            faceMotion = faceMotion,
+                        )
+                    }
+                    entry.agent != null && entry.agent.session == null -> {
+                        ChatAgentRow(
+                            shown = entry.agent,
+                            nowMs = nowMs,
+                            onOpen = { onOpenChat(entry.host.core, entry.agent.agentId) },
+                            onHold = if (entry.host.full) ({ onHoldAgent(entry.host.core, entry.agent) }) else null,
+                            leadName = leadName,
+                            projectTag = row.projectTag,
+                            foldCount = if (hasFold) placed.below else null,
+                            foldOpen = foldOpen,
+                            onToggleFold = toggleFold,
+                            teamNeedsYou = teamNeedsYou,
+                            faceMotion = faceMotion,
+                        )
+                    }
+                    entry.agent != null -> {
+                        TerminalAgentRow(
+                            shown = entry.agent,
+                            nowMs = nowMs,
+                            onHold = if (entry.host.full) ({ onHoldAgent(entry.host.core, entry.agent) }) else null,
+                            leadName = leadName,
+                            projectTag = row.projectTag,
+                            foldCount = if (hasFold) placed.below else null,
+                            foldOpen = foldOpen,
+                            onToggleFold = toggleFold,
+                            teamNeedsYou = teamNeedsYou,
+                            faceMotion = faceMotion,
+                        )
+                    }
                 }
             }
         }

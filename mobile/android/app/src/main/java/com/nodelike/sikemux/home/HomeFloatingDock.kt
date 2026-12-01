@@ -98,6 +98,7 @@ internal fun HomeTabDeck(
             HorizontalPager(
                 state = pagerState,
                 beyondViewportPageCount = HomeTab.entries.size - 1,
+                userScrollEnabled = false,
                 modifier = Modifier.fillMaxSize(),
             ) { page ->
                 val pageActive = parentActive && (pagerState.currentPage == page || pagerState.isScrollInProgress)

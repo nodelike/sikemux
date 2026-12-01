@@ -52,45 +52,36 @@ struct HomeTabDeck<Agents: View, Calls: View, Artifacts: View>: View {
     @ViewBuilder let calls: (_ active: Bool) -> Calls
     @ViewBuilder let artifacts: (_ active: Bool) -> Artifacts
 
-    @State private var scrollTab: HomeDockTab?
     @State private var progress: CGFloat = 0
     @State private var keyboardVisible = false
-    @State private var programmaticTarget: HomeDockTab?
 
     var body: some View {
         let activeDockTab = HomeDockTab(route: tab)
 
         ZStack(alignment: .bottom) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 0) {
-                    agents(activeDockTab == .agents)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                        .containerRelativeFrame(.horizontal)
-                        .onGeometryChange(for: CGFloat.self) { proxy in
-                            let width = proxy.size.width
-                            guard width > 0 else { return 0 }
-                            return -proxy.frame(in: .named("home-dock-pager")).minX / width
-                        } action: { next in
-                            progress = min(max(next, 0), CGFloat(HomeDockTab.allCases.count - 1))
-                        }
-                        .id(HomeDockTab.agents)
+            ZStack {
+                agents(activeDockTab == .agents)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                    .opacity(activeDockTab == .agents ? 1 : 0)
+                    .allowsHitTesting(activeDockTab == .agents)
+                    .accessibilityHidden(activeDockTab != .agents)
+                    .zIndex(activeDockTab == .agents ? 1 : 0)
 
-                    calls(activeDockTab == .calls)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                        .containerRelativeFrame(.horizontal)
-                        .id(HomeDockTab.calls)
+                calls(activeDockTab == .calls)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                    .opacity(activeDockTab == .calls ? 1 : 0)
+                    .allowsHitTesting(activeDockTab == .calls)
+                    .accessibilityHidden(activeDockTab != .calls)
+                    .zIndex(activeDockTab == .calls ? 1 : 0)
 
-                    artifacts(activeDockTab == .artifacts)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                        .containerRelativeFrame(.horizontal)
-                        .id(HomeDockTab.artifacts)
-                }
-                .scrollTargetLayout()
+                artifacts(activeDockTab == .artifacts)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                    .opacity(activeDockTab == .artifacts ? 1 : 0)
+                    .allowsHitTesting(activeDockTab == .artifacts)
+                    .accessibilityHidden(activeDockTab != .artifacts)
+                    .zIndex(activeDockTab == .artifacts ? 1 : 0)
             }
-            .coordinateSpace(.named("home-dock-pager"))
-            .scrollTargetBehavior(.paging)
-            .scrollPosition(id: $scrollTab)
-            .scrollDismissesKeyboard(.interactively)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             HomeFloatingDock(
                 progress: progress,
@@ -106,31 +97,14 @@ struct HomeTabDeck<Agents: View, Calls: View, Artifacts: View>: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onAppear {
-            let initial = HomeDockTab(route: tab)
-            if scrollTab != initial {
-                scrollTab = initial
-                progress = CGFloat(initial.rawValue)
-            }
+            progress = CGFloat(HomeDockTab(route: tab).rawValue)
         }
         .onChange(of: tab) { _, next in
             let target = HomeDockTab(route: next)
-            if scrollTab != target {
-                programmaticTarget = target
-                withAnimation(still ? nil : .snappy(duration: 0.28, extraBounce: 0)) {
-                    scrollTab = target
-                }
+            withAnimation(still ? nil : .snappy(duration: 0.28, extraBounce: 0)) {
+                progress = CGFloat(target.rawValue)
             }
-        }
-        .onChange(of: scrollTab) { _, next in
-            guard let next else { return }
-            if programmaticTarget == next {
-                programmaticTarget = nil
-            } else {
-                programmaticTarget = nil
-                if next.routeTab != tab { Haptics.select() }
-            }
-            if tab != next.routeTab { tab = next.routeTab }
-            if keyboardVisible && next != .artifacts { Keyboard.dismiss() }
+            if keyboardVisible && target != .artifacts { Keyboard.dismiss() }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
             withAnimation(still ? nil : .easeOut(duration: 0.2)) {
@@ -147,11 +121,7 @@ struct HomeTabDeck<Agents: View, Calls: View, Artifacts: View>: View {
     private func selectDockTab(_ next: HomeDockTab) {
         if next.routeTab != tab { Haptics.select() }
         if keyboardVisible { Keyboard.dismiss() }
-        programmaticTarget = next
         tab = next.routeTab
-        withAnimation(still ? nil : .snappy(duration: 0.28, extraBounce: 0)) {
-            scrollTab = next
-        }
     }
 }
 

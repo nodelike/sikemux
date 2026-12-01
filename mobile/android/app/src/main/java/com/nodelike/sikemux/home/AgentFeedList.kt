@@ -58,6 +58,13 @@ internal fun AgentFeedList(
     var resumingKey by remember { mutableStateOf<String?>(null) }
     var resumeNote by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
     var snoozing by remember { mutableStateOf<Pair<String, AgentShown>?>(null) }
+    var swipeClose by remember { mutableStateOf(SwipeCloseCoordinatorState()) }
+
+    LaunchedEffect(listState.isScrollInProgress) {
+        if (listState.isScrollInProgress && swipeClose.revealedKey != null && swipeClose.confirming == null) {
+            swipeClose = swipeClose.copy(revealedKey = null)
+        }
+    }
 
     var touching by remember { mutableStateOf(false) }
     var heldOrder by remember { mutableStateOf<List<String>?>(null) }
@@ -162,6 +169,13 @@ internal fun AgentFeedList(
                         nowMs = nowMs,
                         onOpenChat = onOpenChat,
                         onHoldAgent = { core, agent -> snoozing = core to agent },
+                        revealedCloseKey = swipeClose.revealedKey,
+                        onRevealCloseChange = { key, revealed ->
+                            swipeClose = swipeClose.onRevealChange(key, revealed)
+                        },
+                        onRequestCloseAgent = { target ->
+                            swipeClose = swipeClose.onRequestConfirm(target)
+                        },
                         onResumeRecent = ::resumeRecent,
                         onShowMoreRecent = { showAllRecent = true },
                     )
@@ -178,6 +192,25 @@ internal fun AgentFeedList(
             hub = hub,
             toast = toast,
             onDismiss = { snoozing = null },
+        )
+    }
+
+    val closingTarget = swipeClose.confirming
+    if (closingTarget != null) {
+        CloseAgentConfirmSheet(
+            target = closingTarget,
+            onDismiss = { swipeClose = swipeClose.onCancelConfirm() },
+            onConfirm = {
+                haptics.askDeny()
+                swipeClose = swipeClose.onCommitClose()
+                performCloseAgent(
+                    scope = scope,
+                    hub = hub,
+                    toast = toast,
+                    target = closingTarget,
+                    onErrorHaptic = haptics::errorReject,
+                )
+            },
         )
     }
 }

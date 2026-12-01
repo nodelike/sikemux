@@ -9,9 +9,13 @@ struct DeviceAgents: View {
     let scope: ProjectInfo?
     let provider: String?
     let full: Bool
+    let stale: Bool
     let hostName: String
     /// Opens an agent's snooze sheet; absent for a phone that can only watch.
     let onHold: ((String) -> Void)?
+    let revealedCloseKey: String?
+    let onRevealCloseChange: (String, Bool) -> Void
+    let onRequestClose: (CloseAgentTarget) -> Void
 
     @Environment(\.accessibilityReduceMotion) private var still
     /// The projects' order while a finger is on the list, so a tap never lands on a row that moved under it.
@@ -285,23 +289,45 @@ struct DeviceAgents: View {
         let fold = folds && placed.below > 0 ? placed.below : nil
         let shutNeedsYou = fold != nil && Folded.shared.teams.contains(item.id) && needingAbove.contains(item.id)
         let projectTag: String? = showProject && placed.depth == 0 ? item.projectName : nil
-        Group {
+        let rowKey = "\(core):\(item.id)"
+        let closeTarget: CloseAgentTarget? =
             if let worker = item.worker {
-                WorkerRow(worker: worker, now: now, lead: lead, projectTag: projectTag, fold: fold)
+                CloseAgentTarget.forWorker(rowKey: rowKey, displayCore: core, worker: worker)
             } else if let agent = item.agent {
-                let onHold = onHold.map { hold in { hold(agent.agentId) } }
-                if agent.session == nil {
-                    ChatRow(
-                        core: core, shown: agent, now: now, onHold: onHold, lead: lead, projectTag: projectTag,
-                        fold: fold, teamNeedsYou: shutNeedsYou)
-                } else {
-                    TerminalAgentRow(
-                        shown: agent, now: now, onHold: onHold, lead: lead,
-                        projectTag: projectTag, fold: fold, teamNeedsYou: shutNeedsYou)
-                }
+                CloseAgentTarget.forAgent(
+                    rowKey: rowKey, core: core, hostName: hostName, full: full, stale: stale, agent: agent)
+            } else {
+                nil
             }
-        }
-        .modifier(TreeLines(depth: placed.depth, lines: placed.lines, open: placed.open))
+
+        SwipeToCloseRow(
+            rowKey: rowKey,
+            enabled: closeTarget != nil,
+            revealed: revealedCloseKey == rowKey,
+            onRevealChange: { isRevealed in onRevealCloseChange(rowKey, isRevealed) },
+            onRequestClose: {
+                guard let closeTarget else { return }
+                onRequestClose(closeTarget)
+            },
+            content: {
+                Group {
+                    if let worker = item.worker {
+                        WorkerRow(worker: worker, now: now, lead: lead, projectTag: projectTag, fold: fold)
+                    } else if let agent = item.agent {
+                        let onHold = onHold.map { hold in { hold(agent.agentId) } }
+                        if agent.session == nil {
+                            ChatRow(
+                                core: core, shown: agent, now: now, onHold: onHold, lead: lead, projectTag: projectTag,
+                                fold: fold, teamNeedsYou: shutNeedsYou)
+                        } else {
+                            TerminalAgentRow(
+                                shown: agent, now: now, onHold: onHold, lead: lead,
+                                projectTag: projectTag, fold: fold, teamNeedsYou: shutNeedsYou)
+                        }
+                    }
+                }
+                .modifier(TreeLines(depth: placed.depth, lines: placed.lines, open: placed.open))
+            })
     }
 }
 

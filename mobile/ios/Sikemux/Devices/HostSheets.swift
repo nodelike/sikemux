@@ -235,10 +235,11 @@ extension ProjectSheet where Tail == EmptyView {
     }
 }
 
-/// What was just snoozed or settled from this phone, with how to take it back.
+/// What was just acted on from this phone, with an optional undo action or failure tone.
 struct AwayNote {
     let text: String
-    let undo: () -> Void
+    var failed = false
+    var undo: (() -> Void)?
 
     @MainActor static let shown = Offer<AwayNote>()
 }
@@ -250,23 +251,28 @@ struct AwayNoteView: View {
     var body: some View {
         if let said = note.current {
             HStack(spacing: 8) {
-                Text(said.text).font(Theme.ui(13.5, .medium)).foregroundStyle(palette.ink)
-                Button {
-                    Haptics.tap()
-                    said.undo()
-                    note.clear()
-                } label: {
-                    Text("Undo")
-                        .font(Theme.ui(13.5, .semibold))
-                        .foregroundStyle(palette.ink)
-                        .padding(.horizontal, 10)
-                        .frame(height: 28)
-                        .contentShape(Rectangle())
+                Text(said.text)
+                    .font(Theme.ui(13.5, .medium))
+                    .foregroundStyle(said.failed ? palette.danger : palette.ink)
+                    .lineLimit(1)
+                if let undo = said.undo {
+                    Button {
+                        Haptics.tap()
+                        undo()
+                        note.clear()
+                    } label: {
+                        Text("Undo")
+                            .font(Theme.ui(13.5, .semibold))
+                            .foregroundStyle(palette.ink)
+                            .padding(.horizontal, 10)
+                            .frame(height: 28)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(RowPressStyle())
                 }
-                .buttonStyle(RowPressStyle())
             }
             .padding(.leading, 12)
-            .padding(.trailing, 4)
+            .padding(.trailing, said.undo == nil ? 12 : 4)
             .frame(height: 36)
             .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(palette.raised))
             .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(palette.border, lineWidth: 1))

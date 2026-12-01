@@ -76,6 +76,8 @@ struct DeviceBody: View {
     @State private var followedLink = false
     @State private var filter: String?
     @State private var held: String?
+    @State private var revealedCloseKey: String?
+    @State private var closingTarget: CloseAgentTarget?
 
     var body: some View {
         let live = hub.live(core)
@@ -185,8 +187,21 @@ struct DeviceBody: View {
                         DeviceAgents(
                             core: core, view: view, scope: scope, provider: provider,
                             full: device?.access == .full,
+                            stale: !showOnline,
                             hostName: hostName,
-                            onHold: device?.access == .full ? { held = $0 } : nil
+                            onHold: device?.access == .full ? { held = $0 } : nil,
+                            revealedCloseKey: revealedCloseKey,
+                            onRevealCloseChange: { key, isRevealed in
+                                if isRevealed {
+                                    revealedCloseKey = key
+                                } else if revealedCloseKey == key {
+                                    revealedCloseKey = nil
+                                }
+                            },
+                            onRequestClose: { target in
+                                revealedCloseKey = target.rowKey
+                                closingTarget = target
+                            }
                         )
                         .padding(.horizontal, 16)
                     }
@@ -219,6 +234,31 @@ struct DeviceBody: View {
         .sheet(shown: Binding(get: { held != nil }, set: { if !$0 { held = nil } })) {
             if let shown = view.inbox.agents.first(where: { $0.agentId == held }) {
                 AwaySheet(core: core, shown: shown) { held = nil }
+            }
+        }
+        .sheet(
+            shown: Binding(
+                get: { closingTarget != nil },
+                set: {
+                    if !$0 {
+                        closingTarget = nil
+                        revealedCloseKey = nil
+                    }
+                })
+        ) {
+            if let target = closingTarget {
+                CloseAgentConfirmSheet(
+                    target: target,
+                    onCancel: {
+                        closingTarget = nil
+                        revealedCloseKey = nil
+                    },
+                    onConfirm: {
+                        Haptics.tap()
+                        closingTarget = nil
+                        revealedCloseKey = nil
+                        CloseAgentAction.perform(target)
+                    })
             }
         }
         .sheet(shown: $picking, tall: view.workspace.projects.count > 6, scrolls: false) {

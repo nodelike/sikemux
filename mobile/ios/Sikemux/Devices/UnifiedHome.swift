@@ -74,6 +74,8 @@ struct UnifiedHome: View {
     @State private var resuming: String?
     @State private var resumeNote: (text: String, failed: Bool)?
     @State private var snoozing: (core: String, agentId: String)?
+    @State private var revealedCloseKey: String?
+    @State private var closingTarget: CloseAgentTarget?
     @State private var held: [String]?
     private static let recentShown = 10
 
@@ -116,6 +118,31 @@ struct UnifiedHome: View {
                 })
             {
                 AwaySheet(core: target.core, shown: shown) { snoozing = nil }
+            }
+        }
+        .sheet(
+            shown: Binding(
+                get: { closingTarget != nil },
+                set: {
+                    if !$0 {
+                        closingTarget = nil
+                        revealedCloseKey = nil
+                    }
+                })
+        ) {
+            if let target = closingTarget {
+                CloseAgentConfirmSheet(
+                    target: target,
+                    onCancel: {
+                        closingTarget = nil
+                        revealedCloseKey = nil
+                    },
+                    onConfirm: {
+                        Haptics.tap()
+                        closingTarget = nil
+                        revealedCloseKey = nil
+                        CloseAgentAction.perform(target)
+                    })
             }
         }
     }
@@ -319,27 +346,56 @@ struct UnifiedHome: View {
         let shutNeedsYou = fold != nil && Folded.shared.teams.contains(item.id) && needingAbove.contains(item.id)
         let projectTag: String? = showProject && placed.depth == 0 ? item.projectName : nil
         let onHold: (() -> Void)? = item.host.full ? { snoozing = (item.host.core, item.id) } : nil
-
-        Group {
+        let rowKey = "\(item.host.core):\(item.id)"
+        let closeTarget: CloseAgentTarget? =
             if let worker = item.worker {
-                WorkerRow(worker: worker, now: now, lead: lead, projectTag: projectTag, fold: fold)
+                CloseAgentTarget.forWorker(rowKey: rowKey, displayCore: item.host.core, worker: worker)
             } else if let agent = item.agent {
-                if agent.session == nil {
-                    ChatRow(
-                        core: item.host.core, shown: agent, now: now, onHold: onHold, lead: lead,
-                        projectTag: projectTag, fold: fold, teamNeedsYou: shutNeedsYou)
-                } else {
-                    TerminalAgentRow(
-                        shown: agent, now: now,
-                        onHold: onHold, lead: lead, projectTag: projectTag,
-                        fold: fold, teamNeedsYou: shutNeedsYou)
-                }
+                CloseAgentTarget.forAgent(
+                    rowKey: rowKey, core: item.host.core, hostName: item.host.name,
+                    full: item.host.full, stale: item.host.stale, agent: agent)
+            } else {
+                nil
             }
-        }
-        .modifier(TreeLines(depth: placed.depth, lines: placed.lines, open: placed.open))
-        .opacity(item.host.stale ? 0.55 : 1)
-        .environment(\.faces, facesByCore[item.host.core] ?? nil)
-        .environment(\.crew, crewByCore[item.host.core] ?? nil)
+
+        SwipeToCloseRow(
+            rowKey: rowKey,
+            enabled: closeTarget != nil,
+            revealed: revealedCloseKey == rowKey,
+            onRevealChange: { isRevealed in
+                if isRevealed {
+                    revealedCloseKey = rowKey
+                } else if revealedCloseKey == rowKey {
+                    revealedCloseKey = nil
+                }
+            },
+            onRequestClose: {
+                guard let closeTarget else { return }
+                revealedCloseKey = closeTarget.rowKey
+                closingTarget = closeTarget
+            },
+            content: {
+                Group {
+                    if let worker = item.worker {
+                        WorkerRow(worker: worker, now: now, lead: lead, projectTag: projectTag, fold: fold)
+                    } else if let agent = item.agent {
+                        if agent.session == nil {
+                            ChatRow(
+                                core: item.host.core, shown: agent, now: now, onHold: onHold, lead: lead,
+                                projectTag: projectTag, fold: fold, teamNeedsYou: shutNeedsYou)
+                        } else {
+                            TerminalAgentRow(
+                                shown: agent, now: now,
+                                onHold: onHold, lead: lead, projectTag: projectTag,
+                                fold: fold, teamNeedsYou: shutNeedsYou)
+                        }
+                    }
+                }
+                .modifier(TreeLines(depth: placed.depth, lines: placed.lines, open: placed.open))
+                .opacity(item.host.stale ? 0.55 : 1)
+                .environment(\.faces, facesByCore[item.host.core] ?? nil)
+                .environment(\.crew, crewByCore[item.host.core] ?? nil)
+            })
     }
 
     private func buildHosts() -> [HostData] {
