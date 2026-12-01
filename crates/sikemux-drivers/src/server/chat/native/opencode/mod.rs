@@ -19,7 +19,7 @@ use crate::launch::PermissionMode;
 use crate::server::chat::prompt::command_parts;
 use crate::sessions::for_agent::context_text;
 use crate::sessions::opencode_server::{
-    new_password, ready_url, Client, Refused, PASSWORD_ENV, READY_WAIT, SERVE_ARGS,
+    new_password, ready_url, start_gate, Client, Refused, PASSWORD_ENV, READY_WAIT, SERVE_ARGS,
 };
 use sikemux_wire::protocol::ChatLaunch;
 
@@ -530,12 +530,14 @@ impl Backend for Opencode {
         sink: Sink,
     ) -> Result<(Self, Opened), String> {
         let password = new_password();
+        let gate = start_gate().await;
         let (process, _writer, mut lines) = Process::spawn(
             launch,
             SERVE_ARGS.map(str::to_owned),
             [(PASSWORD_ENV.to_owned(), password.clone())],
         )?;
         let url = ready(&process, &mut lines).await?;
+        drop(gate);
         let failed = |error: String| process.start_error(error);
         let client = Client::new(url, password, &launch.cwd);
         let (catalog, (), commands) = tokio::try_join!(

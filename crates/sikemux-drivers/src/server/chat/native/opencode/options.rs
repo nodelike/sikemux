@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::acp::pickers;
-use crate::sessions::opencode_server::{Client, Server};
+use crate::sessions::opencode_server::{start_gate, Client, Server};
 
 const PLUGIN_WAIT: Duration = Duration::from_secs(10);
 const PLUGIN_POLL: Duration = Duration::from_millis(50);
@@ -266,9 +266,11 @@ pub async fn read_options(
     model: Option<&str>,
     effort: Option<&str>,
 ) -> Result<Value, String> {
-    let server = Server::start(command, directory).await?;
+    let gate = start_gate().await;
+    let server = Server::start_with(&gate, command, directory).await?;
     let catalog = Catalog::read(&server).await;
     server.close().await;
+    drop(gate);
     let catalog = catalog?;
     let model = catalog.model(model);
     let effort = catalog.effort(&model, effort);

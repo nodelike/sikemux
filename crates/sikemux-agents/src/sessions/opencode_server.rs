@@ -13,8 +13,23 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::ChildStdin;
 use tokio::sync::mpsc;
 
-pub const READY_WAIT: Duration = Duration::from_secs(20);
+pub const READY_WAIT: Duration = Duration::from_secs(30);
 const ANSWER_WAIT: Duration = Duration::from_secs(30);
+
+static STARTUP: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+
+/// Serializes `opencode serve --stdio` startups so concurrent launches do not collide on
+/// first-run SQLite database creation and migrations.
+pub struct StartGate(#[allow(dead_code)] tokio::sync::MutexGuard<'static, ()>);
+
+pub async fn start_gate() -> StartGate {
+    StartGate(
+        STARTUP
+            .get_or_init(|| tokio::sync::Mutex::new(()))
+            .lock()
+            .await,
+    )
+}
 
 /// The arguments that start a server for one owner, which leaves once its input closes.
 pub const SERVE_ARGS: [&str; 4] = ["serve", "--stdio", "--port", "0"];
@@ -283,7 +298,17 @@ impl std::ops::Deref for Server {
 
 impl Server {
     /// Starts `command` as a server for `directory` and waits until it says where it listens.
-    pub async fn start(mut command: AsyncCommand, directory: &Path) -> Result<Self, String> {
+    pub async fn start(command: AsyncCommand, directory: &Path) -> Result<Self, String> {
+        let gate = start_gate().await;
+        Self::start_with(&gate, command, directory).await
+    }
+
+    /// Starts `command` while the caller holds [`StartGate`].
+    pub async fn start_with(
+        _gate: &StartGate,
+        mut command: AsyncCommand,
+        directory: &Path,
+    ) -> Result<Self, String> {
         let password = new_password();
         command
             .args(SERVE_ARGS)
@@ -328,5 +353,79 @@ impl Server {
         {
             let _ = self.child.kill().await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fake_opencode_server(dir: &Path) -> AsyncCommand {
+        let lock = dir.join("init.lock");
+        #[cfg(unix)]
+        {
+            let script = format!(
+                "mkdir '{}' || exit 1; sleep 0.12; rmdir '{}'; printf '{{\"url\":\"http://127.0.0.1:1\"}}\\n'; cat >/dev/null",
+                lock.display(),
+                lock.display()
+            );
+            #[allow(clippy::disallowed_methods)]
+            let mut command = sikemux_process::command::Command::new("/bin/sh");
+            command.args(["-c", &script, "opencode"]);
+            sikemux_process::command::Command::into_async(command)
+        }
+        #[cfg(windows)]
+        {
+            let script_path = dir.join("fake-opencode.ps1");
+            let lock_escaped = lock.to_string_lossy().replace('\'', "''");
+            let script = format!(
+                "$lock = '{lock_escaped}'\n\
+                 New-Item -ItemType Directory -Path $lock -ErrorAction Stop | Out-Null\n\
+                 Start-Sleep -Milliseconds 120\n\
+                 Remove-Item -Path $lock -Force\n\
+                 [Console]::Out.WriteLine('{{\"url\":\"http://127.0.0.1:1\"}}')\n\
+                 [Console]::Out.Flush()\n\
+                 [void][Console]::In.ReadToEnd()\n"
+            );
+            std::fs::write(&script_path, script).unwrap();
+            #[allow(clippy::disallowed_methods)]
+            let mut command = sikemux_process::command::Command::new("powershell.exe");
+            command.args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-File",
+                &script_path.to_string_lossy(),
+            ]);
+            sikemux_process::command::Command::into_async(command)
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_starts_serialize_on_startup_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let probe_dir = dir.path().to_path_buf();
+        let chat_dir = dir.path().to_path_buf();
+
+        let probe = tokio::spawn(async move {
+            let gate = start_gate().await;
+            let server = Server::start_with(&gate, fake_opencode_server(&probe_dir), &probe_dir)
+                .await
+                .expect("first cold server should start");
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            server.close().await;
+            drop(gate);
+        });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let chat = tokio::spawn(async move {
+            let server = Server::start(fake_opencode_server(&chat_dir), &chat_dir)
+                .await
+                .expect("second server should wait for gate instead of colliding");
+            server.close().await;
+        });
+
+        probe.await.unwrap();
+        chat.await.unwrap();
     }
 }
