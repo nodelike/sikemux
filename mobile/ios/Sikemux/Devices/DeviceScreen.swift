@@ -211,14 +211,6 @@ struct DeviceBody: View {
                 .opacity(showOnline ? 1 : 0.5)
                 .accessibilityHint(showOnline ? "" : "Out of date until the host answers again")
             },
-            terminals: { isTerminals in
-                deviceTabScroll(
-                    view: view, device: device, shownFacts: shownFacts, showOnline: showOnline,
-                    active: isTerminals, isArtifacts: false
-                ) {
-                    Terminals(view: view, scope: scope)
-                }
-            },
             calls: { isCalls in
                 deviceTabScroll(
                     view: view, device: device, shownFacts: shownFacts, showOnline: showOnline,

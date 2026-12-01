@@ -74,11 +74,6 @@ struct HomeTabDeck<Agents: View, Calls: View, Artifacts: View>: View {
                         }
                         .id(HomeDockTab.agents)
 
-                    terminals(activeDockTab == .terminals)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                        .containerRelativeFrame(.horizontal)
-                        .id(HomeDockTab.terminals)
-
                     calls(activeDockTab == .calls)
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                         .containerRelativeFrame(.horizontal)
