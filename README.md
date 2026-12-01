@@ -217,6 +217,10 @@ make dev     # Sikemux Dev, beside the installed app
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the layout and checks.
 
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/). See our [Code signing policy](https://sikemux.com/code-signing-policy) for build provenance, signing roles, and our [Privacy policy](https://sikemux.com/privacy).
+
 ## License
 
 [MIT](LICENSE) © nodelike. "Sikemux" and its logo are trademarks of nodelike.
