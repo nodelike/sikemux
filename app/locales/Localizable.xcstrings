@@ -108941,54 +108941,54 @@
         }
       }
     },
-    "Runs {agent}'s own installer on this computer.": {
+    "Runs {agent}'s own installer on this host.": {
       "localizations": {
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Lance l'installeur officiel de {agent} sur cet ordinateur."
+            "value": "Lance l'installeur officiel de {agent} sur cet hôte."
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Ejecuta el instalador propio de {agent} en este equipo."
+            "value": "Ejecuta el instalador propio de {agent} en este host."
           }
         },
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Führt den eigenen Installer von {agent} auf diesem Computer aus."
+            "value": "Führt den eigenen Installer von {agent} auf diesem Host aus."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "在此电脑上运行 {agent} 自带的安装程序。"
+            "value": "在此主机上运行 {agent} 自带的安装程序。"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "このコンピュータで {agent} 公式のインストーラを実行します。"
+            "value": "このホストで {agent} 公式のインストーラを実行します。"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "이 컴퓨터에서 {agent} 자체 설치 프로그램을 실행합니다."
+            "value": "이 호스트에서 {agent} 자체 설치 프로그램을 실행합니다."
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Запускает собственный установщик {agent} на этом компьютере."
+            "value": "Запускает собственный установщик {agent} на этом хосте."
           }
         },
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "Executa o próprio instalador do {agent} neste computador."
+            "value": "Executa o próprio instalador do {agent} neste host."
           }
         }
       }

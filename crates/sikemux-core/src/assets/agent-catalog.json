@@ -254,7 +254,7 @@
             "deletableChats": true,
             "efforts": [],
             "install": "curl -fsSL https://opencode.ai/v2/install | bash",
-            "installWindows": "$d=\"$env:USERPROFILE\\.opencode\\bin\"; New-Item -ItemType Directory -Force -Path $d | Out-Null; $a=if($env:PROCESSOR_ARCHITECTURE -eq 'ARM64'){'arm64'}else{'x64'}; $z=\"$env:TEMP\\opencode-$a.zip\"; irm -Uri \"https://opencode.ai/update/api/latest/cli/opencode/opencode-windows-$a.zip\" -OutFile $z; Expand-Archive -Force $z $d; Remove-Item -Force $z; $p=[Environment]::GetEnvironmentVariable('Path','User'); if(($p -split ';') -notcontains $d){[Environment]::SetEnvironmentVariable('Path',$(if($p){\"$d;$p\"}else{$d}),'User')}",
+            "installWindows": "$d=\"$env:USERPROFILE\\.opencode\\bin\"; New-Item -ItemType Directory -Force -Path $d | Out-Null; $a=if($env:PROCESSOR_ARCHITECTURE -eq 'ARM64'){'arm64'}else{'x64'}; $z=\"$env:TEMP\\opencode-$a.zip\"; Write-Host \"Downloading OpenCode ($a)...\"; irm -Uri \"https://opencode.ai/update/api/latest/cli/opencode/opencode-windows-$a.zip\" -OutFile $z; Write-Host \"Extracting OpenCode to $d...\"; Expand-Archive -Force $z $d; Remove-Item -Force $z; $p=[Environment]::GetEnvironmentVariable('Path','User'); if(($p -split ';') -notcontains $d){[Environment]::SetEnvironmentVariable('Path',$(if($p){\"$d;$p\"}else{$d}),'User')}; Write-Host \"Installed OpenCode to $d.\"",
             "login": ["auth", "login"],
             "update": ["upgrade"],
             "latest": { "npm": "@opencode/cli" },

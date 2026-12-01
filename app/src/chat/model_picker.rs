@@ -1337,10 +1337,7 @@ impl Menu {
                     .on_click(on(install)),
                 )
                 .child(sign_in::note(
-                    t!(
-                        "Runs {agent}'s own installer on this computer.",
-                        agent = label
-                    ),
+                    t!("Runs {agent}'s own installer on this host.", agent = label),
                     cx,
                 )),
             Need::Installing => screen.child(sign_in::waiting(

@@ -1137,10 +1137,7 @@ fn body(
     let (title, lede) = match sheet.install {
         true => (
             t!("Install {agent}", agent = label),
-            t!(
-                "Runs {agent}'s own installer on this computer.",
-                agent = label
-            ),
+            t!("Runs {agent}'s own installer on this host.", agent = label),
         ),
         false => (
             t!("Sign in to {agent}", agent = label),
