@@ -128,6 +128,12 @@ pub async fn identify_local(stream: &Connection) -> LocalIdentity {
             sikemux_binary: false,
         };
     };
+    if outranks_core(&credentials) || credentials.pid() == std::process::id() {
+        return LocalIdentity {
+            peer: Peer::App,
+            sikemux_binary: true,
+        };
+    }
     tokio::task::spawn_blocking(move || classify(&credentials))
         .await
         .unwrap_or(LocalIdentity {

@@ -700,10 +700,17 @@ pub(crate) fn watch(core: &Arc<Core>) -> Option<tokio::task::JoinHandle<()>> {
     let hub = core.watch_hub().clone();
     let core = Arc::downgrade(core);
     Some(tokio::spawn(async move {
-        let real = resolved(&folder);
+        let Ok(real) = tokio::task::spawn_blocking({
+            let folder = folder.clone();
+            move || resolved(&folder)
+        })
+        .await
+        else {
+            return;
+        };
         let (changed, mut changes) = tokio::sync::mpsc::unbounded_channel::<Vec<PathBuf>>();
         let concerned = real.clone();
-        let watcher = hub.subscribe(move |event| {
+        let watcher = Arc::new(hub.subscribe(move |event| {
             let paths: Vec<PathBuf> = event
                 .paths
                 .iter()
@@ -713,25 +720,38 @@ pub(crate) fn watch(core: &Arc<Core>) -> Option<tokio::task::JoinHandle<()>> {
             if !paths.is_empty() {
                 let _ = changed.send(paths);
             }
-        });
-        let mut watching = None;
-        let mut follow = |watcher: &crate::server::watch_hub::WatchHandle| {
-            let target = watch_target(&folder);
-            if watching.as_ref() != Some(&target) {
-                let watched = watcher.set_paths([(target.clone(), RecursiveMode::Recursive)]);
-                if !watched.is_empty() {
-                    watching = Some(target);
+        }));
+        let mut watching: Option<(PathBuf, RecursiveMode)> = None;
+        let sync_watch = |watcher: &Arc<crate::server::watch_hub::WatchHandle>,
+                          folder: &Path,
+                          current: Option<(PathBuf, RecursiveMode)>| {
+            let watcher = Arc::clone(watcher);
+            let folder = folder.to_path_buf();
+            tokio::task::spawn_blocking(move || {
+                let target = watch_target(&folder);
+                if current.as_ref() == Some(&target) {
+                    return current;
                 }
-            }
+                let watched = watcher.set_paths([(target.0.clone(), target.1)]);
+                if watched.is_empty() {
+                    current
+                } else {
+                    Some(target)
+                }
+            })
         };
-        follow(&watcher);
+        if let Ok(next) = sync_watch(&watcher, &folder, watching.clone()).await {
+            watching = next;
+        }
         while let Some(first) = changes.recv().await {
             tokio::time::sleep(QUIET).await;
             let mut paths = first;
             while let Ok(more) = changes.try_recv() {
                 paths.extend(more);
             }
-            follow(&watcher);
+            if let Ok(next) = sync_watch(&watcher, &folder, watching.clone()).await {
+                watching = next;
+            }
             let Some(core) = core.upgrade() else {
                 return;
             };

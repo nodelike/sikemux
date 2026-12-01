@@ -10,7 +10,7 @@ use crate::server::workspace_state::WorkspaceParts;
 pub use sikemux_calls::skill_library::{
     GlobalSkillAdded, Located, Named, NewSkill, OwnSkills, SkillsOverview, Source,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -225,16 +225,21 @@ pub fn resolved(folder: &Path) -> PathBuf {
         .join(rest)
 }
 
-/// Where to watch for a skills folder: the folder itself once it exists, or
-/// else the nearest folder above it, which shows it being made. Both are
-/// watched to any depth: on macOS a shallow watch hears nothing from below.
-pub fn watch_target(folder: &Path) -> PathBuf {
+/// Where to watch for a folder and how deeply: the folder itself recursively, or the
+/// nearest existing ancestor (recursive on macOS for FSEvents, shallow elsewhere).
+pub fn watch_target(folder: &Path) -> (PathBuf, RecursiveMode) {
     let folder = resolved(folder);
-    folder
+    let target = folder
         .ancestors()
         .find(|above| above.is_dir())
         .unwrap_or(&folder)
-        .to_path_buf()
+        .to_path_buf();
+    let mode = if target == folder || cfg!(target_os = "macos") {
+        RecursiveMode::Recursive
+    } else {
+        RecursiveMode::NonRecursive
+    };
+    (target, mode)
 }
 
 /// Whether a change at `path` can add a skill: it is inside a skills folder,
@@ -252,7 +257,10 @@ pub fn watch_global(core: &Arc<Core>) {
     let hub = core.watch_hub().clone();
     let core = Arc::downgrade(core);
     tokio::spawn(async move {
-        watch_folders(&hub, global_folders(), |skill| {
+        let Ok(folders) = tokio::task::spawn_blocking(global_folders).await else {
+            return;
+        };
+        watch_folders(&hub, folders, |skill| {
             let Some(core) = core.upgrade() else {
                 return;
             };
@@ -268,41 +276,78 @@ pub fn watch_global(core: &Arc<Core>) {
     });
 }
 
+async fn follow_watch_targets(
+    watcher: &Arc<WatchHandle>,
+    folders: &[(&'static str, PathBuf)],
+    watching: &mut HashMap<PathBuf, RecursiveMode>,
+) {
+    let paths: Vec<PathBuf> = folders.iter().map(|(_, folder)| folder.clone()).collect();
+    let current = watching.clone();
+    let watcher = Arc::clone(watcher);
+    if let Ok(Some(watched)) = tokio::task::spawn_blocking(move || {
+        let mut targets: HashMap<PathBuf, RecursiveMode> = HashMap::new();
+        for folder in paths {
+            let (target, mode) = watch_target(&folder);
+            let entry = targets.entry(target).or_insert(mode);
+            if mode == RecursiveMode::Recursive {
+                *entry = RecursiveMode::Recursive;
+            }
+        }
+        if targets == current {
+            None
+        } else {
+            Some(watcher.set_paths(targets))
+        }
+    })
+    .await
+    {
+        *watching = watched;
+    }
+}
+
 async fn watch_folders(
     hub: &Arc<WatchHub>,
     folders: Vec<(&'static str, PathBuf)>,
     mut tell: impl FnMut(GlobalSkillAdded),
 ) {
-    let mut known = HashSet::new();
-    added_skills(&folders, &mut known);
-    let real: Vec<PathBuf> = folders.iter().map(|(_, folder)| resolved(folder)).collect();
+    let Ok((mut known, real)) = tokio::task::spawn_blocking({
+        let folders = folders.clone();
+        move || {
+            let mut known = HashSet::new();
+            added_skills(&folders, &mut known);
+            let real: Vec<PathBuf> = folders.iter().map(|(_, folder)| resolved(folder)).collect();
+            (known, real)
+        }
+    })
+    .await
+    else {
+        return;
+    };
     let (changed, mut changes) = tokio::sync::mpsc::unbounded_channel::<()>();
-    let watcher = hub.subscribe(move |event| {
+    let watcher = Arc::new(hub.subscribe(move |event| {
         if event.paths.iter().any(|path| concerns(path, &real)) {
             let _ = changed.send(());
         }
-    });
-    let mut watching: HashSet<PathBuf> = HashSet::new();
-    let mut follow = |watcher: &WatchHandle| {
-        let targets: HashSet<PathBuf> = folders
-            .iter()
-            .map(|(_, folder)| watch_target(folder))
-            .collect();
-        if targets != watching {
-            let watched = watcher.set_paths(
-                targets
-                    .into_iter()
-                    .map(|target| (target, RecursiveMode::Recursive)),
-            );
-            watching = watched.into_keys().collect();
-        }
-    };
-    follow(&watcher);
+    }));
+    let mut watching: HashMap<PathBuf, RecursiveMode> = HashMap::new();
+    follow_watch_targets(&watcher, &folders, &mut watching).await;
     while changes.recv().await.is_some() {
         tokio::time::sleep(Duration::from_millis(500)).await;
         while changes.try_recv().is_ok() {}
-        follow(&watcher);
-        for added in added_skills(&folders, &mut known) {
+        follow_watch_targets(&watcher, &folders, &mut watching).await;
+        let Ok((next_known, added)) = tokio::task::spawn_blocking({
+            let folders = folders.clone();
+            move || {
+                let added = added_skills(&folders, &mut known);
+                (known, added)
+            }
+        })
+        .await
+        else {
+            return;
+        };
+        known = next_known;
+        for added in added {
             tell(added);
         }
     }
@@ -386,10 +431,18 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let real = sikemux_process::files::real_path(root.path()).unwrap();
         let skills = root.path().join(".claude/skills");
+        let ancestor_mode = if cfg!(target_os = "macos") {
+            RecursiveMode::Recursive
+        } else {
+            RecursiveMode::NonRecursive
+        };
         assert_eq!(resolved(&skills), real.join(".claude/skills"));
-        assert_eq!(watch_target(&skills), real);
+        assert_eq!(watch_target(&skills), (real.clone(), ancestor_mode));
         std::fs::create_dir_all(&skills).unwrap();
-        assert_eq!(watch_target(&skills), real.join(".claude/skills"));
+        assert_eq!(
+            watch_target(&skills),
+            (real.join(".claude/skills"), RecursiveMode::Recursive)
+        );
     }
 
     #[test]
