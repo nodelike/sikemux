@@ -7,16 +7,16 @@ import kotlin.math.roundToInt
 
 @Immutable
 data class SikemuxPalette(
-    val sunken: Color = Color(0xFF09090B),
-    val ground: Color = Color(0xFF0F0F13),
-    val raised: Color = Color(0xFF18181C),
-    val overlay: Color = Color(0xFF1E1E22),
-    val composer: Color = Color(0xFF17171B),
-    val border: Color = Color(0xFF27272B),
-    val borderStrong: Color = Color(0xFF3F3F43),
-    val rest: Color = Color(0xFF6A6A6F),
+    val sunken: Color = Color(0xFF060607),
+    val ground: Color = Color(0xFF0B0B0D),
+    val raised: Color = Color(0xFF171719),
+    val overlay: Color = Color(0xFF121214),
+    val composer: Color = Color(0xFF131316),
+    val border: Color = Color(0xFF1E1E21),
+    val borderStrong: Color = Color(0xFF333336),
+    val rest: Color = Color(0xFF47474B),
     val ink: Color = Color(0xFFE7E5EF),
-    val secondary: Color = Color(0xFFB3B2BA),
+    val secondary: Color = Color(0xFFABAAB1),
     val tertiary: Color = Color(0xFF86858C),
     val inkDim: Color = Color(0xFF8B8898),
     val inkFaint: Color = Color(0xFF736F80),
@@ -30,7 +30,7 @@ data class SikemuxPalette(
     val danger: Color = Color(0xFFFF6767),
     val cmd: Color = Color(0xFFFF6AC1),
     val host: Color = Color(0xFF9D7CEB),
-    val treeSpine: Color = Color(0xFF5F4A8A),
+    val treeSpine: Color = Color(0xFF634C94),
     val treeTick: Color = Color(0xB8A277FF),
     val gitAdded: Color = Color(0xFF81B88B),
     val gitModified: Color = Color(0xFFE2C08D),
@@ -41,7 +41,7 @@ data class SikemuxPalette(
     val toolDelete: Color = Color(0xFFC25E4B),
     val toolRun: Color = Color(0xFFD966AE),
     val toolMcp: Color = Color(0xFF6FD6B9),
-    val shaderDot: Color = Color(0xFF19191E),
+    val shaderDot: Color = Color(0xFF151517),
     val isLight: Boolean = false,
 ) {
     companion object {
