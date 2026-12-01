@@ -1,7 +1,10 @@
 package com.nodelike.sikemux.design
 
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.ui.unit.dp
+
+val LocalBottomBarClearance = compositionLocalOf { 0.dp }
 
 @Immutable
 object SikemuxRadius {

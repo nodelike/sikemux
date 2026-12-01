@@ -25,6 +25,7 @@ import com.nodelike.sikemux.core.DeviceView
 import com.nodelike.sikemux.core.ProjectInfo
 import com.nodelike.sikemux.core.SessionInfo
 import com.nodelike.sikemux.design.BrandMark
+import com.nodelike.sikemux.design.LocalBottomBarClearance
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SectionLabel
 import com.nodelike.sikemux.design.SikemuxSpace
@@ -171,10 +172,14 @@ private fun TerminalsListContent(
     hideProjectHeaders: Boolean,
     emptyText: String,
 ) {
+    val bottomClearance = LocalBottomBarClearance.current
     if (groups.isEmpty()) {
         Box(
             contentAlignment = Alignment.Center,
-            modifier = Modifier.fillMaxSize().padding(horizontal = SikemuxSpace.s6),
+            modifier =
+                Modifier
+                    .fillMaxSize()
+                    .padding(start = SikemuxSpace.s6, end = SikemuxSpace.s6, bottom = bottomClearance),
         ) {
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -201,7 +206,7 @@ private fun TerminalsListContent(
             PaddingValues(
                 start = SikemuxSpace.s4,
                 end = SikemuxSpace.s4,
-                bottom = SikemuxSpace.s6,
+                bottom = SikemuxSpace.s6 + bottomClearance,
             ),
         modifier = Modifier.fillMaxSize(),
     ) {

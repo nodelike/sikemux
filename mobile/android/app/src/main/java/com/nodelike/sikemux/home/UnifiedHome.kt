@@ -6,13 +6,12 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -29,7 +28,7 @@ import com.nodelike.sikemux.core.Hub
 import com.nodelike.sikemux.core.formatAgeShort
 import com.nodelike.sikemux.design.ActionButton
 import com.nodelike.sikemux.design.ListRow
-import com.nodelike.sikemux.design.LocalAnimationsActive
+import com.nodelike.sikemux.design.LocalBottomBarClearance
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxMotion
 import com.nodelike.sikemux.design.SikemuxSpace
@@ -116,66 +115,53 @@ fun UnifiedHome(
         }
     }
 
-    Column(modifier = modifier.fillMaxSize()) {
-        HostTabs(
-            selectedTab = HomeTab.entries[pagerState.currentPage],
-            openAsksCount = totalOpenAsks,
-            indicatorPosition = pagerState.currentPage + pagerState.currentPageOffsetFraction,
-            onSelect = ::selectTab,
-            modifier = Modifier.padding(horizontal = SikemuxSpace.s4, vertical = SikemuxSpace.s1),
-        )
-
-        val parentActive = LocalAnimationsActive.current
-        HorizontalPager(
-            state = pagerState,
-            beyondViewportPageCount = HomeTab.entries.size - 1,
-            modifier = Modifier.weight(1f).fillMaxWidth(),
-        ) { page ->
-            val pageActive = parentActive && (pagerState.currentPage == page || pagerState.isScrollInProgress)
-            CompositionLocalProvider(LocalAnimationsActive provides pageActive) {
-                when (HomeTab.entries[page]) {
-                    HomeTab.Agents ->
-                        UnifiedAgentsPage(
-                            reachState = reachState,
-                            treeResult = treeResult,
-                            hostCount = hosts.size,
-                            recentItems = recentItems,
-                            hub = hub,
-                            foldedStore = foldedStore,
-                            toast = toast,
-                            nowMs = nowMs,
-                            refreshing = refreshing,
-                            onRefresh = ::triggerRefresh,
-                            onOpenChat = { c, a -> callbacks.onOpenChat(c, a, null) },
-                            onOpenTerminals = {
-                                scope.launch { pagerState.scrollToPage(HomeTab.Terminals.ordinal) }
-                            },
-                        )
-                    HomeTab.Terminals -> {
-                        UnifiedTerminalsTab(
-                            hosts = terminalInputs,
-                            refreshing = refreshing,
-                            onRefresh = ::triggerRefresh,
-                        )
-                    }
-                    HomeTab.Asks -> {
-                        if (asksTabContent != null) {
-                            asksTabContent(hosts)
-                        } else {
-                            DefaultUnifiedAsksTab(
-                                hosts = hosts,
-                                nowMs = nowMs,
-                                onOpenAsk = callbacks.onOpenAsk,
-                            )
-                        }
-                    }
-                    HomeTab.Artifacts -> {
-                        if (artifactsTabContent != null) {
-                            artifactsTabContent(hosts)
-                        } else {
-                            HomeEmptyState(icon = PhoneIcons.Presentation, text = "No artifacts yet.")
-                        }
-                    }
+    HomeTabDeck(
+        pagerState = pagerState,
+        openAsksCount = totalOpenAsks,
+        onSelectTab = ::selectTab,
+        modifier = modifier,
+    ) { tab ->
+        when (tab) {
+            HomeTab.Agents ->
+                UnifiedAgentsPage(
+                    reachState = reachState,
+                    treeResult = treeResult,
+                    hostCount = hosts.size,
+                    recentItems = recentItems,
+                    hub = hub,
+                    foldedStore = foldedStore,
+                    toast = toast,
+                    nowMs = nowMs,
+                    refreshing = refreshing,
+                    onRefresh = ::triggerRefresh,
+                    onOpenChat = { c, a -> callbacks.onOpenChat(c, a, null) },
+                    onOpenTerminals = {
+                        scope.launch { pagerState.scrollToPage(HomeTab.Terminals.ordinal) }
+                    },
+                )
+            HomeTab.Terminals -> {
+                UnifiedTerminalsTab(
+                    hosts = terminalInputs,
+                    refreshing = refreshing,
+                    onRefresh = ::triggerRefresh,
+                )
+            }
+            HomeTab.Asks -> {
+                if (asksTabContent != null) {
+                    asksTabContent(hosts)
+                } else {
+                    DefaultUnifiedAsksTab(
+                        hosts = hosts,
+                        nowMs = nowMs,
+                        onOpenAsk = callbacks.onOpenAsk,
+                    )
+                }
+            }
+            HomeTab.Artifacts -> {
+                if (artifactsTabContent != null) {
+                    artifactsTabContent(hosts)
+                } else {
+                    HomeEmptyState(icon = PhoneIcons.Presentation, text = "No artifacts yet.")
                 }
             }
         }
@@ -302,8 +288,18 @@ private fun DefaultUnifiedAsksTab(
         HomeEmptyState(icon = PhoneIcons.Message, text = "Nothing waits on you.")
         return
     }
+    val bottomClearance = LocalBottomBarClearance.current
     Column(
-        modifier = Modifier.fillMaxSize().padding(horizontal = SikemuxSpace.s4, vertical = SikemuxSpace.s2),
+        modifier =
+            Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(
+                    start = SikemuxSpace.s4,
+                    end = SikemuxSpace.s4,
+                    top = SikemuxSpace.s2,
+                    bottom = SikemuxSpace.s6 + bottomClearance,
+                ),
     ) {
         openAll.forEach { (host, call) ->
             val project =

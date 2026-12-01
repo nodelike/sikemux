@@ -7,7 +7,10 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -34,6 +37,7 @@ import com.nodelike.sikemux.core.formatAgeShort
 import com.nodelike.sikemux.design.ActionButton
 import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.ListRow
+import com.nodelike.sikemux.design.LocalBottomBarClearance
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
@@ -153,7 +157,7 @@ internal fun UnpairedAccountHostBody(
     }
 
     if (joining != null) {
-        Box(contentAlignment = Alignment.Center, modifier = modifier.fillMaxSize()) {
+        Box(contentAlignment = Alignment.Center, modifier = modifier.fillMaxSize().navigationBarsPadding()) {
             Row(
                 horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s2h),
                 verticalAlignment = Alignment.CenterVertically,
@@ -173,7 +177,7 @@ internal fun UnpairedAccountHostBody(
         icon = PhoneIcons.Laptop,
         title = failure?.title ?: "Can't reach ${host.name}",
         body = failure?.detail ?: "It may be asleep, offline, or have remote access turned off.",
-        modifier = modifier.fillMaxSize(),
+        modifier = modifier.fillMaxSize().navigationBarsPadding(),
     ) {
         ActionButton(
             title = "Try again",
@@ -203,7 +207,19 @@ internal fun DefaultSingleHostAsksTab(
         HomeEmptyState(icon = PhoneIcons.Message, text = "Nothing waits on you.")
         return
     }
-    Column(modifier = Modifier.fillMaxSize().padding(horizontal = SikemuxSpace.s4, vertical = SikemuxSpace.s2)) {
+    val bottomClearance = LocalBottomBarClearance.current
+    Column(
+        modifier =
+            Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(
+                    start = SikemuxSpace.s4,
+                    end = SikemuxSpace.s4,
+                    top = SikemuxSpace.s2,
+                    bottom = SikemuxSpace.s6 + bottomClearance,
+                ),
+    ) {
         openCalls.forEach { call ->
             ListRow(
                 title = CallWords.title(call),

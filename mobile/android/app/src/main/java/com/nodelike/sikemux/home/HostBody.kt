@@ -4,13 +4,11 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.pager.PagerState
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -27,10 +25,8 @@ import com.nodelike.sikemux.core.problemOf
 import com.nodelike.sikemux.design.ActionButton
 import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.ButtonKind
-import com.nodelike.sikemux.design.LocalAnimationsActive
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxMotion
-import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.haptics.LocalHaptics
 import com.nodelike.sikemux.terminals.SingleHostTerminalsTab
@@ -53,12 +49,17 @@ fun HostBody(
     artifactsTabContent: (@Composable (core: String, scope: ProjectInfo?) -> Unit)? = null,
 ) {
     if (entry.status.unpaired) {
-        UnpairedHostPrompt(entry = entry, hub = hub, hostJoins = hostJoins, modifier = modifier)
+        UnpairedHostPrompt(
+            entry = entry,
+            hub = hub,
+            hostJoins = hostJoins,
+            modifier = modifier.navigationBarsPadding(),
+        )
         return
     }
     val view = entry.view
     if (view == null) {
-        HostWithoutSnapshot(entry = entry, hub = hub, modifier = modifier)
+        HostWithoutSnapshot(entry = entry, hub = hub, modifier = modifier.navigationBarsPadding())
         return
     }
     HostBodyLoaded(
@@ -196,15 +197,10 @@ private fun HostBodyLoaded(
                 pickingProject = true
             },
         )
-        HostTabs(
-            selectedTab = HomeTab.entries[pagerState.currentPage],
-            openAsksCount = openAsksCount,
-            indicatorPosition = pagerState.currentPage + pagerState.currentPageOffsetFraction,
-            onSelect = ::selectTab,
-            modifier = Modifier.padding(horizontal = SikemuxSpace.s4, vertical = SikemuxSpace.s1),
-        )
         HostBodyPager(
             pagerState = pagerState,
+            openAsksCount = openAsksCount,
+            onSelectTab = ::selectTab,
             entry = entry,
             view = view,
             projectScope = projectScope,
@@ -244,6 +240,8 @@ private fun HostBodyLoaded(
 @Composable
 private fun HostBodyPager(
     pagerState: PagerState,
+    openAsksCount: Int,
+    onSelectTab: (HomeTab) -> Unit,
     entry: UnifiedHostEntry,
     view: DeviceView,
     projectScope: ProjectInfo?,
@@ -261,55 +259,52 @@ private fun HostBodyPager(
     modifier: Modifier = Modifier,
 ) {
     val scope = rememberCoroutineScope()
-    val parentActive = LocalAnimationsActive.current
     val emptyAgents = if (projectScope != null) "No agents in ${projectScope.name}." else "No agents running."
-    HorizontalPager(
-        state = pagerState,
-        beyondViewportPageCount = HomeTab.entries.size - 1,
+    HomeTabDeck(
+        pagerState = pagerState,
+        openAsksCount = openAsksCount,
+        onSelectTab = onSelectTab,
         modifier = modifier,
-    ) { page ->
-        val pageActive = parentActive && (pagerState.currentPage == page || pagerState.isScrollInProgress)
-        CompositionLocalProvider(LocalAnimationsActive provides pageActive) {
-            when (HomeTab.entries[page]) {
-                HomeTab.Agents ->
-                    AgentFeedList(
-                        treeResult = treeResult,
-                        hostCount = 1,
-                        mixedProjects = projectScope == null,
-                        recentItems = recentItems,
-                        emptyText = emptyAgents,
-                        hub = hub,
-                        foldedStore = foldedStore,
-                        toast = toast,
-                        nowMs = nowMs,
-                        refreshing = refreshing,
-                        onRefresh = onRefresh,
-                        onOpenChat = { c, a -> callbacks.onOpenChat(c, a, null) },
-                        onOpenTerminals = { scope.launch { pagerState.scrollToPage(HomeTab.Terminals.ordinal) } },
-                    )
-                HomeTab.Terminals ->
-                    SingleHostTerminalsTab(
-                        core = entry.core,
-                        hostName = entry.name,
-                        view = view,
-                        scope = projectScope,
-                        refreshing = refreshing,
-                        onRefresh = onRefresh,
-                        stale = entry.stale,
-                    )
-                HomeTab.Asks ->
-                    if (asksTabContent != null) {
-                        asksTabContent(entry.core, projectScope)
-                    } else {
-                        DefaultSingleHostAsksTab(entry, view, projectScope, nowMs, callbacks.onOpenAsk)
-                    }
-                HomeTab.Artifacts ->
-                    if (artifactsTabContent != null) {
-                        artifactsTabContent(entry.core, projectScope)
-                    } else {
-                        HomeEmptyState(icon = PhoneIcons.Presentation, text = "No artifacts yet.")
-                    }
-            }
+    ) { tab ->
+        when (tab) {
+            HomeTab.Agents ->
+                AgentFeedList(
+                    treeResult = treeResult,
+                    hostCount = 1,
+                    mixedProjects = projectScope == null,
+                    recentItems = recentItems,
+                    emptyText = emptyAgents,
+                    hub = hub,
+                    foldedStore = foldedStore,
+                    toast = toast,
+                    nowMs = nowMs,
+                    refreshing = refreshing,
+                    onRefresh = onRefresh,
+                    onOpenChat = { c, a -> callbacks.onOpenChat(c, a, null) },
+                    onOpenTerminals = { scope.launch { pagerState.scrollToPage(HomeTab.Terminals.ordinal) } },
+                )
+            HomeTab.Terminals ->
+                SingleHostTerminalsTab(
+                    core = entry.core,
+                    hostName = entry.name,
+                    view = view,
+                    scope = projectScope,
+                    refreshing = refreshing,
+                    onRefresh = onRefresh,
+                    stale = entry.stale,
+                )
+            HomeTab.Asks ->
+                if (asksTabContent != null) {
+                    asksTabContent(entry.core, projectScope)
+                } else {
+                    DefaultSingleHostAsksTab(entry, view, projectScope, nowMs, callbacks.onOpenAsk)
+                }
+            HomeTab.Artifacts ->
+                if (artifactsTabContent != null) {
+                    artifactsTabContent(entry.core, projectScope)
+                } else {
+                    HomeEmptyState(icon = PhoneIcons.Presentation, text = "No artifacts yet.")
+                }
         }
     }
 }

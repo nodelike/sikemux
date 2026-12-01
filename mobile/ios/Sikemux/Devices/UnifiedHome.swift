@@ -69,7 +69,6 @@ struct UnifiedHome: View {
     let unpaired: [WireDevice]
 
     @State private var tab: Route.DeviceTab = .agents
-    @State private var visitedTabs: Set<Route.DeviceTab> = [.agents]
     @State private var showAllRecent = false
     @State private var resuming: String?
     @State private var resumeNote: (text: String, failed: Bool)?
@@ -83,61 +82,35 @@ struct UnifiedHome: View {
         let facesByCore = Dictionary(uniqueKeysWithValues: hosts.map { ($0.core, Faces($0.view)) })
         let crewByCore = Dictionary(uniqueKeysWithValues: hosts.map { ($0.core, Crew($0.view)) })
 
-        VStack(spacing: 0) {
-            HostTabs(tab: tab, calling: openCallsTotal) { next in
-                if next != tab { Haptics.select() }
-                visitedTabs.insert(next)
-                tab = next
-            }
-
-            MinuteClock { now in
-                ZStack(alignment: .top) {
-                    if visitedTabs.contains(.agents) || (tab != .terminals && tab != .calls && tab != .artifacts) {
-                        let isAgents = tab != .terminals && tab != .calls && tab != .artifacts
-                        tabScroll(hosts: hosts, isArtifacts: false) {
-                            agentsTab(
-                                hosts: hosts, now: now,
-                                facesByCore: facesByCore, crewByCore: crewByCore)
-                        }
-                        .opacity(isAgents ? 1 : 0)
-                        .allowsHitTesting(isAgents)
-                        .accessibilityHidden(!isAgents)
-                        .zIndex(isAgents ? 1 : 0)
+        MinuteClock { now in
+            HomeTabDeck(
+                tab: $tab,
+                openAsksCount: openCallsTotal,
+                agents: { _ in
+                    tabScroll(hosts: hosts, isArtifacts: false) {
+                        agentsTab(
+                            hosts: hosts, now: now,
+                            facesByCore: facesByCore, crewByCore: crewByCore)
                     }
-                    if visitedTabs.contains(.terminals) || tab == .terminals {
-                        let isTerminals = tab == .terminals
-                        tabScroll(hosts: hosts, isArtifacts: false) {
-                            UnifiedTerminals(hosts: hosts)
-                        }
-                        .opacity(isTerminals ? 1 : 0)
-                        .allowsHitTesting(isTerminals)
-                        .accessibilityHidden(!isTerminals)
-                        .zIndex(isTerminals ? 1 : 0)
+                },
+                terminals: { _ in
+                    tabScroll(hosts: hosts, isArtifacts: false) {
+                        UnifiedTerminals(hosts: hosts)
                     }
-                    if visitedTabs.contains(.calls) || tab == .calls {
-                        let isCalls = tab == .calls
-                        tabScroll(hosts: hosts, isArtifacts: false) {
-                            UnifiedCalls(
-                                hosts: hosts, now: now, facesByCore: facesByCore)
-                        }
-                        .opacity(isCalls ? 1 : 0)
-                        .allowsHitTesting(isCalls)
-                        .accessibilityHidden(!isCalls)
-                        .zIndex(isCalls ? 1 : 0)
+                },
+                calls: { _ in
+                    tabScroll(hosts: hosts, isArtifacts: false) {
+                        UnifiedCalls(
+                            hosts: hosts, now: now, facesByCore: facesByCore)
                     }
-                    if visitedTabs.contains(.artifacts) || tab == .artifacts {
-                        let isArtifacts = tab == .artifacts
-                        tabScroll(hosts: hosts, isArtifacts: true) {
-                            UnifiedArtifacts(
-                                hosts: hosts, now: now, active: isArtifacts)
-                        }
-                        .opacity(isArtifacts ? 1 : 0)
-                        .allowsHitTesting(isArtifacts)
-                        .accessibilityHidden(!isArtifacts)
-                        .zIndex(isArtifacts ? 1 : 0)
+                },
+                artifacts: { isArtifacts in
+                    tabScroll(hosts: hosts, isArtifacts: true) {
+                        UnifiedArtifacts(
+                            hosts: hosts, now: now, active: isArtifacts)
                     }
                 }
-            }
+            )
         }
         .sheet(shown: Binding(get: { snoozing != nil }, set: { if !$0 { snoozing = nil } })) {
             if let target = snoozing,
@@ -159,8 +132,9 @@ struct UnifiedHome: View {
                 content()
             }
             .padding(.horizontal, 16)
-            .padding(.bottom, bottomGap + 24)
+            .padding(.bottom, homeDockClearance)
         }
+        .scrollDismissesKeyboard(.interactively)
         .refreshable {
             retryAllHosts()
             if isArtifacts {
@@ -361,7 +335,7 @@ struct UnifiedHome: View {
                     TerminalAgentRow(
                         shown: agent, now: now,
                         onOpen: {
-                            visitedTabs.insert(.terminals)
+                            Haptics.select()
                             tab = .terminals
                         },
                         onHold: onHold, lead: lead, projectTag: projectTag,

@@ -3,19 +3,12 @@ package com.nodelike.sikemux.home
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxHeight
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.pager.PagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -30,14 +23,9 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.selected
-import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.nodelike.sikemux.design.AccountAvatar
 import com.nodelike.sikemux.design.BrandMark
@@ -67,9 +55,6 @@ fun rememberMinuteClockMs(): Long {
     return nowMs
 }
 
-private val TABS_OUTER_SHAPE = RoundedCornerShape(SikemuxRadius.control)
-private val TABS_ITEM_SHAPE = RoundedCornerShape(SikemuxRadius.trackItem)
-
 @Composable
 internal fun PagerTabSwipeHaptics(
     pagerState: PagerState,
@@ -85,84 +70,6 @@ internal fun PagerTabSwipeHaptics(
                     haptics.tabSwitch()
                 }
             }
-    }
-}
-
-@Composable
-fun HostTabs(
-    selectedTab: HomeTab,
-    openAsksCount: Int,
-    onSelect: (HomeTab) -> Unit,
-    modifier: Modifier = Modifier,
-    indicatorPosition: Float = selectedTab.ordinal.toFloat(),
-) {
-    val palette = SikemuxTheme.palette
-    val typography = SikemuxTheme.typography
-    val haptics = LocalHaptics.current
-    val tabCount = HomeTab.entries.size
-
-    BoxWithConstraints(
-        modifier =
-            modifier
-                .fillMaxWidth()
-                .height(38.dp)
-                .clip(TABS_OUTER_SHAPE)
-                .border(1.dp, palette.border, TABS_OUTER_SHAPE)
-                .padding(3.dp),
-    ) {
-        val segmentWidth = maxWidth / tabCount
-        val clamped = indicatorPosition.coerceIn(0f, (tabCount - 1).toFloat())
-        Box(
-            modifier =
-                Modifier
-                    .graphicsLayer { translationX = clamped * segmentWidth.toPx() }
-                    .width(segmentWidth)
-                    .fillMaxHeight()
-                    .clip(TABS_ITEM_SHAPE)
-                    .background(palette.active),
-        )
-        Row(modifier = Modifier.fillMaxSize()) {
-            HomeTab.entries.forEach { tab ->
-                val isSelected = tab == selectedTab
-
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier =
-                        Modifier
-                            .weight(1f)
-                            .fillMaxHeight()
-                            .clip(TABS_ITEM_SHAPE)
-                            .clickable(
-                                role = Role.Tab,
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null,
-                                onClick = {
-                                    if (!isSelected) haptics.tabSwitch()
-                                    onSelect(tab)
-                                },
-                            )
-                            .padding(horizontal = 4.dp)
-                            .semantics { selected = isSelected },
-                ) {
-                    Text(
-                        text = tab.label,
-                        style = typography.ui(13f, FontWeight.Medium),
-                        color = if (isSelected) palette.ink else palette.tertiary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    if (tab == HomeTab.Asks && openAsksCount > 0) {
-                        Text(
-                            text = openAsksCount.toString(),
-                            style = typography.ui(12f, FontWeight.SemiBold).copy(fontFeatureSettings = "tnum"),
-                            color = palette.warn,
-                            maxLines = 1,
-                        )
-                    }
-                }
-            }
-        }
     }
 }
 

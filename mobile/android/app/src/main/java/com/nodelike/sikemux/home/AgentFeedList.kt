@@ -22,6 +22,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import com.nodelike.sikemux.core.AgentShown
 import com.nodelike.sikemux.core.Hub
 import com.nodelike.sikemux.core.problemOf
+import com.nodelike.sikemux.design.LocalBottomBarClearance
 import com.nodelike.sikemux.design.PauseBackdropEffect
 import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.haptics.LocalHaptics
@@ -136,6 +137,7 @@ internal fun AgentFeedList(
             },
             modifier = Modifier.fillMaxSize(),
         ) {
+            val bottomClearance = LocalBottomBarClearance.current
             LazyColumn(
                 state = listState,
                 contentPadding =
@@ -143,7 +145,7 @@ internal fun AgentFeedList(
                         start = SikemuxSpace.s4,
                         end = SikemuxSpace.s4,
                         top = SikemuxSpace.s1,
-                        bottom = SikemuxSpace.s6,
+                        bottom = SikemuxSpace.s6 + bottomClearance,
                     ),
                 modifier = Modifier.fillMaxSize(),
             ) {

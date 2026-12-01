@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
@@ -37,6 +38,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.nodelike.sikemux.core.formatAgeShort
 import com.nodelike.sikemux.design.ListRow
 import com.nodelike.sikemux.design.LocalAnimationsActive
+import com.nodelike.sikemux.design.LocalBottomBarClearance
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SectionLabel
 import com.nodelike.sikemux.design.SikemuxRadius
@@ -116,7 +118,8 @@ fun ArtifactsTab(
     }
     val shelf = remember(lists, hosts, query) { artifactShelf(lists, hosts.keys, query) }
     val busy = hosts.keys.any { it in refreshing }
-    Column(modifier = modifier.fillMaxSize()) {
+    val bottomClearance = LocalBottomBarClearance.current
+    Column(modifier = modifier.fillMaxSize().imePadding()) {
         SearchField(typed) { typed = it }
         Box(modifier = Modifier.fillMaxWidth().height(2.dp)) {
             if (busy) {
@@ -128,9 +131,10 @@ fun ArtifactsTab(
             }
         }
         val empty = shelf.sections.isEmpty()
+        val emptyModifier = Modifier.weight(1f).padding(bottom = bottomClearance)
         when {
-            empty && !shelf.loaded -> Notice(ArtifactWords.LOADING_LIST, Modifier.weight(1f))
-            empty -> Notice(emptyWords(shelf, hosts, query), Modifier.weight(1f))
+            empty && !shelf.loaded -> Notice(ArtifactWords.LOADING_LIST, emptyModifier)
+            empty -> Notice(emptyWords(shelf, hosts, query), emptyModifier)
             else -> Shelf(shelf, nowMs, onOpen, Modifier.weight(1f))
         }
     }
@@ -155,12 +159,13 @@ private fun Shelf(
     onOpen: (ArtifactItem) -> Unit,
     modifier: Modifier,
 ) {
+    val bottomClearance = LocalBottomBarClearance.current
     LazyColumn(
         contentPadding =
             PaddingValues(
                 start = SikemuxSpace.s4,
                 end = SikemuxSpace.s4,
-                bottom = SikemuxSpace.s6,
+                bottom = SikemuxSpace.s6 + bottomClearance,
             ),
         modifier = modifier.fillMaxWidth(),
     ) {

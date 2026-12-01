@@ -39,6 +39,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.nodelike.sikemux.core.formatAgeShort
 import com.nodelike.sikemux.design.Hairline
 import com.nodelike.sikemux.design.LocalAnimationsActive
+import com.nodelike.sikemux.design.LocalBottomBarClearance
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxRadius
 import com.nodelike.sikemux.design.SikemuxSpace
@@ -78,10 +79,11 @@ fun CallsTab(
             nowMs = System.currentTimeMillis()
         }
     }
+    val bottomClearance = LocalBottomBarClearance.current
     Column(modifier = modifier.fillMaxSize()) {
         AwayNoteBanner(store.note, modifier = Modifier.padding(horizontal = SikemuxSpace.s4))
         if (shownAsks.isEmpty() && shownSnoozed.isEmpty() && pending.loaded) {
-            NothingWaits(Modifier.weight(1f))
+            NothingWaits(Modifier.weight(1f).padding(bottom = bottomClearance))
             return@Column
         }
         LazyColumn(
@@ -90,7 +92,7 @@ fun CallsTab(
                     start = SikemuxSpace.s4,
                     end = SikemuxSpace.s4,
                     top = SikemuxSpace.s1,
-                    bottom = SikemuxSpace.s6,
+                    bottom = SikemuxSpace.s6 + bottomClearance,
                 ),
             modifier = Modifier.weight(1f),
         ) {

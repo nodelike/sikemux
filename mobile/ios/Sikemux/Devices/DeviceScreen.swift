@@ -88,13 +88,8 @@ struct DeviceBody: View {
     private let hub = Hub.shared
 
     @State private var followedLink = false
-    @State private var visitedTabs: Set<Route.DeviceTab> = [.agents]
     @State private var filter: String?
     @State private var held: String?
-    @State private var barHeight: CGFloat = 34
-
-    /// How far rows take to fade out as they reach the tabs pinned at the top.
-    private static let fade: CGFloat = 22
 
     var body: some View {
         let live = hub.live(core)
@@ -128,18 +123,15 @@ struct DeviceBody: View {
             }
         }
         .onAppear {
-            visitedTabs.insert(tab)
             guard !followedLink else { return }
             followedLink = true
             follow(linkedTab)
         }
         .onChange(of: linkedTab) { _, next in follow(next) }
-        .onChange(of: tab) { _, next in visitedTabs.insert(next) }
     }
 
     private func follow(_ link: Route.DeviceTab?) {
         if let link, link != .recent {
-            visitedTabs.insert(link)
             tab = link
         }
     }
@@ -176,117 +168,74 @@ struct DeviceBody: View {
         let providers = Self.providers(view, scope)
         let provider = filter.flatMap { providers.contains($0) ? $0 : nil }
         let filtering = tab == .agents && providers.count > 1
-        let pinned = headHeight > 0 && scrolled >= headHeight - barHeight - Self.fade
-        let barTop = max(0, headHeight - scrolled)
         let showOnline = status.online || (status.stale && live.quietReconnect)
         let shownFacts =
             showOnline && !status.online
             ? [device?.channelLabel, HostStatus.summary(view)].compactMap { $0 }.joined(separator: " · ")
             : status.facts
 
-        ZStack(alignment: .top) {
-            ZStack(alignment: .top) {
-                if visitedTabs.contains(.agents) || (tab != .terminals && tab != .calls && tab != .artifacts) {
-                    let isAgents = tab != .terminals && tab != .calls && tab != .artifacts
-                    ScrollView(showsIndicators: false) {
-                        VStack(spacing: 0) {
-                            ProjectHead(
-                                title: Self.projectLabel(view, device: device), line: shownFacts,
-                                provider: filtering ? provider : nil,
-                                onPick: Self.pickable(view, device: device) ? { picking = true } : nil
-                            )
-                            .onGeometryChange(for: CGFloat.self) {
-                                $0.size.height
-                            } action: {
-                                headHeight = $0
-                            }
-                            .onGeometryChange(for: CGFloat.self) {
-                                $0.frame(in: .named("list")).minY
-                            } action: {
-                                if isAgents { scrolled = -$0 }
-                            }
-                            Color.clear.frame(height: barHeight)
-                            DeviceAgents(
-                                core: core, view: view, scope: scope, provider: provider,
-                                full: device?.access == .full,
-                                hostName: hostName, onTab: switchTo,
-                                onHold: device?.access == .full ? { held = $0 } : nil
-                            )
-                            .padding(.horizontal, 16)
+        HomeTabDeck(
+            tab: $tab,
+            openAsksCount: calling,
+            agents: { isAgents in
+                ScrollView(showsIndicators: false) {
+                    VStack(spacing: 0) {
+                        ProjectHead(
+                            title: Self.projectLabel(view, device: device), line: shownFacts,
+                            provider: filtering ? provider : nil,
+                            onPick: Self.pickable(view, device: device) ? { picking = true } : nil
+                        )
+                        .onGeometryChange(for: CGFloat.self) {
+                            $0.size.height
+                        } action: {
+                            headHeight = $0
                         }
-                        .padding(.bottom, bottomGap + 24)
-                    }
-                    .coordinateSpace(.named("list"))
-                    .pausesBackdrop()
-                    .opacity(showOnline ? 1 : 0.5)
-                    .accessibilityHint(showOnline ? "" : "Out of date until the host answers again")
-                    .mask {
-                        VStack(spacing: 0) {
-                            if pinned {
-                                Color.clear.frame(height: barHeight)
-                                LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom)
-                                    .frame(height: Self.fade)
-                            }
-                            Color.black
+                        .onGeometryChange(for: CGFloat.self) {
+                            $0.frame(in: .named("list")).minY
+                        } action: {
+                            if isAgents { scrolled = -$0 }
                         }
+                        DeviceAgents(
+                            core: core, view: view, scope: scope, provider: provider,
+                            full: device?.access == .full,
+                            hostName: hostName, onTab: switchTo,
+                            onHold: device?.access == .full ? { held = $0 } : nil
+                        )
+                        .padding(.horizontal, 16)
                     }
-                    .opacity(isAgents ? 1 : 0)
-                    .allowsHitTesting(isAgents)
-                    .accessibilityHidden(!isAgents)
-                    .zIndex(isAgents ? 1 : 0)
+                    .padding(.bottom, homeDockClearance)
                 }
-
-                if visitedTabs.contains(.terminals) || tab == .terminals {
-                    let isTerminals = tab == .terminals
-                    deviceTabScroll(
-                        view: view, device: device, shownFacts: shownFacts, showOnline: showOnline,
-                        pinned: pinned, active: isTerminals, isArtifacts: false
-                    ) {
-                        Terminals(view: view, scope: scope)
-                    }
-                    .opacity(isTerminals ? 1 : 0)
-                    .allowsHitTesting(isTerminals)
-                    .accessibilityHidden(!isTerminals)
-                    .zIndex(isTerminals ? 1 : 0)
+                .coordinateSpace(.named("list"))
+                .scrollDismissesKeyboard(.interactively)
+                .pausesBackdrop()
+                .opacity(showOnline ? 1 : 0.5)
+                .accessibilityHint(showOnline ? "" : "Out of date until the host answers again")
+            },
+            terminals: { isTerminals in
+                deviceTabScroll(
+                    view: view, device: device, shownFacts: shownFacts, showOnline: showOnline,
+                    active: isTerminals, isArtifacts: false
+                ) {
+                    Terminals(view: view, scope: scope)
                 }
-
-                if visitedTabs.contains(.calls) || tab == .calls {
-                    let isCalls = tab == .calls
-                    deviceTabScroll(
-                        view: view, device: device, shownFacts: shownFacts, showOnline: showOnline,
-                        pinned: pinned, active: isCalls, isArtifacts: false
-                    ) {
-                        CallsTab(core: core, view: view, scope: scope)
-                    }
-                    .opacity(isCalls ? 1 : 0)
-                    .allowsHitTesting(isCalls)
-                    .accessibilityHidden(!isCalls)
-                    .zIndex(isCalls ? 1 : 0)
+            },
+            calls: { isCalls in
+                deviceTabScroll(
+                    view: view, device: device, shownFacts: shownFacts, showOnline: showOnline,
+                    active: isCalls, isArtifacts: false
+                ) {
+                    CallsTab(core: core, view: view, scope: scope)
                 }
-
-                if visitedTabs.contains(.artifacts) || tab == .artifacts {
-                    let isArtifacts = tab == .artifacts
-                    deviceTabScroll(
-                        view: view, device: device, shownFacts: shownFacts, showOnline: showOnline,
-                        pinned: pinned, active: isArtifacts, isArtifacts: true
-                    ) {
-                        ArtifactsTab(core: core, view: view, scope: scope, active: isArtifacts)
-                    }
-                    .opacity(isArtifacts ? 1 : 0)
-                    .allowsHitTesting(isArtifacts)
-                    .accessibilityHidden(!isArtifacts)
-                    .zIndex(isArtifacts ? 1 : 0)
+            },
+            artifacts: { isArtifacts in
+                deviceTabScroll(
+                    view: view, device: device, shownFacts: shownFacts, showOnline: showOnline,
+                    active: isArtifacts, isArtifacts: true
+                ) {
+                    ArtifactsTab(core: core, view: view, scope: scope, active: isArtifacts)
                 }
             }
-
-            HostTabs(tab: tab, calling: calling, onSwitch: switchTo)
-                .onGeometryChange(for: CGFloat.self) {
-                    $0.size.height
-                } action: {
-                    barHeight = $0
-                }
-                .offset(y: barTop)
-        }
+        )
         .frame(maxHeight: .infinity)
         .sheet(shown: Binding(get: { held != nil }, set: { if !$0 { held = nil } })) {
             if let shown = view.inbox.agents.first(where: { $0.agentId == held }) {
@@ -305,7 +254,7 @@ struct DeviceBody: View {
 
     @ViewBuilder
     private func deviceTabScroll<Content: View>(
-        view: DeviceView, device: PairedDevice?, shownFacts: String, showOnline: Bool, pinned: Bool,
+        view: DeviceView, device: PairedDevice?, shownFacts: String, showOnline: Bool,
         active: Bool, isArtifacts: Bool, @ViewBuilder body: () -> Content
     ) -> some View {
         ScrollView(showsIndicators: false) {
@@ -320,13 +269,13 @@ struct DeviceBody: View {
                 } action: {
                     if active { scrolled = -$0 }
                 }
-                Color.clear.frame(height: barHeight)
                 body()
                     .padding(.horizontal, 16)
             }
-            .padding(.bottom, bottomGap + 24)
+            .padding(.bottom, homeDockClearance)
         }
         .coordinateSpace(.named("tab-list"))
+        .scrollDismissesKeyboard(.interactively)
         .refreshable {
             if isArtifacts {
                 await HostArtifacts.of(core).refresh()
@@ -335,16 +284,6 @@ struct DeviceBody: View {
         .pausesBackdrop()
         .opacity(showOnline ? 1 : 0.5)
         .accessibilityHint(showOnline ? "" : "Out of date until the host answers again")
-        .mask {
-            VStack(spacing: 0) {
-                if pinned {
-                    Color.clear.frame(height: barHeight)
-                    LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom)
-                        .frame(height: Self.fade)
-                }
-                Color.black
-            }
-        }
     }
 
     /// What the big title says: the project in view, or All projects.
@@ -359,7 +298,6 @@ struct DeviceBody: View {
 
     private func switchTo(_ next: Route.DeviceTab) {
         if next != tab { Haptics.select() }
-        visitedTabs.insert(next)
         tab = next
     }
 
@@ -520,65 +458,6 @@ private struct HostHead: View {
         .padding(.horizontal, 18)
         .padding(.top, 10)
         .padding(.bottom, 16)
-    }
-}
-
-struct HostTabs: View {
-    @Environment(\.palette) private var palette
-    let tab: Route.DeviceTab
-    let calling: Int
-    let onSwitch: (Route.DeviceTab) -> Void
-
-    var body: some View {
-        HStack(spacing: 2) {
-            segment(.agents, String(localized: "Agents"))
-            segment(.terminals, String(localized: "Terminals"))
-            segment(.calls, CallWords.calls, count: calling)
-            segment(.artifacts, ArtifactWords.artifacts)
-        }
-        .padding(3)
-        .background {
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(palette.ground)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(palette.border, lineWidth: 1))
-        }
-        .padding(.horizontal, 16)
-        .padding(.top, 2)
-        .padding(.bottom, 6)
-    }
-
-    private func segment(
-        _ which: Route.DeviceTab, _ label: String, count: Int = 0
-    ) -> some View {
-        let on = tab == which
-        return Button {
-            onSwitch(which)
-        } label: {
-            HStack(spacing: 5) {
-                Text(label)
-                    .font(Theme.ui(13, .medium))
-                    .tracking(-0.15)
-                    .foregroundStyle(on ? palette.ink : palette.tertiary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.85)
-                if count > 0 {
-                    Text("\(count)")
-                        .font(Theme.ui(12, .semibold))
-                        .monospacedDigit()
-                        .foregroundStyle(palette.warn)
-                }
-            }
-            .padding(.horizontal, 4)
-            .frame(maxWidth: .infinity, minHeight: 32)
-            .background(
-                RoundedRectangle(cornerRadius: 9, style: .continuous).fill(on ? palette.active : .clear)
-            )
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(label)
-        .accessibilityAddTraits(on ? [.isSelected, .isButton] : .isButton)
     }
 }
 
