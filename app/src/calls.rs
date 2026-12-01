@@ -576,7 +576,11 @@ impl Workbench {
             Place::This => None,
             Place::Account(host) => Some(self.host_name(host).to_string()),
         };
-        CallPlace { project, host }
+        CallPlace {
+            project,
+            host,
+            host_kind: self.host_kind_at(place),
+        }
     }
 
     /// The calls on the host at `place` that actively wait on the person and that agent `agent`'s
@@ -897,7 +901,7 @@ struct Through<'a> {
 enum TabTakeoverState {
     Waiting,
     Projected,
-    Remote(String),
+    Remote(String, sikemux_view::device::HostKind),
 }
 
 fn tab_takeover_state(
@@ -907,7 +911,10 @@ fn tab_takeover_state(
     cx: &App,
 ) -> TabTakeoverState {
     match place {
-        Place::Account(host) => TabTakeoverState::Remote(bench.host_name(host).to_string()),
+        Place::Account(host) => TabTakeoverState::Remote(
+            bench.host_name(host).to_string(),
+            bench.host_kind_by_key(host),
+        ),
         Place::This => match bench.desks.read(cx).projected_to(&tab.tab_id) {
             Some(_) => TabTakeoverState::Projected,
             None => TabTakeoverState::Waiting,
@@ -1013,14 +1020,14 @@ fn tab_tile(
             .child(div().size(px(6.)).rounded_full().bg(t.live))
             .child(t!("On your desk now"))
             .into_any_element(),
-        TabTakeoverState::Remote(host_name) => div()
+        TabTakeoverState::Remote(host_name, kind) => div()
             .flex_none()
             .flex()
             .items_center()
             .gap(px(5.))
             .text_size(theme::ui_text(11.5))
             .text_color(t.text_tertiary)
-            .child(ui::icon(Icon::Laptop, 11.).text_color(t.text_tertiary))
+            .child(ui::icon(crate::hosts::host_icon(*kind), 11.).text_color(t.text_tertiary))
             .child(t!("On {host}", host = host_name))
             .into_any_element(),
     };
@@ -1066,7 +1073,7 @@ fn tab_tile(
         )
         .children(profile.map(|name| profile_badge(name, t)))
         .child(status);
-    if matches!(state, TabTakeoverState::Remote(_)) {
+    if matches!(state, TabTakeoverState::Remote(..)) {
         return row.into_any_element();
     }
     let hover = t.surface_hover;
@@ -2697,6 +2704,7 @@ fn folded(
 struct CallPlace {
     project: String,
     host: Option<String>,
+    host_kind: sikemux_view::device::HostKind,
 }
 
 impl CallPlace {
@@ -2719,10 +2727,12 @@ impl CallPlace {
             .text_size(theme::ui_text(size))
             .text_color(Tokens::get(cx).text_tertiary)
             .child(named(crate::rail::project_glyph(size, cx), &self.project))
-            .children(
-                (self.host.as_deref())
-                    .map(|host| named(crate::rail::host_glyph(size, true, cx), host)),
-            )
+            .children((self.host.as_deref()).map(|host| {
+                named(
+                    crate::hosts::host_glyph(size, self.host_kind, true, cx),
+                    host,
+                )
+            }))
     }
 }
 

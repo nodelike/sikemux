@@ -329,10 +329,14 @@ pub(crate) fn project_glyph(size: f32, cx: &App) -> gpui_kit::Svg {
     ui::icon(Icon::Folder, size).text_color(Tokens::get(cx).live)
 }
 
-/// The laptop a host's row is marked with: a linked host's colour, else an SSH one's.
-pub(crate) fn host_glyph(size: f32, linked: bool, cx: &App) -> gpui_kit::Svg {
-    let t = Tokens::get(cx);
-    ui::icon(Icon::Laptop, size).text_color(if linked { t.host } else { t.ssh })
+/// The host icon a host's row is marked with: a linked host's colour, else an SSH one's.
+pub(crate) fn host_glyph(
+    size: f32,
+    kind: sikemux_view::device::HostKind,
+    linked: bool,
+    cx: &App,
+) -> gpui_kit::Svg {
+    crate::hosts::host_glyph(size, kind, linked, cx)
 }
 
 fn this_host(bench: &Workbench, cx: &mut Context<Workbench>) -> impl IntoElement {
@@ -345,9 +349,12 @@ fn this_host(bench: &Workbench, cx: &mut Context<Workbench>) -> impl IntoElement
     let row = Row::new("this-host", t!("This host"))
         .mark(
             16.,
-            ui::icon(Icon::Laptop, crate::theme::ROW_GLYPH)
-                .text_color(t.text_secondary)
-                .group_hover(ui::ROW, move |style| style.text_color(t.text_primary)),
+            ui::icon(
+                crate::hosts::host_icon(bench.this_host_kind()),
+                crate::theme::ROW_GLYPH,
+            )
+            .text_color(t.text_secondary)
+            .group_hover(ui::ROW, move |style| style.text_color(t.text_primary)),
         )
         .quiet()
         .chosen(
@@ -544,7 +551,17 @@ fn hosts(bench: &Workbench, cx: &mut Context<Workbench>) -> Vec<AnyElement> {
                         bench.choose_host(crate::hosts::HostChoice::Account(key.clone()), cx)
                     }))
                 })
-                .mark(16., host_glyph(crate::theme::ROW_GLYPH, linked, cx))
+                .mark(
+                    16.,
+                    host_glyph(
+                        crate::theme::ROW_GLYPH,
+                        host.id
+                            .as_deref()
+                            .map_or(host.kind, |key| bench.host_kind_by_key(key)),
+                        linked,
+                        cx,
+                    ),
+                )
                 .quiet()
                 .when_some(
                     {
@@ -940,7 +957,7 @@ fn project_tree(
     let status = rollup(bench, folded, cx);
     let copy_note = crate::copies::copy_note(bench, folded, cx);
     let clone_note = crate::copies::clone_note(bench, folded, cx);
-    let where_held = crate::copies::where_held(folded, cx);
+    let where_held = crate::copies::where_held(bench, folded, cx);
     let faces_budget = project_faces_budget(
         bench.rail_width(Rail::Side),
         status.is_some(),

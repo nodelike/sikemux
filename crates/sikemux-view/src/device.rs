@@ -47,6 +47,9 @@ pub struct DeviceView {
     /// Local project chiefs that accept stashes or shares, folded by the core.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub chief_targets: Vec<ChiefTarget>,
+    /// Whether this host is a laptop or a server/workstation.
+    #[serde(default)]
+    pub host_kind: HostKind,
 }
 
 /// A local project chief that accepts stashes or shares, folded by the core so clients do not
@@ -281,6 +284,26 @@ pub enum FoundBy {
     Said,
 }
 
+/// The shape of a host: a portable laptop or a server/workstation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HostKind {
+    Laptop,
+    #[default]
+    Server,
+}
+
+impl HostKind {
+    /// Fallback when a linked host's own kind has not been heard yet.
+    pub fn from_platform(platform: Option<&str>) -> Self {
+        if platform.is_some_and(|platform| platform.eq_ignore_ascii_case("macos")) {
+            Self::Laptop
+        } else {
+            Self::Server
+        }
+    }
+}
+
 /// The computer a core runs on, as a person would recognise it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -289,6 +312,9 @@ pub struct HostInfo {
     pub name: String,
     /// The kind of computer, such as "MacBook Pro" or "Mac mini".
     pub model: String,
+    /// Whether this host is a laptop or a server/workstation.
+    #[serde(default)]
+    pub kind: HostKind,
     /// The Sikemux release running there, such as "0.4.3-nightly.5".
     pub version: String,
     pub channel: BuildChannel,

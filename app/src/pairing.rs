@@ -495,12 +495,16 @@ pub fn overlay(
                 .items_center()
                 .gap(SPACE_3H)
                 .child(tile(match asker {
-                    Some(Asker::Host) => Icon::Laptop,
+                    Some(Asker::Host) => {
+                        crate::hosts::host_icon(sikemux_view::device::HostKind::from_platform(
+                            waiting.as_ref().map(|(_, req)| req.platform.as_str()),
+                        ))
+                    }
                     Some(Asker::App) => Icon::Terminal,
                     _ => Icon::Phone,
                 }))
                 .child(div().w(px(48.)).h(px(1.)).bg(t.border))
-                .child(tile(Icon::Laptop)),
+                .child(tile(crate::hosts::host_icon(bench.this_host_kind()))),
         )
         .child(
             div()

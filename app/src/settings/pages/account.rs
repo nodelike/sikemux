@@ -254,23 +254,14 @@ fn host_about(about: Option<&HostAbout>) -> Option<SharedString> {
 }
 
 /// A host's mark: a laptop or a server tile, with a green dot while it is reached.
-fn host_mark(about: Option<&HostAbout>, reached: bool, cx: &App) -> AnyElement {
+fn host_mark(kind: sikemux_view::device::HostKind, reached: bool, cx: &App) -> AnyElement {
     let t = Tokens::get(cx);
-    let laptop = about.is_none_or(|about| {
-        about
-            .model
-            .as_deref()
-            .is_some_and(|model| model.contains("Book"))
-    });
-    let tile = ui::mark_box(
-        28.,
-        ui::icon(if laptop { Icon::Laptop } else { Icon::Server }, 15.),
-    )
-    .rounded(theme::radius_2())
-    .bg(t.surface_raised)
-    .border(theme::border())
-    .border_color(t.border)
-    .text_color(t.text_secondary);
+    let tile = ui::mark_box(28., ui::icon(crate::hosts::host_icon(kind), 15.))
+        .rounded(theme::radius_2())
+        .bg(t.surface_raised)
+        .border(theme::border())
+        .border_color(t.border)
+        .text_color(t.text_secondary);
     div()
         .flex()
         .items_center()
@@ -337,7 +328,7 @@ fn this_host(bench: &Workbench, signed_in: bool, cx: &App) -> AnyElement {
         .when(!signed_in, |end| end.child(quiet(t!("Not linked"), cx)))
         .child(quiet(t!("This host"), cx));
     rows::row_with(
-        Some(host_mark(about, signed_in, cx)),
+        Some(host_mark(bench.this_host_kind(), signed_in, cx)),
         name,
         host_about(about),
         end.into_any_element(),
@@ -373,7 +364,7 @@ fn linked_host(
         .children(away.map(|away| quiet(away, cx)))
         .child(host_menu(key, &host.name, this));
     rows::row_with(
-        Some(host_mark(about, reached, cx)),
+        Some(host_mark(bench.host_kind_by_key(key), reached, cx)),
         host.name.clone(),
         host_about(about),
         end.into_any_element(),

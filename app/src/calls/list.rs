@@ -521,14 +521,14 @@ pub(super) fn tab_row_controls(
             })
             .into_any_element()
         }
-        TabTakeoverState::Remote(host) => div()
+        TabTakeoverState::Remote(host, kind) => div()
             .flex_none()
             .flex()
             .items_center()
             .gap(px(4.))
             .text_size(theme::ui_text(11.5))
             .text_color(t.text_tertiary)
-            .child(ui::icon(Icon::Laptop, 11.).text_color(t.text_tertiary))
+            .child(ui::icon(crate::hosts::host_icon(kind), 11.).text_color(t.text_tertiary))
             .child(t!("On {host}", host = host))
             .into_any_element(),
     };

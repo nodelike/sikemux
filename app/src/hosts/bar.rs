@@ -49,8 +49,11 @@ pub fn devices(workbench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement
             };
             let mut popup = glance(popup.max_h(px(560.)).scrollable(true), bench.clone(), cx);
             for host in hosts {
-                let (glyph, choice, picking) =
-                    (host_mark(&host.choice, &t), host.choice, bench.clone());
+                let (glyph, choice, picking) = (
+                    host_mark(&host.choice, host.kind, &t),
+                    host.choice,
+                    bench.clone(),
+                );
                 popup = popup.item(
                     ui::MenuRow::new(host.label)
                         .mark(move || mark(glyph))
@@ -85,11 +88,16 @@ pub fn devices(workbench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement
         .into_any_element()
 }
 
-fn host_mark(choice: &HostChoice, t: &Tokens) -> (Icon, Hsla) {
+fn host_mark(
+    choice: &HostChoice,
+    kind: sikemux_view::device::HostKind,
+    t: &Tokens,
+) -> (Icon, Hsla) {
+    let icon = crate::hosts::host_icon(kind);
     match choice {
-        HostChoice::This => (Icon::Laptop, t.text_primary),
-        HostChoice::Account(_) => (Icon::Laptop, t.host),
-        HostChoice::Ssh(_) => (Icon::Laptop, t.ssh),
+        HostChoice::This => (icon, t.text_primary),
+        HostChoice::Account(_) => (icon, t.host),
+        HostChoice::Ssh(_) => (icon, t.ssh),
     }
 }
 

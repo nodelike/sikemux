@@ -947,6 +947,7 @@ pub(super) fn strip(
             .and_then(|placed| placed.placed.clone().map(SharedString::from)),
         fresh,
         host,
+        host_kind: bench.host_kind_at(&place),
         hosts,
         project: folder
             .file_name()

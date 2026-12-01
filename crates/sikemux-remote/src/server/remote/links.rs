@@ -201,4 +201,19 @@ impl Remote {
             eprintln!("sikemux core: could not save when a host was last seen: {error}");
         }
     }
+
+    pub fn link_kind(&self, id: &str, kind: sikemux_view::device::HostKind) -> bool {
+        let mut inner = self.inner.locked();
+        let Some(link) = inner.stored.links.iter_mut().find(|link| link.id == id) else {
+            return false;
+        };
+        if link.kind == Some(kind) {
+            return false;
+        }
+        link.kind = Some(kind);
+        if let Err(error) = self.save(&mut inner) {
+            eprintln!("sikemux core: could not save a host's kind: {error}");
+        }
+        true
+    }
 }

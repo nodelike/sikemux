@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::WindowExt;
-use gpui_kit::{App, Context, SharedString};
+use gpui_kit::{App, Context, SharedString, Styled};
 use sikemux_agents::git::status::{GitStatus, ProjectRepo};
 use sikemux_calls::activity_log::ActivitySummary;
 use sikemux_calls::call;
@@ -24,7 +24,7 @@ use sikemux_calls::tasks::RunView;
 use sikemux_calls::tasks::TaskList;
 use sikemux_calls::tasks::TrustQuestion;
 use sikemux_plugin_api::codehost::PullList;
-use sikemux_view::device::DeviceView;
+use sikemux_view::device::{DeviceView, HostKind};
 use sikemux_view::host_stats::{AlertLevel, HostAlert, HostAlertKind};
 
 use crate::chat::Question;
@@ -274,26 +274,84 @@ impl Feeds {
 pub struct HostOption {
     pub choice: HostChoice,
     pub label: SharedString,
+    pub kind: HostKind,
+}
+
+/// The icon for a host's shape: laptop or server.
+pub fn host_icon(kind: HostKind) -> Icon {
+    match kind {
+        HostKind::Laptop => Icon::Laptop,
+        HostKind::Server => Icon::Server,
+    }
+}
+
+/// A host's icon coloured for a linked Sikemux host or a plain SSH host.
+pub fn host_glyph(size: f32, kind: HostKind, linked: bool, cx: &App) -> gpui_kit::Svg {
+    let t = crate::theme::Tokens::get(cx);
+    crate::ui::icon(host_icon(kind), size).text_color(if linked { t.host } else { t.ssh })
 }
 
 impl Workbench {
+    pub fn this_host_kind(&self) -> HostKind {
+        if let Some(view) = self.this_view() {
+            return view.host_kind;
+        }
+        if let Some(stats) = &self.feeds.this.stats {
+            return stats.about.kind;
+        }
+        HostKind::from_platform(Some(std::env::consts::OS))
+    }
+
+    pub fn host_kind_by_key(&self, key: &str) -> HostKind {
+        if let Some(feed) = self.feeds.host(key) {
+            if let Some(view) = &feed.view {
+                return view.host_kind;
+            }
+            if let Some(stats) = &feed.stats {
+                return stats.about.kind;
+            }
+        }
+        self.reads
+            .hosts
+            .iter()
+            .find(|host| host.id.as_deref() == Some(key))
+            .map_or(HostKind::Server, |host| host.kind)
+    }
+
+    pub fn host_kind_at(&self, place: &Place) -> HostKind {
+        match place {
+            Place::This => self.this_host_kind(),
+            Place::Account(key) => self.host_kind_by_key(key),
+        }
+    }
+
+    pub fn host_kind(&self, choice: &HostChoice) -> HostKind {
+        match choice {
+            HostChoice::This => self.this_host_kind(),
+            HostChoice::Account(key) => self.host_kind_by_key(key),
+            HostChoice::Ssh(_) => HostKind::Server,
+        }
+    }
+
     /// This host, then the account's hosts in the order they were linked, then the SSH hosts
     /// no account host was installed on, as the core lists them.
     pub fn host_choices(&self) -> Vec<HostOption> {
         let listed = self.reads.hosts.iter().filter_map(|host| {
-            let choice = match (&host.id, &host.ssh) {
-                (Some(key), _) => HostChoice::Account(key.clone()),
-                (None, Some(alias)) => HostChoice::Ssh(alias.clone()),
+            let (choice, kind) = match (&host.id, &host.ssh) {
+                (Some(key), _) => (HostChoice::Account(key.clone()), self.host_kind_by_key(key)),
+                (None, Some(alias)) => (HostChoice::Ssh(alias.clone()), HostKind::Server),
                 (None, None) => return None,
             };
             Some(HostOption {
                 choice,
                 label: host.name.clone().into(),
+                kind,
             })
         });
         std::iter::once(HostOption {
             choice: HostChoice::This,
             label: t!("This host").into(),
+            kind: self.this_host_kind(),
         })
         .chain(listed)
         .collect()

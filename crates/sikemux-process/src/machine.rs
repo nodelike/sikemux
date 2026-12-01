@@ -58,6 +58,11 @@ pub fn native_arch() -> &'static str {
     ARCH.get_or_init(system::native_arch)
 }
 
+pub fn is_laptop() -> bool {
+    static LAPTOP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LAPTOP.get_or_init(system::is_laptop)
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PsiAvgs {
     pub some_avg10: f32,
@@ -441,6 +446,12 @@ mod system {
         None
     }
 
+    pub(super) fn is_laptop() -> bool {
+        product_name()
+            .or_else(|| sysctl_text(c"hw.model"))
+            .is_some_and(|model| model.to_ascii_lowercase().contains("book"))
+    }
+
     pub(super) fn about() -> About {
         let chip = sysctl_text(c"machdep.cpu.brand_string")
             .map(|chip| chip.trim_start_matches("Apple ").to_owned());
@@ -601,6 +612,35 @@ mod system {
         })
     }
 
+    fn has_system_battery() -> bool {
+        let Ok(entries) = fs::read_dir("/sys/class/power_supply") else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let kind = fs::read_to_string(path.join("type")).ok();
+            if kind.as_deref().map(str::trim) != Some("Battery") {
+                continue;
+            }
+            let scope = fs::read_to_string(path.join("scope")).ok();
+            if scope.as_deref().map(str::trim) == Some("Device") {
+                continue;
+            }
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn is_laptop() -> bool {
+        // SMBIOS chassis types for portable computers (Portable, Laptop, Notebook, Hand Held,
+        // Sub Notebook, Tablet, Convertible, Detachable).
+        match read("/sys/class/dmi/id/chassis_type").and_then(|raw| raw.parse::<u32>().ok()) {
+            Some(8 | 9 | 10 | 11 | 14 | 30 | 31 | 32) => true,
+            Some(1 | 2) | None => has_system_battery(),
+            Some(_) => false,
+        }
+    }
+
     pub(super) fn about() -> About {
         let vendor = read("/sys/class/dmi/id/sys_vendor").filter(|vendor| !is_placeholder(vendor));
         let product =
@@ -660,6 +700,10 @@ mod system {
 
     pub(super) fn psi(_resource: &str) -> Option<super::PsiAvgs> {
         None
+    }
+
+    pub(super) fn is_laptop() -> bool {
+        false
     }
 
     pub(super) fn about() -> About {

@@ -155,10 +155,17 @@ impl HostPicker {
         let row = match choice {
             Choice::Has(copy) => {
                 let current = copy.place == self.here.place;
-                let glyph = ui::icon(Icon::Laptop, 12.).text_color(match copy.place {
-                    Place::This => t.text_tertiary,
-                    Place::Account(_) => t.host,
-                });
+                let kind = self
+                    .bench
+                    .upgrade()
+                    .map_or(sikemux_view::device::HostKind::Server, |bench| {
+                        bench.read(cx).host_kind_at(&copy.place)
+                    });
+                let glyph =
+                    ui::icon(crate::hosts::host_icon(kind), 12.).text_color(match copy.place {
+                        Place::This => t.text_tertiary,
+                        Place::Account(_) => t.host,
+                    });
                 row.when(copy.away, |row| row.opacity(0.45))
                     .child(glyph)
                     .child(list_picker::label(copy.host.clone(), current, cx))
@@ -207,8 +214,14 @@ impl HostPicker {
                     None => (t!("from {host}", host = self.here.host), t!("Copy")),
                 };
                 let lit = at == self.chosen;
+                let kind = self
+                    .bench
+                    .upgrade()
+                    .map_or(sikemux_view::device::HostKind::Server, |bench| {
+                        bench.read(cx).host_kind_by_key(host)
+                    });
                 row.when(!reached, |row| row.opacity(0.45))
-                    .child(ui::icon(Icon::Laptop, 12.).text_color(t.host))
+                    .child(ui::icon(crate::hosts::host_icon(kind), 12.).text_color(t.host))
                     .child(list_picker::label(name.clone(), false, cx))
                     .child(list_picker::detail(from, cx))
                     .child(match reached {

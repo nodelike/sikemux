@@ -3,7 +3,7 @@
 use gpui_kit::{Hsla, SharedString};
 use sikemux_calls::hosts::HostRow;
 use sikemux_calls::hosts::Reach as HostReach;
-use sikemux_view::device::DeviceView;
+use sikemux_view::device::{DeviceView, HostKind};
 use sikemux_view::host_stats::{
     AlertLevel, HostAlert, HostAlertKind, HostEventKind, HostMark, HostStats,
 };
@@ -79,6 +79,23 @@ impl<'a> Listed<'a> {
     pub fn mark(&self) -> HostMark {
         self.stats()
             .map_or(HostMark::Unknown, |stats| stats.about.mark)
+    }
+
+    pub fn kind(&self) -> HostKind {
+        if let Some(view) = self.view() {
+            return view.host_kind;
+        }
+        if let Some(stats) = self.stats() {
+            return stats.about.kind;
+        }
+        if let Some(row) = self.row {
+            return row.kind;
+        }
+        if self.is_this() {
+            HostKind::from_platform(Some(std::env::consts::OS))
+        } else {
+            HostKind::Server
+        }
     }
 
     /// The agents its core lists open, with those it keeps asleep or ended.
@@ -418,7 +435,7 @@ pub fn percent(thousandths: u16) -> String {
 }
 
 /// A host's logo and the colour it is drawn in.
-pub fn logo(mark: HostMark, t: &Tokens) -> (Icon, Hsla) {
+pub fn logo(mark: HostMark, kind: HostKind, t: &Tokens) -> (Icon, Hsla) {
     let hex = |value: u32| gpui_kit::rgb(value).into();
     match mark {
         HostMark::Apple => (Icon::Apple, t.text_primary),
@@ -429,6 +446,6 @@ pub fn logo(mark: HostMark, t: &Tokens) -> (Icon, Hsla) {
         HostMark::Debian => (Icon::Debian, hex(0xA81D33)),
         HostMark::Omarchy => (Icon::Omarchy, hex(0x9ECE6A)),
         HostMark::Linux => (Icon::Linux, hex(0xFCC624)),
-        HostMark::Unknown => (Icon::Laptop, t.text_secondary),
+        HostMark::Unknown => (crate::hosts::host_icon(kind), t.text_secondary),
     }
 }

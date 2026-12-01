@@ -559,7 +559,9 @@ impl Workbench {
                 rows.push(
                     Row::new(format!("{HOST}{alias}"), alias.to_owned())
                         .meta(line.clone())
-                        .mark(Mark::Icon(Icon::Laptop))
+                        .mark(Mark::Icon(crate::hosts::host_icon(
+                            sikemux_view::device::HostKind::Server,
+                        )))
                         .group(t!("SSH hosts"))
                         .also(&line),
                 );

@@ -305,7 +305,13 @@ pub fn view(
         );
     }
     if let Some(host) = host {
-        facts.push(fact(Some(Icon::Laptop), host.into_any_element()).into_any_element());
+        facts.push(
+            fact(
+                Some(crate::hosts::host_icon(bench.host_kind_at(&agent.place))),
+                host.into_any_element(),
+            )
+            .into_any_element(),
+        );
     }
     if let Some(folder) = folder {
         facts.push(

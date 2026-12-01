@@ -77,6 +77,7 @@ pub struct AsideRoom {
 pub struct Strip {
     /// The account host the chat runs on, or none for this one.
     pub host: Option<SharedString>,
+    pub host_kind: sikemux_view::device::HostKind,
     /// The picker the host opens, until the first message says where the work is.
     pub hosts: Option<ChipMenu>,
     pub project: SharedString,
@@ -760,7 +761,7 @@ fn context_line(strip: Strip, cx: &App) -> impl IntoElement {
             .gap(SPACE_1H)
             .rounded_full()
             .child(
-                ui::icon(Icon::Laptop, 12.)
+                ui::icon(crate::hosts::host_icon(strip.host_kind), 12.)
                     .flex_none()
                     .text_color(match strip.host {
                         Some(_) => t.host,

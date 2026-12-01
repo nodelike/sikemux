@@ -2050,13 +2050,17 @@ fn glyph(icon: Icon, t: &Tokens) -> AnyElement {
 
 fn about(host: &Listed, stats: &HostStats, t: &Tokens, cx: &mut Context<Workbench>) -> Div {
     let about = &stats.about;
-    let (logo, tint) = model::logo(about.mark, t);
+    let (logo, tint) = model::logo(about.mark, about.kind, t);
     let system_tint = if host.online() { tint } else { t.text_tertiary };
     let rows: Vec<(AnyElement, &str, String, bool)> = [
-        about
-            .model
-            .clone()
-            .map(|model| (glyph(Icon::Laptop, t), t!("Model"), model, false)),
+        about.model.clone().map(|model| {
+            (
+                glyph(crate::hosts::host_icon(about.kind), t),
+                t!("Model"),
+                model,
+                false,
+            )
+        }),
         Some((
             ui::icon(logo, 13.)
                 .text_color(system_tint)

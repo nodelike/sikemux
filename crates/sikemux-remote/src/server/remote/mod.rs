@@ -303,6 +303,8 @@ pub struct StoredLink {
     /// What this host calls it, which agents address it by.
     pub name: String,
     pub platform: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<sikemux_view::device::HostKind>,
     pub linked_at: u64,
     pub last_seen: Option<u64>,
     /// Where it was last reached directly, beside the relays.
@@ -380,6 +382,7 @@ impl Stored {
                 .links
                 .iter()
                 .map(|link| StoredLink {
+                    kind: None,
                     last_seen: None,
                     addresses: Vec::new(),
                     ..link.clone()
@@ -514,7 +517,10 @@ pub enum Asking {
     /// A phone or another app, and the host whose own app it is when it came through one.
     Device { via: Option<String> },
     /// A host that reached this one, from these addresses, to link with it.
-    Linking { addresses: Vec<String> },
+    Linking {
+        addresses: Vec<String>,
+        kind: Option<sikemux_view::device::HostKind>,
+    },
     /// A host the account lists, which this host would link with and share the vault's key with.
     Listed,
 }
@@ -1000,12 +1006,13 @@ impl Remote {
                 AdmittedBy::Person,
             )?,
             (Asking::Device { .. }, None) => {}
-            (Asking::Linking { addresses }, Some(_)) => self.change(|stored| {
+            (Asking::Linking { addresses, kind }, Some(_)) => self.change(|stored| {
                 stored.approve_host(&device.device_id);
                 let link = StoredLink {
                     id: device.device_id,
                     name: device.name,
                     platform: device.platform,
+                    kind,
                     linked_at: epoch_ms(),
                     last_seen: Some(epoch_ms()),
                     addresses,

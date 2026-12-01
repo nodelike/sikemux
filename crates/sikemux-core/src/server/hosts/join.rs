@@ -76,6 +76,8 @@ struct Hello {
     #[serde(default)]
     platform: String,
     #[serde(default)]
+    kind: Option<sikemux_view::device::HostKind>,
+    #[serde(default)]
     addresses: Value,
 }
 
@@ -141,6 +143,10 @@ pub(super) async fn link_with(core: &Arc<Core>, params: LinkParams) -> CoreResul
         ),
         platform => platform,
     };
+    let kind = reply
+        .get("kind")
+        .cloned()
+        .and_then(|value| serde_json::from_value(value).ok());
     let link = StoredLink {
         id: ticket.host.clone(),
         name: if name.is_empty() {
@@ -152,6 +158,7 @@ pub(super) async fn link_with(core: &Arc<Core>, params: LinkParams) -> CoreResul
             name
         },
         platform,
+        kind,
         linked_at: epoch_ms(),
         last_seen: Some(epoch_ms()),
         addresses: known,
@@ -218,7 +225,10 @@ pub(super) async fn answer(core: Arc<Core>, connection: Connection) {
         };
         // The person may answer after the other host gave up waiting; the
         // link is kept, and either host uses it the next time.
-        let asking = Asking::Linking { addresses };
+        let asking = Asking::Linking {
+            addresses,
+            kind: hello.kind,
+        };
         let asked = ask_person(&core, request, hello.ticket.account.clone(), asking);
         match answer_to(&core, asked).await {
             Answer::Allowed(_) => {}
@@ -237,6 +247,7 @@ pub(super) async fn answer(core: Arc<Core>, connection: Connection) {
             id: host.clone(),
             name: if name.is_empty() { "Host".into() } else { name },
             platform,
+            kind: hello.kind,
             linked_at: epoch_ms(),
             last_seen: Some(epoch_ms()),
             addresses,

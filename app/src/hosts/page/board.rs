@@ -381,7 +381,7 @@ pub const METERS: [HostAlertKind; 3] = [
 
 /// A host's logo on its tile, greyed while it is out of reach.
 pub fn tile(host: &Listed, size: f32, glyph: f32, t: &Tokens) -> Div {
-    let (logo, tint) = model::logo(host.mark(), t);
+    let (logo, tint) = model::logo(host.mark(), host.kind(), t);
     let online = host.online();
     div()
         .size(px(size))

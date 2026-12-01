@@ -447,10 +447,15 @@ pub fn copy_menu(
     let front = bench.front_copy(folded).cloned();
     let targets = bench.copy_targets(folded);
     let leaves = bench.rails.copy_leaves_uncommitted;
+    let kinds: Vec<sikemux_view::device::HostKind> = folded
+        .copies
+        .iter()
+        .map(|copy| bench.host_kind_at(&copy.place))
+        .collect();
     let folded = folded.clone();
     let t = Tokens::get(cx).clone();
     move |mut popup, _, cx| {
-        for copy in &folded.copies {
+        for (copy, &kind) in folded.copies.iter().zip(&kinds) {
             let (this, chosen, identity) = (this.clone(), copy.clone(), folded.identity.clone());
             let git = copy.git.as_ref();
             let hint = match (git, copy.away) {
@@ -466,10 +471,13 @@ pub fn copy_menu(
                 (true, Some(folder)) => format!("{} · {hint}", folder.to_string_lossy()),
                 _ => hint,
             };
-            let ink = t.host;
+            let ink = match copy.place {
+                Place::This => t.text_primary,
+                Place::Account(_) => t.host,
+            };
             popup = popup.item(
                 ui::MenuRow::new(copy.host.clone())
-                    .mark(move || ui::icon(Icon::Laptop, 13.).text_color(ink))
+                    .mark(move || ui::icon(crate::hosts::host_icon(kind), 13.).text_color(ink))
                     .hint(hint)
                     .item(cx)
                     .checked(front.as_ref() == Some(copy))
@@ -536,6 +544,7 @@ pub fn copy_chip(
     cx: &Context<Workbench>,
 ) -> Option<AnyElement> {
     let front = bench.front_copy(folded)?;
+    let kind = bench.host_kind_at(&front.place);
     let t = Tokens::get(cx).clone();
     let chip = gpui_kit::base::Button::new(SharedString::from(format!("{id}-button")))
         .accessibility_label(t!("Copy in front"))
@@ -549,7 +558,7 @@ pub fn copy_chip(
         .bg(t.surface_hover)
         .text_color(t.host)
         .hover(move |style| style.bg(t.surface_active))
-        .child(ui::icon(Icon::Laptop, 11.).text_color(t.host))
+        .child(ui::icon(crate::hosts::host_icon(kind), 11.).text_color(t.host))
         .child(ui::text(
             t!("on {host}", host = front.host),
             TEXT_2XS,
@@ -732,7 +741,7 @@ fn row_note(
 /// The host and how many hold `folded`, at the end of its row: the count of hosts when more than
 /// one holds it, the host's name when only another one does, else nothing. Two clones on one
 /// host count once.
-pub fn where_held(folded: &Folded, cx: &App) -> Option<(AnyElement, f32)> {
+pub fn where_held(bench: &Workbench, folded: &Folded, cx: &App) -> Option<(AnyElement, f32)> {
     let t = Tokens::get(cx);
     let mut hosts: Vec<&HostCopy> = Vec::new();
     for copy in &folded.copies {
@@ -740,11 +749,17 @@ pub fn where_held(folded: &Folded, cx: &App) -> Option<(AnyElement, f32)> {
             hosts.push(copy);
         }
     }
-    let label: SharedString = match hosts.as_slice() {
+    let (label, kind): (SharedString, sikemux_view::device::HostKind) = match hosts.as_slice() {
         [] => return None,
         [only] if only.place == Place::This => return None,
-        [only] => only.host.clone(),
-        hosts => hosts.len().to_string().into(),
+        [only] => (only.host.clone(), bench.host_kind_at(&only.place)),
+        [first, ..] => {
+            let place = bench
+                .front_copy(folded)
+                .map(|copy| &copy.place)
+                .unwrap_or(&first.place);
+            (hosts.len().to_string().into(), bench.host_kind_at(place))
+        }
     };
     let text_width = (label.chars().count() as f32 * 6.5).min(56.);
     let width = crate::theme::ROW_GLYPH + 3. + text_width;
@@ -755,7 +770,12 @@ pub fn where_held(folded: &Folded, cx: &App) -> Option<(AnyElement, f32)> {
             .items_center()
             .gap(px(3.))
             .text_color(t.host)
-            .child(crate::rail::host_glyph(crate::theme::ROW_GLYPH, true, cx))
+            .child(crate::hosts::host_glyph(
+                crate::theme::ROW_GLYPH,
+                kind,
+                true,
+                cx,
+            ))
             .child(
                 ui::text(label, TEXT_2XS, gpui_kit::FontWeight::MEDIUM)
                     .max_w(px(56.))

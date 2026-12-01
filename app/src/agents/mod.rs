@@ -1012,7 +1012,12 @@ fn recent_row(bench: &Workbench, recent: &RecentInfo, cx: &mut Context<Workbench
     };
     let elsewhere = bench.found_host(&recent.id).map(|key| {
         let said = t!("On {host}", host = bench.host_name(key));
-        host_mark(format!("host-of-{}", recent.id), said.into(), cx)
+        host_mark(
+            format!("host-of-{}", recent.id),
+            bench.host_kind_by_key(key),
+            said.into(),
+            cx,
+        )
     });
     let row = Row::new(
         SharedString::from(format!("recent-{}", recent.id)),
@@ -1958,7 +1963,12 @@ fn chief_row(
             ),
             None => t!("Runs on {host}", host = home.host_name),
         };
-        host_mark(format!("chief-home-{}", project.id), said.into(), cx)
+        host_mark(
+            format!("chief-home-{}", project.id),
+            bench.host_kind_by_key(&home.host),
+            said.into(),
+            cx,
+        )
     });
     let take_over = (project.chief_home.as_ref())
         .filter(|home| home.away_since.is_some())
@@ -2040,16 +2050,31 @@ fn host_tag(bench: &Workbench, agent: &AgentRow, cx: &App) -> Option<AnyElement>
     } else if let Some(hint) = agent.pressure_hint.as_deref() {
         said.push_str(&format!(" · {hint}"));
     }
-    Some(host_mark(format!("host-of-{}", agent.id), said.into(), cx))
+    Some(host_mark(
+        format!("host-of-{}", agent.id),
+        bench.host_kind_by_key(key),
+        said.into(),
+        cx,
+    ))
 }
 
-fn host_mark(id: String, said: SharedString, cx: &App) -> AnyElement {
+fn host_mark(
+    id: String,
+    kind: sikemux_view::device::HostKind,
+    said: SharedString,
+    cx: &App,
+) -> AnyElement {
     div()
         .id(SharedString::from(id))
         .flex_none()
         .pl(SPACE_2)
         .tooltip(ui::tooltip(said))
-        .child(crate::rail::host_glyph(crate::theme::ROW_GLYPH, true, cx))
+        .child(crate::hosts::host_glyph(
+            crate::theme::ROW_GLYPH,
+            kind,
+            true,
+            cx,
+        ))
         .into_any_element()
 }
 

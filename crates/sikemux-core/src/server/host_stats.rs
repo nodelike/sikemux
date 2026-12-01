@@ -391,6 +391,7 @@ fn about(core: &Core) -> &HostAbout {
             model: machine.model,
             system: machine.system,
             mark,
+            kind: info.kind,
             cores: machine.cores,
             memory_total: machine.memory_total,
             disk_total: sikemux_process::paths::home()

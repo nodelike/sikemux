@@ -11,13 +11,17 @@ use sikemux_process::clock::epoch_ms;
 use sikemux_process::machine;
 use sikemux_process::memory_pressure::Pressure;
 use sikemux_process::sync::Locked;
+use sikemux_view::changed::Topic;
+use sikemux_view::device::HostKind;
 use sikemux_wire::protocol::AgentStatus;
 
 use crate::agent_accounts::status::AgentStatus as AccountStatus;
 use crate::agent_accounts::usage;
+use crate::server::changed::{ChangedCore, What};
 use crate::server::chat_state::ChatParts;
 use crate::server::connection::blocking;
 use crate::server::parts::Parts;
+use crate::server::remote_state::RemoteParts;
 use crate::server::serving::ServeParts;
 use crate::server::workspace_state::WorkspaceParts;
 
@@ -113,6 +117,8 @@ pub(crate) struct HostStatus {
     pub protocol_gen: u32,
     pub os: String,
     pub arch: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<HostKind>,
     pub cores: u32,
     pub memory_total: u64,
     pub memory_used: u64,
@@ -612,6 +618,7 @@ pub(crate) fn status_here(core: &Core) -> HostStatus {
         protocol_gen: PROTOCOL_GEN,
         os: std::env::consts::OS.to_owned(),
         arch: machine::native_arch().to_owned(),
+        kind: Some(super::super::host::kind()),
         cores,
         memory_total,
         memory_used,
@@ -648,6 +655,11 @@ async fn fetch_status(core: &Arc<Core>, host: &str) {
     match ask(core, host, asks::Status::METHOD, params, None, ASK_WAIT).await {
         Ok(answer) => {
             if let Ok(status) = serde_json::from_value::<HostStatus>(answer) {
+                if let Some(kind) = status.kind {
+                    if core.remote().link_kind(host, kind) {
+                        core.changed(What::Read(Topic::Hosts));
+                    }
+                }
                 core.hosts().machines.record_status(host.to_owned(), status);
             }
         }

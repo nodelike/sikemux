@@ -394,14 +394,20 @@ pub(crate) fn views(core: &Core) -> Vec<LinkedHost> {
     core.remote()
         .links()
         .into_iter()
-        .map(|link| LinkedHost {
-            connected: core.hosts().connected(&link.id).is_some(),
-            agents: team.iter().filter(|agent| agent.host == link.id).count(),
-            id: link.id,
-            name: link.name,
-            platform: link.platform,
-            linked_at: link.linked_at,
-            last_seen: link.last_seen,
+        .map(|link| {
+            let kind = link.kind.unwrap_or_else(|| {
+                sikemux_view::device::HostKind::from_platform(Some(&link.platform))
+            });
+            LinkedHost {
+                connected: core.hosts().connected(&link.id).is_some(),
+                agents: team.iter().filter(|agent| agent.host == link.id).count(),
+                id: link.id,
+                name: link.name,
+                platform: link.platform,
+                kind,
+                linked_at: link.linked_at,
+                last_seen: link.last_seen,
+            }
         })
         .collect()
 }
@@ -1206,6 +1212,7 @@ fn introduction(core: &Core) -> Value {
     json!({
         "name": super::host::info().name,
         "platform": super::host::PLATFORM,
+        "kind": super::host::kind(),
         "addresses": own_addresses(core),
     })
 }

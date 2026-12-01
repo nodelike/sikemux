@@ -187,7 +187,11 @@ pub fn overlay(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElem
                 ),
                 None => (Icon::Folder, id.clone().into(), SharedString::default()),
             },
-            Strip::Host(alias) => (Icon::Laptop, alias.clone().into(), "SSH".into()),
+            Strip::Host(alias) => (
+                crate::hosts::host_icon(sikemux_view::device::HostKind::Server),
+                alias.clone().into(),
+                "SSH".into(),
+            ),
             Strip::Terminals => (Icon::Terminal, t!("Terminals").into(), "~".into()),
         };
         let chosen = place == switcher.at;

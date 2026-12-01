@@ -425,6 +425,7 @@ impl DeviceViewCore for Core {
             alerts: host_stats::alerts(self),
             updates: updates::host_view(self),
             chief_targets,
+            host_kind: super::host::kind(),
         };
         (view, moving)
     }

@@ -14,6 +14,7 @@ use std::sync::atomic::Ordering;
 use serde::Deserialize;
 use sikemux_process::sync::Locked;
 use sikemux_pty::shell_protocol::SshLink;
+use sikemux_view::device::HostKind;
 
 use super::super::changed::Topic;
 use super::super::{Core, CoreResult};
@@ -43,12 +44,16 @@ pub(crate) fn rows(core: &Core) -> Vec<HostRow> {
             let ssh = installed.get(&link.id).cloned().filter(|alias| {
                 super::probe::reached(core, alias).is_none_or(|reached| reached == link.id)
             });
+            let kind = link
+                .kind
+                .unwrap_or_else(|| HostKind::from_platform(Some(&link.platform)));
             let mut row = HostRow {
                 setup: ssh.as_ref().and_then(|alias| setups.remove(alias)),
                 ssh: ssh.clone(),
                 id: Some(link.id),
                 name: link.name,
                 platform: Some(link.platform),
+                kind,
                 reach,
                 found: None,
                 unanswered: None,
@@ -105,6 +110,7 @@ pub(crate) fn rows(core: &Core) -> Vec<HostRow> {
             id: None,
             name: alias.clone(),
             platform: None,
+            kind: HostKind::Server,
             reach,
             setup: setups.remove(&alias),
             found: None,

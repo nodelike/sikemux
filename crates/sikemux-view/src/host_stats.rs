@@ -1,6 +1,7 @@
 //! What the Hosts page shows of one host: what it is, how busy it is now and lately, what its
 //! agents use, and what about it needs the person.
 
+use crate::device::HostKind;
 use serde::{Deserialize, Serialize};
 
 /// How far back the history a `hostStats` call answers reaches.
@@ -65,6 +66,8 @@ pub struct HostAbout {
     /// Its operating system and version, such as "macOS 26.1" or "Ubuntu 24.04".
     pub system: String,
     pub mark: HostMark,
+    #[serde(default)]
+    pub kind: HostKind,
     pub cores: u32,
     pub memory_total: u64,
     /// The size of the disk the home folder is on.
