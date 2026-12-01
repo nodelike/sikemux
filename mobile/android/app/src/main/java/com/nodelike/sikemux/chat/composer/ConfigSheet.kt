@@ -9,8 +9,10 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -33,8 +35,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -47,7 +51,6 @@ import com.nodelike.sikemux.core.ConfigPicker
 import com.nodelike.sikemux.core.ContextUsage
 import com.nodelike.sikemux.core.ExpiredCache
 import com.nodelike.sikemux.core.RecentModel
-import com.nodelike.sikemux.design.Hairline
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SectionLabel
 import com.nodelike.sikemux.design.SikemuxRadius
@@ -79,30 +82,43 @@ fun ConfigSheet(
     val haptics = LocalHaptics.current
     val name = AgentLooks.label(catalog, provider)
     val heading = catalog.firstOrNull { it.type == provider }?.maker ?: name
+    val density = LocalDensity.current
+    val imeVisible = WindowInsets.ime.getBottom(density) > 0
     var query by rememberSaveable { mutableStateOf("") }
+    var searchFocused by remember { mutableStateOf(false) }
     val typed = query.trim().lowercase()
+    val searching = typed.isNotEmpty() || (searchFocused && imeVisible)
     val pick: (ConfigPicker, String) -> Unit = { picker, value ->
         haptics.select()
         onPick(picker, value)
     }
-    val hasEffort = typed.isEmpty() && effort != null && effort.choices.isNotEmpty()
-    val hasSpeed = typed.isEmpty() && speed != null && speed.choices.size > 1
-    val hasFooter = hasEffort || hasSpeed
-    val hasBody = model != null || (typed.isEmpty() && (usage != null || expiredCache != null))
+    val shownUsage = usage?.takeIf { !searching }
+    val shownEffort = effort?.takeIf { !searching && it.choices.isNotEmpty() }
+    val shownSpeed = speed?.takeIf { !searching && it.choices.size > 1 }
+    val hasFooter = shownUsage != null || shownEffort != null || shownSpeed != null
+    val hasBody = model != null || (typed.isEmpty() && expiredCache != null)
 
     SikemuxSheet(
         onDismissRequest = onDismissRequest,
         header = {
             AgentStrip(provider, name, agents, catalog, onAgent)
             if (unread != null) UnreadNotice(unread, name, hostName)
-            if (model != null) SearchField(query, "Search $name's models…") { query = it }
+            if (model != null) {
+                SearchField(query, "Search $name's models…", onFocusChange = { searchFocused = it }) { query = it }
+            }
         },
         footer =
             if (hasFooter) {
                 {
-                    if (hasBody) Hairline()
-                    if (hasEffort) EffortSection(model, effort, pick)
-                    if (hasSpeed) SpeedSection(speed, pick)
+                    ConfigFooter(
+                        hasBody = hasBody,
+                        brand = AgentLooks.ringBrand(catalog, provider),
+                        model = model,
+                        usage = shownUsage,
+                        effort = shownEffort,
+                        speed = shownSpeed,
+                        onPick = pick,
+                    )
                 }
             } else {
                 null
@@ -116,7 +132,6 @@ fun ConfigSheet(
                 recent = recent,
                 typed = typed,
                 heading = heading,
-                usage = usage,
                 expiredCache = expiredCache,
                 hasFooter = hasFooter,
                 onPick = pick,
@@ -170,6 +185,7 @@ private fun AgentStrip(
 private fun SearchField(
     query: String,
     placeholder: String,
+    onFocusChange: (Boolean) -> Unit,
     onChange: (String) -> Unit,
 ) {
     val palette = SikemuxTheme.palette
@@ -194,7 +210,7 @@ private fun SearchField(
             singleLine = true,
             textStyle = style.copy(color = palette.ink),
             cursorBrush = SolidColor(palette.accent),
-            modifier = Modifier.weight(1f),
+            modifier = Modifier.weight(1f).onFocusChanged { onFocusChange(it.isFocused) },
             decorationBox = { field ->
                 if (query.isEmpty()) Text(placeholder, style = style, color = palette.inkFaint, maxLines = 1)
                 field()
@@ -211,7 +227,6 @@ private fun ConfigModelList(
     recent: List<RecentModel>,
     typed: String,
     heading: String,
-    usage: ContextUsage?,
     expiredCache: ExpiredCache?,
     hasFooter: Boolean,
     onPick: (ConfigPicker, String) -> Unit,
@@ -221,13 +236,11 @@ private fun ConfigModelList(
     val unfolded = older || typed.isNotEmpty()
     val recentChoices =
         remember(model, recent) {
-            if (model == null) {
-                emptyList()
-            } else {
+            model?.let { picker ->
                 recent.filter { it.provider == null }.mapNotNull { used ->
-                    model.choices.firstOrNull { it.value == used.model }
+                    picker.choices.firstOrNull { it.value == used.model }
                 }
-            }
+            }.orEmpty()
         }
     val folds =
         remember(model) {
@@ -260,13 +273,8 @@ private fun ConfigModelList(
                 onPick = onPick,
             )
         }
-        if (typed.isEmpty()) {
-            if (usage != null) {
-                item(key = "usage") { UsageSection(usage, AgentLooks.ringBrand(catalog, provider)) }
-            }
-            if (expiredCache != null) {
-                item(key = "expired") { ExpiredSection(expiredCache, onSummarise) }
-            }
+        if (typed.isEmpty() && expiredCache != null) {
+            item(key = "expired") { ExpiredSection(expiredCache, onSummarise) }
         }
     }
 }
@@ -371,20 +379,11 @@ private fun ChoiceRow(
             modifier = Modifier.weight(1f, fill = false),
         )
         if (choice.isDefault == true) {
-            Text(
-                "Default",
-                style = SikemuxTheme.typography.ui(12f),
-                color = palette.tertiary,
-            )
+            Text("Default", style = SikemuxTheme.typography.ui(12f), color = palette.tertiary)
         }
         Spacer(Modifier.weight(1f))
         if (on) {
-            Icon(
-                PhoneIcons.Check,
-                contentDescription = null,
-                tint = palette.accent,
-                modifier = Modifier.size(15.dp),
-            )
+            Icon(PhoneIcons.Check, contentDescription = null, tint = palette.accent, modifier = Modifier.size(15.dp))
         }
     }
 }

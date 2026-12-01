@@ -35,6 +35,7 @@ import com.nodelike.sikemux.core.ContextUsage
 import com.nodelike.sikemux.core.ExpiredCache
 import com.nodelike.sikemux.core.FailureKind
 import com.nodelike.sikemux.core.UsageCost
+import com.nodelike.sikemux.design.Hairline
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SegmentedTrack
 import com.nodelike.sikemux.design.SikemuxPalette
@@ -169,6 +170,22 @@ internal fun MakerMark(
 }
 
 @Composable
+internal fun ConfigFooter(
+    hasBody: Boolean,
+    brand: Color?,
+    model: ConfigPicker?,
+    usage: ContextUsage?,
+    effort: ConfigPicker?,
+    speed: ConfigPicker?,
+    onPick: (ConfigPicker, String) -> Unit,
+) {
+    if (hasBody) Hairline()
+    if (usage != null) UsageSection(usage, brand)
+    if (effort != null) EffortSection(model, effort, onPick)
+    if (speed != null) SpeedSection(speed, onPick)
+}
+
+@Composable
 internal fun UsageSection(
     usage: ContextUsage,
     brand: Color?,
@@ -177,7 +194,7 @@ internal fun UsageSection(
     val typography = SikemuxTheme.typography
     val share = ContextFill.share(usage)
     val tokens = ContextFill::tokens
-    Column(Modifier.padding(top = 20.dp, start = 4.dp, end = 4.dp)) {
+    Column(Modifier.padding(top = 12.dp, start = 6.dp, end = 6.dp)) {
         Row {
             Text(
                 if (usage.compactAt == null) "Context" else "Until compaction",
@@ -191,28 +208,34 @@ internal fun UsageSection(
                 color = palette.tertiary,
             )
         }
-        Box(Modifier.padding(top = 8.dp).fillMaxWidth().height(4.dp).clip(CircleShape).background(palette.border)) {
+        Box(Modifier.padding(top = 6.dp).fillMaxWidth().height(4.dp).clip(CircleShape).background(palette.border)) {
             Box(
                 Modifier.fillMaxWidth(
                     share,
                 ).heightIn(min = 4.dp).clip(CircleShape).background(ContextFill.color(usage, brand, palette)),
             )
         }
-        if (usage.compactAt != null) {
-            Text(
-                "Model window ${tokens(usage.size)}",
-                style = typography.ui(12.5f),
-                color = palette.inkDim,
-                modifier = Modifier.padding(top = 8.dp),
-            )
-        }
-        usage.cost?.let {
-            Text(
-                "Session cost ${ContextFill.money(it)}",
-                style = typography.ui(12.5f),
-                color = palette.tertiary,
-                modifier = Modifier.padding(top = 8.dp),
-            )
+        if (usage.compactAt != null || usage.cost != null) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+            ) {
+                if (usage.compactAt != null) {
+                    Text(
+                        "Model window ${tokens(usage.size)}",
+                        style = typography.ui(12f),
+                        color = palette.inkDim,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                usage.cost?.let {
+                    Text(
+                        "Session cost ${ContextFill.money(it)}",
+                        style = typography.ui(12f),
+                        color = palette.tertiary,
+                    )
+                }
+            }
         }
     }
 }

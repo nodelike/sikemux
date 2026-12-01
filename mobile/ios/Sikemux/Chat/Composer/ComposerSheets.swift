@@ -28,16 +28,19 @@ struct ConfigSheet: View {
     /// The models new chats of the agent started on lately, newest first.
     var recent: [RecentModel] = []
     @State private var query = ""
+    @State private var searchFocused = false
     /// The older releases of the agent's models show, which start folded away.
     @State private var older = false
 
     var body: some View {
         let name = Catalog.label(provider, core: core)
         let typed = query.trimmingCharacters(in: .whitespaces).lowercased()
-        let hasEffort = typed.isEmpty && effort.map { !$0.choices.isEmpty } ?? false
-        let hasSpeed = typed.isEmpty && speed.map { $0.choices.count > 1 } ?? false
-        let hasFooter = hasEffort || hasSpeed
-        let hasBody = model != nil || (typed.isEmpty && (usage != nil || expiredCache != nil))
+        let searching = !typed.isEmpty || searchFocused
+        let hasUsage = !searching && usage != nil
+        let hasEffort = !searching && effort.map { !$0.choices.isEmpty } ?? false
+        let hasSpeed = !searching && speed.map { $0.choices.count > 1 } ?? false
+        let hasFooter = hasUsage || hasEffort || hasSpeed
+        let hasBody = model != nil || (typed.isEmpty && expiredCache != nil)
         VStack(alignment: .leading, spacing: 0) {
             if agents.count > 1 {
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -85,7 +88,7 @@ struct ConfigSheet: View {
             if model != nil {
                 Field(
                     placeholder: String(localized: "Search \(name)'s models…"), text: $query, icon: Icons.search,
-                    font: Theme.ui(15))
+                    font: Theme.ui(15), onFocusChange: { searchFocused = $0 })
             }
             if hasBody {
                 SheetScrollBody {
@@ -99,71 +102,32 @@ struct ConfigSheet: View {
                                 section(route, shown: shown)
                             }
                         }
-                        if typed.isEmpty {
-                            if let usage {
-                                let share = ContextFill.share(usage)
-                                VStack(alignment: .leading, spacing: 0) {
-                                    HStack {
-                                        (usage.compactAt == nil ? Text("Context") : Text("Until compaction"))
-                                            .font(Theme.label)
-                                            .foregroundStyle(palette.tertiary)
-                                        Spacer()
-                                        Text(
-                                            "\(Int((share * 100).rounded()))% · \(Format.tokens(usage.used)) of \(Format.tokens(ContextFill.limit(usage)))"
-                                        )
-                                        .font(Theme.mono(12))
-                                        .foregroundStyle(palette.tertiary)
-                                    }
-                                    GeometryReader { proxy in
-                                        ZStack(alignment: .leading) {
-                                            Capsule().fill(palette.border)
-                                            Capsule().fill(
-                                                ContextFill.color(usage, provider: provider, palette: palette)
-                                            )
-                                            .frame(width: proxy.size.width * share)
-                                        }
-                                    }
-                                    .frame(height: 4)
-                                    .padding(.top, 8)
-                                    if usage.compactAt != nil {
-                                        Text("Model window \(Format.tokens(usage.size))")
-                                            .font(Theme.ui(12.5)).foregroundStyle(palette.inkDim).padding(.top, 8)
-                                    }
-                                    if let cost = usage.cost {
-                                        Text("Session cost \(ContextFill.money(cost))").font(Theme.ui(12.5))
-                                            .foregroundStyle(palette.tertiary).padding(.top, 8)
-                                    }
-                                }
-                                .padding(.top, 20)
-                                .padding(.horizontal, 4)
-                            }
-                            if let expiredCache {
-                                VStack(alignment: .leading, spacing: 0) {
-                                    let ago = Format.ago(Format.date(millis: expiredCache.at))
-                                    Text(
-                                        "Cache expired \(ago) · your next message re-reads all \(Format.tokens(expiredCache.tokens)) tokens"
+                        if typed.isEmpty, let expiredCache {
+                            VStack(alignment: .leading, spacing: 0) {
+                                let ago = Format.ago(Format.date(millis: expiredCache.at))
+                                Text(
+                                    "Cache expired \(ago) · your next message re-reads all \(Format.tokens(expiredCache.tokens)) tokens"
+                                )
+                                .font(Theme.ui(12.5)).foregroundStyle(palette.secondary)
+                                HStack(spacing: 12) {
+                                    Text("Summarise the chat before your next message")
+                                        .font(Theme.ui(15, .medium))
+                                        .foregroundStyle(palette.ink)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                    Toggle(
+                                        "Summarise the chat before your next message",
+                                        isOn: Binding(get: { expiredCache.summarise }, set: { onSummarise($0) })
                                     )
-                                    .font(Theme.ui(12.5)).foregroundStyle(palette.secondary)
-                                    HStack(spacing: 12) {
-                                        Text("Summarise the chat before your next message")
-                                            .font(Theme.ui(15, .medium))
-                                            .foregroundStyle(palette.ink)
-                                            .frame(maxWidth: .infinity, alignment: .leading)
-                                        Toggle(
-                                            "Summarise the chat before your next message",
-                                            isOn: Binding(get: { expiredCache.summarise }, set: { onSummarise($0) })
-                                        )
-                                        .labelsHidden()
-                                        .toggleStyle(AuraSwitchStyle())
-                                    }
-                                    .frame(minHeight: 48)
-                                    .padding(.top, 8)
+                                    .labelsHidden()
+                                    .toggleStyle(AuraSwitchStyle())
                                 }
-                                .padding(.top, 16)
-                                .overlay(alignment: .top) { palette.border.frame(height: 1 / scale) }
-                                .padding(.top, 18)
-                                .padding(.horizontal, 4)
+                                .frame(minHeight: 48)
+                                .padding(.top, 8)
                             }
+                            .padding(.top, 16)
+                            .overlay(alignment: .top) { palette.border.frame(height: 1 / scale) }
+                            .padding(.top, 18)
+                            .padding(.horizontal, 4)
                         }
                     }
                     .padding(.bottom, hasFooter ? 10 : 0)
@@ -172,6 +136,9 @@ struct ConfigSheet: View {
             if hasFooter {
                 VStack(alignment: .leading, spacing: 0) {
                     if hasBody { palette.border.frame(height: 1 / scale) }
+                    if let usage, hasUsage {
+                        UsageSection(usage: usage, provider: provider)
+                    }
                     if let effort, hasEffort {
                         HStack(spacing: 6) {
                             IconView(icon: Icons.gauge, size: 13)
@@ -371,6 +338,59 @@ private struct RecentRow: Identifiable {
 struct RoutePick: Equatable {
     let provider: String
     let model: String
+}
+
+/// How full the chat's context window is, pinned above the effort picker in the sticky footer.
+private struct UsageSection: View {
+    @Environment(\.palette) private var palette
+    let usage: ContextUsage
+    let provider: String
+
+    var body: some View {
+        let share = ContextFill.share(usage)
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                (usage.compactAt == nil ? Text("Context") : Text("Until compaction"))
+                    .font(Theme.label)
+                    .foregroundStyle(palette.tertiary)
+                Spacer()
+                Text(
+                    "\(Int((share * 100).rounded()))% · \(Format.tokens(usage.used)) of \(Format.tokens(ContextFill.limit(usage)))"
+                )
+                .font(Theme.mono(12))
+                .foregroundStyle(palette.tertiary)
+            }
+            GeometryReader { proxy in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(palette.border)
+                    Capsule().fill(ContextFill.color(usage, provider: provider, palette: palette))
+                        .frame(width: proxy.size.width * share)
+                }
+            }
+            .frame(height: 4)
+            .padding(.top, 6)
+            if usage.compactAt != nil || usage.cost != nil {
+                HStack(spacing: 8) {
+                    if usage.compactAt != nil {
+                        Text("Model window \(Format.tokens(usage.size))")
+                            .font(Theme.ui(12))
+                            .foregroundStyle(palette.inkDim)
+                    }
+                    if usage.compactAt != nil && usage.cost != nil {
+                        Spacer(minLength: 8)
+                    }
+                    if let cost = usage.cost {
+                        Text("Session cost \(ContextFill.money(cost))")
+                            .font(Theme.ui(12))
+                            .foregroundStyle(palette.tertiary)
+                    }
+                }
+                .padding(.top, 6)
+            }
+        }
+        .padding(.top, 12)
+        .padding(.horizontal, 6)
+    }
 }
 
 /// The efforts a model thinks at, side by side, each led by the Mac's strength bars.

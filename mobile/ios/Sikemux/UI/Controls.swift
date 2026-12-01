@@ -111,6 +111,7 @@ struct Field: View {
     var trailingRoom: CGFloat = 14
     var autoFocus = false
     var font = Theme.ui(16)
+    var onFocusChange: ((Bool) -> Void)?
     @FocusState private var focused: Bool
 
     var body: some View {
@@ -141,6 +142,7 @@ struct Field: View {
                 .strokeBorder(focused ? palette.borderSelected : palette.border, lineWidth: 1)
         )
         .onAppear { if autoFocus { focused = true } }
+        .onChange(of: focused) { _, now in onFocusChange?(now) }
     }
 
     private var prompt: Text {
