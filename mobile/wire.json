@@ -46,6 +46,7 @@
     "projectEntries",
     "promptChat",
     "questions",
+    "readAgentUsages",
     "readModels",
     "recentChats",
     "removeStash",
@@ -69,6 +70,7 @@
     "stopPageShare",
     "takeOverChief",
     "takeStep",
-    "undoOverrule"
+    "undoOverrule",
+    "useAgentReset"
   ]
 }

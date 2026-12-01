@@ -29,6 +29,7 @@ import com.nodelike.sikemux.core.HostJoins
 import com.nodelike.sikemux.core.Hub
 import com.nodelike.sikemux.core.HubHooks
 import com.nodelike.sikemux.core.KeptView
+import com.nodelike.sikemux.core.LimitsStore
 import com.nodelike.sikemux.core.NetworkChangeKind
 import com.nodelike.sikemux.core.NetworkMonitor
 import com.nodelike.sikemux.core.PairedDevice
@@ -98,6 +99,7 @@ internal class AppContainer(
 
     private val latestViews = ConcurrentHashMap<String, DeviceView>()
     private var limitsRefresher: (() -> Unit)? = null
+    private var limitsForgetter: ((String) -> Unit)? = null
 
     private val hubHooks =
         object : HubHooks {
@@ -124,6 +126,7 @@ internal class AppContainer(
                 notifyHooks.onHostForgotten(core)
                 latestViews.remove(core)
                 AppShortcuts.publish(context, latestViews)
+                limitsForgetter?.invoke(core)
             }
 
             override fun onDevicesReloaded(devices: List<PairedDevice>) {
@@ -181,7 +184,8 @@ internal class AppContainer(
             dismissStore = PrefsDismissedUpdateStore(context),
         ).also { updateControllerRef = it }
 
-    val limitsWidgetStore = LimitsWidgetStore(context, hub)
+    val limitsStore = LimitsStore(hub)
+    val limitsWidgetStore = LimitsWidgetStore(context)
 
     private var onSignOutCleanup: (suspend () -> Unit)? = null
     private val signedOutCleanup =
@@ -242,7 +246,9 @@ internal class AppContainer(
     private var lastSignedInUserId: String? = null
 
     init {
-        limitsRefresher = { appScope.launch(Dispatchers.IO) { limitsWidgetStore.refresh() } }
+        limitsStore.onUsagesChanged = { byHost, nowMs -> limitsWidgetStore.sync(byHost, nowMs) }
+        limitsRefresher = { appScope.launch(Dispatchers.IO) { limitsStore.refreshIfDue() } }
+        limitsForgetter = { core -> limitsStore.forgetHost(core) }
         onSignOutCleanup = ::performSignedOutCleanup
     }
 
@@ -361,6 +367,7 @@ internal class AppContainer(
         answerFailures.clearAll()
         stashStore.forget()
         hostFiles.trimMemory()
+        limitsStore.forget()
         limitsWidgetStore.forget()
         crashReports.account(null)
         crashReports.forget()

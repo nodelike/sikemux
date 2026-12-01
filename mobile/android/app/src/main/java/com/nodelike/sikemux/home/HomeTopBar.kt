@@ -20,6 +20,7 @@ import androidx.compose.ui.zIndex
 import com.nodelike.sikemux.core.HostJoinState
 import com.nodelike.sikemux.core.HostJoins
 import com.nodelike.sikemux.core.Hub
+import com.nodelike.sikemux.core.LimitsStore
 import com.nodelike.sikemux.core.ProjectInfo
 import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.IconActionButton
@@ -36,6 +37,8 @@ internal fun HomeTopBar(
     searching: Boolean,
     onSearch: () -> Unit,
     onOpenHosts: () -> Unit,
+    limitsStore: LimitsStore? = null,
+    onOpenLimits: () -> Unit = {},
     accountButton: @Composable () -> Unit,
 ) {
     val palette = SikemuxTheme.palette
@@ -108,6 +111,13 @@ internal fun HomeTopBar(
             }
         }
 
+        if (limitsStore != null) {
+            LimitsHeaderButton(
+                store = limitsStore,
+                coreFilter = activeEntry?.core,
+                onClick = onOpenLimits,
+            )
+        }
         accountButton()
     }
 }
@@ -237,15 +247,18 @@ private fun KeptPaneSlot(
 @Composable
 internal fun HomePairedSheets(
     hostsSheetOpen: Boolean,
+    limitsSheetOpen: Boolean,
     hostEntries: List<UnifiedHostEntry>,
     accountState: AccountHostsState,
     selectedCore: String?,
     manageHostCore: String?,
     hub: Hub,
     hostJoins: HostJoins?,
+    limitsStore: LimitsStore?,
     callbacks: HomeCallbacks,
     onSelectHost: (String?) -> Unit,
     onDismissHosts: () -> Unit,
+    onDismissLimits: () -> Unit,
 ) {
     if (hostsSheetOpen) {
         HostsSheet(
@@ -259,6 +272,14 @@ internal fun HomePairedSheets(
             onOpenPairing = callbacks.onOpenPairing,
             onOpenHostSignIn = callbacks.onOpenHostSignIn,
             onDismiss = onDismissHosts,
+        )
+    }
+    if (limitsSheetOpen && limitsStore != null) {
+        LimitsSheet(
+            store = limitsStore,
+            hosts = hostEntries,
+            initialCoreFilter = selectedCore,
+            onDismiss = onDismissLimits,
         )
     }
 }

@@ -559,6 +559,7 @@ final class Hub {
             KeptView.shared.forget(found.core)
             HostArtifacts.forget(found.core)
             ChatSession.forgetHost(found.core)
+            LimitsStore.shared.forgetHost(found.core)
             found.rawView = nil
             found.overlays.removeAll()
             found.view = nil

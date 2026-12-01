@@ -9,6 +9,7 @@ struct HomeScreen: View {
     @State private var selectedCore: String?
     @State private var visitedCores: [String] = []
     @State private var hostsShown = false
+    @State private var limitsShown = false
     @State private var manageHost: PairedDevice?
     @State private var accountShown = false
 
@@ -62,6 +63,7 @@ struct HomeScreen: View {
                                 manageHost = device
                                 hostsShown = true
                             },
+                            onOpenLimits: { limitsShown = true },
                             onOpenAccount: { accountShown = true })
                     }
                 } else {
@@ -88,6 +90,7 @@ struct HomeScreen: View {
                                         manageHost = device
                                         hostsShown = true
                                     },
+                                    onOpenLimits: { limitsShown = true },
                                     onOpenAccount: { accountShown = true })
                             }
                             .opacity(isThis ? 1 : 0)
@@ -109,6 +112,7 @@ struct HomeScreen: View {
                                     manageHost = device
                                     hostsShown = true
                                 },
+                                onOpenLimits: { limitsShown = true },
                                 onOpenAccount: { accountShown = true }
                             )
                             .zIndex(2)
@@ -126,6 +130,11 @@ struct HomeScreen: View {
                         manageHost = nil
                     })
             }
+            .sheet(shown: $limitsShown, tall: true, scrolls: false) {
+                LimitsSheet(
+                    devices: devices, initialCoreFilter: activeCore,
+                    onClose: { limitsShown = false })
+            }
             .accountSheet(shown: $accountShown)
         }
     }
@@ -141,13 +150,18 @@ struct HomeScreen: View {
                     .foregroundStyle(palette.ink)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .accessibilityAddTraits(.isHeader)
-                Button {
-                    accountShown = true
-                } label: {
-                    Avatar(size: 28).frame(width: 42, height: 44)
+                HStack(spacing: 0) {
+                    LimitsHeaderButton(coreFilter: nil) {
+                        limitsShown = true
+                    }
+                    Button {
+                        accountShown = true
+                    } label: {
+                        Avatar(size: 28).frame(width: 42, height: 44)
+                    }
+                    .buttonStyle(PressFade())
+                    .accessibilityLabel("Account")
                 }
-                .buttonStyle(PressFade())
-                .accessibilityLabel("Account")
             }
             .padding(.leading, 16)
             .padding(.trailing, 8)
@@ -188,6 +202,7 @@ private struct ScopedHostHome: View {
     let onSelect: (String?) -> Void
     let onOpenHosts: () -> Void
     let onManageHost: (PairedDevice) -> Void
+    let onOpenLimits: () -> Void
     let onOpenAccount: () -> Void
 
     @State private var searching = false
@@ -243,6 +258,7 @@ private struct ScopedHostHome: View {
                             onOpenHosts()
                         }
                     }
+                    LimitsHeaderButton(coreFilter: core, action: onOpenLimits)
                     Button(action: onOpenAccount) {
                         Avatar(size: 28).frame(width: 42, height: 44)
                     }
@@ -284,6 +300,7 @@ private struct UnpairedHostHome: View {
     let onSelect: (String?) -> Void
     let onOpenHosts: () -> Void
     let onManageHost: (PairedDevice) -> Void
+    let onOpenLimits: () -> Void
     let onOpenAccount: () -> Void
     @State private var asking = false
 
@@ -304,11 +321,14 @@ private struct UnpairedHostHome: View {
                     .foregroundStyle(palette.ink)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .accessibilityAddTraits(.isHeader)
-                Button(action: onOpenAccount) {
-                    Avatar(size: 28).frame(width: 42, height: 44)
+                HStack(spacing: 0) {
+                    LimitsHeaderButton(coreFilter: nil, action: onOpenLimits)
+                    Button(action: onOpenAccount) {
+                        Avatar(size: 28).frame(width: 42, height: 44)
+                    }
+                    .buttonStyle(PressFade())
+                    .accessibilityLabel("Account")
                 }
-                .buttonStyle(PressFade())
-                .accessibilityLabel("Account")
             }
             .padding(.leading, 16)
             .padding(.trailing, 8)

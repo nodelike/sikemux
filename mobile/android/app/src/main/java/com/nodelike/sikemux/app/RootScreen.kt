@@ -314,6 +314,7 @@ private fun HomeRoute(
         accountState = accountHostsState,
         callbacks = callbacks,
         hostJoins = if (showcaseMode) null else container.hostJoins,
+        limitsStore = container.limitsStore,
         updateState = updateState,
         dismissedUpdateVersionCode = dismissedUpdateVersionCode,
         initialTab = activeTab,

@@ -25,6 +25,7 @@ import com.nodelike.sikemux.core.HostJoins
 import com.nodelike.sikemux.core.HostSnapshot
 import com.nodelike.sikemux.core.Hub
 import com.nodelike.sikemux.core.LastNewChatHostStore
+import com.nodelike.sikemux.core.LimitsStore
 import com.nodelike.sikemux.core.NewChatHostCandidate
 import com.nodelike.sikemux.core.PairedBackdrop
 import com.nodelike.sikemux.core.PairedDevice
@@ -45,6 +46,7 @@ fun HomeScreen(
     callbacks: HomeCallbacks,
     modifier: Modifier = Modifier,
     hostJoins: HostJoins? = null,
+    limitsStore: LimitsStore? = null,
     updateState: UpdateState = UpdateState.Idle,
     dismissedUpdateVersionCode: Int = 0,
     initialTab: HomeTab = HomeTab.Agents,
@@ -114,6 +116,7 @@ fun HomeScreen(
         accountState = accountState,
         hub = hub,
         hostJoins = hostJoins,
+        limitsStore = limitsStore,
         foldedStore = foldedStore,
         lastHostStore = lastHostStore,
         toast = toast,
@@ -137,6 +140,7 @@ private fun HomePairedContent(
     accountState: AccountHostsState,
     hub: Hub,
     hostJoins: HostJoins?,
+    limitsStore: LimitsStore?,
     foldedStore: FoldedGroupsStore,
     lastHostStore: LastNewChatHostStore,
     toast: AwayToastController,
@@ -163,6 +167,7 @@ private fun HomePairedContent(
 
     var searchingCore by remember { mutableStateOf<String?>(null) }
     var hostsSheetOpen by remember { mutableStateOf(false) }
+    var limitsSheetOpen by remember { mutableStateOf(false) }
     var manageHostCore by remember { mutableStateOf<String?>(null) }
 
     val activeEntry = selectedCore?.let { c -> hostEntries.firstOrNull { it.core == c } }
@@ -192,6 +197,8 @@ private fun HomePairedContent(
                         manageHostCore = null
                         hostsSheetOpen = true
                     },
+                    limitsStore = limitsStore,
+                    onOpenLimits = { limitsSheetOpen = true },
                     accountButton = accountButton,
                 )
 
@@ -261,7 +268,7 @@ private fun HomePairedContent(
                     foldedStore = foldedStore,
                     toast = toast,
                     initialTab = initialTab,
-                    backEnabled = backEnabled && !hostsSheetOpen,
+                    backEnabled = backEnabled && !hostsSheetOpen && !limitsSheetOpen,
                     callbacks = callbacks,
                     onNewChatAll = onNewChatAll,
                     onCloseSearch = { searchingCore = null },
@@ -274,18 +281,21 @@ private fun HomePairedContent(
 
         HomePairedSheets(
             hostsSheetOpen = hostsSheetOpen,
+            limitsSheetOpen = limitsSheetOpen,
             hostEntries = hostEntries,
             accountState = accountState,
             selectedCore = selectedCore,
             manageHostCore = manageHostCore,
             hub = hub,
             hostJoins = hostJoins,
+            limitsStore = limitsStore,
             callbacks = callbacks,
             onSelectHost = ::selectHostCore,
             onDismissHosts = {
                 hostsSheetOpen = false
                 manageHostCore = null
             },
+            onDismissLimits = { limitsSheetOpen = false },
         )
     }
 }
