@@ -61,6 +61,7 @@ fun CallBody(
     modifier: Modifier = Modifier,
     crew: AskCrew = AskCrew.Empty,
     onOpenAgent: (String) -> Unit = {},
+    onOpenArtifact: (pageId: String, title: String) -> Unit = { _, _ -> },
     hostFiles: HostFiles? = null,
 ) {
     val palette = SikemuxTheme.palette
@@ -74,6 +75,7 @@ fun CallBody(
                 if (call.kind == CallKind.LOOK && canAnswer && !draft.sending) onGo()
             }
         }
+        CallPagesTile(core = core, call = call, hostFiles = hostFiles, onOpenArtifact = onOpenArtifact)
         WhyItCameUp(core, call, crew, onOpenLink, onOpenAgent, hostFiles)
         if (call.kind != CallKind.LOOK) {
             Column(verticalArrangement = Arrangement.spacedBy(SikemuxSpace.s2)) {

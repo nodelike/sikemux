@@ -49,9 +49,9 @@ struct CallBody: View {
                 CallLinkTile(link: link) { if call.kind == .look, canAnswer, !draft.sending { seenLook() } }
                     .padding(.top, 14)
             }
-            if let page = call.page {
-                let pages = ([page] + (call.morePages ?? [])).map { PageRef(id: $0.id, title: $0.title) }
-                PageCard(core: core, pages: pages).padding(.top, 6)
+            let pages = CallWords.pages(call)
+            if !pages.isEmpty {
+                PageCard(core: core, pages: pages, subtitle: CallWords.artifactSubtitle(call)).padding(.top, 8)
             }
             pictures
             why

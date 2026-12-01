@@ -60,6 +60,7 @@ fun CallScreen(
     onOpenChat: (core: String, agentId: String) -> Unit,
     onSecure: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
+    onOpenArtifact: (core: String, pageId: String, title: String) -> Unit = { _, _, _ -> },
     hostFiles: HostFiles? = null,
 ) {
     val pending by store.asks.collectAsStateWithLifecycle()
@@ -139,6 +140,7 @@ fun CallScreen(
             },
             onOpenChat = { onOpenChat(core, CallWords.desk(call)) },
             onOpenAgent = { agentId -> onOpenChat(core, agentId) },
+            onOpenArtifact = { pageId, title -> onOpenArtifact(core, pageId, title) },
             onOpenLink = { url -> runCatching { uriHandler.openUri(url) } },
             modifier =
                 Modifier

@@ -178,6 +178,9 @@ internal fun OverlayRoute(
                     onBack = goBack,
                     onOpenCall = { core, id -> container.router.replaceTop(Route.Call(core, id)) },
                     onOpenChat = { core, agentId -> container.router.push(Route.Chat(core, agentId)) },
+                    onOpenArtifact = { core, pageId, title ->
+                        container.router.push(Route.Artifact(core, pageId, title))
+                    },
                     onSecure = onCallSecure,
                     hostFiles = container.hostFiles,
                 )

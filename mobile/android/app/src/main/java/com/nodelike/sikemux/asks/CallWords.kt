@@ -1,10 +1,13 @@
 package com.nodelike.sikemux.asks
 
 import com.nodelike.sikemux.core.CallKind
+import com.nodelike.sikemux.core.CallPage
 import com.nodelike.sikemux.core.PersonCall
 
 object CallWords {
     const val TAB_TITLE = "Asks"
+    const val ARTIFACT = "Artifact"
+    const val IN_ARTIFACTS = "In Artifacts"
     const val NOTHING_WAITS = "Nothing waits on you."
     const val PICK = "pick"
     const val AGAINST_IT = "Against it:"
@@ -47,6 +50,24 @@ object CallWords {
     fun pageTitle(call: PersonCall): String = call.title?.trim()?.takeIf { it.isNotEmpty() } ?: "@${call.asker.name}"
 
     fun desk(call: PersonCall): String = call.shownIn?.firstOrNull() ?: call.asker.agentId
+
+    fun pages(call: PersonCall): List<CallPage> {
+        val all =
+            buildList {
+                call.page?.let(::add)
+                call.morePages?.let(::addAll)
+            }
+        return all.filter { it.id.isNotBlank() }.distinctBy { it.id }
+    }
+
+    fun artifactTitle(page: CallPage): String = page.title.trim().ifEmpty { ARTIFACT }
+
+    fun artifactSubtitle(call: PersonCall): String {
+        val owner = (call.about ?: call.asker).name.trim()
+        if (owner.isEmpty()) return IN_ARTIFACTS
+        val handle = if (owner.startsWith("@")) owner else "@$owner"
+        return "$handle's artifact"
+    }
 
     fun kept(name: String): String = "Kept private: @$name reads it, and it never shows in the chat."
 

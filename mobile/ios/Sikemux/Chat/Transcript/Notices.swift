@@ -237,6 +237,7 @@ struct PageCard: View {
     @Environment(\.hostCore) private var hostCore
     var core: String?
     let pages: [PageRef]
+    var subtitle: String?
 
     private var targetCore: String? {
         let resolved = core ?? hostCore
@@ -244,7 +245,7 @@ struct PageCard: View {
     }
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 10)
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
         VStack(spacing: 0) {
             ForEach(Array(pages.enumerated()), id: \.offset) { at, page in
                 if at > 0 { Rectangle().fill(palette.border).frame(height: 1) }
@@ -259,13 +260,16 @@ struct PageCard: View {
 
     @ViewBuilder
     private func row(_ page: PageRef) -> some View {
-        let place = String(localized: "In Artifacts")
+        let place = subtitle ?? String(localized: "In Artifacts")
+        let title = page.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let shownTitle = title.isEmpty ? String(localized: "Artifact") : title
         let rowBody = HStack(spacing: 10) {
-            IconView(icon: Icons.presentation, size: 14).foregroundStyle(palette.inkDim)
+            PageCardThumbnail(core: targetCore, pageId: page.id)
             VStack(alignment: .leading, spacing: 2) {
-                Text(page.title).font(Theme.ui(14, .medium)).foregroundStyle(palette.ink).lineLimit(2)
+                Text(shownTitle).font(Theme.ui(14, .medium)).foregroundStyle(palette.ink).lineLimit(2)
                     .truncationMode(.tail).fixedSize(horizontal: false, vertical: true)
                 Text(place).font(Theme.ui(12)).foregroundStyle(palette.inkFaint).lineLimit(1)
+                    .truncationMode(.tail)
             }
             Spacer(minLength: 4)
             if targetCore != nil {
@@ -280,18 +284,57 @@ struct PageCard: View {
         if let targetCore {
             Button {
                 Haptics.tap()
-                Router.shared.push(.artifact(core: targetCore, id: page.id, title: page.title))
+                Router.shared.push(.artifact(core: targetCore, id: page.id, title: shownTitle))
             } label: {
                 rowBody
             }
             .buttonStyle(ActiveFill(radius: 0))
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel("Artifact \(page.title), \(place)")
+            .accessibilityLabel("Artifact \(shownTitle), \(place)")
             .accessibilityAddTraits(.isButton)
         } else {
             rowBody
                 .accessibilityElement(children: .ignore)
-                .accessibilityLabel("Artifact \(page.title), \(place)")
+                .accessibilityLabel("Artifact \(shownTitle), \(place)")
+        }
+    }
+}
+
+private struct PageCardThumbnail: View {
+    @Environment(\.palette) private var palette
+    let core: String?
+    let pageId: String
+    @State private var image: UIImage?
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
+        ZStack {
+            palette.sunken
+            if let image {
+                Image(uiImage: image)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+                    .frame(width: 96, height: 54, alignment: .top)
+                    .clipped()
+            } else {
+                IconView(icon: Icons.presentation, size: 18).foregroundStyle(palette.inkDim)
+            }
+        }
+        .frame(width: 96, height: 54)
+        .clipShape(shape)
+        .overlay(shape.strokeBorder(palette.border, lineWidth: 1))
+        .task(id: "\(core ?? "")|\(pageId)") {
+            guard let core, !core.isEmpty else {
+                image = nil
+                return
+            }
+            let store = HostArtifacts.of(core)
+            if let cached = store.cachedPicture(pageId) {
+                image = cached
+                return
+            }
+            image = nil
+            image = await store.picture(pageId)
         }
     }
 }

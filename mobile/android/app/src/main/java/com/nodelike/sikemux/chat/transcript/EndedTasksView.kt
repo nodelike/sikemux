@@ -42,70 +42,71 @@ import com.nodelike.sikemux.core.HostFiles
 import com.nodelike.sikemux.core.ImageDecoders
 import com.nodelike.sikemux.core.NoticeState
 import com.nodelike.sikemux.core.PageRef
+import com.nodelike.sikemux.design.ArtifactPageItem
+import com.nodelike.sikemux.design.ArtifactPagesCard
 import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.Hairline
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxSheet
 import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.haptics.Haptics
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 
 @Composable
 fun PageCardView(
     pages: List<PageRef>,
     onOpenArtifact: ((String, String) -> Unit)? = null,
+    core: String? = null,
+    fileCache: HostFiles? = null,
     modifier: Modifier = Modifier,
 ) {
-    val palette = SikemuxTheme.palette
-    val typography = SikemuxTheme.typography
-    val shape = RoundedCornerShape(10.dp)
+    if (pages.isEmpty()) return
     val subtitle = "In Artifacts"
-
-    Column(
-        modifier =
-            modifier
-                .fillMaxWidth()
-                .padding(vertical = 6.dp)
-                .clip(shape)
-                .background(palette.raised)
-                .border(1.dp, palette.border, shape),
-    ) {
-        pages.forEachIndexed { idx, page ->
-            if (idx > 0) Hairline(color = palette.border)
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                modifier =
-                    Modifier
-                        .fillMaxWidth()
-                        .then(
-                            if (onOpenArtifact != null) {
-                                Modifier.clickable {
-                                    Haptics.tabSwitch()
-                                    onOpenArtifact(page.id, page.title)
-                                }
-                            } else {
-                                Modifier
-                            },
-                        )
-                        .padding(horizontal = 10.dp, vertical = 8.dp),
-            ) {
-                BrandMark(vector = PhoneIcons.Presentation, size = 14.dp, tint = palette.inkDim)
-                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(
-                        text = page.title,
-                        style = typography.ui(14f, FontWeight.Medium),
-                        color = palette.ink,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(text = subtitle, style = typography.ui(12f), color = palette.inkFaint, maxLines = 1)
-                }
-                if (onOpenArtifact != null) {
-                    BrandMark(vector = PhoneIcons.Chevron, size = 12.dp, tint = palette.rest)
-                }
+    val pageIds = remember(pages) { pages.map { it.id } }
+    var previews by remember(core, pageIds, fileCache) {
+        val initial: Map<String, ImageBitmap> =
+            if (core != null && fileCache != null) {
+                pageIds.mapNotNull { id -> fileCache.cachedPagePicture(core, id)?.let { id to it } }.toMap()
+            } else {
+                emptyMap()
+            }
+        mutableStateOf(initial)
+    }
+    LaunchedEffect(core, pageIds, fileCache) {
+        if (core == null || fileCache == null) return@LaunchedEffect
+        val missing = pageIds.filter { it !in previews }
+        if (missing.isEmpty()) return@LaunchedEffect
+        val fetched =
+            coroutineScope {
+                missing.map { id -> async { id to fileCache.readPagePicture(core, id) } }.awaitAll()
+            }
+        val additions = fetched.mapNotNull { (id, bmp) -> bmp?.let { id to it } }
+        if (additions.isNotEmpty()) previews = previews + additions
+    }
+    val items =
+        remember(pages, previews) {
+            pages.map { page ->
+                ArtifactPageItem(
+                    id = page.id,
+                    title = page.title,
+                    subtitle = subtitle,
+                    preview = previews[page.id],
+                )
             }
         }
-    }
+    ArtifactPagesCard(
+        pages = items,
+        onOpen =
+            onOpenArtifact?.let { open ->
+                { id, title ->
+                    Haptics.tabSwitch()
+                    open(id, title)
+                }
+            },
+        modifier = modifier.padding(vertical = 6.dp),
+    )
 }
 
 @OptIn(ExperimentalMaterial3Api::class)

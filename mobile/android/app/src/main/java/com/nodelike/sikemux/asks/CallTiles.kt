@@ -35,11 +35,18 @@ import androidx.compose.ui.unit.dp
 import com.nodelike.sikemux.core.CallLink
 import com.nodelike.sikemux.core.CallOption
 import com.nodelike.sikemux.core.HostFiles
+import com.nodelike.sikemux.core.PersonCall
+import com.nodelike.sikemux.design.ArtifactPageItem
+import com.nodelike.sikemux.design.ArtifactPagesCard
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxMark
 import com.nodelike.sikemux.design.SikemuxRadius
 import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
+import com.nodelike.sikemux.haptics.Haptics
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 
 @Composable
 fun CallOptionTile(
@@ -202,4 +209,53 @@ fun CallLinkTile(
             )
         }
     }
+}
+
+@Composable
+fun CallPagesTile(
+    core: String,
+    call: PersonCall,
+    hostFiles: HostFiles?,
+    onOpenArtifact: (pageId: String, title: String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val pages = remember(call.page, call.morePages) { CallWords.pages(call) }
+    if (pages.isEmpty()) return
+    val subtitle = remember(call.about, call.asker) { CallWords.artifactSubtitle(call) }
+    val pageIds = remember(pages) { pages.map { it.id } }
+    var previews by remember(core, pageIds, hostFiles) {
+        mutableStateOf(
+            pageIds.mapNotNull { id -> hostFiles?.cachedPagePicture(core, id)?.let { id to it } }.toMap(),
+        )
+    }
+    LaunchedEffect(core, pageIds, hostFiles) {
+        if (hostFiles == null) return@LaunchedEffect
+        val missing = pageIds.filter { it !in previews }
+        if (missing.isEmpty()) return@LaunchedEffect
+        val fetched =
+            coroutineScope {
+                missing.map { id -> async { id to hostFiles.readPagePicture(core, id) } }.awaitAll()
+            }
+        val additions = fetched.mapNotNull { (id, bmp) -> bmp?.let { id to it } }
+        if (additions.isNotEmpty()) previews = previews + additions
+    }
+    val items =
+        remember(pages, subtitle, previews) {
+            pages.map { page ->
+                ArtifactPageItem(
+                    id = page.id,
+                    title = CallWords.artifactTitle(page),
+                    subtitle = subtitle,
+                    preview = previews[page.id],
+                )
+            }
+        }
+    ArtifactPagesCard(
+        pages = items,
+        onOpen = { pageId, title ->
+            Haptics.tabSwitch()
+            onOpenArtifact(pageId, title)
+        },
+        modifier = modifier,
+    )
 }

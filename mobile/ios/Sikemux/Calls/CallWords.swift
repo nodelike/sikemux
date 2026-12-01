@@ -283,6 +283,27 @@ enum CallWords {
     /// The agent whose chat shows `call`.
     static func desk(_ call: PersonCall) -> String { call.shownIn?.first ?? call.asker.agentId }
 
+    /// Every artifact attached to `call`, in order and deduplicated by id.
+    static func pages(_ call: PersonCall) -> [PageRef] {
+        var seen: Set<String> = []
+        var result: [PageRef] = []
+        let all = [call.page].compactMap { $0 } + (call.morePages ?? [])
+        for page in all {
+            guard !page.id.isEmpty, seen.insert(page.id).inserted else { continue }
+            let trimmed = page.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            result.append(PageRef(id: page.id, title: trimmed.isEmpty ? String(localized: "Artifact") : trimmed))
+        }
+        return result
+    }
+
+    /// Subtitle for an ask's attached artifact card, naming who the work belongs to.
+    static func artifactSubtitle(_ call: PersonCall) -> String {
+        let owner = (call.about ?? call.asker).name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !owner.isEmpty else { return String(localized: "In Artifacts") }
+        let handle = owner.hasPrefix("@") ? owner : "@\(owner)"
+        return String(localized: "\(handle)'s artifact")
+    }
+
     static func title(_ call: PersonCall) -> String {
         if let raw = call.title {
             let clean = plainLine(raw)

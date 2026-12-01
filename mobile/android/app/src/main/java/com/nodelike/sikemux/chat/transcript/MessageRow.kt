@@ -213,8 +213,7 @@ fun MessagePartsColumn(
                         onOpenAgent = callbacks.onOpenAgent,
                         onOpenImage = callbacks.onOpenImage,
                     )
-                is PartGroup.Pages ->
-                    PageCardView(pages = group.pages, onOpenArtifact = callbacks.onOpenArtifact)
+                is PartGroup.Pages -> PageCardView(group.pages, callbacks.onOpenArtifact, ctx.core, ctx.fileCache)
                 is PartGroup.Single -> {
                     val topPad =
                         if (index > 0 && group.part is ChatPart.Text && group.part.text.isNotBlank()) 10.dp else 0.dp

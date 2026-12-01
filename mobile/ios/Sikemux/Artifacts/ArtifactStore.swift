@@ -1,6 +1,7 @@
 import Foundation
 import Observation
 import SikemuxCore
+import UIKit
 
 struct ArtifactShare: Codable, Equatable, Sendable {
     let url: String
@@ -119,6 +120,12 @@ enum ArtifactAPI {
         let skipPicture: Bool
     }
 
+    private struct ReadPictureParams: Encodable, Sendable {
+        let id: String
+        let skipHtml: Bool
+        let skipPicture: Bool
+    }
+
     private struct KeepParams: Encodable, Sendable {
         let id: String
         let keep: Bool
@@ -147,6 +154,12 @@ enum ArtifactAPI {
     static func read(_ connection: Connection, id: String) async throws -> ArtifactDocument {
         let params = ReadParams(id: id, standalone: true, skipPicture: true)
         return try await request(connection, method: "page", params: params)
+    }
+
+    static func readPicture(_ connection: Connection, id: String) async throws -> String? {
+        let params = ReadPictureParams(id: id, skipHtml: true, skipPicture: false)
+        let doc: ArtifactDocument = try await request(connection, method: "page", params: params)
+        return doc.picture
     }
 
     static func keep(_ connection: Connection, id: String, keep: Bool) async throws {
@@ -205,6 +218,10 @@ private enum ArtifactDiskCache {
         folder.appendingPathComponent("html-\(safe(core))-\(hash(id)).json")
     }
 
+    private static func pictureFile(core: String, id: String) -> URL {
+        folder.appendingPathComponent("pic-\(safe(core))-\(hash(id)).jpg")
+    }
+
     static func loadList(core: String, scope: String) async -> [ArtifactItem]? {
         let file = listFile(core: core, scope: scope)
         return await withCheckedContinuation { done in
@@ -253,6 +270,24 @@ private enum ArtifactDiskCache {
         }
     }
 
+    static func loadPicture(core: String, id: String) async -> Data? {
+        let file = pictureFile(core: core, id: id)
+        return await withCheckedContinuation { done in
+            queue.async {
+                done.resume(returning: try? Data(contentsOf: file))
+            }
+        }
+    }
+
+    static func savePicture(core: String, id: String, data: Data) {
+        let file = pictureFile(core: core, id: id)
+        queue.async {
+            guard data.count <= maxBytes else { return }
+            try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try? data.write(to: file, options: .atomic)
+        }
+    }
+
     static func forget(core: String) {
         let token = safe(core)
         queue.async {
@@ -270,6 +305,8 @@ final class HostArtifacts {
     private static var kept: [String: HostArtifacts] = [:]
     private static let staleWindow: TimeInterval = 15
     private static let maxMemoryHtml = 24
+    private static let maxMemoryPictures = 48
+    private static let pictureRetryWindow: TimeInterval = 60
 
     static func of(_ core: String) -> HostArtifacts {
         if let found = kept[core] { return found }
@@ -295,6 +332,11 @@ final class HostArtifacts {
     @ObservationIgnored private var hydratedScopes: Set<String> = []
     @ObservationIgnored private var htmlCache: [String: CachedArtifactHtml] = [:]
     @ObservationIgnored private var htmlOrder: [String] = []
+    @ObservationIgnored private var pictureCache: [String: UIImage] = [:]
+    @ObservationIgnored private var pictureOrder: [String] = []
+    @ObservationIgnored private var noPicture: Set<String> = []
+    @ObservationIgnored private var pictureFailedAt: [String: Date] = [:]
+    @ObservationIgnored private var pictureInflight: [String: Task<UIImage?, Never>] = [:]
     @ObservationIgnored private var loadSeq = 0
     @ObservationIgnored private var lastProject: String?
     @ObservationIgnored private var lastWords = ""
@@ -326,6 +368,65 @@ final class HostArtifacts {
 
     func cachedHtml(_ id: String) -> CachedArtifactHtml? {
         htmlCache[id]
+    }
+
+    func cachedPicture(_ id: String) -> UIImage? {
+        pictureCache[id]
+    }
+
+    func picture(_ id: String) async -> UIImage? {
+        if let hit = pictureCache[id] { return hit }
+        if noPicture.contains(id) { return nil }
+        if let task = pictureInflight[id] { return await task.value }
+        if let failedAt = pictureFailedAt[id], Date().timeIntervalSince(failedAt) < Self.pictureRetryWindow {
+            return nil
+        }
+        let core = self.core
+        let task = Task<UIImage?, Never> { [weak self] in
+            if let data = await ArtifactDiskCache.loadPicture(core: core, id: id),
+                let image = await Self.decodePicture(data)
+            {
+                self?.storePicture(id: id, image: image)
+                return image
+            }
+            guard let connection = Hub.shared.live(core).connection else { return nil }
+            do {
+                guard let encoded = try await ArtifactAPI.readPicture(connection, id: id),
+                    !encoded.isEmpty,
+                    let data = Data(base64Encoded: encoded, options: .ignoreUnknownCharacters),
+                    let image = await Self.decodePicture(data)
+                else {
+                    self?.noPicture.insert(id)
+                    return nil
+                }
+                ArtifactDiskCache.savePicture(core: core, id: id, data: data)
+                self?.storePicture(id: id, image: image)
+                return image
+            } catch {
+                self?.pictureFailedAt[id] = Date()
+                return nil
+            }
+        }
+        pictureInflight[id] = task
+        let image = await task.value
+        pictureInflight.removeValue(forKey: id)
+        return image
+    }
+
+    private func storePicture(id: String, image: UIImage) {
+        pictureCache[id] = image
+        pictureFailedAt.removeValue(forKey: id)
+        noPicture.remove(id)
+        if let idx = pictureOrder.firstIndex(of: id) { pictureOrder.remove(at: idx) }
+        pictureOrder.append(id)
+        while pictureOrder.count > Self.maxMemoryPictures {
+            let evicted = pictureOrder.removeFirst()
+            pictureCache.removeValue(forKey: evicted)
+        }
+    }
+
+    private static func decodePicture(_ data: Data) async -> UIImage? {
+        await Task.detached(priority: .userInitiated) { UIImage(data: data) }.value
     }
 
     func hydrateHtml(_ id: String) async -> CachedArtifactHtml? {
