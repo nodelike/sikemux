@@ -346,7 +346,7 @@ impl Turns {
             return false;
         }
         self.unanswered = self.unanswered.saturating_sub(1);
-        self.unanswered > 0
+        self.unanswered > 0 || self.mid_turn_compact == MidTurnCompact::Compacting { turn }
     }
 
     fn mid_turn_compact_due(&self, used: u64) -> bool {
@@ -383,15 +383,22 @@ impl Turns {
 struct AdoptedCompaction {
     stale_compacting: bool,
     resume_mid_turn_compact: Option<(u64, String)>,
+    orphaned_turn: Option<(u64, TurnEnd)>,
 }
 
-fn reconcile_adopted_turns(turns: &mut Turns, waiting: &[(i64, Purpose)]) -> AdoptedCompaction {
+fn reconcile_adopted_turns(
+    turns: &mut Turns,
+    waiting: &[(i64, Purpose)],
+    running: bool,
+) -> AdoptedCompaction {
     let has_compact_wait = waiting
         .iter()
         .any(|(_, purpose)| matches!(purpose, Purpose::Compact(_)));
-    let has_mid_turn_compact_wait = waiting
-        .iter()
-        .any(|(_, purpose)| matches!(purpose, Purpose::MidTurnCompact(_)));
+    let has_mid_turn_compact_wait = |turn: u64| {
+        waiting
+            .iter()
+            .any(|(_, purpose)| matches!(purpose, Purpose::MidTurnCompact(id) if *id == turn))
+    };
     let has_prompt_wait = |turn: u64| {
         waiting
             .iter()
@@ -406,9 +413,14 @@ fn reconcile_adopted_turns(turns: &mut Turns, waiting: &[(i64, Purpose)]) -> Ado
         MidTurnCompact::Cancelling { turn } if !has_prompt_wait(turn) => {
             turns.mid_turn_compact = MidTurnCompact::Idle;
         }
-        MidTurnCompact::Compacting { turn } if !has_mid_turn_compact_wait => {
-            if turns.cancelled == turn || turns.gone || turns.session_id.is_empty() {
+        MidTurnCompact::Compacting { turn } if !has_mid_turn_compact_wait(turn) => {
+            if has_prompt_wait(turn)
+                || turns.cancelled == turn
+                || turns.gone
+                || turns.session_id.is_empty()
+            {
                 turns.mid_turn_compact = MidTurnCompact::Idle;
+                turns.mid_turn_compact_continued = false;
                 turns.compacting = false;
                 stale_compacting = true;
             } else {
@@ -417,13 +429,45 @@ fn reconcile_adopted_turns(turns: &mut Turns, waiting: &[(i64, Purpose)]) -> Ado
         }
         MidTurnCompact::Idle if turns.compacting && !has_compact_wait => {
             turns.compacting = false;
+            turns.mid_turn_compact_continued = false;
             stale_compacting = true;
         }
         _ => {}
     }
+    let orphaned_turn = if running
+        && !turns.unprompted
+        && turns.prompted > 0
+        && resume_mid_turn_compact.is_none()
+        && !has_prompt_wait(turns.prompted)
+        && !has_mid_turn_compact_wait(turns.prompted)
+    {
+        let turn = turns.prompted;
+        turns.unanswered = 0;
+        turns.in_flight_tools.clear();
+        turns.pending_permissions = 0;
+        turns.steered_during_compact.clear();
+        if turns.gone {
+            None
+        } else if turns.cancelled == turn {
+            Some((
+                turn,
+                TurnEnd::Completed(json!({ "stopReason": "cancelled" })),
+            ))
+        } else {
+            Some((
+                turn,
+                TurnEnd::Refused(
+                    "The agent's in-flight request was lost across a core restart".to_owned(),
+                ),
+            ))
+        }
+    } else {
+        None
+    };
     AdoptedCompaction {
         stale_compacting,
         resume_mid_turn_compact,
+        orphaned_turn,
     }
 }
 
@@ -674,48 +718,166 @@ impl Driver {
         self.finish_mid_turn_compact(turn, session_id, answer).await;
     }
 
+    fn steer_into_turn(
+        &self,
+        session_id: &str,
+        embedded_context: bool,
+        images: bool,
+        mut prompt: Prompt,
+    ) -> Result<Steered, String> {
+        if !self.sink.running() {
+            return Ok(Steered::PromptRequired);
+        }
+        let mut buffered = Vec::new();
+        {
+            let mut turns = self.turns.locked();
+            if turns.mid_turn_compact != MidTurnCompact::Idle || turns.compacting {
+                if turns.mid_turn_compacting() && turns.mid_turn_compact_continued {
+                    buffered = turns.steered_during_compact.clone();
+                    if !buffered.is_empty() {
+                        let mut parts = buffered.clone();
+                        if !prompt.text.trim().is_empty() {
+                            parts.push(prompt.text);
+                        }
+                        prompt.text = parts.join("\n\n");
+                    }
+                } else {
+                    if !prompt.paths.is_empty() || !prompt.context.is_empty() {
+                        return Ok(Steered::PromptRequired);
+                    }
+                    if !prompt.text.trim().is_empty() {
+                        turns.steered_during_compact.push(prompt.text);
+                    }
+                    return Ok(Steered::Injected);
+                }
+            }
+        }
+        let blocks = prompt_blocks(prompt.text, prompt.paths, prompt.context, embedded_context)?;
+        let blocks = with_pictures(blocks, images);
+        let request = params(PromptRequest::new(session_id.to_owned(), blocks))?;
+        let turn = {
+            let mut turns = self.turns.locked();
+            if !buffered.is_empty() {
+                turns.steered_during_compact.clear();
+            }
+            turns.unanswered += 1;
+            turns.prompted
+        };
+        if let Err(error) = self.send_prompt(turn, request) {
+            let mut turns = self.turns.locked();
+            turns.carried_on(turn);
+            if !buffered.is_empty() {
+                buffered.append(&mut turns.steered_during_compact);
+                turns.steered_during_compact = buffered;
+            }
+            return Err(error);
+        }
+        Ok(Steered::Injected)
+    }
+
+    fn flush_steered_after_compact(&self) {
+        let (turn, session_id, steered) = {
+            let mut turns = self.turns.locked();
+            let MidTurnCompact::Compacting { turn } = turns.mid_turn_compact else {
+                return;
+            };
+            if !turns.mid_turn_compact_continued
+                || turns.gone
+                || turns.cancelled == turn
+                || turns.session_id.is_empty()
+                || turns.steered_during_compact.is_empty()
+            {
+                return;
+            }
+            let steered = std::mem::take(&mut turns.steered_during_compact);
+            turns.unanswered += 1;
+            (turn, turns.session_id.clone(), steered)
+        };
+        let text = steered
+            .iter()
+            .map(|part| part.trim())
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        if text.is_empty() {
+            self.turns.locked().carried_on(turn);
+            return;
+        }
+        let Ok(request) = params(PromptRequest::new(
+            session_id,
+            vec![ContentBlock::from(text)],
+        )) else {
+            self.turns.locked().carried_on(turn);
+            return;
+        };
+        if self.send_prompt(turn, request).is_err() {
+            let mut turns = self.turns.locked();
+            turns.carried_on(turn);
+            let mut restored = steered;
+            restored.append(&mut turns.steered_during_compact);
+            turns.steered_during_compact = restored;
+        }
+    }
+
     async fn finish_mid_turn_compact(
         &self,
         turn: u64,
         session_id: String,
         answer: Result<Value, Value>,
     ) {
-        let (post_used, user_cancelled, gone, continued, steered) = {
+        let (post_used, user_cancelled, gone, continued, carried_on, steered, succeeded) = {
             let mut turns = self.turns.locked();
+            if turns.mid_turn_compact != (MidTurnCompact::Compacting { turn }) {
+                turns.prompt_settled.notify_waiters();
+                return;
+            }
             turns.compacting = false;
-            turns.in_flight_tools.clear();
-            turns.pending_permissions = 0;
             turns.compact_done.notify_waiters();
+            turns.prompt_settled.notify_waiters();
             let used = turns.last_used;
             let user_cancelled = turns.cancelled == turn || turns.gone;
             let gone = turns.gone;
             let continued = std::mem::take(&mut turns.mid_turn_compact_continued);
+            let carried_on = turns.prompted == turn && turns.unanswered > 0;
+            if !carried_on {
+                turns.in_flight_tools.clear();
+                turns.pending_permissions = 0;
+            }
+            let succeeded = answer.as_ref().is_ok_and(|response| {
+                response.get("stopReason").and_then(Value::as_str) != Some("cancelled")
+            }) || (continued && carried_on);
             if !user_cancelled {
-                match &answer {
-                    Ok(response)
-                        if response.get("stopReason").and_then(Value::as_str)
-                            != Some("cancelled") =>
-                    {
-                        turns.next_compact_at = crate::server::chat::cap::ANTIGRAVITY_AUTO_COMPACT
-                            .max(used.saturating_add(
-                                crate::server::chat::cap::ANTIGRAVITY_MID_TURN_COMPACT_STEP,
-                            ));
-                    }
-                    _ => {
-                        turns.next_compact_at = u64::MAX;
-                    }
+                if succeeded {
+                    turns.next_compact_at = crate::server::chat::cap::ANTIGRAVITY_AUTO_COMPACT.max(
+                        used.saturating_add(
+                            crate::server::chat::cap::ANTIGRAVITY_MID_TURN_COMPACT_STEP,
+                        ),
+                    );
+                } else {
+                    turns.next_compact_at = u64::MAX;
                 }
             }
+            if carried_on {
+                turns.mid_turn_compact = MidTurnCompact::Idle;
+            }
             let steered = std::mem::take(&mut turns.steered_during_compact);
-            (used, user_cancelled, gone, continued, steered)
+            (
+                used,
+                user_cancelled,
+                gone,
+                continued,
+                carried_on,
+                steered,
+                succeeded,
+            )
         };
-        let succeeded = answer.as_ref().is_ok_and(|response| {
-            response.get("stopReason").and_then(Value::as_str) != Some("cancelled")
-        });
         if succeeded {
             self.sink.compacted(post_used);
         }
         self.sink.compaction_over();
+        if carried_on {
+            return;
+        }
         if user_cancelled {
             self.turns.locked().mid_turn_compact = MidTurnCompact::Idle;
             if !gone {
@@ -993,9 +1155,20 @@ impl Driver {
                 }
             }
             Purpose::MidTurnCompact(turn) => {
-                let session_id = self.turns.locked().session_id.clone();
+                let (active, carried_on, session_id) = {
+                    let turns = self.turns.locked();
+                    (
+                        turns.mid_turn_compact == MidTurnCompact::Compacting { turn },
+                        turns.prompted == turn && turns.unanswered > 0,
+                        turns.session_id.clone(),
+                    )
+                };
+                if !active {
+                    self.turns.locked().prompt_settled.notify_waiters();
+                    return;
+                }
                 let driver = self.clone();
-                if result.as_ref().is_err_and(is_cancelling_prompt_error) {
+                if !carried_on && result.as_ref().is_err_and(is_cancelling_prompt_error) {
                     tokio::spawn(async move {
                         driver.run_mid_turn_compact(turn, session_id).await;
                     });
@@ -1138,21 +1311,29 @@ impl Reads for Driver {
                             }
                         }
                     } else {
-                        let mut turns = self.turns.locked();
-                        if turns.hides_updates() {
-                            return;
-                        }
-                        if turns.mid_turn_compacting()
-                            && matches!(
-                                UpdateKind::of(&update),
-                                Some(
-                                    UpdateKind::AgentMessageChunk
-                                        | UpdateKind::AgentThoughtChunk
-                                        | UpdateKind::ToolCall
+                        let should_flush = {
+                            let mut turns = self.turns.locked();
+                            if turns.hides_updates() {
+                                return;
+                            }
+                            if turns.mid_turn_compacting()
+                                && matches!(
+                                    UpdateKind::of(&update),
+                                    Some(
+                                        UpdateKind::AgentMessageChunk
+                                            | UpdateKind::AgentThoughtChunk
+                                            | UpdateKind::ToolCall
+                                    )
                                 )
-                            )
-                        {
-                            turns.mid_turn_compact_continued = true;
+                            {
+                                turns.mid_turn_compact_continued = true;
+                                !turns.steered_during_compact.is_empty()
+                            } else {
+                                false
+                            }
+                        };
+                        if should_flush {
+                            self.flush_steered_after_compact();
                         }
                     }
                     self.track_antigravity_tool(&update);
@@ -1664,39 +1845,12 @@ impl Acp {
     /// Antigravity takes a prompt sent while a turn runs into that turn: it
     /// answers the earlier prompt at once and carries the turn on under the new one.
     fn prompt_into_turn(&self, prompt: Prompt) -> Result<Steered, String> {
-        if !self.driver.sink.running() {
-            return Ok(Steered::PromptRequired);
-        }
-        {
-            let mut turns = self.driver.turns.locked();
-            if turns.mid_turn_compact != MidTurnCompact::Idle || turns.compacting {
-                if !prompt.paths.is_empty() || !prompt.context.is_empty() {
-                    return Ok(Steered::PromptRequired);
-                }
-                if !prompt.text.trim().is_empty() {
-                    turns.steered_during_compact.push(prompt.text);
-                }
-                return Ok(Steered::Injected);
-            }
-        }
-        let blocks = prompt_blocks(
-            prompt.text,
-            prompt.paths,
-            prompt.context,
+        self.driver.steer_into_turn(
+            &self.kept.session_id,
             self.kept.embedded_context,
-        )?;
-        let blocks = with_pictures(blocks, self.kept.images);
-        let request = params(PromptRequest::new(self.kept.session_id.clone(), blocks))?;
-        let turn = {
-            let mut turns = self.driver.turns.locked();
-            turns.unanswered += 1;
-            turns.prompted
-        };
-        if let Err(error) = self.driver.send_prompt(turn, request) {
-            self.driver.turns.locked().carried_on(turn);
-            return Err(error);
-        }
-        Ok(Steered::Injected)
+            self.kept.images,
+            prompt,
+        )
     }
 
     /// Writes a steer to the agent now, so a stop sent after it reaches the
@@ -1997,7 +2151,7 @@ impl Backend for Acp {
         if state.turns.session_id.is_empty() {
             state.turns.session_id = state.kept.session_id.clone();
         }
-        let adopted = reconcile_adopted_turns(&mut state.turns, &state.rpc.waiting);
+        let adopted = reconcile_adopted_turns(&mut state.turns, &state.rpc.waiting, sink.running());
         let driver = Driver {
             rpc: Rpc::restored(writer, state.rpc),
             sink,
@@ -2017,6 +2171,12 @@ impl Backend for Acp {
             let resuming = driver.clone();
             tokio::spawn(async move {
                 resuming.run_mid_turn_compact(turn, session_id).await;
+            });
+        }
+        if let Some((turn, end)) = adopted.orphaned_turn {
+            let ending = driver.clone();
+            tokio::spawn(async move {
+                ending.sink.end_turn(turn, end);
             });
         }
         Ok(Self {
@@ -2718,9 +2878,10 @@ mod tests {
         let mut restored_turns: Turns =
             serde_json::from_value(frozen_turns).expect("deserialize turns");
         let restored_rpc: RpcState = serde_json::from_value(frozen_rpc).expect("deserialize rpc");
-        let reconciled = reconcile_adopted_turns(&mut restored_turns, &restored_rpc.waiting);
+        let reconciled = reconcile_adopted_turns(&mut restored_turns, &restored_rpc.waiting, true);
         assert!(!reconciled.stale_compacting);
         assert!(reconciled.resume_mid_turn_compact.is_none());
+        assert!(reconciled.orphaned_turn.is_none());
         assert!(!restored_turns.hides_updates());
 
         let (writer, _new_rx) = Writer::test_pipe();
@@ -2808,18 +2969,223 @@ mod tests {
     }
 
     #[test]
-    fn adopted_stale_compacting_without_waiting_request_clears_so_updates_do_not_freeze() {
-        let mut turns = Turns {
+    fn adopted_stale_compacting_without_waiting_request_clears_and_ends_orphaned_turn() {
+        let mut idle_turns = Turns {
             compacting: true,
             mid_turn_compact: MidTurnCompact::Idle,
             session_id: "ses-old".to_owned(),
             ..Turns::default()
         };
-        assert!(turns.hides_updates());
-        let adopted = reconcile_adopted_turns(&mut turns, &[]);
+        assert!(idle_turns.hides_updates());
+        let adopted = reconcile_adopted_turns(&mut idle_turns, &[], false);
         assert!(adopted.stale_compacting);
         assert!(adopted.resume_mid_turn_compact.is_none());
-        assert!(!turns.compacting);
-        assert!(!turns.hides_updates());
+        assert!(adopted.orphaned_turn.is_none());
+        assert!(!idle_turns.compacting);
+        assert!(!idle_turns.hides_updates());
+
+        // Matches a pre-fix mid-turn /compact handover: running=true, compacting=true,
+        // mid_turn_compact=Idle, unanswered=0, waiting=[]. Must not leave working stuck forever.
+        let mut wedged = Turns {
+            prompted: 1,
+            unanswered: 0,
+            compacting: true,
+            mid_turn_compact: MidTurnCompact::Idle,
+            steered_during_compact: vec!["Done".to_owned(), "STOP".to_owned()],
+            session_id: "ses-wedged".to_owned(),
+            ..Turns::default()
+        };
+        let adopted = reconcile_adopted_turns(&mut wedged, &[], true);
+        assert!(adopted.stale_compacting);
+        assert!(adopted.resume_mid_turn_compact.is_none());
+        assert!(matches!(
+            adopted.orphaned_turn,
+            Some((1, TurnEnd::Refused(_)))
+        ));
+        assert!(!wedged.compacting);
+        assert!(wedged.steered_during_compact.is_empty());
+
+        // When a steer prompt is already waiting for the turn, clearing stale Compacting must
+        // keep the turn alive instead of resuming /compact or ending the turn.
+        let mut steered = Turns {
+            prompted: 1,
+            unanswered: 1,
+            compacting: true,
+            mid_turn_compact: MidTurnCompact::Compacting { turn: 1 },
+            mid_turn_compact_continued: true,
+            session_id: "ses-steered".to_owned(),
+            ..Turns::default()
+        };
+        let adopted = reconcile_adopted_turns(&mut steered, &[(7, Purpose::Prompt(1))], true);
+        assert!(adopted.stale_compacting);
+        assert!(adopted.resume_mid_turn_compact.is_none());
+        assert!(adopted.orphaned_turn.is_none());
+        assert_eq!(steered.mid_turn_compact, MidTurnCompact::Idle);
+        assert!(!steered.compacting);
+    }
+
+    #[tokio::test]
+    async fn antigravity_steers_live_after_mid_turn_compact_continues() {
+        let (mut driver, sink, mut rx) = test_driver();
+        {
+            let mut turns = driver.turns.locked();
+            turns.prompted = 1;
+            turns.unanswered = 1;
+            turns.native_compact = true;
+            turns.session_id = "ses-steer-compact".to_owned();
+            turns.next_compact_at = crate::server::chat::cap::ANTIGRAVITY_AUTO_COMPACT;
+        }
+        driver
+            .send_prompt(
+                1,
+                json!({ "sessionId": "ses-steer-compact", "prompt": ["work"] }),
+            )
+            .expect("initial prompt");
+        let initial = rx.recv().await.expect("initial session/prompt");
+
+        driver.message(json!({
+            "jsonrpc": "2.0",
+            "method": CLIENT_METHOD_NAMES.session_update,
+            "params": {
+                "sessionId": "ses-steer-compact",
+                "update": { "sessionUpdate": "usage_update", "used": 156_000, "size": 1_000_000 }
+            }
+        }));
+        let _cancel = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("cancel")
+            .expect("cancel payload");
+        driver.message(json!({
+            "jsonrpc": "2.0",
+            "id": initial["id"],
+            "result": { "stopReason": "cancelled" }
+        }));
+        let compact_req = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("/compact sent")
+            .expect("compact payload");
+        assert_eq!(compact_req["method"], AGENT_METHOD_NAMES.session_prompt);
+
+        // Steer arriving BEFORE checkpoint finishes is buffered, not sent immediately.
+        let buffered = driver
+            .steer_into_turn(
+                "ses-steer-compact",
+                false,
+                false,
+                Prompt {
+                    message_id: None,
+                    text: "OTP: 111111".to_owned(),
+                    paths: Vec::new(),
+                    context: Vec::new(),
+                    letter: true,
+                    resent: false,
+                },
+            )
+            .expect("buffered steer");
+        assert_eq!(buffered, Steered::Injected);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), rx.recv())
+                .await
+                .is_err(),
+            "steer during checkpoint must wait until continuation begins"
+        );
+
+        // Once agy starts continuing inside /compact, the buffered steer is flushed live.
+        driver.message(json!({
+            "jsonrpc": "2.0",
+            "method": CLIENT_METHOD_NAMES.session_update,
+            "params": {
+                "sessionId": "ses-steer-compact",
+                "update": {
+                    "sessionUpdate": "agent_thought_chunk",
+                    "content": { "type": "text", "text": "Continuing task..." }
+                }
+            }
+        }));
+        let flushed_req = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("buffered steer flushed on continuation")
+            .expect("flushed payload");
+        assert_eq!(flushed_req["method"], AGENT_METHOD_NAMES.session_prompt);
+        assert_eq!(
+            flushed_req
+                .pointer("/params/prompt/0/text")
+                .and_then(Value::as_str),
+            Some("OTP: 111111")
+        );
+
+        // Post-compaction usage arrives, then a second steer arrives live while /compact is
+        // settling.
+        driver.message(json!({
+            "jsonrpc": "2.0",
+            "method": CLIENT_METHOD_NAMES.session_update,
+            "params": {
+                "sessionId": "ses-steer-compact",
+                "update": { "sessionUpdate": "usage_update", "used": 24_000, "size": 1_000_000 }
+            }
+        }));
+        let live = driver
+            .steer_into_turn(
+                "ses-steer-compact",
+                false,
+                false,
+                Prompt {
+                    message_id: None,
+                    text: "STOP browsing".to_owned(),
+                    paths: Vec::new(),
+                    context: Vec::new(),
+                    letter: true,
+                    resent: false,
+                },
+            )
+            .expect("live steer");
+        assert_eq!(live, Steered::Injected);
+        let live_req = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("second steer sent immediately")
+            .expect("live steer payload");
+        assert_eq!(
+            live_req
+                .pointer("/params/prompt/0/text")
+                .and_then(Value::as_str),
+            Some("STOP browsing")
+        );
+
+        // Earlier /compact RPC resolves with cancelled because steers superseded it: must NOT end
+        // the turn prematurely, must record compacted(24_000), and must clear compacting.
+        driver.message(json!({
+            "jsonrpc": "2.0",
+            "id": compact_req["id"],
+            "result": { "stopReason": "cancelled" }
+        }));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            sink.ended.locked().is_empty(),
+            "turn must stay open for live steers"
+        );
+        assert_eq!(*sink.compacted.locked(), vec![24_000]);
+        assert!(!driver.turns.locked().compacting);
+        assert_eq!(driver.turns.locked().mid_turn_compact, MidTurnCompact::Idle);
+
+        // First steer prompt superseded by second steer prompt: still does not end turn.
+        driver.message(json!({
+            "jsonrpc": "2.0",
+            "id": flushed_req["id"],
+            "result": { "stopReason": "cancelled" }
+        }));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(sink.ended.locked().is_empty());
+
+        // Final steer prompt finishes: turn 1 ends cleanly once.
+        driver.message(json!({
+            "jsonrpc": "2.0",
+            "id": live_req["id"],
+            "result": { "stopReason": "end_turn" }
+        }));
+        let (turn, end) = tokio::time::timeout(Duration::from_secs(1), sink.next_end())
+            .await
+            .expect("turn ends once final steer completes");
+        assert_eq!(turn, 1);
+        assert!(matches!(end, TurnEnd::Completed(_)));
     }
 }
