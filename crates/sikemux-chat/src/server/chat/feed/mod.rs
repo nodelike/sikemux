@@ -1328,6 +1328,15 @@ impl Feed {
         inner.replay.person_said()
     }
 
+    /// Whether the person wrote directly in the turn in progress, or the last one (not only an
+    /// ask answer).
+    pub fn person_wrote_directly(&self) -> bool {
+        let mut inner = self.inner.locked();
+        inner.replay.reload();
+        self.account(&inner);
+        inner.replay.person_wrote_directly()
+    }
+
     pub fn last_answer(&self) -> Option<String> {
         let mut inner = self.inner.locked();
         inner.replay.reload();

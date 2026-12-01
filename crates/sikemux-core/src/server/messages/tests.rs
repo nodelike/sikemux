@@ -1396,3 +1396,105 @@ fn worker_reports_person_work_and_lead_messages_wake_in_settle_ms_not_30s() {
     assert_eq!(mailbox.rest_for(&core, "chief"), AUTO_SETTLE_MS);
     let _ = mailbox.take("chief");
 }
+
+#[tokio::test]
+async fn agent_stop_allows_stopping_worker_after_person_answers_its_ask() {
+    use sikemux_chat::server::chat::{ChatCommand, Origin as ChatOrigin, Whose};
+    use sikemux_chat::server::chat_state::ChatParts;
+    use sikemux_wire::protocol::{ChatLaunch, ChatStart, PermissionMode};
+
+    let dir = tempfile::tempdir().unwrap();
+    let core = Core::new(Default::default(), Some(dir.path())).unwrap();
+    let launch = ChatLaunch {
+        agent_id: "agent-kiyota".into(),
+        provider: "antigravity".into(),
+        cwd: "/repo".into(),
+        program: "/bin/false".into(),
+        args: Vec::new(),
+        env: Default::default(),
+        mcp_servers: Vec::new(),
+        resume_id: None,
+        permission_mode: PermissionMode::Auto,
+        model: None,
+        model_provider: None,
+        effort: None,
+        account: None,
+        fallbacks: Vec::new(),
+    };
+
+    let mut running = core
+        .chats()
+        .insert(&core, launch, ChatOrigin::default(), None)
+        .unwrap();
+    running.chat.mark_ready(ChatStart {
+        session_id: "ses-kiyota".into(),
+        capabilities: json!({ "steering": true }),
+        setup: json!({}),
+    });
+    running.chat.record_prompt(
+        None,
+        "<agent-message from=\"@Chief\">Check billing</agent-message>",
+        &[],
+        &[],
+        Whose::NOT_PERSON,
+    );
+    running.chat.start_prompted();
+    running
+        .chat
+        .emit(sikemux_fold::ChatEventKind::TurnStarted, json!({}));
+    running.chat.record_prompt(
+        None,
+        "<question-answer asker=\"@Kiyota\" asker-id=\"agent-kiyota\" cli=\"antigravity\" question=\"Finish login\" note=\"\">\nDone\n</question-answer>",
+        &[],
+        &[],
+        Whose::PERSON,
+    );
+    assert_eq!(running.chat.feed.person_said(), vec!["Done"]);
+    assert!(!running.chat.feed.person_wrote_directly());
+
+    // Queued ask answer from the person in the mailbox also must not block agent_stop.
+    let mailbox = &core.harness().mailbox;
+    mailbox.wait(
+        "agent-kiyota",
+        Queued {
+            text: "<question-answer asker=\"@Kiyota\" asker-id=\"agent-kiyota\" cli=\"antigravity\" question=\"OTP\" note=\"\">\n123456\n</question-answer>".to_owned(),
+            origin: Some(Origin {
+                from: Sender::Person.id().to_owned(),
+                kind: MessageKind::Answer,
+                awaited: true,
+                calm: None,
+            }),
+            mark: None,
+            paths: Vec::new(),
+        },
+    );
+
+    let chat_for_cancel = running.chat.clone();
+    let responder = tokio::spawn(async move {
+        if let Some(ChatCommand::Cancel) = running.queue.recv().await {
+            chat_for_cancel.finish_turn(json!({ "stopReason": "cancelled" }));
+        }
+    });
+
+    let stopped = crate::server::agent_stop::stop_here(&core, "agent-kiyota", "agent-chief").await;
+    responder.await.unwrap();
+    assert_eq!(stopped, Ok(true));
+
+    // Direct message from the person in a new turn still blocks agent_stop.
+    running.chat.record_prompt(
+        None,
+        "wait, stay on this tab while I look",
+        &[],
+        &[],
+        Whose::PERSON,
+    );
+    running.chat.start_prompted();
+    running
+        .chat
+        .emit(sikemux_fold::ChatEventKind::TurnStarted, json!({}));
+    let refused = crate::server::agent_stop::stop_here(&core, "agent-kiyota", "agent-chief").await;
+    assert_eq!(
+        refused,
+        Err("the person is talking to @agent-kiyota".into())
+    );
+}

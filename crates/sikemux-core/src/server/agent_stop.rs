@@ -119,7 +119,7 @@ pub(crate) async fn stop_here(core: &Arc<Core>, agent_id: &str, by: &str) -> Res
     let waits = !in_turn && core.chats().resets.waits(agent_id);
     let persons = || {
         (core.chats().heard(agent_id))
-            .is_some_and(|feed| feed.has_queued() || !feed.person_said().is_empty())
+            .is_some_and(|feed| feed.has_queued() || feed.person_wrote_directly())
     };
     if (in_turn || waits) && persons() {
         return Err(format!("the person is talking to @{name}"));

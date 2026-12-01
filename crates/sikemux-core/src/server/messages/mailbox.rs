@@ -649,11 +649,17 @@ impl Mailbox {
         );
     }
 
-    /// Whether something the person wrote waits for the agent.
+    /// Whether a message the person wrote directly waits for the agent (not an answer to an ask).
     pub(crate) fn person_waiting(&self, agent_id: &str) -> bool {
+        let person = Sender::Person.id();
         let state = self.state.locked();
-        (state.waiting.get(agent_id))
-            .is_some_and(|waiting| waiting.iter().any(|queued| by_person([queued])))
+        (state.waiting.get(agent_id)).is_some_and(|waiting| {
+            waiting.iter().any(|queued| {
+                queued.origin.as_ref().is_some_and(|origin| {
+                    origin.from == person && origin.kind != MessageKind::Answer
+                })
+            })
+        })
     }
 
     /// Whether something besides calm reports waits for the agent.
