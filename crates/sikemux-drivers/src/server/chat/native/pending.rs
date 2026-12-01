@@ -57,6 +57,8 @@ pub enum Purpose {
     Entries(Option<String>),
     /// Compacting by the person's command, which is turn this.
     Compact(u64),
+    /// Mid-turn compaction of this turn.
+    MidTurnCompact(u64),
     /// The messages still queued in the agent, cleared by a stop.
     ClearQueue,
 }

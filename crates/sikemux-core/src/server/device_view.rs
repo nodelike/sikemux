@@ -256,7 +256,11 @@ impl DeviceViewCore for Core {
             chat.name = self.names().name(&chat.agent_id);
             chat.pending_permissions.sort();
             chat.unread = self.seen().unread(&chat.agent_id);
-            chat.active_at = self.seen().active_at(&chat.agent_id);
+            let streamed_at = self
+                .chats()
+                .get(&chat.agent_id)
+                .and_then(|live| live.streamed_at());
+            chat.active_at = self.seen().active_at(&chat.agent_id).max(streamed_at);
             chat.next_trigger = self.triggers().next_at(&chat.agent_id);
             chat.called_at = self.seen().called_at(&chat.agent_id);
             let asking = self.needs_person(&chat.agent_id);

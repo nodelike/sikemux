@@ -272,7 +272,8 @@ fn set(value: &mut Value, key: &str, field: Value) {
     }
 }
 
-#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 enum MidTurnCompact {
     #[default]
     Idle,
@@ -318,15 +319,15 @@ struct Turns {
     in_flight_tools: HashSet<String>,
     #[serde(skip)]
     pending_permissions: usize,
-    #[serde(skip)]
+    #[serde(default)]
     mid_turn_compact: MidTurnCompact,
-    #[serde(skip)]
+    #[serde(default)]
     mid_turn_compact_continued: bool,
-    #[serde(skip)]
+    #[serde(default)]
     next_compact_at: u64,
-    #[serde(skip)]
+    #[serde(default)]
     mid_turn_compactions: u32,
-    #[serde(skip)]
+    #[serde(default)]
     steered_during_compact: Vec<String>,
     #[serde(skip)]
     boundary_token: u64,
@@ -376,6 +377,53 @@ impl Turns {
 
     fn hides_updates(&self) -> bool {
         self.compacting && !self.mid_turn_compacting()
+    }
+}
+
+struct AdoptedCompaction {
+    stale_compacting: bool,
+    resume_mid_turn_compact: Option<(u64, String)>,
+}
+
+fn reconcile_adopted_turns(turns: &mut Turns, waiting: &[(i64, Purpose)]) -> AdoptedCompaction {
+    let has_compact_wait = waiting
+        .iter()
+        .any(|(_, purpose)| matches!(purpose, Purpose::Compact(_)));
+    let has_mid_turn_compact_wait = waiting
+        .iter()
+        .any(|(_, purpose)| matches!(purpose, Purpose::MidTurnCompact(_)));
+    let has_prompt_wait = |turn: u64| {
+        waiting
+            .iter()
+            .any(|(_, purpose)| matches!(purpose, Purpose::Prompt(id) if *id == turn))
+    };
+    let mut stale_compacting = false;
+    let mut resume_mid_turn_compact = None;
+    match turns.mid_turn_compact {
+        MidTurnCompact::Pending => {
+            turns.mid_turn_compact = MidTurnCompact::Idle;
+        }
+        MidTurnCompact::Cancelling { turn } if !has_prompt_wait(turn) => {
+            turns.mid_turn_compact = MidTurnCompact::Idle;
+        }
+        MidTurnCompact::Compacting { turn } if !has_mid_turn_compact_wait => {
+            if turns.cancelled == turn || turns.gone || turns.session_id.is_empty() {
+                turns.mid_turn_compact = MidTurnCompact::Idle;
+                turns.compacting = false;
+                stale_compacting = true;
+            } else {
+                resume_mid_turn_compact = Some((turn, turns.session_id.clone()));
+            }
+        }
+        MidTurnCompact::Idle if turns.compacting && !has_compact_wait => {
+            turns.compacting = false;
+            stale_compacting = true;
+        }
+        _ => {}
+    }
+    AdoptedCompaction {
+        stale_compacting,
+        resume_mid_turn_compact,
     }
 }
 
@@ -572,9 +620,11 @@ impl Driver {
     async fn send_compact_with_retry(&self, turn: u64, request: Value) -> Result<Value, Value> {
         let mut attempt = 0;
         loop {
-            let sent = self
-                .rpc
-                .start(AGENT_METHOD_NAMES.session_prompt, request.clone())?;
+            let sent = self.rpc.start_for(
+                AGENT_METHOD_NAMES.session_prompt,
+                request.clone(),
+                Some(Purpose::MidTurnCompact(turn)),
+            )?;
             let answer = sent.answer(None).await;
             let Err(ref error) = answer else {
                 return answer;
@@ -621,6 +671,15 @@ impl Driver {
             }
         };
         let answer = self.send_compact_with_retry(turn, request).await;
+        self.finish_mid_turn_compact(turn, session_id, answer).await;
+    }
+
+    async fn finish_mid_turn_compact(
+        &self,
+        turn: u64,
+        session_id: String,
+        answer: Result<Value, Value>,
+    ) {
         let (post_used, user_cancelled, gone, continued, steered) = {
             let mut turns = self.turns.locked();
             turns.compacting = false;
@@ -931,6 +990,21 @@ impl Driver {
                         self.sink.compacted(used);
                     }
                     self.sink.compaction_over();
+                }
+            }
+            Purpose::MidTurnCompact(turn) => {
+                let session_id = self.turns.locked().session_id.clone();
+                let driver = self.clone();
+                if result.as_ref().is_err_and(is_cancelling_prompt_error) {
+                    tokio::spawn(async move {
+                        driver.run_mid_turn_compact(turn, session_id).await;
+                    });
+                } else {
+                    tokio::spawn(async move {
+                        driver
+                            .finish_mid_turn_compact(turn, session_id, result)
+                            .await;
+                    });
                 }
             }
             _ => {}
@@ -1923,6 +1997,7 @@ impl Backend for Acp {
         if state.turns.session_id.is_empty() {
             state.turns.session_id = state.kept.session_id.clone();
         }
+        let adopted = reconcile_adopted_turns(&mut state.turns, &state.rpc.waiting);
         let driver = Driver {
             rpc: Rpc::restored(writer, state.rpc),
             sink,
@@ -1935,6 +2010,15 @@ impl Backend for Acp {
             gateway_calls: Arc::new(antigravity::GatewayCalls::restored(state.gateway_calls)),
         };
         let (reading, _) = Reading::start(driver.clone(), lines);
+        if adopted.stale_compacting {
+            driver.sink.compaction_over();
+        }
+        if let Some((turn, session_id)) = adopted.resume_mid_turn_compact {
+            let resuming = driver.clone();
+            tokio::spawn(async move {
+                resuming.run_mid_turn_compact(turn, session_id).await;
+            });
+        }
         Ok(Self {
             process,
             driver,
@@ -2567,5 +2651,175 @@ mod tests {
                 .is_err(),
             "must not send redundant MID_TURN_CONTINUE prompt when /compact already continued"
         );
+    }
+
+    #[tokio::test]
+    async fn antigravity_mid_turn_compact_survives_core_handover_without_hiding_updates_or_sticking(
+    ) {
+        let (mut driver, _old_sink, mut old_rx) = test_driver();
+        {
+            let mut turns = driver.turns.locked();
+            turns.prompted = 1;
+            turns.unanswered = 1;
+            turns.native_compact = true;
+            turns.session_id = "ses-handover".to_owned();
+            turns.next_compact_at = crate::server::chat::cap::ANTIGRAVITY_AUTO_COMPACT;
+        }
+        driver
+            .send_prompt(
+                1,
+                json!({ "sessionId": "ses-handover", "prompt": ["work"] }),
+            )
+            .expect("initial prompt");
+        let initial = old_rx.recv().await.expect("initial session/prompt");
+
+        driver.message(json!({
+            "jsonrpc": "2.0",
+            "method": CLIENT_METHOD_NAMES.session_update,
+            "params": {
+                "sessionId": "ses-handover",
+                "update": {
+                    "sessionUpdate": "usage_update",
+                    "used": 156_000,
+                    "size": 1_000_000
+                }
+            }
+        }));
+        let cancel = tokio::time::timeout(Duration::from_secs(1), old_rx.recv())
+            .await
+            .expect("session/cancel sent")
+            .expect("cancel payload");
+        assert_eq!(cancel["method"], AGENT_METHOD_NAMES.session_cancel);
+
+        driver.message(json!({
+            "jsonrpc": "2.0",
+            "id": initial["id"],
+            "result": { "stopReason": "cancelled" }
+        }));
+        let compact_req = tokio::time::timeout(Duration::from_secs(1), old_rx.recv())
+            .await
+            .expect("/compact sent")
+            .expect("compact payload");
+        assert_eq!(compact_req["method"], AGENT_METHOD_NAMES.session_prompt);
+
+        // Simulate core handover while /compact is still in flight.
+        let rpc_state = driver.rpc.state();
+        assert!(
+            rpc_state
+                .waiting
+                .iter()
+                .any(|(_, purpose)| *purpose == Purpose::MidTurnCompact(1)),
+            "in-flight mid-turn /compact must carry Purpose::MidTurnCompact across handover"
+        );
+        let frozen_turns = serde_json::to_value(&*driver.turns.locked()).expect("serialize turns");
+        let frozen_rpc = serde_json::to_value(&rpc_state).expect("serialize rpc");
+        drop(driver);
+
+        let mut restored_turns: Turns =
+            serde_json::from_value(frozen_turns).expect("deserialize turns");
+        let restored_rpc: RpcState = serde_json::from_value(frozen_rpc).expect("deserialize rpc");
+        let reconciled = reconcile_adopted_turns(&mut restored_turns, &restored_rpc.waiting);
+        assert!(!reconciled.stale_compacting);
+        assert!(reconciled.resume_mid_turn_compact.is_none());
+        assert!(!restored_turns.hides_updates());
+
+        let (writer, _new_rx) = Writer::test_pipe();
+        let new_sink = StubSink::new();
+        let mut adopted = Driver {
+            rpc: Rpc::restored(writer, restored_rpc),
+            sink: Sink::new(new_sink.clone()),
+            turns: Arc::new(Mutex::new(restored_turns)),
+            servers: Arc::from([]),
+            compact: COMPACT,
+            free_models: false,
+            antigravity: true,
+            subagents: Default::default(),
+            gateway_calls: Arc::default(),
+        };
+
+        // Tool calls and messages arriving after core takeover must remain visible.
+        adopted.message(json!({
+            "jsonrpc": "2.0",
+            "method": CLIENT_METHOD_NAMES.session_update,
+            "params": {
+                "sessionId": "ses-handover",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc-after-takeover",
+                    "status": "in_progress",
+                    "name": "git_commit"
+                }
+            }
+        }));
+        adopted.message(json!({
+            "jsonrpc": "2.0",
+            "method": CLIENT_METHOD_NAMES.session_update,
+            "params": {
+                "sessionId": "ses-handover",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Committed and pushed." }
+                }
+            }
+        }));
+        adopted.message(json!({
+            "jsonrpc": "2.0",
+            "method": CLIENT_METHOD_NAMES.session_update,
+            "params": {
+                "sessionId": "ses-handover",
+                "update": {
+                    "sessionUpdate": "usage_update",
+                    "used": 26_000,
+                    "size": 1_000_000
+                }
+            }
+        }));
+        assert!(
+            new_sink
+                .updates
+                .locked()
+                .iter()
+                .any(|u| u["toolCallId"] == "tc-after-takeover"),
+            "tool calls after takeover must not be hidden"
+        );
+        assert!(
+            new_sink
+                .updates
+                .locked()
+                .iter()
+                .any(|u| u.pointer("/content/text").and_then(Value::as_str)
+                    == Some("Committed and pushed.")),
+            "messages after takeover must not be hidden"
+        );
+
+        // When agy finishes /compact after takeover, turn 1 must complete instead of sticking.
+        adopted.message(json!({
+            "jsonrpc": "2.0",
+            "id": compact_req["id"],
+            "result": { "stopReason": "end_turn" }
+        }));
+        let (turn, end) = tokio::time::timeout(Duration::from_secs(1), new_sink.next_end())
+            .await
+            .expect("turn ends after adopted /compact completes");
+        assert_eq!(turn, 1);
+        assert!(matches!(end, TurnEnd::Completed(_)));
+        assert_eq!(*new_sink.compacted.locked(), vec![26_000]);
+        assert!(!adopted.turns.locked().compacting);
+    }
+
+    #[test]
+    fn adopted_stale_compacting_without_waiting_request_clears_so_updates_do_not_freeze() {
+        let mut turns = Turns {
+            compacting: true,
+            mid_turn_compact: MidTurnCompact::Idle,
+            session_id: "ses-old".to_owned(),
+            ..Turns::default()
+        };
+        assert!(turns.hides_updates());
+        let adopted = reconcile_adopted_turns(&mut turns, &[]);
+        assert!(adopted.stale_compacting);
+        assert!(adopted.resume_mid_turn_compact.is_none());
+        assert!(!turns.compacting);
+        assert!(!turns.hides_updates());
     }
 }

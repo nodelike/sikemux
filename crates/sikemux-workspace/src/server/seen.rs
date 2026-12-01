@@ -215,10 +215,10 @@ impl Seen {
     }
 
     pub fn used_tool(&self, agent_id: &str) {
-        self.state
-            .locked()
-            .tool_at
-            .insert(agent_id.to_owned(), epoch_ms());
+        let mut state = self.state.locked();
+        let now = epoch_ms();
+        state.tool_at.insert(agent_id.to_owned(), now);
+        state.active_at.insert(agent_id.to_owned(), now);
     }
 
     pub fn tool_at(&self, agent_id: &str) -> Option<u64> {
@@ -289,6 +289,10 @@ mod tests {
         long_ago(&seen);
         seen.wants_a_look("a");
         assert!(seen.active_at("a").is_some_and(|at| at > 1));
+        long_ago(&seen);
+        seen.used_tool("a");
+        assert!(seen.active_at("a").is_some_and(|at| at > 1));
+        assert!(seen.tool_at("a").is_some_and(|at| at > 1));
         assert_eq!(seen.active_at("b"), None);
     }
 
