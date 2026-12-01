@@ -185,7 +185,7 @@ fn tokens(theme: &Theme, contrast: Contrast) -> UiTokens {
         tool_run: show(mix_oklab(cmd, ink_dim, 0.70)),
         tool_mcp: toward_dim(&live, 0.66),
         shader_dot: if theme.dark {
-            show(rgba(&c.bg_raised))
+            show(gray(11.))
         } else {
             show(mix_srgb(line, rgba(&muted), 0.9))
         },
