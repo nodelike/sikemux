@@ -19,7 +19,7 @@
 
 <sub>[English](README.md) · 简体中文 · [日本語](README.ja.md) · [한국어](README.ko.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Français](README.fr.md) · [Türkçe](README.tr.md) · [Русский](README.ru.md)</sub>
 
-<img src="docs/assets/readme/hero.webp" alt="Sikemux Rust 原生工作台：智能体在内置实时浏览器旁修复结账舍入问题，侧栏由 @Chief 调度并行子智能体" width="100%">
+<img src="docs/assets/readme/hero.webp" alt="Sikemux Rust 原生工作台：中央展示 GPU 粒子迎新画布与输入框，左侧为多主机项目与主机栏，右侧由 @Chief 调度并行智能体并显示实时配额条" width="100%">
 
 </div>
 

@@ -19,7 +19,7 @@
 
 <sub>[English](README.md) · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · Français · [Türkçe](README.tr.md) · [Русский](README.ru.md)</sub>
 
-<img src="docs/assets/readme/hero.webp" alt="Atelier natif en Rust de Sikemux montrant un agent corrigeant l'arrondi du panier à côté du navigateur intégré et @Chief orchestrant des workers en parallèle" width="100%">
+<img src="docs/assets/readme/hero.webp" alt="Atelier natif en Rust de Sikemux présentant le canevas d'accueil GPU et le compositeur au centre, les projets et hôtes à gauche, et @Chief orchestrant des agents en parallèle avec leurs quotas à droite" width="100%">
 
 </div>
 

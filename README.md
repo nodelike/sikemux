@@ -19,7 +19,7 @@
 
 <sub>English · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Français](README.fr.md) · [Türkçe](README.tr.md) · [Русский](README.ru.md)</sub>
 
-<img src="docs/assets/readme/hero.webp" alt="Sikemux native Rust workbench showing an agent fixing checkout rounding beside a live built-in browser and @Chief orchestrating parallel workers" width="100%">
+<img src="docs/assets/readme/hero.webp" alt="Sikemux native Rust workbench showing the GPU cymatics New Chat canvas and composer flanked by multi-host Projects and Hosts on the left and @Chief orchestrating parallel agents with live quota bars on the right" width="100%">
 
 </div>
 

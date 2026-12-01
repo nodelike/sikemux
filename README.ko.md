@@ -19,7 +19,7 @@
 
 <sub>[English](README.md) · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · 한국어 · [Español](README.es.md) · [Português](README.pt-BR.md) · [Français](README.fr.md) · [Türkçe](README.tr.md) · [Русский](README.ru.md)</sub>
 
-<img src="docs/assets/readme/hero.webp" alt="실시간 내장 브라우저 옆에서 결제 반올림 버그를 수정하는 에이전트와 병렬 워커를 지휘하는 @Chief가 보이는 Sikemux 네이티브 Rust 워크벤치" width="100%">
+<img src="docs/assets/readme/hero.webp" alt="중앙의 GPU 사이매틱스 새 채팅 캔버스와 입력창, 왼쪽의 멀티 호스트 프로젝트·호스트 레일, 오른쪽의 @Chief 병렬 에이전트와 실시간 할당량 바가 보이는 Sikemux 네이티브 Rust 워크벤치" width="100%">
 
 </div>
 

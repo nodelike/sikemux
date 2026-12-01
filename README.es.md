@@ -19,7 +19,7 @@
 
 <sub>[English](README.md) · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · Español · [Português](README.pt-BR.md) · [Français](README.fr.md) · [Türkçe](README.tr.md) · [Русский](README.ru.md)</sub>
 
-<img src="docs/assets/readme/hero.webp" alt="Entorno nativo en Rust de Sikemux con un agente corrigiendo el redondeo del carrito junto a un navegador integrado en vivo y @Chief coordinando workers en paralelo" width="100%">
+<img src="docs/assets/readme/hero.webp" alt="Entorno nativo en Rust de Sikemux con el lienzo GPU de bienvenida y compositor en el centro, proyectos y hosts en el panel izquierdo, y @Chief coordinando agentes en paralelo con barras de cuota en el derecho" width="100%">
 
 </div>
 

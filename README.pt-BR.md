@@ -19,7 +19,7 @@
 
 <sub>[English](README.md) · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · [Español](README.es.md) · Português · [Français](README.fr.md) · [Türkçe](README.tr.md) · [Русский](README.ru.md)</sub>
 
-<img src="docs/assets/readme/hero.webp" alt="Bancada nativa em Rust do Sikemux com um agente corrigindo arredondamento no checkout ao lado do navegador integrado e @Chief coordenando workers em paralelo" width="100%">
+<img src="docs/assets/readme/hero.webp" alt="Bancada nativa em Rust do Sikemux com a tela de boas-vindas GPU e compositor ao centro, projetos e hosts à esquerda e @Chief coordenando agentes em paralelo com barras de cota à direita" width="100%">
 
 </div>
 

@@ -19,7 +19,7 @@
 
 <sub>[English](README.md) · [简体中文](README.zh-CN.md) · 日本語 · [한국어](README.ko.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Français](README.fr.md) · [Türkçe](README.tr.md) · [Русский](README.ru.md)</sub>
 
-<img src="docs/assets/readme/hero.webp" alt="内蔵ブラウザの横で決済の丸め処理を修正するエージェントと、並行ワーカーを指揮する @Chief を映した Sikemux の Rust ネイティブワークベンチ" width="100%">
+<img src="docs/assets/readme/hero.webp" alt="中央に GPU シマティクスの新規チャット画面と入力欄、左にマルチホストのプロジェクト・ホスト欄、右に並行エージェントを指揮する @Chief とリアルタイム枠バーを配した Sikemux の Rust ネイティブワークベンチ" width="100%">
 
 </div>
 

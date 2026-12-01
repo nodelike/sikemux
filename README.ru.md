@@ -19,7 +19,7 @@
 
 <sub>[English](README.md) · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Français](README.fr.md) · [Türkçe](README.tr.md) · Русский</sub>
 
-<img src="docs/assets/readme/hero.webp" alt="Нативная среда Sikemux на Rust: агент чинит округление корзины рядом со встроенным браузером, а @Chief координирует параллельных воркеров" width="100%">
+<img src="docs/assets/readme/hero.webp" alt="Нативная среда Sikemux на Rust: в центре экран нового чата с GPU-частицами и полем ввода, слева проекты и подключённые хосты, справа @Chief с параллельными агентами и индикаторами квот" width="100%">
 
 </div>
 

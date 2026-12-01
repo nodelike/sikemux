@@ -19,7 +19,7 @@
 
 <sub>[English](README.md) · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Français](README.fr.md) · Türkçe · [Русский](README.ru.md)</sub>
 
-<img src="docs/assets/readme/hero.webp" alt="Canlı yerleşik tarayıcı yanında ödeme yuvarlama hatasını düzelten bir ajan ve paralel çalışanları yöneten @Chief ile Sikemux yerel Rust çalışma alanı" width="100%">
+<img src="docs/assets/readme/hero.webp" alt="Ortada GPU simatik Yeni Sohbet tuvali ve yazma alanı, solda çoklu sunucu projeleri ve sağda canlı kota çubuklarıyla paralel ajanları yöneten @Chief ile Sikemux yerel Rust çalışma alanı" width="100%">
 
 </div>
 
