@@ -8,63 +8,40 @@ import android.net.Uri
 import android.os.Environment
 import android.provider.MediaStore
 import android.widget.Toast
-import androidx.activity.BackEventCompat
-import androidx.activity.compose.PredictiveBackHandler
 import androidx.browser.customtabs.CustomTabsIntent
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.systemBarsPadding
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asAndroidBitmap
-import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
-import com.nodelike.sikemux.artifacts.ArtifactScreen
-import com.nodelike.sikemux.asks.CallScreen
-import com.nodelike.sikemux.auth.DeleteAccountScreen
-import com.nodelike.sikemux.auth.HostSignInScreen
 import com.nodelike.sikemux.auth.WireDevice
 import com.nodelike.sikemux.core.MinimumVersionRequirement
 import com.nodelike.sikemux.design.ActionButton
 import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.ButtonKind
 import com.nodelike.sikemux.design.PhoneIcons
-import com.nodelike.sikemux.design.SikemuxMotion
 import com.nodelike.sikemux.design.SikemuxPalette
 import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
-import com.nodelike.sikemux.home.PairingScreen
 import com.nodelike.sikemux.updates.UpdateChannelSource
 import com.nodelike.sikemux.updates.UpdateState
-import kotlinx.coroutines.CancellationException
 import java.io.File
 
 internal fun openExternalUrl(
@@ -259,131 +236,4 @@ internal fun HostScopedTheme(
     val published = snapshots[core]?.view?.workspace?.palette ?: device?.palette
     val palette = remember(published) { SikemuxPalette.fromPublished(published) }
     SikemuxTheme(palette = palette, content = content)
-}
-
-@Composable
-internal fun OverlayRouteContainer(
-    currentRoute: Route,
-    overlay: Boolean,
-    predictiveBackEnabled: Boolean,
-    container: AppContainer,
-    goBack: () -> Unit,
-    onCallSecure: (Boolean) -> Unit,
-) {
-    val reduced = SikemuxTheme.reducedMotion
-    var lastOverlayRoute by remember { mutableStateOf<Route?>(null) }
-    if (overlay) lastOverlayRoute = currentRoute
-
-    val backProgress = remember { Animatable(0f) }
-    var backEdge by remember { mutableIntStateOf(BackEventCompat.EDGE_LEFT) }
-
-    LaunchedEffect(overlay) {
-        if (!overlay) backProgress.snapTo(0f)
-    }
-
-    PredictiveBackHandler(enabled = predictiveBackEnabled) { progressFlow ->
-        try {
-            progressFlow.collect { event ->
-                backEdge = event.swipeEdge
-                backProgress.snapTo(event.progress.coerceIn(0f, 1f))
-            }
-            goBack()
-        } catch (cancelled: CancellationException) {
-            backProgress.animateTo(0f, SikemuxMotion.fluid(reduced))
-            throw cancelled
-        }
-    }
-
-    AnimatedVisibility(
-        visible = overlay,
-        enter =
-            fadeIn(SikemuxMotion.fluid(reduced)) +
-                slideInHorizontally(SikemuxMotion.fluid(reduced)) { it / 6 },
-        exit =
-            fadeOut(SikemuxMotion.snappy(reduced)) +
-                slideOutHorizontally(SikemuxMotion.snappy(reduced)) { it / 6 },
-    ) {
-        val shown = lastOverlayRoute ?: return@AnimatedVisibility
-        Box(
-            modifier =
-                Modifier
-                    .fillMaxSize()
-                    .graphicsLayer {
-                        val p = backProgress.value
-                        if (p > 0f && !reduced) {
-                            val dir = if (backEdge == BackEventCompat.EDGE_RIGHT) -1f else 1f
-                            val scale = 1f - (p * 0.06f)
-                            scaleX = scale
-                            scaleY = scale
-                            translationX = dir * p * 56.dp.toPx()
-                            clip = true
-                            shape = RoundedCornerShape((p * 24f).dp)
-                        }
-                    }.pointerInput(Unit) {},
-        ) {
-            OverlayRoute(shown, container, goBack, onCallSecure)
-        }
-    }
-}
-
-@Composable
-internal fun OverlayRoute(
-    currentRoute: Route,
-    container: AppContainer,
-    goBack: () -> Unit,
-    onCallSecure: (Boolean) -> Unit,
-) {
-    val hostCore =
-        when (currentRoute) {
-            is Route.Chat -> currentRoute.core
-            is Route.NewChat -> currentRoute.core
-            is Route.Call -> currentRoute.core
-            is Route.Artifact -> currentRoute.core
-            is Route.Pairing -> currentRoute.core
-            else -> null
-        }
-    HostScopedTheme(container, hostCore) {
-        when (currentRoute) {
-            is Route.Chat -> ChatHostScreen(currentRoute, container, goBack)
-            is Route.NewChat -> NewChatHostScreen(currentRoute, container, goBack)
-            is Route.Call ->
-                CallScreen(
-                    store = container.callStore,
-                    core = currentRoute.core,
-                    callId = currentRoute.callId,
-                    onBack = goBack,
-                    onOpenCall = { core, id -> container.router.replaceTop(Route.Call(core, id)) },
-                    onOpenChat = { core, agentId -> container.router.push(Route.Chat(core, agentId)) },
-                    onSecure = onCallSecure,
-                    hostFiles = container.hostFiles,
-                )
-            is Route.Artifact ->
-                ArtifactScreen(
-                    store = container.artifactStore,
-                    item = resolveArtifactItem(container, currentRoute),
-                    onBack = goBack,
-                )
-            is Route.Pairing ->
-                PairingScreen(
-                    core = currentRoute.core,
-                    hub = container.hub,
-                    identityStore = container.identityStore,
-                    hostJoins = container.hostJoins,
-                    onBack = goBack,
-                    onHostSignInCode = { _ -> container.router.push(Route.HostSignIn()) },
-                )
-            is Route.HostSignIn ->
-                HostSignInScreen(
-                    store = container.accountStore,
-                    onBack = goBack,
-                    onDone = {
-                        container.accountStore.hosts.read()
-                        container.router.pop()
-                    },
-                )
-            Route.DeleteAccount -> DeleteAccountScreen(container.accountStore, goBack)
-            is Route.ShareChat -> ShareChatRoute(currentRoute, container)
-            Route.Home, Route.SignIn -> Unit
-        }
-    }
 }
