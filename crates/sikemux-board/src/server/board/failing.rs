@@ -45,7 +45,7 @@ impl Failure {
                     .is_some_and(|job| job.starts_with(" / ")))
     }
 
-    fn label(&self) -> String {
+    pub(super) fn label(&self) -> String {
         match &self.test {
             Some(test) => format!("{}: {test}", self.check),
             None => self.check.clone(),

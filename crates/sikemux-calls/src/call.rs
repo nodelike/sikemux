@@ -404,4 +404,10 @@ crate::calls! {
     "browserProfileSetSpace" BrowserProfileSetSpace (crate::browser_profiles::BrowserProfileSetSpaceParams) -> crate::browser_profiles::BrowserProfileSetSpaceAnswer;
     "browserProfileSetProject" BrowserProfileSetProject (crate::browser_profiles::BrowserProfileSetProjectParams) -> ();
     "browserProfileResolve" BrowserProfileResolve (crate::browser_profiles::BrowserProfileResolveParams) -> crate::browser_profiles::BrowserProfileResolveAnswer;
+    "roomList" RoomList (crate::rooms::RoomListParams) -> Vec<sikemux_view::rooms::RoomSummary>;
+    "roomFeed" RoomFeed (crate::rooms::RoomFeedParams) -> sikemux_view::rooms::RoomFeed;
+    "roomPost" RoomPost (crate::rooms::RoomPostParams) -> sikemux_view::rooms::RoomPost;
+    "roomPause" RoomPause (crate::rooms::RoomPauseParams) -> sikemux_view::rooms::RoomSummary;
+    "roomArtifact" RoomArtifact (crate::rooms::RoomArtifactParams) -> sikemux_view::rooms::RoomArtifactData;
+    "roomScoreRecord" RoomScoreRecord (crate::rooms::RoomScoreRecordParams) -> sikemux_view::rooms::RoomPost;
 }

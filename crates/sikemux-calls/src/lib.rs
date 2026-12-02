@@ -73,6 +73,7 @@ pub mod project_roots;
 pub mod questions;
 pub mod remote;
 pub mod remote_image;
+pub mod rooms;
 pub mod saved;
 pub mod saved_sessions;
 pub mod seen;

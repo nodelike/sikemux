@@ -2575,89 +2575,87 @@
       "description": "Prompt this chat later.",
       "properties": {
         "title": {
-          "description": "Shown to the person",
           "type": "string",
           "minLength": 1,
           "maxLength": 120
         },
         "prompt": {
-          "description": "Sent to this chat when it fires",
           "type": "string",
           "minLength": 1,
           "maxLength": 8192
         },
         "in": {
-          "description": "Seconds from now, once",
+          "description": "Seconds from now",
           "type": "integer",
           "minimum": 60
         },
         "at": {
-          "description": "Once, with offset: 2026-10-28T09:30:00+05:30",
+          "description": "ISO time with offset",
           "type": "string",
           "maxLength": 64
         },
         "every": {
-          "description": "Seconds between firings",
+          "description": "Repeat interval (s)",
           "type": "integer",
           "minimum": 60
         },
         "daily": {
-          "description": "HH:MM, this host's clock",
+          "description": "HH:MM local",
           "type": "string",
           "maxLength": 5
         },
         "board": {
-          "description": "Add a board card instead of prompting this chat",
+          "description": "File a board card",
           "type": "boolean"
         },
         "webhook": {
-          "description": "Fire on each request to an address it returns",
+          "description": "Create webhook URL",
           "type": "boolean"
         },
         "check": {
-          "description": "With every or daily: fire only when command output changes",
+          "description": "Fire on output diff",
           "type": "string",
           "minLength": 1,
           "maxLength": 4096
         },
         "ci": {
-          "description": "Fire once CI ends on this commit, branch or run",
+          "description": "Commit, branch or run",
           "type": "string",
           "minLength": 1,
           "maxLength": 4096
         },
         "rundeck": {
-          "description": "Fire when Rundeck run ends: execution id or URL",
+          "description": "Execution id or URL",
           "type": "string"
         },
         "process": {
-          "description": "Fire once this executionId from process_start ends",
+          "description": "executionId",
           "type": "string"
         },
         "agent": {
-          "description": "Fire once this agent gets to until",
+          "description": "Target agent",
           "type": "string"
         },
         "mod": {
-          "description": "Fire when others change this mod/collection",
+          "description": "mod/collection",
           "type": "string"
         },
         "where": {
-          "description": "With mod: top-level fields a document must equal",
+          "description": "mod field filter",
           "type": "object"
         },
         "until": {
-          "description": "process: text/ready; agent: done/needs_you/idle/any",
+          "description": "ready/done/needs_you/idle/any",
           "type": "string"
         },
         "timeout": {
-          "description": "Seconds to wait before firing anyway",
+          "description": "Max wait (s)",
           "type": "integer",
           "minimum": 60,
           "maximum": 86400
         },
         "weekdays": {
-          "description": "With daily; default every day",
+          "description": "With daily",
           "type": "array",
           "maxItems": 7,
           "items": {
@@ -2770,6 +2768,56 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 4096
+        }
+      },
+      "required": ["action"]
+    },
+    {
+      "name": "room",
+      "row": {"verb": "room", "kind": "edit", "icon": "board", "target": ["{action} {topic}", "{action} {query}", "{action}"]},
+      "method": "room.call",
+      "description": "Project rooms.",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": ["list", "post", "read", "search", "subscribe", "artifact"]
+        },
+        "topic": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 96
+        },
+        "text": {
+          "type": "string",
+          "maxLength": 65536
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["note", "finding", "question", "claim", "handoff", "hold", "result"]
+        },
+        "mentions": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "files": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "reply_to": {
+          "type": "string"
+        },
+        "since": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "query": {
+          "type": "string"
+        },
+        "wake": {
+          "type": "boolean"
+        },
+        "artifact_id": {
+          "type": "string"
         }
       },
       "required": ["action"]

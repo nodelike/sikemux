@@ -1008,6 +1008,19 @@ pub(crate) async fn work_from_sikemux(
     deliver(core, &target, letter).await
 }
 
+pub(crate) async fn room_wake(
+    core: &Arc<Core>,
+    to: String,
+    text: String,
+    note: String,
+    from_person: bool,
+) -> Result<Value, String> {
+    let target = running(core, to).await?;
+    let mut letter = Letter::from_sender(Sender::Sikemux, MessageKind::Message, text, Some(note));
+    letter.awaited = from_person;
+    deliver(core, &target, letter).await
+}
+
 /// Hands an agent the step the person took on its turn's line with one click. It starts a turn
 /// when the agent is at rest. The words are Sikemux's for that step, not the person's, so they
 /// answer no call and are not kept as what the person said.
