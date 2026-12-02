@@ -157,6 +157,14 @@ pub enum MdElement {
         alt: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         title: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        dark: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        light: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        width: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        height: Option<u32>,
     },
     Br,
     Fnref {
@@ -241,6 +249,7 @@ fn read(text: &str, options: MarkdownOptions, skip: usize) -> (Vec<MdElement>, V
         skip,
         links_open: 0,
         footnotes: Vec::new(),
+        picture: None,
     };
     let indented = fences::indent_item_fences(text);
     let (text_read, indents) = match &indented {
@@ -334,6 +343,7 @@ struct Builder {
     skip: usize,
     links_open: usize,
     footnotes: Vec<String>,
+    picture: Option<(Option<String>, Option<String>)>,
 }
 
 fn attribute(tag: &str, name: &str) -> Option<String> {
@@ -396,6 +406,20 @@ fn aligned(side: &str) -> Option<MdAlign> {
 
 fn nonempty(text: &str) -> Option<String> {
     (!text.is_empty()).then(|| text.to_owned())
+}
+
+fn html_pixels(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim();
+    let digits = trimmed.strip_suffix("px").unwrap_or(trimmed).trim();
+    digits.parse::<u32>().ok().filter(|&n| n > 0)
+}
+
+fn srcset_url(raw: &str) -> Option<&str> {
+    raw.split(',')
+        .next()?
+        .split_whitespace()
+        .next()
+        .filter(|url| !url.is_empty())
 }
 
 fn align(alignment: Alignment) -> Option<MdAlign> {
@@ -637,6 +661,11 @@ impl Builder {
                         .filter(|href| !href.is_empty());
                 }
                 "/a" => link = None,
+                "picture" if self.options.html_images => {
+                    self.picture = Some((None, None));
+                }
+                "/picture" => self.picture = None,
+                "source" if self.options.html_images => self.picture_source(tag),
                 "img" if self.options.html_images => {
                     for image in self.html_images(tag) {
                         pictures.push(match &link {
@@ -698,7 +727,37 @@ impl Builder {
         true
     }
 
-    fn html_images(&self, html: &str) -> Vec<MdElement> {
+    fn picture_source(&mut self, tag: &str) {
+        if self.picture.is_none() {
+            return;
+        }
+        let Some(media) = attribute(tag, "media").map(|m| m.to_ascii_lowercase()) else {
+            return;
+        };
+        if !media.contains("prefers-color-scheme") {
+            return;
+        }
+        let Some(srcset) = attribute(tag, "srcset") else {
+            return;
+        };
+        let Some(raw) = srcset_url(&srcset) else {
+            return;
+        };
+        let url = self.url(raw);
+        if url.is_empty() {
+            return;
+        }
+        let Some((dark, light)) = self.picture.as_mut() else {
+            return;
+        };
+        if media.contains("dark") && dark.is_none() {
+            *dark = Some(url);
+        } else if media.contains("light") && light.is_none() {
+            *light = Some(url);
+        }
+    }
+
+    fn html_images(&mut self, html: &str) -> Vec<MdElement> {
         let lower = html.to_ascii_lowercase();
         let mut images = Vec::new();
         let mut from = 0;
@@ -713,10 +772,15 @@ impl Builder {
                 .map(|src| self.url(&src))
                 .filter(|src| !src.is_empty())
             {
+                let (dark, light) = self.picture.take().unwrap_or((None, None));
                 images.push(MdElement::Img {
                     src,
                     alt: attribute(tag, "alt").unwrap_or_default(),
                     title: attribute(tag, "title"),
+                    dark,
+                    light,
+                    width: attribute(tag, "width").and_then(|v| html_pixels(&v)),
+                    height: attribute(tag, "height").and_then(|v| html_pixels(&v)),
                 });
             }
             from = end.max(start + 1);
@@ -753,11 +817,22 @@ impl Builder {
             Event::InlineHtml(html) => {
                 if self.options.html_as_text {
                     self.push(Piece::Typed(html.into_string()));
-                } else if self.options.html_layout && tag_name(&html.to_ascii_lowercase()) == "br" {
-                    self.push_element(MdElement::Br);
-                } else if self.options.html_images {
-                    for image in self.html_images(&html) {
-                        self.push_element(image);
+                } else {
+                    let lower = html.to_ascii_lowercase();
+                    let name = tag_name(&lower);
+                    if self.options.html_layout && name == "br" {
+                        self.push_element(MdElement::Br);
+                    } else if self.options.html_images {
+                        match name {
+                            "picture" => self.picture = Some((None, None)),
+                            "/picture" => self.picture = None,
+                            "source" => self.picture_source(&html),
+                            _ => {
+                                for image in self.html_images(&html) {
+                                    self.push_element(image);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -896,7 +971,15 @@ impl Builder {
             Kind::Image { src, title } => {
                 let mut alt = String::new();
                 plain_text(&Self::nodes(frame.children, false, false), &mut alt);
-                MdElement::Img { src, alt, title }
+                MdElement::Img {
+                    src,
+                    alt,
+                    title,
+                    dark: None,
+                    light: None,
+                    width: None,
+                    height: None,
+                }
             }
             Kind::Code {
                 lang,

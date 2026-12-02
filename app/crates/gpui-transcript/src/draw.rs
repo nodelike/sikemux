@@ -1,6 +1,6 @@
 use gpui_clicks::Clicks;
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::panic::Location;
 use std::rc::Rc;
@@ -10,12 +10,13 @@ use std::time::{Duration, Instant};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     canvas, combine_highlights, div, img, point, px, relative, rgb, rgba, size, svg, AnyElement,
-    App, AvailableSpace, Bounds, ClipboardItem, DispatchPhase, Div, Element, ElementId, Font,
-    FontStyle, FontWeight, GlobalElementId, HighlightStyle, HitboxBehavior, Hsla,
-    InspectorElementId, InteractiveElement, InteractiveText, IntoElement, LayoutId, MouseButton,
-    MouseDownEvent, MouseUpEvent, ParentElement, Pixels, Point, ScrollEvent, ScrollHandle,
-    SharedString, Stateful, StatefulInteractiveElement, StrikethroughStyle, Styled, StyledText,
-    TextAlign, TextLayout, UnderlineStyle, Window,
+    App, AvailableSpace, Bounds, ClipboardItem, Corners, DispatchPhase, Div, Element, ElementId,
+    Font, FontStyle, FontWeight, Global, GlobalElementId, HighlightStyle, HitboxBehavior, Hsla,
+    ImageSource, ImgResourceLoader, InspectorElementId, InteractiveElement, InteractiveText,
+    IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseUpEvent, ObjectFit, ParentElement,
+    Pixels, Point, RenderImage, Resource, ScrollEvent, ScrollHandle, SharedString, Size, Stateful,
+    StatefulInteractiveElement, StrikethroughStyle, Styled, StyledText, TextAlign, TextLayout,
+    UnderlineStyle, Window,
 };
 
 use crate::markdown::{
@@ -92,8 +93,8 @@ pub type CodeIcon = Rc<dyn Fn(Option<&str>, &str, Pixels, &mut App) -> Option<An
 /// What a code block without a file name is called, from its language and code, and whether
 /// its lines are numbered.
 pub type CodeTitle = Rc<dyn Fn(Option<&str>, &str) -> (SharedString, bool)>;
-/// Draws a picture from its address and its alt text.
-pub type DrawImage = Rc<dyn Fn(&str, &str, &mut Window, &mut App) -> AnyElement>;
+/// Draws a picture from its markdown node.
+pub type DrawImage = Rc<dyn Fn(&Picture, &mut Window, &mut App) -> AnyElement>;
 
 /// What a name the message wrote turned out to be, once the host looked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -612,16 +613,27 @@ impl Element for Tall {
         let view = window.content_mask().bounds;
         let mut top = bounds.top();
         let mut shown = Vec::new();
+        let mut resized = false;
         for ((ix, block), laid) in blocks.blocks.iter().enumerate().zip(laid.iter_mut()) {
-            let height = block.size.get().map_or(px(0.), |size| size.height);
-            if top + height >= view.top() && top <= view.bottom() {
+            let before = block.size.get().map_or(px(0.), |size| size.height);
+            if top + before >= view.top() && top <= view.bottom() {
                 let mut element = laid
                     .take()
                     .unwrap_or_else(|| blocks.laid_out(ix, block, width, window, cx));
                 element.prepaint_at(point(bounds.left(), top), window, cx);
                 shown.push(element);
+                let after = block.size.get().map_or(before, |size| size.height);
+                if after != before {
+                    resized = true;
+                }
+                top += after + blocks.style.gap;
+            } else {
+                top += before + blocks.style.gap;
             }
-            top += height + blocks.style.gap;
+        }
+        if resized {
+            let view = window.current_view();
+            cx.defer(move |cx| cx.notify(view));
         }
         shown
     }
@@ -1004,10 +1016,21 @@ impl Draw<'_> {
                 .child(self.flow(node, window, cx))
                 .into_any_element(),
             Kind::Details { summary, open } => self.details(node, summary, *open, window, cx),
-            Kind::Image { src, alt } => self.pictures(
+            Kind::Image {
+                src,
+                alt,
+                dark,
+                light,
+                width,
+                height,
+            } => self.pictures(
                 vec![Picture {
                     src: src.clone(),
                     alt: alt.clone(),
+                    dark: dark.clone(),
+                    light: light.clone(),
+                    width: *width,
+                    height: *height,
                     link: None,
                 }],
                 window,
@@ -1152,8 +1175,18 @@ impl Draw<'_> {
             .into_iter()
             .map(|picture| {
                 let image = match &style.image {
-                    Some(image) => image(&picture.src, &picture.alt, window, cx),
-                    None => img(picture.src.clone()).max_w_full().into_any_element(),
+                    Some(image) => image(&picture, window, cx),
+                    None => match ImageSource::from(picture.src.clone()) {
+                        ImageSource::Resource(resource) => LazyImage {
+                            resource,
+                            explicit: (
+                                picture.width.map(|w| px(w as f32)),
+                                picture.height.map(|h| px(h as f32)),
+                            ),
+                        }
+                        .into_any_element(),
+                        source => img(source).max_w_full().into_any_element(),
+                    },
                 };
                 let Some(href) = picture.link else {
                     return image;
@@ -2378,6 +2411,191 @@ fn task_box(checked: bool, style: &Style) -> Div {
     }
 }
 
+#[derive(Default)]
+struct LazyImageSizes(HashMap<Resource, Size<Pixels>>);
+
+impl Global for LazyImageSizes {}
+
+struct LazyImage {
+    resource: Resource,
+    explicit: (Option<Pixels>, Option<Pixels>),
+}
+
+impl IntoElement for LazyImage {
+    type Element = Self;
+
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+fn is_svg_resource(resource: &Resource) -> bool {
+    let raw = match resource {
+        Resource::Uri(uri) => uri.as_ref(),
+        Resource::Path(path) => path.to_str().unwrap_or_default(),
+        Resource::Embedded(name) => name.as_ref(),
+    };
+    let clean = raw.split(['?', '#']).next().unwrap_or(raw);
+    clean
+        .rsplit('.')
+        .next()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))
+}
+
+fn fit_image_size(
+    explicit: (Option<Pixels>, Option<Pixels>),
+    natural: Option<Size<Pixels>>,
+    avail_w: Option<Pixels>,
+) -> Size<Pixels> {
+    let clamp = |mut w: Pixels, mut h: Pixels| {
+        if let Some(max) = avail_w {
+            if w > max && w > px(0.) {
+                h *= f32::from(max) / f32::from(w);
+                w = max;
+            }
+        }
+        size(w, h)
+    };
+    match (explicit, natural) {
+        ((Some(w), Some(h)), _) => clamp(w, h),
+        ((Some(w), None), Some(nat)) if nat.width > px(0.) => {
+            let h = w * (f32::from(nat.height) / f32::from(nat.width));
+            clamp(w, h)
+        }
+        ((None, Some(h)), Some(nat)) if nat.height > px(0.) => {
+            let w = h * (f32::from(nat.width) / f32::from(nat.height));
+            clamp(w, h)
+        }
+        ((None, None), Some(nat)) if nat.width > px(0.) && nat.height > px(0.) => {
+            clamp(nat.width, nat.height)
+        }
+        _ => size(px(0.), px(0.)),
+    }
+}
+
+fn visible_in_mask(bounds: Bounds<Pixels>, window: &Window) -> bool {
+    let mask = window.content_mask().bounds;
+    let scale = window.scale_factor();
+    if bounds.size.width > px(0.) && bounds.size.height > px(0.) {
+        let clipped = bounds.intersect(&mask);
+        clipped.size.width * scale >= px(1.) && clipped.size.height * scale >= px(1.)
+    } else {
+        bounds.origin.y >= mask.top()
+            && bounds.origin.y <= mask.bottom()
+            && bounds.origin.x >= mask.left()
+            && bounds.origin.x <= mask.right()
+    }
+}
+
+impl Element for LazyImage {
+    type RequestLayoutState = ();
+    type PrepaintState = Option<Arc<RenderImage>>;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let natural = cx
+            .try_global::<LazyImageSizes>()
+            .and_then(|sizes| sizes.0.get(&self.resource).copied());
+        let explicit = self.explicit;
+        let layout = window.request_measured_layout(
+            gpui::Style::default(),
+            move |known, available, _, _| {
+                let avail_w = known.width.or(match available.width {
+                    AvailableSpace::Definite(w) => Some(w),
+                    _ => None,
+                });
+                let target = fit_image_size(explicit, natural, avail_w);
+                size(
+                    known.width.unwrap_or(target.width),
+                    known.height.unwrap_or(target.height),
+                )
+            },
+        );
+        (layout, ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        if !visible_in_mask(bounds, window) {
+            return None;
+        }
+        let Some(Ok(data)) = window.use_asset::<ImgResourceLoader>(&self.resource, cx) else {
+            return None;
+        };
+        let scale = if is_svg_resource(&self.resource) {
+            2.0
+        } else {
+            1.0
+        };
+        let pixels = data.size(0);
+        let natural = size(
+            px(pixels.width.0 as f32 / scale),
+            px(pixels.height.0 as f32 / scale),
+        );
+        let sizes = cx.default_global::<LazyImageSizes>();
+        if sizes.0.len() >= 4096 && !sizes.0.contains_key(&self.resource) {
+            sizes.0.clear();
+        }
+        if sizes.0.insert(self.resource.clone(), natural) != Some(natural) {
+            let view = window.current_view();
+            cx.defer(move |cx| cx.notify(view));
+        }
+        (bounds.size.width > px(0.) && bounds.size.height > px(0.)).then_some(data)
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        image: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let Some(data) = image.as_ref() else {
+            return;
+        };
+        if data.frame_count() == 0 {
+            return;
+        }
+        let image_bounds = ObjectFit::Contain.get_bounds(bounds, data.size(0));
+        if window
+            .paint_image(
+                bounds,
+                image_bounds,
+                Corners::default(),
+                data.clone(),
+                0,
+                false,
+            )
+            .is_ok()
+        {
+            cx.decoded_image_drawn::<ImgResourceLoader>(&self.resource, data);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2462,5 +2680,151 @@ mod tests {
         ]));
         let chips = vec![chip("@Netero"), chip("+foo.rs")];
         assert!(chips_in(&rich, &chips, None).is_empty());
+    }
+
+    #[gpui::test]
+    fn clipped_images_past_budget_do_not_oscillate_tall_preview(cx: &mut gpui::TestAppContext) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("sikemux-tall-img-{stamp}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut paths = Vec::new();
+        for i in 0..8 {
+            let path = dir.join(format!("pic-{i}.svg"));
+            let svg = format!(
+                "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1000 1000\"><rect width=\"1000\" height=\"1000\" fill=\"#{:02x}4080\"/></svg>",
+                20 + i * 25
+            );
+            std::fs::write(&path, svg).unwrap();
+            paths.push(path);
+        }
+
+        // Each 1000x1000 SVG rasterizes at 2x (2000x2000 = 32 MB with texture), so 2+ exceed budget.
+        cx.update(|cx| cx.set_decoded_image_budget(40 * 1024 * 1024));
+
+        let mut blocks = vec![
+            json!({
+                "t": "div",
+                "align": "center",
+                "c": [
+                    { "t": "p", "c": [{ "t": "img", "src": "0", "alt": "top" }] },
+                    { "t": "p", "c": ["Hero subtitle"] },
+                    { "t": "p", "c": [{ "t": "img", "src": "1", "alt": "hero" }] }
+                ]
+            }),
+            json!({ "t": "h", "l": 2, "c": ["Every agent you already pay for"] }),
+            json!({
+                "t": "div",
+                "align": "center",
+                "c": [{
+                    "t": "p",
+                    "c": [
+                        { "t": "img", "src": "2", "alt": "a" },
+                        { "t": "img", "src": "3", "alt": "b" },
+                        { "t": "img", "src": "4", "alt": "c" }
+                    ]
+                }]
+            }),
+        ];
+        for i in 5..8 {
+            blocks.push(json!({ "t": "h", "l": 3, "c": [format!("Feature {i}")] }));
+            blocks.push(
+                json!({ "t": "p", "c": [{ "t": "img", "src": format!("{i}"), "alt": "f" }] }),
+            );
+        }
+        for i in 0..6 {
+            blocks.push(json!({ "t": "p", "c": [format!("Trailing paragraph {i}")] }));
+        }
+        let doc = Rc::new(Markdown::new(&json!(blocks), 0));
+        let renders = Arc::new(AtomicUsize::new(0));
+
+        struct Preview {
+            doc: Rc<Markdown>,
+            select: crate::DocSelect,
+            scroll: ScrollHandle,
+            paths: Vec<std::path::PathBuf>,
+            renders: Arc<AtomicUsize>,
+        }
+
+        impl gpui::Render for Preview {
+            fn render(
+                &mut self,
+                window: &mut Window,
+                cx: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                let count = self.renders.fetch_add(1, Ordering::Relaxed);
+                assert!(count < 40, "render loop did not settle (renders={count})");
+                let paths = self.paths.clone();
+                let style = Rc::new(Style {
+                    image: Some(Rc::new(move |pic: &Picture, _, _| {
+                        let ix: usize = pic.src.parse().unwrap();
+                        LazyImage {
+                            resource: Resource::Path(Arc::from(paths[ix].as_path())),
+                            explicit: (
+                                pic.width.map(|w| px(w as f32)),
+                                pic.height.map(|h| px(h as f32)),
+                            ),
+                        }
+                        .into_any_element()
+                    })),
+                    gap: px(14.),
+                    ..Style::default()
+                });
+                let pen = self.select.pen(style, &self.doc, None);
+                div()
+                    .id("pages")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .child(
+                        div()
+                            .mx_auto()
+                            .max_w(px(860.))
+                            .px(px(28.))
+                            .py(px(24.))
+                            .child(pen.markdown("doc", &self.doc, window, cx)),
+                    )
+            }
+        }
+
+        let (preview, cx) = cx.add_window_view({
+            let (paths, renders) = (paths.clone(), renders.clone());
+            move |_, _| Preview {
+                doc,
+                select: crate::DocSelect::default(),
+                scroll: ScrollHandle::new(),
+                paths,
+                renders,
+            }
+        });
+        cx.simulate_resize(size(px(1200.), px(900.)));
+        cx.run_until_parked();
+
+        let scroll = preview.read_with(cx, |p, _| p.scroll.clone());
+        let initial_max = scroll.max_offset().y;
+        assert!(initial_max > px(0.));
+
+        // Scroll partway into Block 0 / Block 2 (clipped images both above and below the viewport).
+        scroll.set_offset(point(px(0.), px(-900.)));
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+
+        let settled = scroll.max_offset().y;
+        for _ in 0..6 {
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+            assert_eq!(
+                scroll.max_offset().y,
+                settled,
+                "max scroll height oscillated across frames"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

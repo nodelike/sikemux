@@ -47,6 +47,10 @@ pub enum Kind {
     Image {
         src: SharedString,
         alt: SharedString,
+        dark: Option<SharedString>,
+        light: Option<SharedString>,
+        width: Option<u32>,
+        height: Option<u32>,
     },
     Break,
     FootnoteRef(u64),
@@ -246,6 +250,10 @@ pub struct Rich {
 pub struct Picture {
     pub src: SharedString,
     pub alt: SharedString,
+    pub dark: Option<SharedString>,
+    pub light: Option<SharedString>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
     pub link: Option<SharedString>,
 }
 
@@ -338,7 +346,7 @@ impl Node {
             Kind::Emphasis => format!("*{}*", inner()),
             Kind::Strike => format!("~~{}~~", inner()),
             Kind::Link(href) => format!("[{}]({href})", inner()),
-            Kind::Image { src, alt } => format!("![{alt}]({src})"),
+            Kind::Image { src, alt, .. } => format!("![{alt}]({src})"),
             Kind::Break => "<br>".to_owned(),
             Kind::FootnoteRef(n) => format!("[^{n}]"),
             _ => inner(),
@@ -399,19 +407,42 @@ impl Node {
         let mut pictures = Vec::new();
         for child in &self.children {
             match &child.kind {
-                Kind::Image { src, alt } => pictures.push(Picture {
+                Kind::Image {
+                    src,
+                    alt,
+                    dark,
+                    light,
+                    width,
+                    height,
+                } => pictures.push(Picture {
                     src: src.clone(),
                     alt: alt.clone(),
+                    dark: dark.clone(),
+                    light: light.clone(),
+                    width: *width,
+                    height: *height,
                     link: None,
                 }),
                 Kind::Link(href) => {
                     for inner in &child.children {
-                        let Kind::Image { src, alt } = &inner.kind else {
+                        let Kind::Image {
+                            src,
+                            alt,
+                            dark,
+                            light,
+                            width,
+                            height,
+                        } = &inner.kind
+                        else {
                             return None;
                         };
                         pictures.push(Picture {
                             src: src.clone(),
                             alt: alt.clone(),
+                            dark: dark.clone(),
+                            light: light.clone(),
+                            width: *width,
+                            height: *height,
                             link: Some(href.clone()),
                         });
                     }
@@ -707,6 +738,10 @@ struct Element {
     href: SharedString,
     src: SharedString,
     alt: SharedString,
+    dark: Option<SharedString>,
+    light: Option<SharedString>,
+    width: Option<u32>,
+    height: Option<u32>,
 }
 
 impl From<Wire> for Node {
@@ -759,6 +794,10 @@ impl From<Wire> for Node {
             "img" => Kind::Image {
                 src: element.src,
                 alt: element.alt,
+                dark: element.dark,
+                light: element.light,
+                width: element.width,
+                height: element.height,
             },
             "br" => Kind::Break,
             "fnref" => Kind::FootnoteRef(element.n),

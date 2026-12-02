@@ -290,8 +290,12 @@ impl Looks {
                 }
             })),
             image: Some(Rc::new({
-                let (bench, quiet) = (bench.clone(), t.text_tertiary);
-                move |src: &str, _: &str, _: &mut Window, cx: &mut App| {
+                let (bench, quiet, dark) = (bench.clone(), t.text_tertiary, t.dark);
+                move |pic: &gpui_transcript::Picture, _: &mut Window, cx: &mut App| {
+                    let src = match dark {
+                        true => pic.dark.as_deref().unwrap_or(pic.src.as_ref()),
+                        false => pic.light.as_deref().unwrap_or(pic.src.as_ref()),
+                    };
                     content::image(src, &bench, &asks, quiet, cx)
                 }
             })),

@@ -257,7 +257,7 @@ fn an_uploaded_picture_survives_when_asked_for() {
     assert_eq!(
         blocks(text, prose),
         json!([
-            {"t": "p", "c": [{"t": "img", "src": "https://github.com/user-attachments/assets/1", "alt": "A shot"}]},
+            {"t": "p", "c": [{"t": "img", "src": "https://github.com/user-attachments/assets/1", "alt": "A shot", "width": 92}]},
             {"t": "p", "c": ["Use theme colours, ", {"t": "img", "src": "https://a.dev/2.png", "alt": ""}, " here."]},
         ])
     );
@@ -276,6 +276,45 @@ fn a_picture_in_markup_keeps_to_safe_addresses() {
     assert_eq!(
         blocks("<img src=\"javascript:alert(1)\" alt=\"x\">", prose),
         json!([])
+    );
+}
+
+#[test]
+fn picture_sources_and_pixel_dimensions_survive() {
+    let readme = MarkdownOptions {
+        html_images: true,
+        html_layout: true,
+        ..CHAT
+    };
+    let text = concat!(
+        "<picture>\n",
+        "  <source media=\"(prefers-color-scheme: dark)\" srcset=\"brand/lockup-white.svg\">\n",
+        "  <img alt=\"Sikemux\" src=\"brand/lockup-black.svg\" width=\"240\">\n",
+        "</picture>\n\n",
+        "<p align=\"center\">\n",
+        "  <img src=\"a.svg\" width=\"32\" height=\"32\" alt=\"A\">\n",
+        "  <picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"b-dark.svg\"><img src=\"b-light.svg\" width=\"32\" height=\"32\" alt=\"B\"></picture>\n",
+        "  <img src=\"hero.webp\" width=\"100%\" alt=\"Hero\">\n",
+        "</p>\n",
+    );
+    assert_eq!(
+        blocks(text, readme),
+        json!([
+            {"t": "p", "c": [{
+                "t": "img",
+                "src": "brand/lockup-black.svg",
+                "alt": "Sikemux",
+                "dark": "brand/lockup-white.svg",
+                "width": 240,
+            }]},
+            {"t": "div", "align": "center", "c": [
+                {"t": "p", "c": [
+                    {"t": "img", "src": "a.svg", "alt": "A", "width": 32, "height": 32},
+                    {"t": "img", "src": "b-light.svg", "alt": "B", "dark": "b-dark.svg", "width": 32, "height": 32},
+                    {"t": "img", "src": "hero.webp", "alt": "Hero"},
+                ]}
+            ]},
+        ])
     );
 }
 
