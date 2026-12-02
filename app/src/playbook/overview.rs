@@ -268,6 +268,7 @@ pub(super) fn page(
                         &active_asks,
                         &target,
                         &bench_weak,
+                        bench,
                         on_open,
                         asks_list::snooze_on_bench(&bench_weak),
                     )

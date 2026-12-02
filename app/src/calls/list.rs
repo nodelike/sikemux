@@ -66,6 +66,7 @@ pub(crate) struct AsksList<'a> {
     show_empty: bool,
     target: &'a Target,
     bench: &'a WeakEntity<Workbench>,
+    read: &'a Workbench,
     on_open: OnOpen,
     on_snooze: OnSnooze,
     on_toggle_snoozed: Option<OnToggle>,
@@ -77,6 +78,7 @@ impl<'a> AsksList<'a> {
         calls: &'a [PersonCall],
         target: &'a Target,
         bench: &'a WeakEntity<Workbench>,
+        read: &'a Workbench,
         on_open: OnOpen,
         on_snooze: OnSnooze,
     ) -> Self {
@@ -88,6 +90,7 @@ impl<'a> AsksList<'a> {
             show_empty: false,
             target,
             bench,
+            read,
             on_open,
             on_snooze,
             on_toggle_snoozed: None,
@@ -141,6 +144,7 @@ impl<'a> AsksList<'a> {
                             call,
                             self.target,
                             self.bench,
+                            self.read,
                             self.on_open.clone(),
                             self.on_snooze.clone(),
                             t,
@@ -163,6 +167,7 @@ impl<'a> AsksList<'a> {
                             call,
                             self.target,
                             self.bench,
+                            self.read,
                             self.on_open.clone(),
                             self.on_snooze.clone(),
                             t,
@@ -196,6 +201,7 @@ pub(crate) fn ask_row(
     call: &PersonCall,
     target: &Target,
     bench: &WeakEntity<Workbench>,
+    read: &Workbench,
     on_open: OnOpen,
     on_snooze: OnSnooze,
     t: &Tokens,
@@ -210,11 +216,12 @@ pub(crate) fn ask_row(
     let teammate = call
         .from_person
         .as_ref()
-        .map(|person| teammate_chip(person, true, bench, cx));
-    let (tab_profile, tab_btn) = match tab_row_controls(call, target, bench, id_prefix, t, cx) {
-        Some((profile, action)) => (profile, Some(action)),
-        None => (None, None),
-    };
+        .map(|person| teammate_chip(person, true, Some(read), cx));
+    let (tab_profile, tab_btn) =
+        match tab_row_controls_in(call, target, bench, read, id_prefix, t, cx) {
+            Some((profile, action)) => (profile, Some(action)),
+            None => (None, None),
+        };
     let age = div()
         .absolute()
         .inset_0()
@@ -283,7 +290,9 @@ pub(crate) fn ask_row(
                 .children(tab_profile)
                 .children(tab_btn.map(|btn| div().flex_none().child(btn)))
                 .children(teammate)
-                .child(asker_pill_slot(id_prefix, "asker", call, target, bench, cx))
+                .child(asker_pill_slot(
+                    id_prefix, "asker", call, target, bench, read, cx,
+                ))
                 .child(tail),
         )
         .into_any_element()
@@ -295,6 +304,7 @@ pub(crate) fn snoozed_ask_row(
     call: &PersonCall,
     target: &Target,
     bench: &WeakEntity<Workbench>,
+    read: &Workbench,
     on_open: OnOpen,
     on_snooze: OnSnooze,
     t: &Tokens,
@@ -311,7 +321,7 @@ pub(crate) fn snoozed_ask_row(
         div()
             .opacity(0.55)
             .flex_none()
-            .child(teammate_chip(person, false, bench, cx))
+            .child(teammate_chip(person, false, Some(read), cx))
     });
     let until = call.snoozed_until.map(|until| {
         div()
@@ -385,7 +395,7 @@ pub(crate) fn snoozed_ask_row(
                 .gap(px(8.))
                 .children(teammate)
                 .child(
-                    asker_pill_slot(id_prefix, "snoozed-asker", call, target, bench, cx)
+                    asker_pill_slot(id_prefix, "snoozed-asker", call, target, bench, read, cx)
                         .opacity(0.55),
                 )
                 .children(until)
@@ -400,6 +410,7 @@ fn asker_pill_slot(
     call: &PersonCall,
     target: &Target,
     bench: &WeakEntity<Workbench>,
+    read: &Workbench,
     cx: &App,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     div()
@@ -414,7 +425,7 @@ fn asker_pill_slot(
             cx.stop_propagation();
         })
         .clicks_keep_cursor(|_, _, cx| cx.stop_propagation())
-        .child(asker_pill(call, target, bench, cx))
+        .child(asker_pill_in(call, target, bench, read, cx))
 }
 
 fn snooze_icon_control(call: &PersonCall, id_prefix: &str, on_snooze: OnSnooze) -> AnyElement {
@@ -448,19 +459,41 @@ pub(super) fn asker_pill(
     bench: &WeakEntity<Workbench>,
     cx: &App,
 ) -> AnyElement {
-    let asker = (bench.upgrade())
-        .map(|strong| asker_mark(strong.read(cx), call, 12., cx))
-        .unwrap_or_else(|| ui::mark(&call.asker.cli, 12., cx));
-    crate::chat::agent_pill_of(
+    match bench.upgrade() {
+        Some(strong) => asker_pill_in(call, target, bench, strong.read(cx), cx),
+        None => crate::chat::unknown_agent_pill(
+            &call.asker.agent_id,
+            &call.asker.name,
+            ui::mark(&call.asker.cli, 12., cx),
+            11.5,
+            target.clone(),
+            bench,
+            cx,
+        ),
+    }
+}
+
+/// [`asker_pill`] for a caller already holding the workbench, such as a page drawn inside
+/// its render, where reading the workbench entity again would panic.
+fn asker_pill_in(
+    call: &PersonCall,
+    target: &Target,
+    bench: &WeakEntity<Workbench>,
+    read: &Workbench,
+    cx: &App,
+) -> AnyElement {
+    if let Some(known) = read.agent_by_id(&call.asker.agent_id) {
+        return crate::chat::agent_pill(&known, 11.5, bench, cx).into_any_element();
+    }
+    crate::chat::unknown_agent_pill(
         &call.asker.agent_id,
         &call.asker.name,
-        asker,
+        asker_mark(read, call, 12., cx),
         11.5,
         target.clone(),
         bench,
         cx,
     )
-    .into_any_element()
 }
 
 pub(super) fn tab_row_controls(
@@ -471,9 +504,20 @@ pub(super) fn tab_row_controls(
     t: &Tokens,
     cx: &App,
 ) -> Option<(Option<gpui_kit::Div>, AnyElement)> {
-    let tab = call.tab.as_ref()?;
     let strong = bench.upgrade()?;
-    let bench_read = strong.read(cx);
+    tab_row_controls_in(call, target, bench, strong.read(cx), id_prefix, t, cx)
+}
+
+fn tab_row_controls_in(
+    call: &PersonCall,
+    target: &Target,
+    bench: &WeakEntity<Workbench>,
+    bench_read: &Workbench,
+    id_prefix: &str,
+    t: &Tokens,
+    cx: &App,
+) -> Option<(Option<gpui_kit::Div>, AnyElement)> {
+    let tab = call.tab.as_ref()?;
     let state = tab_takeover_state(bench_read, target.place(), tab, cx);
     let profile = bench_read
         .non_default_profile_name(tab.profile_id.as_deref())
