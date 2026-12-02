@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Steers the nightlies the Release workflow builds hourly from the newest green main, as docs/releasing.md describes.
+# Steers the nightlies the Release workflow builds from the newest green main, as docs/releasing.md describes.
 #   nightly.sh why                 what the staff and nightly feeds serve, and whether builds are held
+#   nightly.sh now [sha]           dispatches an on-demand nightly right away, bypassing the 3-hour cadence
 #   nightly.sh hold [REASON] | unhold
 #   nightly.sh pull <version>      keeps a published nightly from nightly, or a stable candidate from shipping, and moves the feeds off it
 #   nightly.sh promote <version>   moves the nightly feed to a build that soaked on staff (the Nightly soak workflow runs it)
@@ -32,11 +33,29 @@ later() {
 why() {
   local hold
   hold="$(gh variable get NIGHTLY_HOLD 2>/dev/null || true)"
-  if [[ -n "$hold" ]]; then echo "held: $hold"; else echo "building the newest green main at most once an hour"; fi
+  if [[ -n "$hold" ]]; then echo "held: $hold"; else echo "building the newest green main at most once every 3 hours"; fi
   echo "staff feed: v$(feed_version staff)"
   echo "nightly feed: v$(feed_version nightly)"
   gh run list --workflow release.yml --limit 3 --json displayTitle,status,conclusion \
     --jq '.[] | "release: \(.displayTitle), \(.status) \(.conclusion // "")"'
+}
+
+now() {
+  local hold sha resolved
+  hold="$(gh variable get NIGHTLY_HOLD 2>/dev/null || true)"
+  if [[ -n "$hold" ]]; then
+    echo "Nightlies are held ($hold); run $0 unhold first" >&2
+    exit 1
+  fi
+  sha="${1:-}"
+  if [[ -n "$sha" ]]; then
+    resolved="$(git rev-parse --verify "${sha}^{commit}" 2>/dev/null || echo "$sha")"
+    gh workflow run nightly.yml --ref main -f "sha=$resolved"
+    echo "Dispatched on-demand nightly for $resolved"
+  else
+    gh workflow run nightly.yml --ref main
+    echo "Dispatched on-demand nightly for the newest green main"
+  fi
 }
 
 promote() {
@@ -65,9 +84,10 @@ pull() {
 
 case "${1:-}" in
   why) why ;;
+  now) now "${2:-}" ;;
   hold) gh variable set NIGHTLY_HOLD --body "${2:-by hand} since $(date '+%F %R')" ;;
   unhold) gh variable delete NIGHTLY_HOLD ;;
   promote) [[ "${2:-}" == *-nightly.* ]] || { echo "Usage: $0 promote <nightly version>" >&2; exit 2; }; promote "$2" ;;
   pull) [[ -n "${2:-}" ]] || { echo "Usage: $0 pull <version>" >&2; exit 2; }; pull "$2" ;;
-  *) echo "Usage: $0 why|hold [REASON]|unhold|pull <version>|promote <version>" >&2; exit 2 ;;
+  *) echo "Usage: $0 why|now [sha]|hold [REASON]|unhold|pull <version>|promote <version>" >&2; exit 2 ;;
 esac
