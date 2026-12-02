@@ -11,6 +11,7 @@
 
 mod folder_rows;
 mod folders;
+pub(crate) mod org;
 pub(crate) mod personal;
 mod rows;
 

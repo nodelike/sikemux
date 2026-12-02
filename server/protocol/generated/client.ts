@@ -635,6 +635,37 @@ export function apiClient(send: Send) {
         "DELETE",
         `/v1/mods/${encodeURIComponent(mod)}/documents`,
       ),
+    /** Store encrypted org Shared Space or mod LWW-CRDT documents under the org vault key. */
+    pushOrgModDocuments: (orgId: string, body: ModsPush) =>
+      send<ModsPushed>(
+        "POST",
+        `/v1/orgs/${encodeURIComponent(orgId)}/mods/documents`,
+        body,
+      ),
+    /** Pull encrypted org Shared Space or mod LWW-CRDT documents and purges after a seq. */
+    pullOrgModDocuments: (orgId: string, query: { since?: ModSeqParam } = {}) =>
+      send<ModsPulled>(
+        "GET",
+        `/v1/orgs/${encodeURIComponent(orgId)}/mods/documents${search(query)}`,
+      ),
+    /** List encrypted 64-hex blob ids held for an org space or mod. */
+    listOrgModFiles: (orgId: string, mod: string) =>
+      send<ModFiles>(
+        "GET",
+        `/v1/orgs/${encodeURIComponent(orgId)}/mods/${encodeURIComponent(mod)}/files`,
+      ),
+    /** Remove an encrypted 64-hex blob from an org space or mod. */
+    removeOrgModFile: (orgId: string, mod: string, file: string) =>
+      send<void>(
+        "DELETE",
+        `/v1/orgs/${encodeURIComponent(orgId)}/mods/${encodeURIComponent(mod)}/files/${encodeURIComponent(file)}`,
+      ),
+    /** Purge every document and blob of an org space or mod namespace. */
+    purgeOrgModDocuments: (orgId: string, mod: string) =>
+      send<ModsPurged>(
+        "DELETE",
+        `/v1/orgs/${encodeURIComponent(orgId)}/mods/${encodeURIComponent(mod)}/documents`,
+      ),
     /** Every plan and product on sale, with prices. */
     getBillingCatalog: () => send<BillingCatalog>("GET", `/v1/billing/catalog`),
     /** Your plan, or an org's, and what it pays for. */

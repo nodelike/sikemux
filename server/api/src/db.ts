@@ -487,6 +487,42 @@ export interface Tables {
     purged_by: string;
     purged_at: CreatedAt;
   };
+  org_mod_counters: {
+    org_id: string;
+    seq: ColumnType<string, never, number>;
+    sealed_bytes: ColumnType<string, never, number>;
+    file_bytes: ColumnType<string, never, number>;
+    cleared_seq: ColumnType<string, never, number>;
+  };
+  org_mod_documents: {
+    org_id: string;
+    mod_id: string;
+    doc_id: string;
+    generation: number;
+    sealed: string;
+    removed: boolean;
+    revision: number;
+    seq: ColumnType<string, number, number>;
+    updated_by: string;
+    updated_at: ColumnType<Date, never, Date>;
+  };
+  org_mod_purges: {
+    org_id: string;
+    seq: ColumnType<string, number, never>;
+    mod_id: string;
+    purged_by: string;
+    purged_at: CreatedAt;
+  };
+  org_mod_files: {
+    org_id: string;
+    mod_id: string;
+    file_id: string;
+    generation: number;
+    stored_as: string;
+    size: ColumnType<string, number, never>;
+    stored_by: string;
+    stored_at: CreatedAt;
+  };
   orgs: {
     id: Generated<string>;
     name: string;
