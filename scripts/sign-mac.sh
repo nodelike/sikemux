@@ -82,11 +82,8 @@ done | sort)"
 [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$CORE_APP/Contents/Info.plist")" == "$APP_IDENTIFIER.core" ]] || fail "core identifier is wrong"
 [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$CORE_APP/Contents/Info.plist")" == "sikemux-host" ]] || fail "core executable is wrong"
 [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")" == "$VERSION" ]] || fail "app version is not $VERSION"
-shopt -s nullglob
-DMGS=("$BUNDLE"/dmg/*.dmg)
-shopt -u nullglob
-[[ ${#DMGS[@]} -eq 1 ]] || fail "expected exactly one DMG, found ${#DMGS[@]}"
-DMG="${DMGS[0]}"
+mkdir -p "$BUNDLE/dmg"
+DMG="$BUNDLE/dmg/${APP_NAME}_${VERSION}_aarch64.dmg"
 
 echo "→ Fetching Tauri CLI $TAURI_CLI_VERSION"
 [[ "$(uname -m)" == arm64 ]] || fail "no pinned Tauri CLI for $(uname -m)"
@@ -146,37 +143,32 @@ TAURI_SIGNING_PRIVATE_KEY="$UPDATER_KEY" TAURI_SIGNING_PRIVATE_KEY_PASSWORD="$UP
   "$TAURI_CLI" signer sign --app-version "$VERSION" "$TAR" >/dev/null
 node "$ROOT/scripts/verify-updater-signature.mjs" "$TAR" "$SIG" "$VERSION"
 
-echo "→ Putting the signed app in $(basename "$DMG")"
-/usr/bin/hdiutil convert "$DMG" -format UDRW -o "$WORK/layout.dmg" -quiet || fail "could not unpack $DMG"
+echo "→ Packing the signed app in $(basename "$DMG")"
+LAYOUT="$WORK/dmg-layout"
+mkdir -p "$LAYOUT/.background"
+/usr/bin/ditto "$APP" "$LAYOUT/$APP_NAME.app"
+ln -s /Applications "$LAYOUT/Applications"
+/usr/bin/ditto "$ROOT/packaging/dmg/background.tiff" "$LAYOUT/.background/background.tiff"
+/usr/bin/ditto "$ROOT/packaging/dmg/DS_Store" "$LAYOUT/.DS_Store"
+/usr/bin/ditto "$APP/Contents/Resources/icon.icns" "$LAYOUT/.VolumeIcon.icns"
+/usr/bin/hdiutil create -volname "$APP_NAME" -srcfolder "$LAYOUT" -fs HFS+ -format UDRW -ov -quiet "$WORK/layout.dmg" ||
+  fail "could not lay out $DMG"
 MOUNT="$WORK/volume"
 mkdir "$MOUNT"
 /usr/bin/hdiutil attach "$WORK/layout.dmg" -readwrite -nobrowse -noautoopen -mountpoint "$MOUNT" -quiet ||
   fail "could not mount $DMG"
-shopt -s nullglob dotglob
-for entry in "$MOUNT"/*; do
-  case "$(basename "$entry")" in
-    "$APP_NAME.app" | .background | .VolumeIcon.icns | .DS_Store | .fseventsd | .Trashes) ;;
-    Applications) [[ -L "$entry" && "$(readlink "$entry")" == /Applications ]] || fail "the DMG's Applications is not a link to /Applications" ;;
-    *) fail "the DMG holds an unexpected $(basename "$entry")" ;;
-  esac
-done
-shopt -u nullglob dotglob
-[[ -d "$MOUNT/$APP_NAME.app" && ! -L "$MOUNT/$APP_NAME.app" ]] || fail "the DMG does not hold $APP_NAME.app"
-if [[ "$(ls -A "$MOUNT/.background")" != "background.tiff" ]] ||
-  ! /usr/bin/cmp -s "$MOUNT/.background/background.tiff" "$ROOT/packaging/dmg/background.tiff"; then
-  fail "the DMG background is not packaging/dmg/background.tiff"
-fi
+/usr/bin/SetFile -a C "$MOUNT" || fail "could not give $DMG its icon"
 if [[ ! -f "$MOUNT/.DS_Store" ]] ||
   ! /usr/bin/cmp -s "$MOUNT/.DS_Store" "$ROOT/packaging/dmg/DS_Store"; then
   fail "the DMG layout is not packaging/dmg/DS_Store"
 fi
-rm -rf "${MOUNT:?}/$APP_NAME.app" "$MOUNT/.fseventsd" "$MOUNT/.Trashes"
-/usr/bin/ditto "$APP" "$MOUNT/$APP_NAME.app"
+rm -rf "$MOUNT/.fseventsd" "$MOUNT/.Trashes"
 /usr/bin/hdiutil detach "$MOUNT" -quiet || fail "could not unmount the DMG"
 MOUNT=""
-# Converting copies only the space files use, so the replaced app leaves nothing behind.
-/usr/bin/hdiutil convert "$WORK/layout.dmg" -format ULMO -o "$WORK/packed.dmg" -quiet || fail "could not repack $DMG"
+/usr/bin/hdiutil convert "$WORK/layout.dmg" -format ULMO -o "$WORK/packed.dmg" -ov -quiet || fail "could not pack $DMG"
 mv -f "$WORK/packed.dmg" "$DMG"
+DMG_BYTES="$(stat -f%z "$DMG")"
+((DMG_BYTES <= DMG_BUDGET_BYTES)) || fail "$DMG is $DMG_BYTES bytes, over the $DMG_BUDGET_BYTES byte budget"
 if [[ "$NOTARIZED" == "1" ]]; then
   /usr/bin/codesign --force --timestamp --sign "$IDENTITY" "$DMG" || fail "could not sign $DMG"
   notarize "$DMG"

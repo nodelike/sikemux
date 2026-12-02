@@ -1,8 +1,8 @@
 name: Windows download
 run-name: Windows download${{ inputs.version != '' && format(' {0}', inputs.version) || '' }}${{ inputs.release_run != '' && format(' (release {0})', inputs.release_run) || '' }}
 
-# Builds the Windows installers and proves them on both runners. Release starts it for each
-# nightly with that run's id, and then it adds them to the nightly once Release published it.
+# Builds the Windows installers and proves them on both runners. Release starts it from Publish
+# for both nightlies and stable releases, once the GitHub release already exists.
 on:
   workflow_dispatch:
     inputs:
@@ -284,97 +284,11 @@ jobs:
           name: windows-manifests
           path: ${{ runner.temp }}/manifests
 
-  release:
-    name: Wait for Release to publish
-    if: ${{ inputs.release_run != '' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 350
-    permissions:
-      actions: write
-      checks: read
-      contents: read
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Stop this run unless the nightly is published
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          RELEASE_RUN: ${{ inputs.release_run }}
-          MAX_ATTEMPTS: 4
-        run: |
-          checked_attempt=""
-          while :; do
-            run_json="$(gh api "repos/$GH_REPO/actions/runs/$RELEASE_RUN" 2>&1)" || {
-              if grep -Fq "HTTP 404" <<<"$run_json"; then
-                echo "::error::Release run $RELEASE_RUN was not found"
-                exit 1
-              fi
-              echo "Transient GitHub API error polling Release run $RELEASE_RUN: $run_json" >&2
-              sleep 30
-              continue
-            }
-            parsed="$(jq -r '.status // "", .conclusion // "", (.run_attempt // 1), .path // "", .head_sha // ""' <<<"$run_json")" || {
-              echo "Failed to parse Release run $RELEASE_RUN response; retrying" >&2
-              sleep 30
-              continue
-            }
-            mapfile -t fields <<<"$parsed"
-            status="${fields[0]:-}"
-            conclusion="${fields[1]:-}"
-            attempt="${fields[2]:-}"
-            wf_path="${fields[3]:-}"
-            wf_sha="${fields[4]:-}"
-
-            if [[ "$status" != completed ]]; then
-              sleep 30
-              continue
-            fi
-
-            if [[ "$conclusion" == success ]]; then
-              exit 0
-            fi
-
-            if [[ "$conclusion" == failure && "$attempt" =~ ^[0-9]+$ ]] && (( attempt < MAX_ATTEMPTS )); then
-              latest_id="$(gh api "repos/$GH_REPO/actions/workflows/release.yml/runs?per_page=1" --jq '.workflow_runs[0].id // empty' 2>/dev/null || true)"
-              if [[ -z "$latest_id" ]]; then
-                echo "Transient GitHub API error checking latest Release run; retrying" >&2
-                sleep 30
-                continue
-              fi
-              if [[ "$latest_id" == "$RELEASE_RUN" ]]; then
-                if [[ "$checked_attempt" != "$attempt" ]]; then
-                  rc=0
-                  scripts/is-runner-shortage.sh "$RELEASE_RUN" "$attempt" "$wf_path" "$wf_sha" || rc=$?
-                  if (( rc == 2 )); then
-                    echo "Transient GitHub API error classifying Release run $RELEASE_RUN attempt $attempt; retrying" >&2
-                    sleep 30
-                    continue
-                  elif (( rc == 0 )); then
-                    checked_attempt="$attempt"
-                    echo "Release run $RELEASE_RUN attempt $attempt failed from a runner shortage; waiting for Nightly to rerun it."
-                    sleep 30
-                    continue
-                  fi
-                else
-                  sleep 30
-                  continue
-                fi
-              fi
-            fi
-
-            echo "Release ended $conclusion (attempt $attempt), so this release gets no Windows installers." >>"$GITHUB_STEP_SUMMARY"
-            gh run cancel "$GITHUB_RUN_ID" -R "$GH_REPO"
-            sleep 300
-          done
-
   # Publishing builds nothing, so it runs the scripts of this workflow's commit, not the release's.
   publish:
     name: Add the installers to the release
-    needs: [installer, release]
+    needs: [installer]
+    if: ${{ inputs.release_run != '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     environment: release
@@ -386,6 +300,11 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Verify the release exists
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release view "v${{ inputs.version }}" -R "$GITHUB_REPOSITORY" >/dev/null
 
       - name: Setup Node
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
