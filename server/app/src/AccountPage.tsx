@@ -5,7 +5,7 @@ import { IconMail } from "@shared/ui/Icons";
 import { useState, type MouseEvent } from "react";
 
 import "./account.css";
-import { personSvg } from "./avatarSvg.ts";
+import { usePersonMark } from "./Avatar.tsx";
 import { DELETE_ACCOUNT } from "./navigation.ts";
 import {
   reporting,
@@ -45,6 +45,7 @@ export function AccountPage({
   onDelete: (event: MouseEvent<HTMLAnchorElement>) => void;
 }) {
   const { user } = useUser();
+  const mark = usePersonMark();
   if (!user) return null;
   const ways = waysOf(user);
   const byCodeOnly = ways.length === 1 && ways[0]?.kind === "email";
@@ -59,7 +60,7 @@ export function AccountPage({
             ? "One way to sign in. Add another so you never get locked out."
             : "How you sign in."
       }
-      mark={{ svg: personSvg(user.id) }}
+      mark={mark}
       scene="you"
     >
       <div className="acc-stack">

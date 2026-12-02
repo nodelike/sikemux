@@ -4,22 +4,39 @@ import { avatarSeed } from "@sikemux/protocol/avatar";
 import { clerkImageUrl } from "@shared/lib/format";
 import { useId, useMemo, useState, type CSSProperties } from "react";
 
-import { memberSvg, orgSvg } from "./avatarSvg.ts";
+import { memberSvg, orgSvg, personSvg } from "./avatarSvg.ts";
+import type { Picture } from "./dots.ts";
 import { logoFailed, useLogo } from "./logos.ts";
+
+const MARK_SIZE = 512;
 
 const sized = (size: number | undefined) =>
   size ? ({ "--z": `${size}px` } as CSSProperties) : undefined;
 
+function userAvatar(user: ReturnType<typeof useUser>["user"]) {
+  return {
+    id: user?.id ?? "",
+    imageUrl: user?.hasImage ? user.imageUrl : null,
+  };
+}
+
 /** The signed-in person's own picture, or one drawn from their account's id. */
 export function Avatar({ size }: { size?: number }) {
-  const { user } = useUser();
-  return (
-    <PersonAvatar
-      seed={avatarSeed(user?.id ?? "")}
-      imageUrl={user?.hasImage ? user.imageUrl : null}
-      size={size}
-    />
-  );
+  const { id, imageUrl } = userAvatar(useUser().user);
+  return <PersonAvatar seed={avatarSeed(id)} imageUrl={imageUrl} size={size} />;
+}
+
+/** What the dots draw for the signed-in person: their profile picture, or their marble when they have none. */
+export function usePersonMark(): Picture {
+  const { id, imageUrl } = userAvatar(useUser().user);
+  const fallback = personSvg(id, "mark");
+  if (imageUrl)
+    return {
+      image: clerkImageUrl(imageUrl, MARK_SIZE),
+      round: true,
+      fallback,
+    };
+  return { svg: fallback };
 }
 
 export function PersonAvatar({

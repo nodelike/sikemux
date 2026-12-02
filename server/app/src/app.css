@@ -740,6 +740,13 @@ canvas.dots {
   width: 100%;
   height: 100%;
 }
+.markbox .spot.plain > img {
+  object-fit: cover;
+  border-radius: 22%;
+}
+.markbox .spot.plain > img.round {
+  border-radius: 50%;
+}
 .markbox .spot.plain > b {
   display: grid;
   place-items: center;

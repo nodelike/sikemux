@@ -30,12 +30,25 @@ const FieldContext = createContext<FieldHandle | null>(null);
 
 /** Puts the picture itself in the spot, for a window without dots. */
 function drawPlain(spot: HTMLElement, picture: Picture) {
-  spot.innerHTML =
-    "svg" in picture
-      ? picture.svg
-      : "image" in picture
-        ? `<img src="${picture.image}" alt="">`
-        : `<b>${picture.letter}</b>`;
+  if ("svg" in picture) {
+    spot.innerHTML = picture.svg;
+    return;
+  }
+  if ("image" in picture) {
+    const img = document.createElement("img");
+    img.src = picture.image;
+    img.alt = "";
+    if (picture.round) img.className = "round";
+    if (picture.fallback) {
+      const { fallback } = picture;
+      img.onerror = () => {
+        spot.innerHTML = fallback;
+      };
+    }
+    spot.replaceChildren(img);
+    return;
+  }
+  spot.innerHTML = `<b>${picture.letter}</b>`;
 }
 
 /** One canvas of dots behind every page. It outlives them, so a page's mark turns into the next one's. */

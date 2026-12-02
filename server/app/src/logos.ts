@@ -68,9 +68,10 @@ export function useLogo(org: HasLogo | undefined): Logo | undefined {
 export function useOrgMark(org: HasLogo | undefined): Picture {
   const logo = useLogo(org);
   if (!org || logo?.state === "loading") return BLANK;
+  const fallback = orgSvg(org.id, "mark");
   return logo?.state === "ready"
-    ? { image: logo.url }
-    : { svg: orgSvg(org.id, "mark") };
+    ? { image: logo.url, fallback }
+    : { svg: fallback };
 }
 
 /** Sends an org its new logo, and answers the org with it. */

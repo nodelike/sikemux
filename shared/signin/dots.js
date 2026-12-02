@@ -294,16 +294,23 @@ function rolls(seed) {
     };
 }
 
-async function pictureOf({ svg, letter, image, color = "#e7e5ef" }) {
+async function pictureOf({ svg, letter, image, round, color = "#e7e5ef" }) {
     const side = 512;
     if (image) {
         const photo = new Image();
+        photo.crossOrigin = "anonymous";
         photo.src = image;
         await photo.decode();
         const ink = sheetOf(side);
-        ink.roundRect(0, 0, side, side, side * 0.22);
+        ink.roundRect(0, 0, side, side, round ? side / 2 : side * 0.22);
         ink.clip();
-        ink.drawImage(photo, 0, 0, side, side);
+        const [width, height] = [photo.naturalWidth, photo.naturalHeight];
+        if (round && width && height && width !== height) {
+            const crop = Math.min(width, height);
+            ink.drawImage(photo, (width - crop) / 2, (height - crop) / 2, crop, crop, 0, 0, side, side);
+        } else {
+            ink.drawImage(photo, 0, 0, side, side);
+        }
         return ink.canvas;
     }
     if (letter) {
@@ -325,13 +332,25 @@ async function pictureOf({ svg, letter, image, color = "#e7e5ef" }) {
 
 /** Scatters grains over a picture: tightly along its outline and where the light falls, loosely in the shade. */
 export async function grainsOf(mark, size, loose = 1) {
-    const picture = await pictureOf(mark);
+    let picture;
+    try {
+        picture = await pictureOf(mark);
+    } catch (error) {
+        if (!mark.fallback) throw error;
+        return grainsOf({ svg: mark.fallback }, size, loose);
+    }
     const oneColor = mark.letter || (/currentColor/.test(mark.svg) && !/(fill|stop-color)="(#|url)/.test(mark.svg));
     const side = Math.min(420, Math.round(size * 1.6));
     const ink = sheetOf(side);
     const read = () => ink.getImageData(0, 0, side, side).data;
     ink.drawImage(picture, 0, 0, side, side);
-    let pixels = read();
+    let pixels;
+    try {
+        pixels = read();
+    } catch (error) {
+        if (!mark.fallback) throw error;
+        return grainsOf({ svg: mark.fallback }, size, loose);
+    }
     let [left, top, right, bottom] = [side, side, 0, 0];
     for (let at = 0; at < side * side; at++) {
         if (pixels[at * 4 + 3] < 128) continue;
