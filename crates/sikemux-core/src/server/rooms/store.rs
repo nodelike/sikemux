@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sikemux_process::clock::epoch_ms;
 use sikemux_view::rooms::{
-    RoomArtifact, RoomArtifactData, RoomFilter, RoomPost, RoomPostKind, RoomProvenance,
+    RoomArtifact, RoomArtifactData, RoomFilter, RoomPost, RoomPostKind, RoomProvenance, RoomScope,
     VerifiedMetric,
 };
 
@@ -20,6 +20,7 @@ pub(super) const MAX_TOPIC_CHARS: usize = 96;
 pub(super) const DEFAULT_FEED_LIMIT: usize = 100;
 pub(super) const MAX_FEED_LIMIT: usize = 500;
 pub(super) const DEFAULT_TOPIC: &str = "#project";
+pub(super) const DEFAULT_LOOP_BREAKER_TURNS: u32 = 8;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -28,6 +29,14 @@ pub(super) struct TopicMeta {
     pub(super) paused: bool,
     #[serde(default)]
     pub(super) created_at: u64,
+    #[serde(default)]
+    pub(super) scope: RoomScope,
+    #[serde(default)]
+    pub(super) consecutive_agent_turns: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) loop_paused_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) spend_cap_usd: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -35,6 +44,8 @@ pub(super) struct TopicMeta {
 pub(super) struct Subscription {
     #[serde(default)]
     pub(super) wake: bool,
+    #[serde(default)]
+    pub(super) wake_on_teammate_mention: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -174,8 +185,8 @@ impl Store {
                     meta.topics
                         .entry(post.topic.clone())
                         .or_insert_with(|| TopicMeta {
-                            paused: false,
                             created_at: post.at,
+                            ..TopicMeta::default()
                         });
                     for artifact in &post.files {
                         meta.artifacts
@@ -266,17 +277,51 @@ impl Store {
         state.meta.next_seq = state.meta.next_seq.saturating_add(1);
         post.seq = state.meta.next_seq;
         post.id = format!("p{}", post.seq);
+        if post.causal_id.is_none() {
+            let host_tag = post
+                .host_id
+                .as_deref()
+                .and_then(|id| id.get(..12))
+                .unwrap_or("local");
+            post.causal_id = Some(format!("{}:{}:{}", post.at, host_tag, post.seq));
+        }
         if post.at > state.meta.latest_at {
             state.meta.latest_at = post.at;
         }
-        state
+        let topic_meta = state
             .meta
             .topics
             .entry(post.topic.clone())
             .or_insert_with(|| TopicMeta {
-                paused: false,
                 created_at: post.at,
+                ..TopicMeta::default()
             });
+        match post.provenance {
+            RoomProvenance::Person => {
+                topic_meta.consecutive_agent_turns = 0;
+                if topic_meta.loop_paused_reason.is_some() {
+                    topic_meta.loop_paused_reason = None;
+                    topic_meta.paused = false;
+                }
+            }
+            RoomProvenance::CoreVerified => {
+                if post.metric.as_ref().is_some_and(|metric| metric.verified) {
+                    topic_meta.consecutive_agent_turns = 0;
+                    topic_meta.loop_paused_reason = None;
+                }
+            }
+            RoomProvenance::Agent | RoomProvenance::Unknown => {
+                topic_meta.consecutive_agent_turns =
+                    topic_meta.consecutive_agent_turns.saturating_add(1);
+                if topic_meta.consecutive_agent_turns >= DEFAULT_LOOP_BREAKER_TURNS {
+                    topic_meta.paused = true;
+                    topic_meta.loop_paused_reason = Some(format!(
+                        "Auto-paused after {} consecutive agent turns without human input or a CoreVerified metric delta.",
+                        topic_meta.consecutive_agent_turns
+                    ));
+                }
+            }
+        }
         for artifact in &post.files {
             state
                 .meta
@@ -324,8 +369,13 @@ impl Store {
             .or_insert_with(|| TopicMeta {
                 paused,
                 created_at: now,
+                ..TopicMeta::default()
             });
         entry.paused = paused;
+        if !paused {
+            entry.consecutive_agent_turns = 0;
+            entry.loop_paused_reason = None;
+        }
         if now > state.meta.latest_at {
             state.meta.latest_at = now;
         }
@@ -341,12 +391,78 @@ impl Store {
         Ok(latest_at)
     }
 
+    pub(super) fn pause_with_reason(
+        &mut self,
+        project: &str,
+        topic: &str,
+        reason: String,
+    ) -> Result<(), String> {
+        let root = self.root.clone();
+        let now = epoch_ms();
+        let state = self.project_mut(project);
+        let entry = state
+            .meta
+            .topics
+            .entry(topic.to_owned())
+            .or_insert_with(|| TopicMeta {
+                paused: true,
+                created_at: now,
+                ..TopicMeta::default()
+            });
+        entry.paused = true;
+        entry.loop_paused_reason = Some(reason);
+        if let Some(root) = &root {
+            let dir = project_dir(root, project);
+            save_meta(&dir, &state.meta)?;
+            state.dirty = false;
+        } else {
+            state.dirty = true;
+        }
+        Ok(())
+    }
+
+    pub(super) fn configure_topic(
+        &mut self,
+        project: &str,
+        topic: &str,
+        scope: Option<RoomScope>,
+        spend_cap_usd: Option<Option<f64>>,
+    ) -> Result<TopicMeta, String> {
+        let root = self.root.clone();
+        let now = epoch_ms();
+        let state = self.project_mut(project);
+        let entry = state
+            .meta
+            .topics
+            .entry(topic.to_owned())
+            .or_insert_with(|| TopicMeta {
+                created_at: now,
+                ..TopicMeta::default()
+            });
+        if let Some(scope) = scope {
+            entry.scope = scope;
+        }
+        if let Some(cap) = spend_cap_usd {
+            entry.spend_cap_usd = cap;
+        }
+        let cloned = entry.clone();
+        if let Some(root) = &root {
+            let dir = project_dir(root, project);
+            save_meta(&dir, &state.meta)?;
+            state.dirty = false;
+        } else {
+            state.dirty = true;
+        }
+        Ok(cloned)
+    }
+
     pub(super) fn set_subscription(
         &mut self,
         project: &str,
         topic: &str,
         agent_id: &str,
         wake: bool,
+        wake_on_teammate_mention: bool,
         only_if_absent: bool,
     ) -> Result<(), String> {
         let root = self.root.clone();
@@ -357,8 +473,8 @@ impl Store {
             .topics
             .entry(topic.to_owned())
             .or_insert_with(|| TopicMeta {
-                paused: false,
                 created_at: now,
+                ..TopicMeta::default()
             });
         let subs = state
             .meta
@@ -368,7 +484,13 @@ impl Store {
         if only_if_absent && subs.contains_key(agent_id) {
             return Ok(());
         }
-        subs.insert(agent_id.to_owned(), Subscription { wake });
+        subs.insert(
+            agent_id.to_owned(),
+            Subscription {
+                wake,
+                wake_on_teammate_mention,
+            },
+        );
         if let Some(root) = &root {
             let dir = project_dir(root, project);
             save_meta(&dir, &state.meta)?;

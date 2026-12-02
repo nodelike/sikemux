@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use sikemux_calls::rooms::{
     RoomArtifactParams, RoomFeedParams, RoomListParams, RoomPauseParams, RoomPostParams,
     RoomScoreRecordParams,
@@ -15,8 +16,8 @@ use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
 use sikemux_view::changed::Topic;
 use sikemux_view::rooms::{
-    RoomArtifactData, RoomFeed, RoomFilter, RoomPost, RoomPostKind, RoomProvenance, RoomSummary,
-    VerifiedMetric,
+    CallerEnvelope, ReceiptTier, RoomArtifactData, RoomFeed, RoomFilter, RoomOrigin, RoomPost,
+    RoomPostKind, RoomProvenance, RoomScope, RoomSummary, VerifiedMetric,
 };
 
 use self::routing::{extract_mentions, notify_subscribers, PendingDelta};
@@ -63,10 +64,10 @@ pub(crate) fn follow_defaults(core: &Core, project: &str, agent_id: &str, task_i
         return;
     }
     let mut store = core.rooms().store.locked();
-    let _ = store.set_subscription(&project, DEFAULT_TOPIC, agent_id, false, true);
+    let _ = store.set_subscription(&project, DEFAULT_TOPIC, agent_id, false, false, true);
     if let Some(task_id) = task_id.filter(|id| *id > 0) {
         let topic = format!("#task:{task_id}");
-        let _ = store.set_subscription(&project, &topic, agent_id, false, true);
+        let _ = store.set_subscription(&project, &topic, agent_id, false, false, true);
     }
 }
 
@@ -97,7 +98,9 @@ fn build_summaries(core: &Core, project: &str) -> Vec<RoomSummary> {
         let sb = scoreboard::fold(core, project, &topic, &posts);
         summaries.push(RoomSummary {
             goal_id: goal_id_of_topic(&topic),
+            scope: meta.scope,
             paused: meta.paused,
+            loop_paused_reason: meta.loop_paused_reason,
             post_count: topic_posts.len() as u64,
             artifact_count,
             latest_seq: latest.map_or(0, |post| post.seq),
@@ -130,14 +133,20 @@ fn build_feed(
         Some(raw) if !raw.trim().is_empty() => Some(normalize_topic(Some(raw))?),
         _ => None,
     };
-    let (paused, all_posts) = {
+    let (scope, paused, loop_paused_reason, all_posts) = {
         let mut store = core.rooms().store.locked();
         let state = store.project_mut(project);
-        let paused = topic_key
+        let meta = topic_key
             .as_deref()
             .and_then(|topic| state.meta.topics.get(topic))
-            .is_some_and(|meta| meta.paused);
-        (paused, state.posts.clone())
+            .cloned()
+            .unwrap_or_default();
+        (
+            meta.scope,
+            meta.paused,
+            meta.loop_paused_reason,
+            state.posts.clone(),
+        )
     };
     let (posts, has_more) = filter_posts(&all_posts, topic_key.as_deref(), filter);
     let latest_seq = posts.last().map_or(0, |post| post.seq);
@@ -157,7 +166,9 @@ fn build_feed(
     Ok(RoomFeed {
         project: project.to_owned(),
         topic: topic_key.unwrap_or_else(|| "*".to_owned()),
+        scope,
         paused,
+        loop_paused_reason,
         latest_seq,
         latest_at,
         posts,
@@ -172,6 +183,27 @@ fn emit_rooms_changed(core: &Core, project: &str) {
     core.changed(What::View);
 }
 
+fn sign_post_envelope(
+    host_id: &str,
+    topic: &str,
+    at: u64,
+    provenance: RoomProvenance,
+    text: &str,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"sikemux-room-post/v1\n");
+    hasher.update(host_id.as_bytes());
+    hasher.update(b"\n");
+    hasher.update(topic.as_bytes());
+    hasher.update(b"\n");
+    hasher.update(at.to_string().as_bytes());
+    hasher.update(b"\n");
+    hasher.update(provenance.as_str().as_bytes());
+    hasher.update(b"\n");
+    hasher.update(text.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn write_post(
     core: &Arc<Core>,
@@ -180,6 +212,8 @@ async fn write_post(
     text: String,
     kind: RoomPostKind,
     provenance: RoomProvenance,
+    origin: RoomOrigin,
+    caller: CallerEnvelope,
     author_id: Option<String>,
     author_name: String,
     reply_to: Option<String>,
@@ -201,8 +235,11 @@ async fn write_post(
     let clean_text = core.harness().questions.hide_secrets(trimmed);
     let mentions = extract_mentions(&explicit_mentions, &clean_text);
     let at = epoch_ms();
+    let host_id =
+        crate::server::mods::data::host_key(core).unwrap_or_else(|_| "local-host".to_owned());
+    let sig = sign_post_envelope(&host_id, &topic, at, provenance, &clean_text);
 
-    let (post, paused, wake_subscribers) = {
+    let (post, paused, scope, spend_cap_usd, subscriptions) = {
         let core_clone = core.clone();
         let project_clone = project.clone();
         let topic_clone = topic.clone();
@@ -219,10 +256,16 @@ async fn write_post(
             let draft = RoomPost {
                 id: String::new(),
                 seq: 0,
+                causal_id: None,
                 topic: topic_clone.clone(),
                 at,
                 kind,
                 provenance,
+                origin,
+                caller: Some(caller),
+                person_id: None,
+                host_id: Some(host_id),
+                sig: Some(sig),
                 author_id,
                 author_name,
                 text: clean_text,
@@ -235,30 +278,41 @@ async fn write_post(
                 .append_post(&project_clone, draft)
                 .map_err(CoreError::from)?;
             let state = store.project_mut(&project_clone);
-            let paused = state
+            let meta = state
                 .meta
                 .topics
                 .get(&topic_clone)
-                .is_some_and(|meta| meta.paused);
-            let wake_subscribers: Vec<String> = state
+                .cloned()
+                .unwrap_or_default();
+            let subscriptions = state
                 .meta
                 .subscriptions
                 .get(&topic_clone)
-                .map(|subs| {
-                    subs.iter()
-                        .filter(|(_, sub)| sub.wake)
-                        .map(|(agent_id, _)| agent_id.clone())
-                        .collect()
-                })
+                .cloned()
                 .unwrap_or_default();
-            Ok((post, paused, wake_subscribers))
+            Ok((
+                post,
+                meta.paused,
+                meta.scope,
+                meta.spend_cap_usd,
+                subscriptions,
+            ))
         })
         .await
         .map_err(|error| error.to_string())?
     };
 
     emit_rooms_changed(core, &project);
-    let woken = notify_subscribers(core, &project, &post, paused, wake_subscribers).await;
+    let woken = notify_subscribers(
+        core,
+        &project,
+        &post,
+        paused,
+        &scope,
+        spend_cap_usd,
+        subscriptions,
+    )
+    .await;
     Ok((post, woken))
 }
 
@@ -293,6 +347,8 @@ pub(crate) async fn call_post(core: &Arc<Core>, params: RoomPostParams) -> CoreR
         params.text,
         params.kind.unwrap_or(RoomPostKind::Note),
         RoomProvenance::Person,
+        RoomOrigin::Local,
+        CallerEnvelope::LocalPerson,
         None,
         "Person".to_owned(),
         params.reply_to,
@@ -358,6 +414,27 @@ pub(crate) async fn call_score_record(
     core: &Arc<Core>,
     params: RoomScoreRecordParams,
 ) -> CoreResult<RoomPost> {
+    // External RPC callers cannot self-assert CoreVerified provenance; only core-executed
+    // verifiers or signed CI receipts may mint CoreVerified via `record_core_verified_metric`.
+    record_metric(core, params, false, ReceiptTier::MemberHost).await
+}
+
+#[allow(dead_code)]
+pub(crate) async fn record_core_verified_metric(
+    core: &Arc<Core>,
+    params: RoomScoreRecordParams,
+    tier: ReceiptTier,
+) -> CoreResult<RoomPost> {
+    let verified = params.verified && params.exit_code.is_none_or(|code| code == 0);
+    record_metric(core, params, verified, tier).await
+}
+
+async fn record_metric(
+    core: &Arc<Core>,
+    params: RoomScoreRecordParams,
+    core_verified: bool,
+    tier: ReceiptTier,
+) -> CoreResult<RoomPost> {
     let project = resolve_project(core, &params.project).map_err(CoreError::from)?;
     let metric_name = params.metric.trim();
     if metric_name.is_empty() || metric_name.len() > 120 {
@@ -372,13 +449,23 @@ pub(crate) async fn call_score_record(
     };
     let topic = normalize_topic(raw_topic.as_deref()).map_err(CoreError::from)?;
     let goal_id = params.goal_id.or_else(|| goal_id_of_topic(&topic));
-    let verified = params.verified && params.exit_code.is_none_or(|code| code == 0);
+    let verified = core_verified && params.exit_code.is_none_or(|code| code == 0);
     let provenance = if verified {
         RoomProvenance::CoreVerified
     } else {
         RoomProvenance::Agent
     };
     let at = epoch_ms();
+    let host_key = crate::server::mods::data::host_key(core).ok();
+    let sig = host_key.as_deref().map(|key| {
+        sign_post_envelope(
+            key,
+            &topic,
+            at,
+            provenance,
+            &format!("{metric_name}={}", params.value),
+        )
+    });
     let metric = VerifiedMetric {
         id: format!("m-{at}"),
         goal_id,
@@ -387,6 +474,9 @@ pub(crate) async fn call_score_record(
         value: params.value,
         verified,
         provenance,
+        tier,
+        host_key: host_key.clone(),
+        signature: sig,
         cmd: params.cmd.clone(),
         exit_code: params.exit_code,
         output: params
@@ -413,6 +503,7 @@ pub(crate) async fn call_score_record(
         }
     }
     let base_dir = PathBuf::from(&project);
+    let host_id = host_key.unwrap_or_else(|| "local-host".to_owned());
     let (post, _) = write_post(
         core,
         project,
@@ -420,11 +511,16 @@ pub(crate) async fn call_score_record(
         text,
         RoomPostKind::Result,
         provenance,
+        RoomOrigin::Local,
+        CallerEnvelope::Agent {
+            agent_id: "sikemux-verifier".to_owned(),
+            host_id,
+        },
         None,
         if verified {
             "Sikemux Verifier".to_owned()
         } else {
-            "Verifier (failed)".to_owned()
+            "Verifier (unverified)".to_owned()
         },
         None,
         Vec::new(),
@@ -490,6 +586,12 @@ pub(crate) async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
                 .map(|agent| agent.cwd)
                 .unwrap_or_else(|| PathBuf::from(&request.project));
             let author_name = at_name_now(core, &agent_id);
+            let host_id = crate::server::mods::data::host_key(core)
+                .unwrap_or_else(|_| "local-host".to_owned());
+            let caller = CallerEnvelope::Agent {
+                agent_id: agent_id.clone(),
+                host_id,
+            };
             let (post, woken) = write_post(
                 core,
                 project,
@@ -497,6 +599,8 @@ pub(crate) async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
                 text,
                 kind,
                 RoomProvenance::Agent,
+                RoomOrigin::Local,
+                caller,
                 Some(agent_id),
                 author_name,
                 reply_to,
@@ -553,19 +657,95 @@ pub(crate) async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
                 Some(Value::Bool(wake)) => *wake,
                 Some(_) => return Err("wake must be a boolean".into()),
             };
+            let wake_on_teammate_mention = match request
+                .params
+                .get("wakeOnTeammateMention")
+                .or_else(|| request.params.get("wake_on_teammate_mention"))
+            {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(value)) => *value,
+                Some(_) => return Err("wakeOnTeammateMention must be a boolean".into()),
+            };
             let core_clone = core.clone();
             let project_clone = project.clone();
             let topic_clone = topic.clone();
             blocking(move || {
                 let mut store = core_clone.rooms().store.locked();
                 store
-                    .set_subscription(&project_clone, &topic_clone, &agent_id, wake, false)
+                    .set_subscription(
+                        &project_clone,
+                        &topic_clone,
+                        &agent_id,
+                        wake,
+                        wake_on_teammate_mention,
+                        false,
+                    )
                     .map_err(CoreError::from)
             })
             .await
             .map_err(|error| error.to_string())?;
             emit_rooms_changed(core, &project);
-            Ok(json!({ "topic": topic, "wake": wake }))
+            Ok(json!({
+                "topic": topic,
+                "wake": wake,
+                "wakeOnTeammateMention": wake_on_teammate_mention,
+            }))
+        }
+        "configure" => {
+            let topic = normalize_topic(request.params.get("topic").and_then(Value::as_str))?;
+            let scope = match request.params.get("scope").and_then(Value::as_str) {
+                None => None,
+                Some("personal") => Some(RoomScope::Personal),
+                Some("team") => {
+                    let org_id = request
+                        .params
+                        .get("orgId")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|id| !id.is_empty())
+                        .ok_or("orgId is required when setting team room scope")?
+                        .to_owned();
+                    let repo_hash =
+                        Some(crate::server::space::repo_key_for_project(core, &project));
+                    Some(RoomScope::Team { org_id, repo_hash })
+                }
+                Some(other) => {
+                    return Err(format!(
+                        "unknown room scope '{other}'; use personal or team"
+                    ))
+                }
+            };
+            let spend_cap_usd = match request.params.get("spendCapUsd") {
+                None => None,
+                Some(Value::Null) => Some(None),
+                Some(Value::Number(num)) => {
+                    let cap = num
+                        .as_f64()
+                        .filter(|cap| cap.is_finite() && *cap > 0.0)
+                        .ok_or("spendCapUsd must be a positive number")?;
+                    Some(Some(cap))
+                }
+                Some(_) => return Err("spendCapUsd must be a number or null".into()),
+            };
+            let core_clone = core.clone();
+            let project_clone = project.clone();
+            let topic_clone = topic.clone();
+            let meta = blocking(move || {
+                let mut store = core_clone.rooms().store.locked();
+                store
+                    .configure_topic(&project_clone, &topic_clone, scope, spend_cap_usd)
+                    .map_err(CoreError::from)
+            })
+            .await
+            .map_err(|error| error.to_string())?;
+            emit_rooms_changed(core, &project);
+            Ok(json!({
+                "topic": topic,
+                "scope": meta.scope,
+                "spendCapUsd": meta.spend_cap_usd,
+                "paused": meta.paused,
+                "loopPausedReason": meta.loop_paused_reason,
+            }))
         }
         "artifact" => {
             let artifact_id = request
