@@ -8,9 +8,9 @@ use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, AnyElement, App, AppContext, Context, Entity, FontWeight, InteractiveElement,
-    IntoElement, ParentElement, PathPromptOptions, SharedString, StatefulInteractiveElement,
-    Styled, Subscription, WeakEntity, Window,
+    div, px, AnyElement, App, AppContext, Context, Entity, Focusable, FontWeight,
+    InteractiveElement, IntoElement, ParentElement, PathPromptOptions, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, WeakEntity, Window,
 };
 use sikemux_calls::call;
 use sikemux_calls::vault::{
@@ -84,6 +84,7 @@ struct RequestForm {
     fields: Vec<CardField>,
     doc_path: Option<PathBuf>,
     busy: bool,
+    validated: bool,
     error: Option<SharedString>,
     _subs: Vec<Subscription>,
 }
@@ -140,14 +141,19 @@ pub fn sync(bench: &mut Workbench, window: &mut Window, cx: &mut Context<Workben
         let op_ref =
             cx.new(|cx| InputState::new(window, cx).placeholder("op://Personal/Item/credential"));
         if req.category == VaultCategory::Secrets {
-            subs.push(cx.subscribe(&op_ref, |bench, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    bench.vault_cards.notify(cx);
-                }
-            }));
+            let sub_id = req.id.clone();
+            subs.push(
+                cx.subscribe(&op_ref, move |bench, _, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        if let Some(form) = bench.vault_cards.requests.get_mut(&sub_id) {
+                            form.error = None;
+                        }
+                        bench.vault_cards.notify(cx);
+                    }
+                }),
+            );
         }
         let mut fields = Vec::with_capacity(req.fields.len());
-        let is_payment = req.category == VaultCategory::Payments;
         for f in &req.fields {
             if f.kind == VaultFieldKind::Document {
                 continue;
@@ -173,13 +179,17 @@ pub fn sync(bench: &mut Workbench, window: &mut Window, cx: &mut Context<Workben
                 }
                 state
             });
-            if is_payment || f.required {
-                subs.push(cx.subscribe(&input, |bench, _, event: &InputEvent, cx| {
+            let sub_id = req.id.clone();
+            subs.push(
+                cx.subscribe(&input, move |bench, _, event: &InputEvent, cx| {
                     if matches!(event, InputEvent::Change) {
+                        if let Some(form) = bench.vault_cards.requests.get_mut(&sub_id) {
+                            form.error = None;
+                        }
                         bench.vault_cards.notify(cx);
                     }
-                }));
-            }
+                }),
+            );
             fields.push(CardField {
                 key: f.key.clone(),
                 label: f.label.clone(),
@@ -204,6 +214,7 @@ pub fn sync(bench: &mut Workbench, window: &mut Window, cx: &mut Context<Workben
                 fields,
                 doc_path,
                 busy: false,
+                validated: false,
                 error: None,
                 _subs: subs,
             },
@@ -322,6 +333,7 @@ fn submit_request_card(
     bench: &mut Workbench,
     request_id: String,
     ephemeral: bool,
+    window: &mut Window,
     cx: &mut Context<Workbench>,
 ) {
     let Some(req) = bench
@@ -332,17 +344,20 @@ fn submit_request_card(
     else {
         return;
     };
-    let built: Result<VaultRequestSubmitParams, String> = (|| {
+    let built: Result<VaultRequestSubmitParams, (String, Option<Entity<InputState>>)> = (|| {
         let form = bench
             .vault_cards
             .requests
             .get(&request_id)
-            .ok_or_else(|| "request form not found".to_owned())?;
+            .ok_or_else(|| ("request form not found".to_owned(), None))?;
 
         let source = if req.category == VaultCategory::Secrets && form.source_onepassword {
             let reference = form.op_ref.read(cx).value().trim().to_owned();
             if !reference.starts_with("op://") {
-                return Err(t!("1Password reference must start with op://").to_owned());
+                return Err((
+                    t!("1Password reference must start with op://").to_owned(),
+                    Some(form.op_ref.clone()),
+                ));
             }
             VaultSource::OnePassword { reference }
         } else {
@@ -365,7 +380,7 @@ fn submit_request_card(
         };
 
         if req.category == VaultCategory::Documents && document.is_none() {
-            return Err(t!("Choose a file to attach first.").to_owned());
+            return Err((t!("Choose a file to attach first.").to_owned(), None));
         }
 
         let mut fields = Vec::new();
@@ -388,7 +403,10 @@ fn submit_request_card(
                 let val = f.input.read(cx).value().trim().to_owned();
                 if val.is_empty() {
                     if f.required {
-                        return Err(t!("Enter {field} to continue.", field = f.label.clone()));
+                        return Err((
+                            t!("Enter {field} to continue.", field = f.label.clone()),
+                            Some(f.input.clone()),
+                        ));
                     }
                     continue;
                 }
@@ -423,9 +441,13 @@ fn submit_request_card(
 
     let params = match built {
         Ok(params) => params,
-        Err(message) => {
+        Err((message, focus_target)) => {
             if let Some(form) = bench.vault_cards.requests.get_mut(&request_id) {
+                form.validated = true;
                 form.error = Some(message.into());
+            }
+            if let Some(input) = focus_target {
+                input.read(cx).focus_handle(cx).focus(window, cx);
             }
             bench.vault_cards.notify(cx);
             return;
@@ -434,6 +456,7 @@ fn submit_request_card(
 
     if let Some(form) = bench.vault_cards.requests.get_mut(&request_id) {
         form.busy = true;
+        form.validated = false;
         form.error = None;
     }
     bench.vault_cards.notify(cx);
@@ -616,21 +639,6 @@ fn card_frame(child: impl IntoElement, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
-fn can_submit_request(req: &VaultPendingRequest, form: &RequestForm, cx: &App) -> bool {
-    if form.busy {
-        return false;
-    }
-    if req.category == VaultCategory::Documents && form.doc_path.is_none() {
-        return false;
-    }
-    if req.category == VaultCategory::Secrets && form.source_onepassword {
-        return !form.op_ref.read(cx).value().trim().is_empty();
-    }
-    form.fields
-        .iter()
-        .all(|f| !f.required || !f.input.read(cx).value().trim().is_empty())
-}
-
 fn file_ext_badge(filename: &str, t: &Tokens) -> Option<AnyElement> {
     let ext = std::path::Path::new(filename)
         .extension()
@@ -670,7 +678,6 @@ fn render_request_card(
     let color = vault_ui::category_color(req.category, &t);
     let who = vault_ui::format_actor(&req.agent_name);
     let req_id = req.id.clone();
-    let ready_to_submit = can_submit_request(req, form, cx);
 
     let title_icon = match req.category {
         VaultCategory::Secrets => Icon::Key,
@@ -758,6 +765,7 @@ fn render_request_card(
                 let _ = bench.update(cx, |bench, cx| {
                     if let Some(form) = bench.vault_cards.requests.get_mut(&id) {
                         form.source_onepassword = is_op;
+                        form.validated = false;
                         form.error = None;
                     }
                     bench.vault_cards.notify(cx);
@@ -821,6 +829,7 @@ fn render_request_card(
             }
         });
 
+        let doc_invalid = form.validated && form.doc_path.is_none();
         let slot = div()
             .id(SharedString::from(format!("vreq-doc-{id}")))
             .w_full()
@@ -829,7 +838,7 @@ fn render_request_card(
             .pr(SPACE_1H)
             .rounded(theme::radius_2())
             .border(theme::border())
-            .border_color(t.border)
+            .border_color(if doc_invalid { t.danger } else { t.border })
             .bg(t.surface)
             .hover(move |s| s.border_color(t.border_strong).bg(t.surface_hover))
             .cursor_pointer()
@@ -915,12 +924,32 @@ fn render_request_card(
 
     let inputs: Vec<AnyElement> =
         if req.category == VaultCategory::Secrets && form.source_onepassword {
+            let op_val = form.op_ref.read(cx).value();
+            let op_trimmed = op_val.trim();
+            let op_invalid = form.validated && !op_trimmed.starts_with("op://");
+            let op_hint = op_trimmed.is_empty().then_some((
+                t!("Required"),
+                if op_invalid {
+                    t.danger
+                } else {
+                    t.text_tertiary
+                },
+            ));
             vec![div()
                 .flex()
                 .flex_col()
                 .gap(SPACE_1H)
-                .child(vault_ui::field_label(t!("1Password reference"), None, cx))
-                .child(ui::Field::new(&form.op_ref).mono().small())
+                .child(vault_ui::field_label_colored(
+                    t!("1Password reference"),
+                    op_hint,
+                    cx,
+                ))
+                .child(
+                    ui::Field::new(&form.op_ref)
+                        .mono()
+                        .small()
+                        .invalid(op_invalid),
+                )
                 .into_any_element()]
         } else {
             form.fields
@@ -939,7 +968,18 @@ fn render_request_card(
                                 | VaultFieldKind::Secret
                                 | VaultFieldKind::Password
                         );
-                    let hint = (!f.required).then_some(t!("Optional"));
+                    let empty = f.input.read(cx).value().trim().is_empty();
+                    let invalid = form.validated && f.required && empty;
+                    let hint = if !f.required {
+                        Some((t!("Optional"), t.text_tertiary))
+                    } else if empty {
+                        Some((
+                            t!("Required"),
+                            if invalid { t.danger } else { t.text_tertiary },
+                        ))
+                    } else {
+                        None
+                    };
                     let eye = f.maskable.then(|| {
                         let id = req_id.clone();
                         let masked = f.masked;
@@ -969,7 +1009,7 @@ fn render_request_card(
                         })
                     });
                     let field = {
-                        let base = ui::Field::new(&f.input).small();
+                        let base = ui::Field::new(&f.input).small().invalid(invalid);
                         if is_mono {
                             base.mono()
                         } else {
@@ -980,7 +1020,7 @@ fn render_request_card(
                         .flex()
                         .flex_col()
                         .gap(SPACE_1H)
-                        .child(vault_ui::field_label(f.label.clone(), hint, cx))
+                        .child(vault_ui::field_label_colored(f.label.clone(), hint, cx))
                         .child(
                             div()
                                 .flex()
@@ -1075,10 +1115,10 @@ fn render_request_card(
                         t!("Use once"),
                         ui::Variant::Outline,
                     )
-                    .disabled(!ready_to_submit)
-                    .on_click(move |_, _, cx| {
+                    .disabled(form.busy)
+                    .on_click(move |_, window, cx| {
                         let _ = bench_once.update(cx, |bench, cx| {
-                            submit_request_card(bench, once_id.clone(), true, cx)
+                            submit_request_card(bench, once_id.clone(), true, window, cx)
                         });
                     }),
                 )
@@ -1088,10 +1128,10 @@ fn render_request_card(
                         save_label,
                         ui::Variant::Primary,
                     )
-                    .disabled(!ready_to_submit)
-                    .on_click(move |_, _, cx| {
+                    .disabled(form.busy)
+                    .on_click(move |_, window, cx| {
                         let _ = bench_save.update(cx, |bench, cx| {
-                            submit_request_card(bench, save_id.clone(), false, cx)
+                            submit_request_card(bench, save_id.clone(), false, window, cx)
                         });
                     }),
                 ),

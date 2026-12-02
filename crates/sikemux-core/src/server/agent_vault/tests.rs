@@ -1111,6 +1111,74 @@ async fn prefilled_document_and_details_vault_request_with_security_guards() {
     .expect("cancel det");
     let _ = det_task.await.expect("join").expect("det_task");
 
+    // 2b. Prefilled non-sensitive identifier fields on secrets (email/username/url).
+    let core_sec = Arc::clone(&core);
+    let project_sec = project.clone();
+    let sec_task = tokio::spawn(async move {
+        tool_request(
+            &core_sec,
+            &HarnessRequest {
+                id: "req-prefill-secret-ident".into(),
+                method: "vault.request".into(),
+                params: json!({
+                    "category": "secrets",
+                    "title": "Google Account",
+                    "fields": [
+                        { "key": "email", "label": "Email", "value": "contact@nodelike.com" },
+                        { "key": "username", "label": "Username", "value": "nodelike" },
+                        { "key": "login_url", "label": "Login URL", "value": "https://accounts.google.com" },
+                        { "key": "password", "label": "Password" }
+                    ],
+                    "waitMs": 5000
+                }),
+                project: project_sec,
+                agent_id: Some("agent-prefill-sec".into()),
+            },
+        )
+        .await
+    });
+
+    let pending_sec = loop {
+        let open = requests(
+            &core,
+            VaultRequestsParams {
+                agent_id: Some("agent-prefill-sec".into()),
+            },
+        );
+        if let Some(first) = open.into_iter().next() {
+            break first;
+        }
+        if sec_task.is_finished() {
+            panic!("sec_task exited early: {:?}", sec_task.await);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    };
+    assert_eq!(
+        pending_sec.fields[0].value.as_deref(),
+        Some("contact@nodelike.com")
+    );
+    assert!(!pending_sec.fields[0].sensitive);
+    assert_eq!(pending_sec.fields[1].value.as_deref(), Some("nodelike"));
+    assert!(!pending_sec.fields[1].sensitive);
+    assert_eq!(pending_sec.fields[2].kind, VaultFieldKind::Url);
+    assert_eq!(
+        pending_sec.fields[2].value.as_deref(),
+        Some("https://accounts.google.com")
+    );
+    assert!(!pending_sec.fields[2].sensitive);
+    assert!(pending_sec.fields[3].sensitive);
+    assert_eq!(pending_sec.fields[3].value, None);
+    cancel_request(
+        &core,
+        VaultRequestCancelParams {
+            request_id: pending_sec.id,
+            reason: None,
+        },
+    )
+    .await
+    .expect("cancel sec");
+    let _ = sec_task.await.expect("join").expect("sec_task");
+
     // 3. Security guards: reject invalid filePaths and sensitive prefills.
     let call_req = |mut params: serde_json::Value| {
         if let Some(obj) = params.as_object_mut() {
@@ -1206,11 +1274,35 @@ async fn prefilled_document_and_details_vault_request_with_security_guards() {
         .is_err());
     }
 
-    // Prefilled value on secrets
+    // Prefilled sensitive value on secrets (inherently sensitive kinds and explicit sensitive: true)
     assert!(call_req(json!({
         "category": "secrets",
         "title": "Secret",
         "fields": [{ "key": "password", "value": "hunter2" }]
+    }))
+    .await
+    .is_err());
+
+    assert!(call_req(json!({
+        "category": "secrets",
+        "title": "Secret key",
+        "fields": [{ "key": "api_key", "value": "sk-live-123" }]
+    }))
+    .await
+    .is_err());
+
+    assert!(call_req(json!({
+        "category": "secrets",
+        "title": "Secret with forced sensitive false on password",
+        "fields": [{ "key": "password", "sensitive": false, "value": "hunter2" }]
+    }))
+    .await
+    .is_err());
+
+    assert!(call_req(json!({
+        "category": "secrets",
+        "title": "Secret with explicit sensitive email",
+        "fields": [{ "key": "email", "sensitive": true, "value": "contact@nodelike.com" }]
     }))
     .await
     .is_err());

@@ -735,13 +735,18 @@ impl Segmented {
                                 segment.on_click(move |_, window, cx| handler(&index, window, cx))
                             })
                             .children(glyph.map(|glyph| {
-                                icon(glyph, 12.)
-                                    .text_color(ink)
-                                    .when(!chosen && !locked, |glyph| {
-                                        glyph.group_hover(GROUP, move |style| {
-                                            style.text_color(t.text_secondary)
+                                if glyph.is_picture() {
+                                    super::picture(glyph, 12., ink)
+                                } else {
+                                    icon(glyph, 12.)
+                                        .text_color(ink)
+                                        .when(!chosen && !locked, |glyph| {
+                                            glyph.group_hover(GROUP, move |style| {
+                                                style.text_color(t.text_secondary)
+                                            })
                                         })
-                                    })
+                                        .into_any_element()
+                                }
                             }))
                             .child(text(label, TEXT_2XS, FontWeight::NORMAL))
                             .when_some(why, |segment, why| {
@@ -826,13 +831,18 @@ impl RenderOnce for Segmented {
                                 segment.tooltip(super::tooltip(tip))
                             })
                             .children(glyph.map(|glyph| {
-                                icon(glyph, 13.)
-                                    .text_color(ink(chosen))
-                                    .when(!locked, |glyph| {
-                                        glyph.group_hover(GROUP, move |style| {
-                                            style.text_color(t.text_primary)
+                                if glyph.is_picture() {
+                                    super::picture(glyph, 13., ink(chosen))
+                                } else {
+                                    icon(glyph, 13.)
+                                        .text_color(ink(chosen))
+                                        .when(!locked, |glyph| {
+                                            glyph.group_hover(GROUP, move |style| {
+                                                style.text_color(t.text_primary)
+                                            })
                                         })
-                                    })
+                                        .into_any_element()
+                                }
                             }))
                             .when(!icons_only, |segment| {
                                 segment.child(
@@ -880,6 +890,7 @@ pub struct Field {
     flush: bool,
     small: bool,
     mono: bool,
+    invalid: bool,
     hint: Option<SharedString>,
 }
 
@@ -891,6 +902,7 @@ impl Field {
             flush: false,
             small: false,
             mono: false,
+            invalid: false,
             hint: None,
         }
     }
@@ -898,6 +910,11 @@ impl Field {
     /// For what is typed as code: a path, a command, a colour.
     pub fn mono(mut self) -> Self {
         self.mono = true;
+        self
+    }
+
+    pub fn invalid(mut self, invalid: bool) -> Self {
+        self.invalid = invalid;
         self
     }
 
@@ -940,7 +957,7 @@ impl RenderOnce for Field {
                 .h(px(if self.small { TOOLBAR_HEIGHT } else { 34. }))
                 .px(px(if self.small { 8. } else { 10. }))
                 .border(crate::theme::border())
-                .border_color(t.line)
+                .border_color(if self.invalid { t.danger } else { t.line })
                 .rounded(radius_2())
                 .bg(crate::see_through::field_fill(t)),
         }

@@ -466,8 +466,9 @@ topic for full details):
   `payments`, `documents`), field keys and domain hints — never raw values.
 - `vault_request` opens a host-rendered card asking the person to review or
   enter info directly into Vault (supports optional `filePath` for `documents`
-  and prefilled `value` on non-sensitive `details` or `documents` metadata
-  fields like `document_number`), returning only the `vault:<id>` reference.
+  and prefilled `value` on non-sensitive fields in `secrets`, `details`, or
+  `documents` metadata such as `email`, `username`, `url`, or
+  `document_number`), returning only the `vault:<id>` reference.
 - `vault_fill` (or passing `vault:<id>.<field>` to `browser_type` / `tab.fill`
   / `tab.type`, or `vault:<id>` to `browser_upload` / `tab.upload`) resolves
   the value inside the host and injects it directly into the page without
@@ -615,10 +616,11 @@ encrypted documents instead of asking for raw secrets in chat.
     stays open, keeps your agent alive, and Sikemux messages you with
     `vault:<id>` once the person saves or declines. End your turn after
     `status: "pending"`.
-  - Prefilled `value` is allowed on non-sensitive `details` fields and on
-    `documents` metadata fields (such as `document_number` / ID number) for
-    1-click review and save; prefilled values are rejected on `secrets`,
-    `payments`, and secret/card/password fields.
+  - Prefilled `value` is allowed on non-sensitive fields in `secrets` (such as
+    `email`, `username`, `url`), `details`, and `documents` metadata (such as
+    `document_number` / ID number) for 1-click review and save; prefilled
+    values are rejected on `payments`, fields marked `sensitive: true`, and
+    secret/card/password/TOTP/document fields.
   - For `category: "documents"`, pass optional `filePath` (an absolute path or
     `~/...` path to an existing regular file within the 25 MB limit) to
     pre-attach a local file for 1-click encrypted save. The person sees the

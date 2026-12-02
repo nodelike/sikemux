@@ -392,7 +392,11 @@ pub fn icon_tile(category: VaultCategory, source: &VaultSource, size: f32, cx: &
         .child(inner)
 }
 
-pub fn field_label(label: impl Into<SharedString>, hint: Option<&'static str>, cx: &App) -> Div {
+pub fn field_label_colored(
+    label: impl Into<SharedString>,
+    hint: Option<(&'static str, Hsla)>,
+    cx: &App,
+) -> Div {
     let t = Tokens::get(cx);
     div()
         .flex()
@@ -406,12 +410,17 @@ pub fn field_label(label: impl Into<SharedString>, hint: Option<&'static str>, c
                 .text_color(t.text_secondary)
                 .child(label.into()),
         )
-        .children(hint.map(|h| {
+        .children(hint.map(|(h, color)| {
             div()
                 .text_size(theme::ui_text(TEXT_3XS))
-                .text_color(t.text_tertiary)
+                .text_color(color)
                 .child(h)
         }))
+}
+
+pub fn field_label(label: impl Into<SharedString>, hint: Option<&'static str>, cx: &App) -> Div {
+    let color = Tokens::get(cx).text_tertiary;
+    field_label_colored(label, hint.map(|h| (h, color)), cx)
 }
 
 pub fn empty_state(

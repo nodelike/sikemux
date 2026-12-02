@@ -384,8 +384,7 @@ fn parse_requested_fields(
                     label: humanize_key(key),
                     kind,
                     required: true,
-                    sensitive: kind.is_inherently_sensitive()
-                        || matches!(category, VaultCategory::Secrets | VaultCategory::Payments),
+                    sensitive: default_field_sensitive(category, kind),
                     placeholder: None,
                     value: None,
                 });
@@ -410,10 +409,10 @@ fn parse_requested_fields(
                     .and_then(|v| serde_json::from_value::<VaultFieldKind>(v).ok())
                     .unwrap_or_else(|| infer_field_kind(category, key));
                 let required = map.get("required").and_then(Value::as_bool).unwrap_or(true);
-                let sensitive = map.get("sensitive").and_then(Value::as_bool).unwrap_or(
-                    kind.is_inherently_sensitive()
-                        || matches!(category, VaultCategory::Secrets | VaultCategory::Payments),
-                );
+                let sensitive = map
+                    .get("sensitive")
+                    .and_then(Value::as_bool)
+                    .unwrap_or_else(|| default_field_sensitive(category, kind));
                 let placeholder = map
                     .get("placeholder")
                     .and_then(Value::as_str)
@@ -451,6 +450,11 @@ fn parse_requested_fields(
     Ok(fields)
 }
 
+fn default_field_sensitive(category: VaultCategory, kind: VaultFieldKind) -> bool {
+    kind.is_inherently_sensitive()
+        || (category == VaultCategory::Payments && kind == VaultFieldKind::Expiry)
+}
+
 fn validate_prefilled_value(
     category: VaultCategory,
     key: &str,
@@ -458,11 +462,11 @@ fn validate_prefilled_value(
     sensitive: bool,
 ) -> Result<(), String> {
     match category {
-        VaultCategory::Secrets | VaultCategory::Payments => Err(format!(
+        VaultCategory::Payments => Err(format!(
             "prefilled value for '{key}' is not allowed for {} requests; let the person enter it directly",
             category.as_str()
         )),
-        VaultCategory::Details => {
+        VaultCategory::Secrets | VaultCategory::Details => {
             if sensitive || kind.is_inherently_sensitive() {
                 Err(format!(
                     "prefilled value is not allowed for sensitive field '{key}'"
@@ -691,8 +695,20 @@ fn infer_field_kind(category: VaultCategory, key: &str) -> VaultFieldKind {
         VaultFieldKind::Address
     } else if has("account") || has("routing") || has("iban") || has("ifsc") {
         VaultFieldKind::AccountNumber
-    } else if has("key") || has("token") || has("secret") {
+    } else if has("key")
+        || has("token")
+        || has("secret")
+        || has("bearer")
+        || has("credential")
+        || has("pin")
+        || has("recovery")
+        || has("seed")
+        || has("mnemonic")
+        || has("private")
+    {
         VaultFieldKind::Secret
+    } else if has("url") || has("uri") || has("website") || has("endpoint") {
+        VaultFieldKind::Url
     } else if category == VaultCategory::Documents
         && matches!(lower.as_str(), "document" | "file" | "attachment")
     {
