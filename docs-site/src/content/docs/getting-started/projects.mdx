@@ -48,21 +48,22 @@ Each project's row in the side rail shows the faces of its open agents, with a c
 
 A terminal shows the folder its shell is in and how its last command went (running, done, or exit and its code) in its bottom corner. An SSH terminal's tab has a dot instead: green once connected, amber while connecting, red when it gave up. Closing a terminal's tab or pane, with `⌘W` or otherwise, ends its shell and anything running in it, without asking. A process's output tab is different: closing it leaves the process running.
 
-## The Playbook
+## Project Home
 
 `⌘⌥7`, or **Tasks** on an agent's desk beside **Asks**, lists each thing you asked for that an agent handed on to be worked, in sections: **For you**, **Finished**, **Moving**, **Queued**, **Dropped** and **Opened**, with the agent on each and how long it has gone. Click a task to see what you wrote, the follow-ups and the answers to its asks, with a jump to the chat. See [Tasks](/agents/chats/#tasks).
 
-**Playbook** at the end of the project's tree, `⌘⌥6`, or **Playbook** in the command palette opens the project's Playbook in a tab of its own. Its first pages hold what you decided once that every later agent goes by; [The Playbook](/agents/playbook/) describes them. Under a hairline come the project's settings:
+**Home** at the end of the project's tree, **Project Home** in the project's menu, `⌘⌥6`, or **Playbook** in the command palette opens the project's Home in a tab of its own. Its **Overview** lists the asks waiting on you, the project's agents and its processes, each of which can be run, restarted, edited or removed, with **Add a process**; its other tabs hold what you decided once that every later agent goes by, which [Project Home](/agents/playbook/) describes. Its **Settings** tab holds the project's settings:
 
-- **General**: whether new chats start in a worktree, whether the project may start language servers, and the Space it sits under. A project you haven't put in one takes its nearest parent project's, shown in its menu as **Same as** that project, until you move it yourself.
-- **Processes**: the processes you added, each of which can be run, edited or removed, and **Add a process**. Under them, the processes found in the build files, by folder, with a filter.
-- **Setup**: what a new checkout of the project runs, what runs before one is removed, the ports each checkout gets, the heavy commands that take turns and the things agents use one at a time, all from `sikemux.json`, and whether that was proved on a fresh checkout. **Set up** hands the job to an agent, which writes `sikemux.json` and proves it; **Check again** proves it once more; when a step failed, its last line and **Open log** show under it, and **Fix with an agent** hands the failure to one. See [setting a project up](/getting-started/run/#setting-a-project-up).
-- **Git**: the repository the project's Git views use, when its folder holds several.
-- **sikemux.json**: whether the project has one, whether you trust it, and any mistakes in it. **Open** shows the file in the editor.
+- **General**: the folder, the Space it sits under, its browser profile, whether the project may start language servers and, when its folder holds several repositories, the one the project's Git views use. A project you haven't put in one takes its nearest parent project's, shown in its menu as **Same as** that project, until you move it yourself.
+- **Work & landing**: whether new chats start in a worktree, who lands, what counts as landed and the check run when a turn ends.
+- **Checkouts & setup**: what a new checkout of the project runs, what runs before one is removed, the ports each checkout gets, the heavy commands that take turns and the things agents use one at a time, all from `sikemux.json`, and whether that was proved on a fresh checkout. **Set up** hands the job to an agent, which writes `sikemux.json` and proves it; **Check again** proves it once more; when a step failed, its last line and **Open log** show under it, and **Fix with an agent** hands the failure to one. See [setting a project up](/getting-started/run/#setting-a-project-up).
+- **Automation**: the project's triggers; see [Automation](/agents/playbook/#automation).
+
+**Remove from Sikemux**, at the foot of Settings, forgets the project's chats, memory and settings on this host; the folder stays.
 
 ## A folder with several repositories
 
-When the project folder is not a repository itself but holds several, such as `backend/` and `web/`, pick one on the Playbook's [Git page](#the-playbook) and it becomes the project's default: the Git pane opens it, the diff pane reviews it, and new agent worktrees are cut from it. When the folder holds only one repository, that one is used without asking. The choice stays on your Mac.
+When the project folder is not a repository itself but holds several, such as `backend/` and `web/`, pick one under **General** in [Project Home](#project-home)'s Settings and it becomes the project's default: the Git pane opens it, the diff pane reviews it, and new agent worktrees are cut from it. When the folder holds only one repository, that one is used without asking. The choice stays on your Mac.
 
 A project's checkout of its default branch, such as `main`, keeps up with the remote by itself: every ten minutes Sikemux fetches that branch and fast-forwards the checkout to it. It does so only when the checkout has no changes, no untracked files, no commits of its own and no merge or rebase under way, no agent is at work or waiting mid-turn in it, and no process started in Sikemux runs in it; otherwise it leaves the checkout as it is. Chats that are closed or asleep there don't hold it back. A checkout on any other branch, or one whose branch follows no remote, is never touched.
 
