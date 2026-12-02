@@ -2649,6 +2649,7 @@ impl Workbench {
         }
         self.keep_rails(cx);
         self.redraw_rail(Rail::Agents, cx);
+        self.parts.redraw_stage(cx);
     }
 
     /// Opens both rails when either is closed, else closes both.
