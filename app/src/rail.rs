@@ -9,6 +9,7 @@ use std::time::Duration;
 use gpui_kit::component::button::{Button as KitButton, ButtonVariants};
 use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
     div, px, Anchor, AnyElement, App, ClickEvent, Context, Div, DragMoveEvent, Entity, FontWeight,
     InteractiveElement, IntoElement, ParentElement, SharedString, StatefulInteractiveElement,
@@ -1611,6 +1612,7 @@ fn room_tree_row(
         .id(id)
         .role(gpui::Role::Button)
         .aria_label(label)
+        .test_support()
         .relative()
         .h(px(23.))
         .pl(px(25.))

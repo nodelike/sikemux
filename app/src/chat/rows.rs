@@ -2,6 +2,7 @@
 //! fired triggers, and subagents. Runs of messages between agents are in `team`.
 
 use gpui_kit::Pixels;
+use gpui_kit::TestSupportExt as _;
 
 use super::*;
 use crate::ui::Clicks;
@@ -1051,7 +1052,8 @@ pub(super) fn work(fold: &WorkFold, open: bool, looks: &Drawn, cx: &App) -> AnyE
         looks,
     )
     .role(gpui::Role::Button)
-    .aria_label(aria);
+    .aria_label(aria)
+    .test_support();
     div()
         .mt(px(3.))
         .flex()

@@ -6,6 +6,7 @@ use std::rc::Rc;
 
 use gpui_kit::component::input::Textarea;
 use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
     div, px, relative, AnyElement, App, Context, FontWeight, Hsla, InteractiveElement, IntoElement,
     ParentElement, RenderOnce, SharedString, StatefulInteractiveElement, Styled, WeakEntity,
@@ -1155,6 +1156,7 @@ fn artifact_card(
                 .id(SharedString::from(format!("room-art:{}", file.id)))
                 .role(gpui::Role::Button)
                 .aria_label(SharedString::from(file.name.clone()))
+                .test_support()
                 .px(SPACE_2H)
                 .py(px(7.))
                 .flex()
