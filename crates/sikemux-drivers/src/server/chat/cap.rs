@@ -36,6 +36,41 @@ pub fn claude_window(model: Option<&str>) -> u64 {
     }
 }
 
+/// Effective context window in tokens for `provider` and `model`, used to scale rotation,
+/// compaction, and handoff budgets relative to the active model instead of fixed walls.
+pub fn effective_window(provider: &str, model: Option<&str>) -> u64 {
+    let lower = model.map(str::to_ascii_lowercase);
+    let m = lower.as_deref().unwrap_or("");
+    if m.contains("[1m]") || m.contains("-1m") || m.ends_with("1m") {
+        return 1_000_000;
+    }
+    match provider {
+        "claude" => claude_window(model),
+        "antigravity" => 200_000,
+        "gemini" => 1_000_000,
+        "codex" | "openai" => {
+            if m.contains("gpt-5") || m.contains("o3") || m.contains("o4") {
+                400_000
+            } else {
+                200_000
+            }
+        }
+        _ => 200_000,
+    }
+}
+
+/// Computes `pct` percent of `window`, clamped to `[min, max]`.
+pub fn window_pct(window: u64, pct: u64, min: u64, max: u64) -> u64 {
+    (window.saturating_mul(pct) / 100).clamp(min, max)
+}
+
+/// Computes a character budget as `basis_points` (1/10_000) of `window` tokens (~4 chars/token),
+/// clamped to `[min, max]`.
+pub fn window_chars(window: u64, basis_points: u64, min: usize, max: usize) -> usize {
+    let chars = window.saturating_mul(basis_points).saturating_mul(4) / 10_000;
+    usize::try_from(chars).unwrap_or(max).clamp(min, max)
+}
+
 /// Tokens of context at which Claude compacts a session launched with `window` whose model's
 /// own window is `size`.
 pub fn compact_at(size: u64, window: u64) -> u64 {

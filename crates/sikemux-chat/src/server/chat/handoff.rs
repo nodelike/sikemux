@@ -24,25 +24,44 @@ use crate::server::{Core, CoreError, CoreResult};
 use crate::sessions::transcript::{self, Said};
 use sikemux_view::workspace::WorkspaceAgent;
 
-/// About how many tokens a handoff holds at most, leaving the agent taking over room to work.
-const BUDGET_TOKENS: usize = 16_000;
-/// The first request keeps this many characters at most; the latest exchanges take the rest.
-const REQUEST_CHARS: usize = 8_000;
-/// Each side of an exchange past this many characters is cut.
-const LONGEST_SAID: usize = 6_000;
 const COMMANDS: usize = 20;
 const COMMAND_CHARS: usize = 200;
 const FILES: usize = 40;
-const FILES_CHARS: usize = 1_500;
-const WORK_CHARS: usize = 4_000;
 const DECISIONS: usize = 40;
 const DECISION_DAYS: u64 = 14;
-const DECISIONS_CHARS: usize = 6_000;
-const RULES_CHARS: usize = 3_000;
-const NOTE_CHARS: usize = 2_000;
 const LINE_CHARS: usize = 600;
 /// The latest turns read from a sleeping chat's saved session.
 const SESSION_TURNS: usize = 60;
+
+struct HandoffBudget {
+    total_chars: usize,
+    request_chars: usize,
+    longest_said: usize,
+    files_chars: usize,
+    work_chars: usize,
+    decisions_chars: usize,
+    rules_chars: usize,
+    note_chars: usize,
+}
+
+impl HandoffBudget {
+    fn for_target(provider: &str, model: Option<&str>) -> Self {
+        let window = sikemux_drivers::server::chat::cap::effective_window(provider, model);
+        let total_tokens =
+            sikemux_drivers::server::chat::cap::window_pct(window, 8, 16_000, 64_000);
+        let total_chars = usize::try_from(total_tokens.saturating_mul(4)).unwrap_or(256_000);
+        Self {
+            total_chars,
+            request_chars: (total_chars * 12 / 100).clamp(8_000, 24_000),
+            longest_said: (total_chars * 9 / 100).clamp(6_000, 18_000),
+            files_chars: (total_chars * 3 / 100).clamp(1_500, 6_000),
+            work_chars: (total_chars * 6 / 100).clamp(4_000, 12_000),
+            decisions_chars: (total_chars * 10 / 100).clamp(6_000, 20_000),
+            rules_chars: (total_chars * 6 / 100).clamp(3_000, 10_000),
+            note_chars: (total_chars * 4 / 100).clamp(2_000, 8_000),
+        }
+    }
+}
 
 /// A handoff waiting for the chat's next message.
 #[derive(Clone, Serialize, Deserialize)]
@@ -250,6 +269,7 @@ struct WorkspaceSnapshot {
     decisions: Vec<String>,
     rules: Option<String>,
     handoff_note: Option<String>,
+    space_memory_index: Option<String>,
 }
 
 fn snapshot_for(core: &Core, project: &str, agent_id: &str, cwd: &Path) -> WorkspaceSnapshot {
@@ -279,12 +299,17 @@ fn snapshot_for(core: &Core, project: &str, agent_id: &str, cwd: &Path) -> Works
                 .kept(agent_id)
                 .and_then(|kept| kept.handoff())
         });
+    let space_memory_index = [cwd, Path::new(project)]
+        .into_iter()
+        .find(|dir| dir.join(".sikemux/space/memory/index.md").is_file())
+        .map(|_| ".sikemux/space/memory/index.md".to_owned());
     WorkspaceSnapshot {
         modified_files,
         open_work,
         decisions,
         rules,
         handoff_note,
+        space_memory_index,
     }
 }
 
@@ -368,10 +393,13 @@ fn build(
     from: &str,
     source: &str,
     forked: bool,
+    target_provider: &str,
+    target_model: Option<&str>,
 ) -> Option<Pending> {
     let (exchanges, commands) = said;
     let first = exchanges.first()?;
-    let mut room = BUDGET_TOKENS * 4;
+    let budget = HandoffBudget::for_target(target_provider, target_model);
+    let mut room = budget.total_chars;
     let mut sections: Vec<String> = Vec::new();
 
     let ran: Vec<String> = commands
@@ -390,20 +418,22 @@ fn build(
         })
         .collect();
     let ran = ran.join("\n");
-    let files = bounded_lines(&workspace.modified_files, FILES, FILES_CHARS);
-    let work = bounded_lines(&workspace.open_work, usize::MAX, WORK_CHARS);
-    let decisions = bounded_lines(&workspace.decisions, DECISIONS, DECISIONS_CHARS);
+    let files = bounded_lines(&workspace.modified_files, FILES, budget.files_chars);
+    let work = bounded_lines(&workspace.open_work, usize::MAX, budget.work_chars);
+    let decisions = bounded_lines(&workspace.decisions, DECISIONS, budget.decisions_chars);
     let rules = workspace
         .rules
         .as_deref()
-        .map(|rules| cut_start(rules, RULES_CHARS))
+        .map(|rules| {
+            super::cap::clip_lines(rules, budget.rules_chars, "use memory_list for the rest")
+        })
         .unwrap_or_default();
     let handoff_note = workspace
         .handoff_note
         .as_deref()
-        .map(|note| cut_start(note, NOTE_CHARS))
+        .map(|note| cut_start(note, budget.note_chars))
         .unwrap_or_default();
-    let request = cut_start(&first.0, REQUEST_CHARS);
+    let request = cut_start(&first.0, budget.request_chars);
     room = room.saturating_sub(
         ran.chars().count()
             + files.chars().count()
@@ -418,8 +448,8 @@ fn build(
     for (asked, answered) in exchanges.iter().rev() {
         let exchange = format!(
             "The person: {}\n\nThe agent: {}",
-            cut_start(asked, LONGEST_SAID),
-            cut_end(answered, LONGEST_SAID)
+            cut_start(asked, budget.longest_said),
+            cut_end(answered, budget.longest_said)
         );
         let Some(left) = room.checked_sub(exchange.chars().count() + 7) else {
             if picked.is_empty() {
@@ -470,9 +500,14 @@ fn build(
         1 => " One earlier exchange is left out.".to_owned(),
         count => format!(" {count} earlier exchanges are left out."),
     };
+    let space_pointer = workspace
+        .space_memory_index
+        .as_deref()
+        .map(|path| format!(" Project memory index: `{path}`."))
+        .unwrap_or_default();
     let text = format!(
         "{opening} Below is what Sikemux picked from it to fit, not a summary.{omitted} \
-         agent_read with agent {source} reads the whole chat. Its reasoning, tool results and \
+         agent_read with agent {source} reads the whole chat.{space_pointer} Its reasoning, tool results and \
          attachments are not carried over.\n\n{}",
         sections.join("\n\n")
     );
@@ -543,7 +578,15 @@ pub async fn hand_off(core: &Arc<Core>, params: HandOffParams) -> CoreResult<Cha
         .ok_or_else(|| CoreError::from("Sikemux no longer has what this chat said"))?;
     let workspace = snapshot(core, &source);
     let ran_on = (earlier.as_ref()).map_or(source.provider.as_str(), |(back, _)| &back.provider);
-    let pending = build(said, &workspace, ran_on, &source.id, params.fork);
+    let pending = build(
+        said,
+        &workspace,
+        ran_on,
+        &source.id,
+        params.fork,
+        &params.provider,
+        params.model.as_deref(),
+    );
     if params.fork {
         let pending =
             pending.ok_or_else(|| CoreError::from("This chat has nothing to hand over yet"))?;
@@ -662,7 +705,16 @@ pub fn for_fresh_session(core: &Core, chat: &super::Chat) -> Option<ChatContext>
     let said = chat.feed.handed_over();
     let project = core.workspaces().project_of(&chat.launch.cwd);
     let workspace = snapshot_for(core, &project, chat.agent_id(), &chat.launch.cwd);
-    let pending = build(said, &workspace, chat.provider(), chat.agent_id(), false)?;
+    let model = chat.current_launch().model;
+    let pending = build(
+        said,
+        &workspace,
+        chat.provider(),
+        chat.agent_id(),
+        false,
+        chat.provider(),
+        model.as_deref(),
+    )?;
     Some(pending.context)
 }
 
@@ -728,12 +780,22 @@ mod tests {
             decisions,
             rules: Some("Rules:\n- #1 Consult Gemini 4 Neon, never Fable.".into()),
             handoff_note: Some("Finishing Wave 1 verification before landing Commit 1.".into()),
+            space_memory_index: None,
         };
         let said = (
             vec![("switch to antigravity".into(), "switched cleanly".into())],
             Vec::new(),
         );
-        let pending = build(said, &workspace, "claude", "chief-1", false).expect("handoff built");
+        let pending = build(
+            said,
+            &workspace,
+            "claude",
+            "chief-1",
+            false,
+            "antigravity",
+            None,
+        )
+        .expect("handoff built");
         let text = &pending.context.text;
         assert!(text.contains("## Active rules and standing policy"));
         assert!(text.contains("Consult Gemini 4 Neon, never Fable"));

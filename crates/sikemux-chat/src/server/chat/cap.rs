@@ -25,11 +25,9 @@ const LONGEST_SAID: usize = 1_500;
 /// One line of what is open past this is cut, so a long command a worker waits on leaves the
 /// person's words their room.
 pub const LONGEST_OPEN: usize = 300;
-/// What is open takes at most this much of the keep-list, so the person's words always keep
-/// the rest, however many workers are blocked.
-const OPEN_SHARE: usize = 3_000;
-/// Active rules and policy notes keep at most this much of the keep-list.
-const RULES_SHARE: usize = 2_500;
+/// Share of the compaction keep-list reserved for open work (30%) and active rules (30%).
+const OPEN_SHARE_PCT: usize = 30;
+const RULES_SHARE_PCT: usize = 30;
 /// A compaction Claude never answered stops holding the chat awake after this.
 const COMPACTING_MS: u64 = 10 * 60_000;
 /// Claude Code keeps the prompt cache an hour; idle this long, a compaction still reads it warm.
@@ -40,7 +38,6 @@ const CACHE_MS: u64 = 60 * 60_000;
 const ANTIGRAVITY_IDLE_COMPACT_MS: u64 = 4 * 60_000;
 const ANTIGRAVITY_SLEEP_COMPACT_MS: u64 = 3 * 60_000;
 const ANTIGRAVITY_CACHE_MS: u64 = 5 * 60_000;
-const ANTIGRAVITY_IDLE_COMPACT_TOKENS: u64 = 100_000;
 
 /// Providers whose calls the core does not see drop an idle cache as early as this.
 const UNSEEN_CACHE_MS: u64 = 5 * 60_000;
@@ -83,11 +80,18 @@ fn sleep_compact_ms_for(provider: &str) -> Option<u64> {
         _ => None,
     }
 }
-/// Below this a cold start costs a chief less than a compaction would save.
-const IDLE_COMPACT_CHIEF_TOKENS: u64 = 100_000;
-/// Any other chat keeps its whole session unless it is this big: most never wake again, so
-/// compacting a smaller one costs more than its next cold start would.
-const IDLE_COMPACT_TOKENS: u64 = 150_000;
+/// Window-relative token threshold above which an idle chat is worth compacting before its
+/// prompt cache dies.
+fn idle_compact_tokens(provider: &str, model: Option<&str>, chief: bool) -> u64 {
+    let window = sikemux_drivers::server::chat::cap::effective_window(provider, model);
+    if provider == "antigravity" {
+        sikemux_drivers::server::chat::cap::window_pct(window, 50, 80_000, 200_000)
+    } else if chief {
+        sikemux_drivers::server::chat::cap::window_pct(window, 55, 100_000, 400_000)
+    } else {
+        sikemux_drivers::server::chat::cap::window_pct(window, 80, 140_000, 600_000)
+    }
+}
 /// When the chat's session last called the model and how much context that call carried.
 #[derive(Default)]
 pub struct Meter {
@@ -349,15 +353,17 @@ pub fn keep_list(core: &Core, chat: &Chat) -> String {
                     workers are waiting on, with what each waits for. A message ending in [cut] \
                     was longer: only its start is here, so keep that start and say it was cut."
         .to_owned();
+    let rules_share = HOOK_CHARS * RULES_SHARE_PCT / 100;
+    let open_share = HOOK_CHARS * OPEN_SHARE_PCT / 100;
     if let Some(rules) = (core.chat_above().memory_after_compaction)(core, chat.agent_id()) {
-        let kept = clip_lines(&rules, RULES_SHARE, "use memory_list for the rest");
+        let kept = clip_lines(&rules, rules_share, "use memory_list for the rest");
         text.push_str("\n\n");
         text.push_str(&kept);
     }
     let open = (core.chat_above().open_work)(core, chat.agent_id());
     if !open.is_empty() {
         text.push_str("\n\nStill open, as Sikemux has it now:");
-        let mut room = OPEN_SHARE;
+        let mut room = open_share;
         for (shown, line) in open.iter().enumerate() {
             let Some(left) = room.checked_sub(line.chars().count() + 1) else {
                 text.push_str(&format!("\n- and {} more", open.len() - shown));
@@ -496,21 +502,12 @@ pub fn ago(now: u64, at: u64) -> String {
 }
 
 fn big_from(chat: &Chat) -> u64 {
-    if chat.provider() == "antigravity" {
-        ANTIGRAVITY_IDLE_COMPACT_TOKENS
-    } else if chat.chief() {
-        IDLE_COMPACT_CHIEF_TOKENS
-    } else {
-        IDLE_COMPACT_TOKENS
-    }
+    let model = chat.current_launch().model;
+    idle_compact_tokens(chat.provider(), model.as_deref(), chat.chief())
 }
 
-fn expired_big_from(provider: &str) -> u64 {
-    if provider == "antigravity" {
-        ANTIGRAVITY_IDLE_COMPACT_TOKENS
-    } else {
-        IDLE_COMPACT_TOKENS
-    }
+fn expired_big_from(provider: &str, model: Option<&str>) -> u64 {
+    idle_compact_tokens(provider, model, false)
 }
 
 /// A big chat whose prompt cache has expired since its last call, uncompacted: its next
@@ -520,14 +517,20 @@ fn expired_cache(chat: &Chat, now: u64) -> Option<ExpiredCache> {
     if chat.meter.compacting() {
         return None;
     }
-    expired_from(chat.provider(), chat.meter.kept(), now)
+    let model = chat.current_launch().model;
+    expired_from(chat.provider(), model.as_deref(), chat.meter.kept(), now)
 }
 
-fn expired_from(provider: &str, meter: KeptMeter, now: u64) -> Option<ExpiredCache> {
+fn expired_from(
+    provider: &str,
+    model: Option<&str>,
+    meter: KeptMeter,
+    now: u64,
+) -> Option<ExpiredCache> {
     let life = cache_ms_for(provider)?;
     let expired = meter.last_call_ms > 0
         && now.saturating_sub(meter.last_call_ms) >= life
-        && meter.context >= expired_big_from(provider)
+        && meter.context >= expired_big_from(provider, model)
         && !meter.compacted;
     expired.then_some(ExpiredCache {
         tokens: meter.context,
@@ -544,7 +547,7 @@ pub fn tell_expired(core: &Core, now: u64) {
         }
     }
     for (feed, meter, provider) in core.chats().resting_meters() {
-        feed.set_expired_cache(expired_from(&provider, meter, now));
+        feed.set_expired_cache(expired_from(&provider, None, meter, now));
     }
 }
 
@@ -590,7 +593,7 @@ pub fn keep_history(core: &Core, params: KeepHistoryParams) -> CoreResult<()> {
         .chats()
         .resting_keeps_history(&params.agent_id, params.keep)
         .ok_or("no such chat")?;
-    feed.set_expired_cache(expired_from(&provider, meter, epoch_ms()));
+    feed.set_expired_cache(expired_from(&provider, None, meter, epoch_ms()));
     Ok(())
 }
 
@@ -701,7 +704,7 @@ pub fn holds_awake(core: &Core, agent_id: &str, now: u64) -> bool {
             || (chat.chief()
                 && cache_ms_for(chat.provider()).is_some_and(|life| {
                     chat.meter
-                        .worth_compacting(now, IDLE_COMPACT_CHIEF_TOKENS, life)
+                        .worth_compacting(now, big_from(&chat), life)
                         .is_some()
                 }))
     })
@@ -725,33 +728,27 @@ mod tests {
         });
         let claude_life = cache_ms_for("claude").unwrap();
         let claude_min = sleep_compact_ms_for("claude").unwrap();
+        let claude_threshold = idle_compact_tokens("claude", None, false);
         // 30s and 2m idle must not compact before sleep
         assert!(meter
-            .worth_compacting(1_000_000 + 30_000, IDLE_COMPACT_TOKENS, claude_life)
+            .worth_compacting(1_000_000 + 30_000, claude_threshold, claude_life)
             .is_some_and(|idle| idle < claude_min));
         assert!(meter
-            .worth_compacting(1_000_000 + 2 * 60_000, IDLE_COMPACT_TOKENS, claude_life)
+            .worth_compacting(1_000_000 + 2 * 60_000, claude_threshold, claude_life)
             .is_some_and(|idle| idle < claude_min));
         // 40m idle is eligible to compact before sleep while cache is still warm
         assert!(meter
-            .worth_compacting(1_000_000 + 40 * 60_000, IDLE_COMPACT_TOKENS, claude_life)
+            .worth_compacting(1_000_000 + 40 * 60_000, claude_threshold, claude_life)
             .is_some_and(|idle| idle >= claude_min));
 
         let agy_life = cache_ms_for("antigravity").unwrap();
         let agy_min = sleep_compact_ms_for("antigravity").unwrap();
+        let agy_threshold = idle_compact_tokens("antigravity", None, false);
         assert!(meter
-            .worth_compacting(
-                1_000_000 + 2 * 60_000,
-                ANTIGRAVITY_IDLE_COMPACT_TOKENS,
-                agy_life
-            )
+            .worth_compacting(1_000_000 + 2 * 60_000, agy_threshold, agy_life)
             .is_some_and(|idle| idle < agy_min));
         assert!(meter
-            .worth_compacting(
-                1_000_000 + 3 * 60_000,
-                ANTIGRAVITY_IDLE_COMPACT_TOKENS,
-                agy_life
-            )
+            .worth_compacting(1_000_000 + 3 * 60_000, agy_threshold, agy_life)
             .is_some_and(|idle| idle >= agy_min));
     }
 
