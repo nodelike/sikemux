@@ -250,10 +250,6 @@ fn main() {
                 project: String::new(),
                 agent_id: Some("agent-kyc".into()),
             };
-            let check = |_: String, _: String, _: String| {
-                Box::pin(async { Ok(()) })
-                    as std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>>>>
-            };
             let out = if let Some((staged_path, display_name)) = vault_file {
                 let vault = move |_reference: String,
                                   _domain: String,
@@ -272,9 +268,9 @@ fn main() {
                             Box<dyn std::future::Future<Output = Result<VaultResolved, String>>>,
                         >
                 };
-                sikemux_browser::tools::execute_with_vault(&mgr, &req, &check, Some(&vault))
+                sikemux_browser::tools::execute_with_vault(&mgr, &req, Some(&vault))
             } else {
-                sikemux_browser::tools::execute(&mgr, &req, &check)
+                sikemux_browser::tools::execute(&mgr, &req)
             };
             *sink.lock().expect("lock") = Some(out);
         });
