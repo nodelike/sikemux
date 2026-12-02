@@ -309,6 +309,16 @@ private fun HomeRoute(
                 onUpdateDismiss = container.updateController::dismissBanner,
             )
         }
+    val artifactLists by container.artifactStore.lists.collectAsState()
+    val artifactsCount =
+        remember(artifactLists) {
+            artifactLists.values
+                .asSequence()
+                .flatMap { it.items.asSequence() }
+                .map { it.key }
+                .distinct()
+                .count()
+        }
     HomeScreen(
         hub = container.hub,
         accountState = accountHostsState,
@@ -318,13 +328,16 @@ private fun HomeRoute(
         updateState = updateState,
         dismissedUpdateVersionCode = dismissedUpdateVersionCode,
         initialTab = activeTab,
+        onTabChange = container.router::selectTab,
+        artifactsCount = artifactsCount,
         backEnabled = backEnabled,
         asksTabContent = { _, singleCore, project ->
             CallsTab(
                 store = container.callStore,
                 onOpen = { core, callId -> container.router.push(Route.Call(core, callId)) },
                 core = singleCore,
-                projectPath = project?.path,
+                projectPath = if (singleCore != null) project?.primaryProject?.path else null,
+                projectPaths = if (singleCore == null) project?.allPaths?.takeIf { it.isNotEmpty() } else null,
             )
         },
         artifactsTabContent = { hosts, singleCore, project ->
@@ -336,7 +349,20 @@ private fun HomeRoute(
                         } else {
                             hosts.associate { it.core to it.name }
                         }
-                    ArtifactHosts(names, project?.path, project?.name)
+                    val projectByCore =
+                        if (singleCore == null && project != null) {
+                            project.pathsByCore.mapNotNull { (core, paths) ->
+                                paths.firstOrNull()?.let { core to it }
+                            }.toMap()
+                        } else {
+                            emptyMap()
+                        }
+                    ArtifactHosts(
+                        names = names,
+                        project = if (singleCore != null) project?.primaryProject?.path else null,
+                        projectName = project?.name,
+                        projectByCore = projectByCore,
+                    )
                 }
             ArtifactsTab(
                 store = container.artifactStore,

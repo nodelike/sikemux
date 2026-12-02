@@ -43,7 +43,6 @@ fun EmptyHome(
     modifier: Modifier = Modifier,
     updateState: UpdateState = UpdateState.Idle,
     dismissedUpdateVersionCode: Int = 0,
-    accountButton: @Composable () -> Unit,
 ) {
     val palette = SikemuxTheme.palette
     val typography = SikemuxTheme.typography
@@ -84,7 +83,16 @@ fun EmptyHome(
                     BrandMark(vector = PhoneIcons.Plus, size = 20.dp, tint = palette.ink)
                 }
             }
-            accountButton()
+            IconActionButton(
+                onClick = {
+                    haptics.tabSwitch()
+                    callbacks.onOpenAccount()
+                },
+                contentDescription = "Settings",
+                tint = palette.tertiary,
+            ) {
+                BrandMark(vector = PhoneIcons.Settings, size = 20.dp, tint = palette.tertiary)
+            }
         }
 
         UpdatePill(

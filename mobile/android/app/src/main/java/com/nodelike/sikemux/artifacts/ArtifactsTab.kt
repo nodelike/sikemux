@@ -57,8 +57,15 @@ data class ArtifactHosts(
     val names: Map<String, String>,
     val project: String? = null,
     val projectName: String? = null,
+    val projectByCore: Map<String, String> = emptyMap(),
 ) {
-    val keys: List<ArtifactListKey> get() = names.keys.sorted().map { ArtifactListKey(it, project) }
+    val keys: List<ArtifactListKey>
+        get() =
+            if (projectByCore.isNotEmpty()) {
+                names.keys.sorted().mapNotNull { core -> projectByCore[core]?.let { ArtifactListKey(core, it) } }
+            } else {
+                names.keys.sorted().map { ArtifactListKey(it, project) }
+            }
 }
 
 @Immutable

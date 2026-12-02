@@ -1,12 +1,10 @@
 package com.nodelike.sikemux.home
 
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
@@ -21,9 +19,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.rotate
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.nodelike.sikemux.asks.CallWords
 import com.nodelike.sikemux.core.AccountHostDescriptor
@@ -35,7 +30,6 @@ import com.nodelike.sikemux.core.OutdatedSide
 import com.nodelike.sikemux.core.ProjectInfo
 import com.nodelike.sikemux.core.formatAgeShort
 import com.nodelike.sikemux.design.ActionButton
-import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.ListRow
 import com.nodelike.sikemux.design.LocalBottomBarClearance
 import com.nodelike.sikemux.design.PhoneIcons
@@ -44,54 +38,6 @@ import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.design.WorkingSquares
 import com.nodelike.sikemux.haptics.LocalHaptics
 import kotlinx.coroutines.delay
-
-@Composable
-internal fun ProjectHeader(
-    title: String,
-    subtitle: String,
-    provider: String?,
-    pickable: Boolean,
-    onPick: () -> Unit,
-) {
-    val palette = SikemuxTheme.palette
-    val typography = SikemuxTheme.typography
-    Column(
-        modifier = Modifier.fillMaxWidth().padding(horizontal = SikemuxSpace.s4, vertical = SikemuxSpace.s1h),
-    ) {
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s2),
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = if (pickable) Modifier.clickable(role = Role.Button, onClick = onPick) else Modifier,
-        ) {
-            Text(
-                text = title,
-                style = typography.heading,
-                color = palette.ink,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            if (provider != null) AgentFaceMark(provider = provider, size = 18.dp)
-            if (pickable) {
-                BrandMark(
-                    vector = PhoneIcons.Chevron,
-                    size = 14.dp,
-                    tint = palette.tertiary,
-                    modifier = Modifier.rotate(90f),
-                )
-            }
-        }
-        if (subtitle.isNotBlank()) {
-            Text(
-                text = subtitle,
-                style = typography.meta,
-                color = palette.tertiary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.padding(top = 2.dp),
-            )
-        }
-    }
-}
 
 @Composable
 internal fun HostWithoutSnapshot(

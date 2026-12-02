@@ -18,9 +18,8 @@ private struct DeviceStandalone: View {
     @State private var searching = false
     @State private var picking = false
     @State private var options = false
-    @State private var scrolled: CGFloat = 0
-    @State private var headHeight: CGFloat = 0
-    @State private var tab: Route.DeviceTab = .agents
+    @State private var section: HomeSection = .agents
+    @State private var followedLink = false
 
     var body: some View {
         let live = hub.live(core)
@@ -30,19 +29,24 @@ private struct DeviceStandalone: View {
         let connecting = !showOnline && status.connecting && status.problem == nil
         let view = live.view
         let hostName = device?.displayName ?? String(localized: "Host")
-        let titleShown = Double(min(1, max(0, (scrolled - (headHeight - 48)) / 36)))
+        let scope = view?.project(id: device?.project)
+        let pendingAsks = scope.map { $0.calls ?? 0 } ?? HostCalls.of(core).open(in: nil).count
+        let onNewChat: (() -> Void)? =
+            device?.access == .full && !status.unpaired && view != nil
+            ? { Router.shared.push(.newChat(core: core, project: scope?.id)) }
+            : nil
 
         Screen {
             Nav(
                 title: {
                     HostTitle(
                         name: hostName, online: showOnline, connecting: connecting,
-                        project: view.map { DeviceBody.projectLabel($0, device: device) }, shown: titleShown,
-                        onPick: view.flatMap { DeviceBody.pickable($0, device: device) ? { picking = true } : nil })
+                        project: view.map { DeviceBody.projectLabel($0, device: device) },
+                        onPick: view.flatMap { !$0.workspace.projects.isEmpty ? { picking = true } : nil })
                 },
                 end: {
                     if view != nil, !status.unpaired {
-                        if status.online && !searching && tab != .artifacts {
+                        if status.online && !searching && section != .artifacts {
                             IconButton(icon: Icons.search, label: "Search chats") {
                                 Haptics.tap()
                                 searching = true
@@ -51,12 +55,42 @@ private struct DeviceStandalone: View {
                     }
                     if device != nil { IconButton(icon: Icons.more, label: "Options") { options = true } }
                 })
-            DeviceBody(
-                core: core, linkedTab: linkedTab, searching: $searching, picking: $picking, tab: $tab,
-                scrolled: $scrolled, headHeight: $headHeight)
+
+            ZStack {
+                DeviceBody(core: core, searching: $searching, section: section)
+                if !searching && !status.unpaired && (pendingAsks > 0 || onNewChat != nil) {
+                    HomeCornerOverlay(
+                        pendingAsks: pendingAsks,
+                        onAsksTab: section == .asks,
+                        onToggleAsks: { section = section == .asks ? .agents : .asks },
+                        onNewChat: onNewChat
+                    )
+                }
+            }
+        }
+        .onAppear {
+            guard !followedLink else { return }
+            followedLink = true
+            if let linkedTab { section = HomeSection(route: linkedTab) }
+        }
+        .onChange(of: linkedTab) { _, next in
+            if let next { section = HomeSection(route: next) }
         }
         .sheet(shown: $options) {
             if let device { ForgetSheet(device: device) { options = false } }
+        }
+        .sheet(shown: $picking, tall: (view?.workspace.projects.count ?? 0) > 6, scrolls: false) {
+            if let view {
+                ProjectSheet(
+                    device: device?.displayName, projects: view.workspace.projects, chosen: scope?.id,
+                    all: HostStatus.summary(view),
+                    tail: { ProjectTail(view: view, project: $0) },
+                    onChoose: { nextProject in
+                        picking = false
+                        if let nextProject { ShareExtension.noteOpenProject(core: core, project: nextProject) }
+                        hub.updateOptimistic(core) { $0.project = nextProject }
+                    })
+            }
         }
     }
 }
@@ -64,17 +98,12 @@ private struct DeviceStandalone: View {
 /// Shared single-host content used both inside HomeScreen (for 1 paired host or a selected host pill) and DeviceScreen.
 struct DeviceBody: View {
     @Environment(\.palette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var still
     let core: String
-    var linkedTab: Route.DeviceTab?
     @Binding var searching: Bool
-    @Binding var picking: Bool
-    @Binding var tab: Route.DeviceTab
-    @Binding var scrolled: CGFloat
-    @Binding var headHeight: CGFloat
+    let section: HomeSection
     private let hub = Hub.shared
 
-    @State private var followedLink = false
-    @State private var filter: String?
     @State private var held: String?
     @State private var revealedCloseKey: String?
     @State private var closingTarget: CloseAgentTarget?
@@ -110,18 +139,6 @@ struct DeviceBody: View {
                 Working().frame(maxWidth: .infinity, maxHeight: .infinity).padding(.bottom, 120)
             }
         }
-        .onAppear {
-            guard !followedLink else { return }
-            followedLink = true
-            follow(linkedTab)
-        }
-        .onChange(of: linkedTab) { _, next in follow(next) }
-    }
-
-    private func follow(_ link: Route.DeviceTab?) {
-        if let link, link != .recent {
-            tab = link
-        }
     }
 
     @ViewBuilder
@@ -152,84 +169,53 @@ struct DeviceBody: View {
         _ view: DeviceView, live: HostLive, device: PairedDevice?, status: HostStatus, hostName: String
     ) -> some View {
         let scope = view.project(id: device?.project)
-        let calling = scope.map { $0.calls ?? 0 } ?? HostCalls.of(core).open(in: nil).count
-        let providers = Self.providers(view, scope)
-        let provider = filter.flatMap { providers.contains($0) ? $0 : nil }
-        let filtering = tab == .agents && providers.count > 1
         let showOnline = status.online || (status.stale && live.quietReconnect)
-        let shownFacts =
-            showOnline && !status.online
-            ? [device?.channelLabel, HostStatus.summary(view)].compactMap { $0 }.joined(separator: " · ")
-            : status.facts
 
-        HomeTabDeck(
-            tab: $tab,
-            openAsksCount: calling,
-            onNewChat: device?.access == .full ? { Router.shared.push(.newChat(core: core, project: scope?.id)) } : nil,
-            agents: { isAgents in
+        ZStack {
+            switch section {
+            case .agents:
                 ScrollView(showsIndicators: false) {
-                    VStack(spacing: 0) {
-                        ProjectHead(
-                            title: Self.projectLabel(view, device: device), line: shownFacts,
-                            provider: filtering ? provider : nil,
-                            onPick: Self.pickable(view, device: device) ? { picking = true } : nil
-                        )
-                        .onGeometryChange(for: CGFloat.self) {
-                            $0.size.height
-                        } action: {
-                            headHeight = $0
-                        }
-                        .onGeometryChange(for: CGFloat.self) {
-                            $0.frame(in: .named("list")).minY
-                        } action: {
-                            if isAgents { scrolled = -$0 }
-                        }
-                        DeviceAgents(
-                            core: core, view: view, scope: scope, provider: provider,
-                            full: device?.access == .full,
-                            stale: !showOnline,
-                            hostName: hostName,
-                            onHold: device?.access == .full ? { held = $0 } : nil,
-                            revealedCloseKey: revealedCloseKey,
-                            onRevealCloseChange: { key, isRevealed in
-                                if isRevealed {
-                                    revealedCloseKey = key
-                                } else if revealedCloseKey == key {
-                                    revealedCloseKey = nil
-                                }
-                            },
-                            onRequestClose: { target in
-                                revealedCloseKey = target.rowKey
-                                closingTarget = target
+                    DeviceAgents(
+                        core: core, view: view, scope: scope, provider: nil,
+                        full: device?.access == .full,
+                        stale: !showOnline,
+                        hostName: hostName,
+                        onHold: device?.access == .full ? { held = $0 } : nil,
+                        revealedCloseKey: revealedCloseKey,
+                        onRevealCloseChange: { key, isRevealed in
+                            if isRevealed {
+                                revealedCloseKey = key
+                            } else if revealedCloseKey == key {
+                                revealedCloseKey = nil
                             }
-                        )
-                        .padding(.horizontal, 16)
-                    }
-                    .padding(.bottom, homeDockClearance)
+                        },
+                        onRequestClose: { target in
+                            revealedCloseKey = target.rowKey
+                            closingTarget = target
+                        }
+                    )
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, homeCornerClearance)
                 }
-                .coordinateSpace(.named("list"))
                 .scrollDismissesKeyboard(.interactively)
+                .refreshable {
+                    hub.retry(core)
+                    await hub.reloadDevices()
+                }
                 .pausesBackdrop()
                 .opacity(showOnline ? 1 : 0.5)
                 .accessibilityHint(showOnline ? "" : "Out of date until the host answers again")
-            },
-            calls: { isCalls in
-                deviceTabScroll(
-                    view: view, device: device, shownFacts: shownFacts, showOnline: showOnline,
-                    active: isCalls, isArtifacts: false
-                ) {
+            case .asks:
+                deviceTabScroll(showOnline: showOnline, isArtifacts: false) {
                     CallsTab(core: core, view: view, scope: scope)
                 }
-            },
-            artifacts: { isArtifacts in
-                deviceTabScroll(
-                    view: view, device: device, shownFacts: shownFacts, showOnline: showOnline,
-                    active: isArtifacts, isArtifacts: true
-                ) {
-                    ArtifactsTab(core: core, view: view, scope: scope, active: isArtifacts)
+            case .artifacts:
+                deviceTabScroll(showOnline: showOnline, isArtifacts: true) {
+                    ArtifactsTab(core: core, view: view, scope: scope, active: true)
                 }
             }
-        )
+        }
+        .animation(still ? nil : .easeOut(duration: 0.09), value: section)
         .frame(maxHeight: .infinity)
         .sheet(shown: Binding(get: { held != nil }, set: { if !$0 { held = nil } })) {
             if let shown = view.inbox.agents.first(where: { $0.agentId == held }) {
@@ -261,43 +247,24 @@ struct DeviceBody: View {
                     })
             }
         }
-        .sheet(shown: $picking, tall: view.workspace.projects.count > 6, scrolls: false) {
-            ProjectSheet(
-                device: device?.displayName, projects: view.workspace.projects, chosen: scope?.id,
-                all: HostStatus.summary(view),
-                tail: { ProjectTail(view: view, project: $0) },
-                providers: filtering ? ProviderFilter(offered: providers, chosen: provider) { filter = $0 } : nil,
-                onChoose: scopeTo)
-        }
     }
 
     @ViewBuilder
     private func deviceTabScroll<Content: View>(
-        view: DeviceView, device: PairedDevice?, shownFacts: String, showOnline: Bool,
-        active: Bool, isArtifacts: Bool, @ViewBuilder body: () -> Content
+        showOnline: Bool, isArtifacts: Bool, @ViewBuilder body: () -> Content
     ) -> some View {
         ScrollView(showsIndicators: false) {
-            VStack(spacing: 0) {
-                ProjectHead(
-                    title: Self.projectLabel(view, device: device), line: shownFacts,
-                    provider: nil,
-                    onPick: Self.pickable(view, device: device) ? { picking = true } : nil
-                )
-                .onGeometryChange(for: CGFloat.self) {
-                    $0.frame(in: .named("tab-list")).minY
-                } action: {
-                    if active { scrolled = -$0 }
-                }
-                body()
-                    .padding(.horizontal, 16)
-            }
-            .padding(.bottom, homeDockClearance)
+            body()
+                .padding(.horizontal, 16)
+                .padding(.bottom, homeCornerClearance)
         }
-        .coordinateSpace(.named("tab-list"))
         .scrollDismissesKeyboard(.interactively)
         .refreshable {
             if isArtifacts {
                 await HostArtifacts.of(core).refresh()
+            } else {
+                hub.retry(core)
+                await hub.reloadDevices()
             }
         }
         .pausesBackdrop()
@@ -305,40 +272,17 @@ struct DeviceBody: View {
         .accessibilityHint(showOnline ? "" : "Out of date until the host answers again")
     }
 
-    /// What the big title says: the project in view, or All projects.
     static func projectLabel(_ view: DeviceView, device: PairedDevice?) -> String {
         view.project(id: device?.project)?.name ?? String(localized: "All projects")
     }
-
-    /// The title opens the project picker when there is something to pick.
-    static func pickable(_ view: DeviceView, device: PairedDevice?) -> Bool {
-        !view.workspace.projects.isEmpty || providers(view, view.project(id: device?.project)).count > 1
-    }
-
-    private func scopeTo(_ project: String?) {
-        picking = false
-        if let project { ShareExtension.noteOpenProject(core: core, project: project) }
-        hub.updateOptimistic(core) { $0.project = project }
-    }
-
-    private static func providers(_ view: DeviceView, _ scope: ProjectInfo?) -> [String] {
-        var seen: [String] = []
-        let chats = view.chats.filter { scope == nil || view.projectOf(agent: $0.agentId) == scope?.id }.map(\.provider)
-        let recent = view.recent.filter { scope == nil || $0.project == scope?.id }.map(\.provider)
-        for provider in chats + recent where !seen.contains(provider) { seen.append(provider) }
-        return seen
-    }
 }
 
-/// The host in the bar, where the screen it came from would be named: its name and whether it is online, and once
-/// the big title has scrolled under the bar, the project after it, which still opens the picker.
 private struct HostTitle: View {
     @Environment(\.palette) private var palette
     let name: String
     let online: Bool
     var connecting: Bool = false
     let project: String?
-    let shown: Double
     let onPick: (() -> Void)?
 
     var body: some View {
@@ -350,7 +294,7 @@ private struct HostTitle: View {
                 .lineLimit(1)
                 .layoutPriority(1)
             OnlineDot(online: online, connecting: connecting)
-            if let project, shown > 0 {
+            if let project {
                 Button {
                     onPick?()
                 } label: {
@@ -365,7 +309,6 @@ private struct HostTitle: View {
                 }
                 .buttonStyle(PressFade())
                 .disabled(onPick == nil)
-                .opacity(shown)
                 .accessibilityLabel("Project, \(project)")
             }
         }
@@ -393,51 +336,12 @@ struct OnlineDot: View {
     }
 }
 
-/// A downward chevron, as a picker's trigger shows it.
 private struct Chevron: View {
     @Environment(\.palette) private var palette
     let size: CGFloat
 
     var body: some View {
         IconView(icon: Icons.chevron, size: size).foregroundStyle(palette.tertiary).rotationEffect(.degrees(90))
-    }
-}
-
-/// The big title: the project in view, which opens the picker, with how the host is doing under it.
-private struct ProjectHead: View {
-    @Environment(\.palette) private var palette
-    let title: String
-    let line: String
-    let provider: String?
-    let onPick: (() -> Void)?
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Button {
-                onPick?()
-            } label: {
-                HStack(spacing: 8) {
-                    Text(title)
-                        .font(Theme.ui(32, .semibold))
-                        .tracking(-1.12)
-                        .foregroundStyle(palette.ink)
-                        .lineLimit(1)
-                        .shadow(color: palette.isLight ? .clear : .black.opacity(0.65), radius: 9, y: 2)
-                    if let provider { AgentMark(provider: provider, size: 18) }
-                    if onPick != nil { Chevron(size: 16).padding(.top, 4) }
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(PressFade())
-            .disabled(onPick == nil)
-            .accessibilityLabel("Project, \(title)")
-            .accessibilityAddTraits(.isHeader)
-            Text(line).font(Theme.ui(13)).foregroundStyle(palette.ink.opacity(0.72)).lineLimit(1)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 18)
-        .padding(.top, 4)
-        .padding(.bottom, 16)
     }
 }
 
@@ -475,7 +379,6 @@ private struct HostHead: View {
     }
 }
 
-/// What runs in a project, as its row in the project sheet shows it.
 struct ProjectTail: View {
     @Environment(\.palette) private var palette
     let view: DeviceView
@@ -512,7 +415,6 @@ struct ProjectTail: View {
     }
 }
 
-/// The host turned this phone away: only forgetting it here and connecting again helps.
 private struct Unpaired: View {
     @Environment(\.palette) private var palette
     let device: PairedDevice?
