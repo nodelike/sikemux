@@ -53,6 +53,7 @@ pub fn of(kind: PaneKind) -> Kind {
         PaneKind::InstallSikemux => kind_of(Icon::Server, "Sikemux", Never, true),
         PaneKind::Stash => kind_of(Icon::Stack, t!("Stash"), Never, true),
         PaneKind::Hosts => kind_of(Icon::Gauge, t!("Devices"), Never, true),
+        PaneKind::Room => kind_of(Icon::Message, t!("Room"), Always, true),
         PaneKind::Unknown => kind_of(Icon::Window, t!("Needs a newer Sikemux"), Never, true),
     }
 }
@@ -133,6 +134,7 @@ pub fn make(
 ) {
     match kind {
         PaneKind::Git => bench.git_pane(window, cx),
+        PaneKind::Room => bench.ensure_front_room(window, cx),
         PaneKind::Agent
         | PaneKind::Terminal
         | PaneKind::Files
@@ -175,6 +177,7 @@ pub fn draw(
         PaneKind::InstallSikemux => crate::hosts::install_pane::pane(bench, target, cx),
         PaneKind::Stash => crate::stash::pane(bench, cx),
         PaneKind::Hosts => crate::hosts::page::pane(bench, target, window, cx),
+        PaneKind::Room => crate::rooms::pane(bench, target, window, cx),
         PaneKind::Unknown => ui::pane(cx)
             .child(
                 div()
@@ -213,6 +216,7 @@ pub fn focus(kind: PaneKind, bench: &Workbench, target: &str, window: &mut Windo
             Some(page) => page.focus(window, cx),
             None => bench.keys.focus.focus(window, cx),
         },
+        PaneKind::Room => crate::rooms::focus(bench, target, window, cx),
         PaneKind::Files
         | PaneKind::Git
         | PaneKind::ProjectSettings

@@ -1376,47 +1376,52 @@ fn surfaces(
 ) -> impl IntoElement {
     let keyed = workbench.rails.keyed(Rail::Side);
     let bench = cx.entity().downgrade();
-    let surfaces = crate::pane_kind::SURFACES
-        .into_iter()
-        .enumerate()
-        .map(|(index, surface)| {
-            let (kind, command) = (surface.kind, surface.command);
-            let bench = bench.clone();
-            let git_tail = (kind == PaneKind::Git)
-                .then(|| changes_tail(workbench, cx))
-                .flatten();
-            let keys = if git_tail.is_some() {
-                None
-            } else {
-                keymap::hint(command, cx)
-            };
-            let row = tree_row(
-                SharedString::from(format!("surface-{index}")),
-                crate::pane_kind::of(kind).icon,
-                surface.label,
-                Some(kind) == front,
-                false,
-                keys,
-                cx,
-            )
-            .children(git_tail)
-            .clicks(move |_, window, cx| {
-                if let Some(page) = crate::pane_kind::page_of(kind) {
-                    let _ = bench.update(cx, |bench, cx| {
-                        if bench.rails.tab_open {
-                            bench.show_rail_page(page, cx);
-                        }
-                    });
-                }
-                keymap::dispatch(command, window, cx);
-            });
-            keyed.row(
-                format!("surface-{index}"),
-                crate::i18n::tr(surface.label),
-                row,
-                cx,
-            )
+    let mut rows: Vec<AnyElement> = Vec::new();
+    for (index, surface) in crate::pane_kind::SURFACES.into_iter().enumerate() {
+        let (kind, command) = (surface.kind, surface.command);
+        let bench = bench.clone();
+        let git_tail = (kind == PaneKind::Git)
+            .then(|| changes_tail(workbench, cx))
+            .flatten();
+        let keys = if git_tail.is_some() {
+            None
+        } else {
+            keymap::hint(command, cx)
+        };
+        let row = tree_row(
+            SharedString::from(format!("surface-{index}")),
+            crate::pane_kind::of(kind).icon,
+            surface.label,
+            Some(kind) == front,
+            false,
+            keys,
+            cx,
+        )
+        .children(git_tail)
+        .clicks(move |_, window, cx| {
+            if let Some(page) = crate::pane_kind::page_of(kind) {
+                let _ = bench.update(cx, |bench, cx| {
+                    if bench.rails.tab_open {
+                        bench.show_rail_page(page, cx);
+                    }
+                });
+            }
+            keymap::dispatch(command, window, cx);
         });
+        rows.push(
+            keyed
+                .row(
+                    format!("surface-{index}"),
+                    crate::i18n::tr(surface.label),
+                    row,
+                    cx,
+                )
+                .into_any_element(),
+        );
+        if kind == PaneKind::Agent {
+            rows.push(rooms_section(workbench, front, cx).into_any_element());
+        }
+    }
     let pages = crate::workbench::actions::FocusPages::ID;
     let pages = tree_row(
         "surface-pages".into(),
@@ -1447,9 +1452,228 @@ fn surfaces(
         .ml(px(13.5))
         .py(SPACE_0)
         .pr(SPACE_1H)
-        .children(surfaces)
+        .children(rows)
         .child(pages)
         .child(playbook)
+}
+
+/// Collapsible `Rooms` section under the active project in the left rail (Option 1).
+fn rooms_section(
+    workbench: &Workbench,
+    front: Option<PaneKind>,
+    cx: &Context<Workbench>,
+) -> impl IntoElement {
+    let t = Tokens::get(cx).clone();
+    let keyed = workbench.rails.keyed(Rail::Side);
+    let bench = cx.entity().downgrade();
+    let project_id = workbench
+        .project()
+        .map(|project| project.id.clone())
+        .unwrap_or_default();
+    let project_path = workbench
+        .project()
+        .map(|project| project.path.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let place = workbench.place();
+    let collapsed = workbench.rooms.is_collapsed(&project_id);
+    let front_topic = (front == Some(PaneKind::Room))
+        .then(|| workbench.front_room_topic())
+        .flatten();
+    let summaries = workbench.room_summaries();
+    let any_unread = summaries.iter().any(|room| {
+        let normalized = crate::rooms::normalize_topic(&room.topic);
+        let active = front_topic.as_deref() == Some(normalized.as_str());
+        let key = crate::rooms::RoomKey::new(place.clone(), project_path.clone(), &normalized);
+        !active && workbench.rooms.is_unread(&key, room.latest_seq)
+    });
+
+    let toggle_id = project_id.clone();
+    let toggle_bench = bench.clone();
+    let header_lit = front == Some(PaneKind::Room) && collapsed;
+    let header = tree_row(
+        "surface-rooms".into(),
+        Icon::Message,
+        n!("Rooms"),
+        header_lit,
+        false,
+        None,
+        cx,
+    )
+    .child(
+        div()
+            .ml_auto()
+            .flex()
+            .items_center()
+            .gap(SPACE_1H)
+            .when(collapsed && any_unread, |tail| {
+                tail.child(div().size(px(6.)).rounded_full().bg(t.accent))
+            })
+            .child(
+                ui::icon(
+                    if collapsed {
+                        Icon::Chevron
+                    } else {
+                        Icon::ChevronDown
+                    },
+                    10.,
+                )
+                .text_color(t.text_tertiary)
+                .opacity(0.65),
+            ),
+    )
+    .clicks(move |_, _, cx| {
+        let project_id = toggle_id.clone();
+        let _ = toggle_bench.update(cx, |bench, cx| {
+            bench.rooms.toggle_collapsed(&project_id);
+            bench.parts.redraw(&bench.parts.side, cx);
+        });
+    });
+    let header = keyed.row("surface-rooms", t!("Rooms"), header, cx);
+
+    let children: Vec<AnyElement> = if collapsed {
+        Vec::new()
+    } else if summaries.is_empty() {
+        let topic = "#general".to_owned();
+        let active = front_topic.as_deref() == Some("#general");
+        vec![room_tree_row(
+            "room-general".into(),
+            &topic,
+            active,
+            false,
+            false,
+            None,
+            bench.clone(),
+            cx,
+        )]
+    } else {
+        summaries
+            .iter()
+            .enumerate()
+            .map(|(ix, room)| {
+                let normalized = crate::rooms::normalize_topic(&room.topic);
+                let active = front_topic.as_deref() == Some(normalized.as_str());
+                let key =
+                    crate::rooms::RoomKey::new(place.clone(), project_path.clone(), &normalized);
+                let unread = !active && workbench.rooms.is_unread(&key, room.latest_seq);
+                let score = room
+                    .scoreboard
+                    .as_ref()
+                    .and_then(crate::rooms::rail_score_tail);
+                room_tree_row(
+                    SharedString::from(format!("room-{ix}-{}", room.topic)),
+                    &normalized,
+                    active,
+                    unread,
+                    room.paused,
+                    score,
+                    bench.clone(),
+                    cx,
+                )
+            })
+            .collect()
+    };
+
+    div()
+        .flex()
+        .flex_col()
+        .child(header)
+        .when(!children.is_empty(), |col| col.children(children))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn room_tree_row(
+    id: SharedString,
+    topic: &str,
+    active: bool,
+    unread: bool,
+    paused: bool,
+    score: Option<String>,
+    bench: gpui_kit::WeakEntity<Workbench>,
+    cx: &Context<Workbench>,
+) -> AnyElement {
+    let t = Tokens::get(cx).clone();
+    let display = crate::rooms::topic_name(topic).to_owned();
+    let open_topic = topic.to_owned();
+    let name_color = if active {
+        t.accent
+    } else if unread {
+        t.text_primary
+    } else {
+        t.text_tertiary
+    };
+    let hash_color = if active {
+        t.accent
+    } else {
+        t.text_tertiary.opacity(0.75)
+    };
+    div()
+        .id(id)
+        .relative()
+        .h(px(23.))
+        .pl(px(25.))
+        .pr(SPACE_2)
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .rounded(radius_2())
+        .cursor_pointer()
+        .when(active, |row| row.bg(t.surface_chosen))
+        .when(!active, |row| {
+            row.hover(move |style| style.bg(t.surface_hover).text_color(t.text_primary))
+        })
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .top_0()
+                .bottom_0()
+                .w(px(1.))
+                .bg(t.tree_spine),
+        )
+        .child(
+            ui::text("#", TEXT_XS_H, FontWeight::MEDIUM)
+                .font_family(crate::theme::mono_font())
+                .text_color(hash_color)
+                .flex_none(),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(crate::theme::ui_text(TEXT_XS_H))
+                .font_weight(if active || unread {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(name_color)
+                .child(display),
+        )
+        .when(paused, |row| {
+            row.child(ui::icon(Icon::Pause, 10.).text_color(t.warn).flex_none())
+        })
+        .when(!paused, |row| {
+            row.when_some(score, |row, score| {
+                row.child(
+                    div()
+                        .flex_none()
+                        .font_family(crate::theme::mono_font())
+                        .font_features(crate::theme::tabular())
+                        .text_size(crate::theme::ui_text(TEXT_3XS))
+                        .text_color(if active { t.accent } else { t.text_secondary })
+                        .child(score),
+                )
+            })
+            .when(unread, |row| {
+                row.child(div().flex_none().size(px(6.)).rounded_full().bg(t.accent))
+            })
+        })
+        .clicks(move |_, _, cx| {
+            let topic = open_topic.clone();
+            let _ = bench.update(cx, |bench, cx| bench.open_room(&topic, cx));
+        })
+        .into_any_element()
 }
 
 /// One row of a project's tree; the `tail` ends the spine.

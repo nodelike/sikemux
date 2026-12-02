@@ -312,7 +312,7 @@ impl Workbench {
         if prev.inbox != next.inbox {
             dirty |= PartSet::AGENTS;
             agents_dirty = true;
-            if prev.inbox.projects != next.inbox.projects {
+            if prev.inbox.projects != next.inbox.projects || prev.inbox.rooms != next.inbox.rooms {
                 dirty |= PartSet::SIDE;
             }
             if finder_open {
@@ -489,6 +489,9 @@ impl Workbench {
         if topic == Topic::Pages {
             self.pages_moved(&place, cx);
         }
+        if topic == Topic::Rooms {
+            self.rooms_moved(&place, project.as_deref(), cx);
+        }
         if topic == Topic::AgentSignIn {
             crate::accounts::pages_moved_on(self, &place, cx);
         }
@@ -627,6 +630,12 @@ impl Workbench {
                 };
                 target.watch::<call::Tasks>(Read::Tasks, of_project());
                 crate::task_list::watch(&target, path);
+                target.watch::<call::RoomList>(
+                    Read::Rooms,
+                    sikemux_calls::rooms::RoomListParams {
+                        project: path.clone(),
+                    },
+                );
                 target.watch_plain(Read::Runs);
                 target.watch::<call::ProjectConfig>(Read::ProjectConfig, of_project());
                 target.watch::<call::Ports>(
@@ -648,6 +657,7 @@ impl Workbench {
                     Read::Tasks,
                     Read::TaskList,
                     Read::Sharing,
+                    Read::Rooms,
                     Read::Runs,
                     Read::ProjectConfig,
                     Read::Ports,
@@ -659,6 +669,7 @@ impl Workbench {
                 feed.tasks = None;
                 feed.task_list = None;
                 feed.sharing = None;
+                feed.rooms.clear();
                 feed.runs.clear();
                 feed.ports.clear();
             }
