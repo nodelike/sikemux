@@ -168,7 +168,6 @@ private fun Writing(
     session.notice?.let { Notice(it) }
     if (!hasPermissions && !menus) slots.strip?.invoke()
 
-    val shape = RoundedCornerShape(SikemuxRadius.control)
     val edge =
         when {
             session.permissionMode == PermissionMode.BYPASS -> palette.accent.copy(alpha = YOLO_EDGE_ALPHA)
@@ -176,17 +175,15 @@ private fun Writing(
             else -> palette.border
         }
     val onRecent by rememberUpdatedState(slots.onRecent)
-    Column(
-        Modifier
-            .fillMaxWidth()
-            .pullUp(empty && slots.onRecent != null) {
-                haptics.pullThreshold()
-                onRecent?.invoke()
-            }.onFocusChanged { focused = it.hasFocus }
-            .clip(shape)
-            .background(palette.composer)
-            .border(1.dp, edge, shape)
-            .padding(SikemuxSpace.s2),
+    ComposerCard(
+        focused = focused,
+        borderColor = edge,
+        modifier =
+            Modifier
+                .pullUp(empty && slots.onRecent != null) {
+                    haptics.pullThreshold()
+                    onRecent?.invoke()
+                }.onFocusChanged { focused = it.hasFocus },
     ) {
         if (draft.attachments.isNotEmpty() || draft.chips.isNotEmpty()) {
             ComposerAttachments(

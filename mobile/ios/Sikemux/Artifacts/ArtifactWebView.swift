@@ -7,11 +7,19 @@ struct ArtifactWebView: UIViewRepresentable {
     let pageId: String
     let html: String
     let lazyAssets: Bool
+    var bottomClearance: CGFloat = 0
     let onFinish: @MainActor () -> Void
     let onFail: @MainActor (String) -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(core: core, pageId: pageId, html: html, onFinish: onFinish, onFail: onFail)
+        Coordinator(
+            core: core,
+            pageId: pageId,
+            html: html,
+            bottomClearance: bottomClearance,
+            onFinish: onFinish,
+            onFail: onFail
+        )
     }
 
     func makeUIView(context: Context) -> WKWebView {
@@ -35,17 +43,21 @@ struct ArtifactWebView: UIViewRepresentable {
     func updateUIView(_ webView: WKWebView, context: Context) {
         context.coordinator.onFinish = onFinish
         context.coordinator.onFail = onFail
+        context.coordinator.bottomClearance = bottomClearance
         context.coordinator.schemeHandler.update(core: core, pageId: pageId, html: html)
 
         let loadKey = "\(pageId)|\(lazyAssets)|\(html.hashValue)"
         if context.coordinator.lastLoadedKey != loadKey || context.coordinator.lastLoadedHTML != html {
             context.coordinator.lastLoadedKey = loadKey
             context.coordinator.lastLoadedHTML = html
+            context.coordinator.appliedClearance = -1
             if lazyAssets {
                 webView.load(URLRequest(url: ArtifactSchemeHandler.documentURL(pageId: pageId)))
             } else {
                 webView.loadHTMLString(html, baseURL: nil)
             }
+        } else {
+            context.coordinator.applyFootPaddingIfNeeded(in: webView)
         }
     }
 
@@ -57,6 +69,8 @@ struct ArtifactWebView: UIViewRepresentable {
     @MainActor
     final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
         let schemeHandler: ArtifactSchemeHandler
+        var bottomClearance: CGFloat
+        var appliedClearance = -1
         var onFinish: @MainActor () -> Void
         var onFail: @MainActor (String) -> Void
         var lastLoadedHTML: String?
@@ -66,15 +80,42 @@ struct ArtifactWebView: UIViewRepresentable {
             core: String,
             pageId: String,
             html: String,
+            bottomClearance: CGFloat,
             onFinish: @escaping @MainActor () -> Void,
             onFail: @escaping @MainActor (String) -> Void
         ) {
             self.schemeHandler = ArtifactSchemeHandler(core: core, pageId: pageId, html: html)
+            self.bottomClearance = bottomClearance
             self.onFinish = onFinish
             self.onFail = onFail
         }
 
+        func applyFootPaddingIfNeeded(in webView: WKWebView) {
+            let covered = max(0, Int(bottomClearance.rounded()))
+            guard appliedClearance != covered else { return }
+            appliedClearance = covered
+            let script = """
+                ((covered) => {
+                  if (!document.body) return;
+                  const id = "__sikemuxFoot";
+                  let el = document.getElementById(id);
+                  if (!el) {
+                    el = document.createElement("style");
+                    el.id = id;
+                    (document.head || document.documentElement).appendChild(el);
+                  }
+                  el.textContent = "";
+                  if (covered <= 0) return;
+                  const own = parseFloat(getComputedStyle(document.body).paddingBottom) || 0;
+                  el.textContent = "body { padding-bottom: " + (own + covered) + "px !important; }";
+                })(\(covered));
+                """
+            webView.evaluateJavaScript(script, completionHandler: nil)
+        }
+
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            appliedClearance = -1
+            applyFootPaddingIfNeeded(in: webView)
             onFinish()
         }
 

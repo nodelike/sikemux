@@ -7,7 +7,9 @@ import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
@@ -26,12 +28,17 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.nodelike.sikemux.core.LIMITS
 import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.IconActionButton
@@ -80,6 +87,47 @@ suspend fun uploadAttachments(
 }
 
 @Composable
+internal fun ComposerCard(
+    focused: Boolean,
+    modifier: Modifier = Modifier,
+    floating: Boolean = false,
+    borderColor: Color? = null,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val palette = SikemuxTheme.palette
+    val shape = RoundedCornerShape(if (floating) SikemuxRadius.card else SikemuxRadius.control)
+    val edge =
+        borderColor
+            ?: when {
+                focused -> palette.borderSelected
+                floating -> palette.borderStrong
+                else -> palette.border
+            }
+    val lift =
+        if (floating) {
+            Modifier.shadow(
+                elevation = FLOATING_ELEVATION,
+                shape = shape,
+                ambientColor = Color.Black.copy(alpha = if (palette.isLight) 0.18f else 0.55f),
+                spotColor = Color.Black.copy(alpha = if (palette.isLight) 0.24f else 0.72f),
+            )
+        } else {
+            Modifier
+        }
+    Column(
+        modifier =
+            modifier
+                .fillMaxWidth()
+                .then(lift)
+                .clip(shape)
+                .background(palette.composer)
+                .border(1.dp, edge, shape)
+                .padding(SikemuxSpace.s2),
+        content = content,
+    )
+}
+
+@Composable
 fun ReplyComposer(
     text: String,
     hint: String,
@@ -97,13 +145,12 @@ fun ReplyComposer(
     busy: Boolean = false,
     enabled: Boolean = true,
     allowSendTapWhenDim: Boolean = false,
+    floating: Boolean = false,
     maxLines: Int = REPLY_MAX_LINES,
 ) {
-    val palette = SikemuxTheme.palette
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
     var attaching by remember { mutableStateOf(false) }
-    val shape = RoundedCornerShape(SikemuxRadius.control)
     val room = (LIMITS.MAX_ATTACHMENTS.toInt() - attachments.size).coerceAtLeast(0)
     val editable = enabled && !busy
     val tapSend: () -> Unit = {
@@ -112,26 +159,12 @@ fun ReplyComposer(
 
     Column(
         modifier = modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(SikemuxSpace.s1),
+        verticalArrangement = Arrangement.spacedBy(SikemuxSpace.s2),
     ) {
         if (!problem.isNullOrBlank()) {
-            Text(
-                text = problem,
-                style = SikemuxTheme.typography.meta,
-                color = palette.danger,
-                modifier = Modifier.padding(horizontal = SikemuxSpace.s1),
-            )
+            ReplyProblemNotice(problem = problem, floating = floating)
         }
-        Column(
-            modifier =
-                Modifier
-                    .fillMaxWidth()
-                    .clip(shape)
-                    .background(palette.composer)
-                    .border(1.dp, if (focused) palette.borderSelected else palette.border, shape)
-                    .padding(horizontal = SikemuxSpace.s1h, vertical = SikemuxSpace.s1h),
-            verticalArrangement = Arrangement.spacedBy(SikemuxSpace.s1),
-        ) {
+        ComposerCard(focused = focused, floating = floating) {
             if (!secret && attachments.isNotEmpty()) {
                 ComposerAttachments(
                     attachments = attachments,
@@ -139,28 +172,25 @@ fun ReplyComposer(
                     onRetry = tapSend,
                 )
             }
-            ReplyInputRow(
+            ReplyField(
                 text = text,
                 hint = hint,
                 secret = secret,
                 editable = editable,
-                canAdd = editable && room > 0,
-                busy = busy,
-                sendDim = !enabled || (!canSend && !busy),
                 canSubmitSecret = canSend && editable,
                 maxLines = maxLines,
                 interaction = interaction,
                 onText = onText,
-                onOpenAttach = { attaching = true },
                 onSend = tapSend,
             )
-        }
-        if (secret && !secretFooter.isNullOrEmpty()) {
-            Text(
-                text = secretFooter,
-                style = SikemuxTheme.typography.meta,
-                color = palette.tertiary,
-                modifier = Modifier.padding(horizontal = SikemuxSpace.s1),
+            ReplyActionBar(
+                secret = secret,
+                secretFooter = secretFooter,
+                canAdd = editable && room > 0,
+                busy = busy,
+                sendDim = !enabled || (!canSend && !busy),
+                onOpenAttach = { attaching = true },
+                onSend = tapSend,
             )
         }
     }
@@ -181,27 +211,104 @@ fun ReplyComposer(
 }
 
 @Composable
-private fun ReplyInputRow(
+private fun ReplyProblemNotice(
+    problem: String,
+    floating: Boolean,
+) {
+    val palette = SikemuxTheme.palette
+    if (!floating) {
+        Text(
+            text = problem,
+            style = SikemuxTheme.typography.meta,
+            color = palette.danger,
+            modifier = Modifier.padding(horizontal = SikemuxSpace.s1),
+        )
+        return
+    }
+    val shape = RoundedCornerShape(SikemuxRadius.control)
+    Text(
+        text = problem,
+        style = SikemuxTheme.typography.meta,
+        color = palette.danger,
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .shadow(
+                    elevation = PILL_ELEVATION,
+                    shape = shape,
+                    ambientColor = Color.Black.copy(alpha = if (palette.isLight) 0.14f else 0.45f),
+                    spotColor = Color.Black.copy(alpha = if (palette.isLight) 0.18f else 0.6f),
+                ).clip(shape)
+                .background(palette.overlay)
+                .border(1.dp, palette.danger.copy(alpha = 0.5f), shape)
+                .padding(horizontal = SikemuxSpace.s3, vertical = SikemuxSpace.s1h),
+    )
+}
+
+@Composable
+private fun ReplyField(
     text: String,
     hint: String,
     secret: Boolean,
     editable: Boolean,
-    canAdd: Boolean,
-    busy: Boolean,
-    sendDim: Boolean,
     canSubmitSecret: Boolean,
     maxLines: Int,
     interaction: MutableInteractionSource,
     onText: (String) -> Unit,
+    onSend: () -> Unit,
+) {
+    val palette = SikemuxTheme.palette
+    val style = SikemuxTheme.typography.ui(14.5f).copy(lineHeight = 20.sp, color = palette.ink)
+    Box(
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .heightIn(min = REPLY_FIELD_MIN_HEIGHT, max = REPLY_FIELD_MAX_HEIGHT)
+                .padding(horizontal = SikemuxSpace.s2, vertical = 10.dp),
+        contentAlignment = Alignment.TopStart,
+    ) {
+        if (text.isEmpty()) {
+            Text(
+                text = hint,
+                style = style.copy(color = palette.inkFaint),
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (secret) {
+            ReplySecretField(text, style, editable, canSubmitSecret, onText, onSend, interaction)
+        } else {
+            BasicTextField(
+                value = text,
+                onValueChange = onText,
+                enabled = editable,
+                textStyle = style,
+                cursorBrush = SolidColor(palette.accent),
+                keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
+                maxLines = maxLines,
+                interactionSource = interaction,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+    }
+}
+
+@Composable
+private fun ReplyActionBar(
+    secret: Boolean,
+    secretFooter: String?,
+    canAdd: Boolean,
+    busy: Boolean,
+    sendDim: Boolean,
     onOpenAttach: () -> Unit,
     onSend: () -> Unit,
 ) {
     val palette = SikemuxTheme.palette
     val haptics = LocalHaptics.current
     Row(
-        verticalAlignment = Alignment.Bottom,
+        verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s1),
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.fillMaxWidth().padding(top = SikemuxSpace.s1),
     ) {
         if (!secret) {
             IconActionButton(
@@ -215,37 +322,17 @@ private fun ReplyInputRow(
                 modifier = Modifier.size(width = 32.dp, height = 34.dp).alpha(if (canAdd) 1f else 0.4f),
             ) { BrandMark(PhoneIcons.Plus, size = 17.dp) }
         }
-        Box(
-            modifier =
-                Modifier
-                    .weight(1f)
-                    .heightIn(min = 34.dp)
-                    .padding(
-                        start = if (secret) SikemuxSpace.s1h else 2.dp,
-                        end = 2.dp,
-                        top = 6.dp,
-                        bottom = 6.dp,
-                    ),
-            contentAlignment = Alignment.CenterStart,
-        ) {
-            if (text.isEmpty()) {
-                Text(text = hint, style = SikemuxTheme.typography.body, color = palette.tertiary)
-            }
-            if (secret) {
-                ReplySecretField(text, editable, canSubmitSecret, onText, onSend, interaction)
-            } else {
-                BasicTextField(
-                    value = text,
-                    onValueChange = onText,
-                    enabled = editable,
-                    textStyle = SikemuxTheme.typography.body.copy(color = palette.ink),
-                    cursorBrush = SolidColor(palette.accent),
-                    keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
-                    maxLines = maxLines,
-                    interactionSource = interaction,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
+        if (secret && !secretFooter.isNullOrEmpty()) {
+            Text(
+                text = secretFooter,
+                style = SikemuxTheme.typography.meta,
+                color = palette.tertiary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f).padding(start = SikemuxSpace.s2),
+            )
+        } else {
+            Spacer(Modifier.weight(1f))
         }
         SendCircle(busy = busy, dim = sendDim, onClick = onSend)
     }
@@ -254,6 +341,7 @@ private fun ReplyInputRow(
 @Composable
 private fun ReplySecretField(
     text: String,
+    style: TextStyle,
     enabled: Boolean,
     canSend: Boolean,
     onText: (String) -> Unit,
@@ -265,7 +353,7 @@ private fun ReplySecretField(
         value = text,
         onValueChange = onText,
         enabled = enabled,
-        textStyle = SikemuxTheme.typography.body.copy(color = palette.ink),
+        textStyle = style,
         cursorBrush = SolidColor(palette.accent),
         visualTransformation = PasswordVisualTransformation(),
         keyboardOptions =
@@ -281,4 +369,8 @@ private fun ReplySecretField(
     )
 }
 
-private const val REPLY_MAX_LINES = 4
+private const val REPLY_MAX_LINES = 6
+private val REPLY_FIELD_MIN_HEIGHT = 48.dp
+private val REPLY_FIELD_MAX_HEIGHT = 160.dp
+private val FLOATING_ELEVATION = 16.dp
+private val PILL_ELEVATION = 10.dp

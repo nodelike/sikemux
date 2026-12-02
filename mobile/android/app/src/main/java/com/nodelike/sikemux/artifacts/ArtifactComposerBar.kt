@@ -13,7 +13,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -27,6 +26,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -207,9 +208,7 @@ private fun ArtifactComposerContent(
     onOpenChat: ((core: String, agentId: String) -> Unit)?,
     modifier: Modifier = Modifier,
 ) {
-    val palette = SikemuxTheme.palette
-    Column(modifier = modifier.fillMaxWidth().background(palette.ground)) {
-        HorizontalDivider(thickness = 1.dp, color = palette.border)
+    Column(modifier = modifier.fillMaxWidth()) {
         AnimatedVisibility(visible = sentBanner != null, enter = fadeIn(), exit = fadeOut()) {
             sentBanner?.let { banner ->
                 SentConfirmationPill(
@@ -232,7 +231,8 @@ private fun ArtifactComposerContent(
             problem = problem ?: if (!isOpen) NOT_CONNECTED else null,
             busy = sending,
             enabled = isOpen,
-            modifier = Modifier.padding(horizontal = SikemuxSpace.s3, vertical = SikemuxSpace.s2),
+            floating = true,
+            modifier = Modifier.padding(start = SikemuxSpace.s3, end = SikemuxSpace.s3, bottom = SikemuxSpace.s2h),
         )
     }
 }
@@ -250,10 +250,15 @@ private fun SentConfirmationPill(
         modifier =
             Modifier
                 .fillMaxWidth()
-                .padding(start = SikemuxSpace.s3, end = SikemuxSpace.s3, top = SikemuxSpace.s2)
-                .clip(shape)
+                .padding(start = SikemuxSpace.s3, end = SikemuxSpace.s3, bottom = SikemuxSpace.s2)
+                .shadow(
+                    elevation = 10.dp,
+                    shape = shape,
+                    ambientColor = Color.Black.copy(alpha = if (palette.isLight) 0.14f else 0.45f),
+                    spotColor = Color.Black.copy(alpha = if (palette.isLight) 0.18f else 0.6f),
+                ).clip(shape)
                 .background(palette.raised)
-                .border(1.dp, palette.border, shape)
+                .border(1.dp, palette.borderStrong, shape)
                 .then(
                     if (onOpenChat != null) {
                         Modifier.clickable(role = Role.Button, onClick = onOpenChat)

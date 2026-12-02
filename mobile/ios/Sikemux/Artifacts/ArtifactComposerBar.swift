@@ -66,7 +66,6 @@ struct ArtifactComposerBar: View {
             let canSend =
                 isOpen && (!text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty)
             VStack(alignment: .leading, spacing: 0) {
-                Hairline(color: palette.border)
                 if let banner = sentBanner {
                     sentPill(banner)
                         .transition(.opacity.combined(with: .move(edge: .bottom)))
@@ -94,10 +93,10 @@ struct ArtifactComposerBar: View {
                     onProblem: { problemText = $0 },
                     problem: problemText ?? (isOpen ? nil : CallWords.notConnected),
                     busy: sending,
-                    enabled: isOpen
+                    enabled: isOpen,
+                    floating: true
                 )
             }
-            .background(palette.ground)
             .animation(.easeOut(duration: 0.16), value: sentBanner)
         }
     }
@@ -124,12 +123,13 @@ struct ArtifactComposerBar: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 7)
             .background(shape.fill(palette.raised))
-            .overlay(shape.strokeBorder(palette.border, lineWidth: 1))
+            .overlay(shape.strokeBorder(palette.borderStrong, lineWidth: 1))
+            .shadow(color: Color.black.opacity(palette.isLight ? 0.14 : 0.42), radius: 12, y: 4)
             .contentShape(Rectangle())
         }
         .buttonStyle(PressFade())
-        .padding(.horizontal, 10)
-        .padding(.top, 8)
+        .padding(.horizontal, 12)
+        .padding(.bottom, 8)
     }
 
     private func send(to target: ArtifactReplyTarget) {

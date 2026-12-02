@@ -8,10 +8,12 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -21,6 +23,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -28,7 +31,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -45,6 +50,7 @@ import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.haptics.Haptics
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 
 @Composable
 fun ArtifactScreen(
@@ -83,14 +89,20 @@ fun ArtifactScreen(
         }
     }
     val palette = SikemuxTheme.palette
+    val density = LocalDensity.current
+    var composerOverlayPx by remember(item.key) { mutableIntStateOf(0) }
+    val navBottomPx = WindowInsets.navigationBars.getBottom(density)
+    val hasFloatingComposer = composerOverlayPx > navBottomPx
+    val coveredPx = if (hasFloatingComposer) composerOverlayPx else navBottomPx
+    val webBottomClearanceDp =
+        with(density) { coveredPx.toDp().value.roundToInt() } +
+            if (hasFloatingComposer) ARTIFACT_FOOT_GAP_DP else 0
     Column(
         modifier =
             modifier
                 .fillMaxSize()
                 .background(palette.ground)
-                .statusBarsPadding()
-                .navigationBarsPadding()
-                .imePadding(),
+                .statusBarsPadding(),
     ) {
         ArtifactHeader(store, shown, onBack, onShare = { sharing = true })
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
@@ -101,6 +113,7 @@ fun ArtifactScreen(
                         page = current,
                         onLoadAsset = { asset, range -> store.serveAsset(item.core, item.id, asset, range) },
                         onShown = { revealed = true },
+                        bottomClearanceDp = webBottomClearanceDp,
                         modifier = Modifier.fillMaxSize().graphicsLayer { alpha = revealAlpha.value },
                     )
                 is ArtifactPage.Failed ->
@@ -114,14 +127,24 @@ fun ArtifactScreen(
                     modifier = Modifier.align(Alignment.Center),
                 )
             }
-        }
-        if (hub != null) {
-            ArtifactComposerBar(
-                hub = hub,
-                item = shown,
-                desk = (page as? ArtifactPage.Ready)?.desk,
-                onOpenChat = onOpenChat,
-            )
+            if (hub != null) {
+                Box(
+                    modifier =
+                        Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .onSizeChanged { composerOverlayPx = it.height }
+                            .navigationBarsPadding()
+                            .imePadding(),
+                ) {
+                    ArtifactComposerBar(
+                        hub = hub,
+                        item = shown,
+                        desk = (page as? ArtifactPage.Ready)?.desk,
+                        onOpenChat = onOpenChat,
+                    )
+                }
+            }
         }
     }
     if (sharing) ArtifactShareSheet(store, shown, onDismiss = { sharing = false })
@@ -217,3 +240,4 @@ private fun PageProblem(
 }
 
 private const val REVEAL_FALLBACK_MS = 2_500L
+private const val ARTIFACT_FOOT_GAP_DP = 12

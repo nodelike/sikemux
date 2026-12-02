@@ -27,6 +27,7 @@ private struct ArtifactViewer: View {
     @State private var sharing = false
     @State private var toast = Offer<String>()
     @State private var failure: Failure?
+    @State private var composerHeight: CGFloat = 0
 
     private var store: HostArtifacts { HostArtifacts.of(core) }
     private var live: HostLive { Hub.shared.live(core) }
@@ -45,7 +46,7 @@ private struct ArtifactViewer: View {
             )
             Hairline(color: palette.border)
 
-            ZStack {
+            ZStack(alignment: .bottom) {
                 palette.ground.ignoresSafeArea(edges: .bottom)
 
                 if let html {
@@ -54,12 +55,14 @@ private struct ArtifactViewer: View {
                         pageId: id,
                         html: html,
                         lazyAssets: lazyAssets,
+                        bottomClearance: composerHeight > 0 ? composerHeight + 12 : 0,
                         onFinish: { webFinished = true },
                         onFail: { message in
                             webFinished = true
                             loadProblem = message
                         }
                     )
+                    .ignoresSafeArea(.container, edges: .bottom)
                 }
 
                 if let loadProblem, html == nil {
@@ -73,11 +76,17 @@ private struct ArtifactViewer: View {
                 } else if isLoading {
                     loadingOverlay
                 }
+
+                VStack(spacing: 0) {
+                    ArtifactComposerBar(core: core, id: id, title: title, item: currentItem, desk: desk)
+                }
+                .onGeometryChange(for: CGFloat.self) {
+                    $0.size.height
+                } action: { height in
+                    composerHeight = height
+                }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                ArtifactComposerBar(core: core, id: id, title: title, item: currentItem, desk: desk)
-            }
             .overlay(alignment: .top) {
                 if let note = toast.current {
                     Text(note)

@@ -139,7 +139,8 @@ struct CallComposer: View {
             secretFooter: secret && !draft.typed.isEmpty ? CallWords.hidden(draft.typed) : nil,
             busy: draft.sending,
             enabled: canAnswer,
-            allowSendTapWhenDim: !draft.attachments.isEmpty && !ready && canAnswer
+            allowSendTapWhenDim: !draft.attachments.isEmpty && !ready && canAnswer,
+            floating: true
         )
     }
 

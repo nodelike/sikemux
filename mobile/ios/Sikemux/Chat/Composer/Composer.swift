@@ -131,7 +131,8 @@ struct Composer: View {
             }
         }
         if permissionDock == nil && matches.isEmpty && stashQuery == nil && typed == nil { strip }
-        VStack(spacing: 0) {
+        let edge = session.permissionMode == .bypass ? palette.accent.opacity(YoloToggle.edge) : nil
+        ComposerCard(focused: focused, borderColor: edge) {
             if !attachments.isEmpty || !chips.isEmpty {
                 ComposerAttachments(
                     attachments: attachments, core: core, onRemove: session.removeAttachment, onRetry: send
@@ -147,15 +148,6 @@ struct Composer: View {
                 onFocus: { focused = $0 }, attachments: attachments, core: core
             )
             bar(rows: rows, sendable: sendable, uploading: uploading)
-        }
-        .padding(8)
-        .background(composerShape.fill(palette.composer))
-        .overlay {
-            if session.permissionMode == .bypass {
-                composerShape.strokeBorder(palette.accent.opacity(YoloToggle.edge), lineWidth: 1)
-            } else {
-                composerShape.strokeBorder(focused ? palette.borderSelected : palette.border, lineWidth: 1)
-            }
         }
         .simultaneousGesture(
             DragGesture(minimumDistance: Self.pullUp).onChanged { drag in

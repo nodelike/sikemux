@@ -27,26 +27,34 @@ fun ArtifactWebView(
     onLoadAsset: (asset: String, rangeHeader: String?) -> WebResourceResponse,
     onShown: () -> Unit,
     modifier: Modifier = Modifier,
+    bottomClearanceDp: Int = 0,
 ) {
     val shown by rememberUpdatedState(onShown)
     val loadAsset by rememberUpdatedState(onLoadAsset)
     val currentPageId by rememberUpdatedState(pageId)
+    val currentClearance by rememberUpdatedState(bottomClearanceDp)
     AndroidView(
         modifier = modifier,
         factory = { context ->
             sandboxedWebView(
                 context = context,
                 pageId = { currentPageId },
+                bottomClearance = { currentClearance },
                 onLoadAsset = { asset, range -> loadAsset(asset, range) },
                 onShown = { shown() },
             )
         },
         update = { view ->
+            val state = (view.tag as? ArtifactWebState) ?: ArtifactWebState().also { view.tag = it }
             val key = Pair(pageId, page.htmlKey)
-            if (view.tag != key) {
-                view.tag = key
+            if (state.pageKey != key) {
+                state.pageKey = key
+                state.appliedClearanceDp = -1
                 val baseUrl = if (page.lazyAssets) "https://$ARTIFACT_HOST/$pageId.html" else "about:blank"
                 view.loadDataWithBaseURL(baseUrl, page.html, "text/html", "utf-8", null)
+            } else if (state.appliedClearanceDp != bottomClearanceDp) {
+                state.appliedClearanceDp = bottomClearanceDp
+                applyFootPadding(view, bottomClearanceDp)
             }
         },
         onRelease = { view ->
@@ -60,10 +68,16 @@ fun ArtifactWebView(
     )
 }
 
+private class ArtifactWebState(
+    var pageKey: Pair<String, Int>? = null,
+    var appliedClearanceDp: Int = -1,
+)
+
 @SuppressLint("SetJavaScriptEnabled")
 private fun sandboxedWebView(
     context: Context,
     pageId: () -> String,
+    bottomClearance: () -> Int,
     onLoadAsset: (asset: String, rangeHeader: String?) -> WebResourceResponse,
     onShown: () -> Unit,
 ): WebView =
@@ -82,11 +96,12 @@ private fun sandboxedWebView(
         settings.javaScriptCanOpenWindowsAutomatically = false
         settings.setSupportMultipleWindows(false)
         webChromeClient = WebChromeClient()
-        webViewClient = ArtifactClient(pageId, onLoadAsset, onShown)
+        webViewClient = ArtifactClient(pageId, bottomClearance, onLoadAsset, onShown)
     }
 
 private class ArtifactClient(
     private val pageId: () -> String,
+    private val bottomClearance: () -> Int,
     private val onLoadAsset: (asset: String, rangeHeader: String?) -> WebResourceResponse,
     private val onShown: () -> Unit,
 ) : WebViewClient() {
@@ -128,7 +143,37 @@ private class ArtifactClient(
     override fun onPageFinished(
         view: WebView,
         url: String?,
-    ) = onShown()
+    ) {
+        val clearance = bottomClearance()
+        (view.tag as? ArtifactWebState)?.appliedClearanceDp = clearance
+        applyFootPadding(view, clearance)
+        onShown()
+    }
+}
+
+private fun applyFootPadding(
+    view: WebView,
+    clearanceDp: Int,
+) {
+    val covered = clearanceDp.coerceAtLeast(0)
+    val script =
+        """
+        ((covered) => {
+          if (!document.body) return;
+          const id = "__sikemuxFoot";
+          let el = document.getElementById(id);
+          if (!el) {
+            el = document.createElement("style");
+            el.id = id;
+            (document.head || document.documentElement).appendChild(el);
+          }
+          el.textContent = "";
+          if (covered <= 0) return;
+          const own = parseFloat(getComputedStyle(document.body).paddingBottom) || 0;
+          el.textContent = "body { padding-bottom: " + (own + covered) + "px !important; }";
+        })($covered);
+        """.trimIndent()
+    view.evaluateJavascript(script, null)
 }
 
 private fun openOutside(

@@ -22,6 +22,7 @@ fun CallComposer(
     busy: Boolean = false,
     enabled: Boolean = true,
     allowSendTapWhenDim: Boolean = false,
+    floating: Boolean = false,
 ) {
     ReplyComposer(
         text = text,
@@ -40,5 +41,6 @@ fun CallComposer(
         busy = busy,
         enabled = enabled,
         allowSendTapWhenDim = allowSendTapWhenDim,
+        floating = floating,
     )
 }

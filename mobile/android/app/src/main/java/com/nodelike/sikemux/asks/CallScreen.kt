@@ -4,12 +4,16 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -23,6 +27,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -31,6 +36,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
@@ -89,15 +96,16 @@ fun CallScreen(
         }
     }
     val palette = SikemuxTheme.palette
+    val density = LocalDensity.current
     val uriHandler = LocalUriHandler.current
+    var composerOverlayPx by remember(callId) { mutableIntStateOf(0) }
+    val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     Column(
         modifier =
             modifier
                 .fillMaxSize()
                 .background(palette.ground)
-                .statusBarsPadding()
-                .navigationBarsPadding()
-                .imePadding(),
+                .statusBarsPadding(),
     ) {
         CallHeader(
             title = call?.let(CallWords::pageTitle).orEmpty(),
@@ -119,42 +127,65 @@ fun CallScreen(
         val crew = remember(pending, core) { AskCrew.fromView(store.hostView(core)) }
         val ready = draft.ready(call, canAnswer, seen)
         val go = { submitCallAnswer(store, core, call, draft, canAnswer, ready) }
-        CallBody(
-            core = core,
-            call = call,
-            draft = draft,
-            seen = seen,
-            canAnswer = canAnswer,
-            hasNext = next != null,
-            nowMs = nowMs,
-            crew = crew,
-            hostFiles = hostFiles,
-            onDraft = { change -> store.edit(call.id, change) },
-            onGo = { if (ready) go() },
-            onNext = {
-                Haptics.tabSwitch()
-                next?.let { onOpenCall(it.core, it.call.id) }
-            },
-            onOpenChat = { onOpenChat(core, CallWords.desk(call)) },
-            onOpenAgent = { agentId -> onOpenChat(core, agentId) },
-            onOpenArtifact = { pageId, title -> onOpenArtifact(core, pageId, title) },
-            onOpenLink = { url -> runCatching { uriHandler.openUri(url) } },
-            modifier =
-                Modifier
-                    .weight(1f)
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = SikemuxSpace.s4, vertical = SikemuxSpace.s3),
-        )
-        if (!watchOnly) {
-            CallBottomComposer(
-                store = store,
+        val bottomClearance =
+            if (watchOnly) {
+                navBottom + SikemuxSpace.s4
+            } else {
+                with(density) { composerOverlayPx.toDp() } + SikemuxSpace.s4
+            }
+        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+            CallBody(
+                core = core,
                 call = call,
                 draft = draft,
-                secret = secret,
+                seen = seen,
                 canAnswer = canAnswer,
-                ready = ready,
-                onSend = go,
+                hasNext = next != null,
+                nowMs = nowMs,
+                crew = crew,
+                hostFiles = hostFiles,
+                onDraft = { change -> store.edit(call.id, change) },
+                onGo = { if (ready) go() },
+                onNext = {
+                    Haptics.tabSwitch()
+                    next?.let { onOpenCall(it.core, it.call.id) }
+                },
+                onOpenChat = { onOpenChat(core, CallWords.desk(call)) },
+                onOpenAgent = { agentId -> onOpenChat(core, agentId) },
+                onOpenArtifact = { pageId, title -> onOpenArtifact(core, pageId, title) },
+                onOpenLink = { url -> runCatching { uriHandler.openUri(url) } },
+                modifier =
+                    Modifier
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState())
+                        .padding(
+                            start = SikemuxSpace.s4,
+                            end = SikemuxSpace.s4,
+                            top = SikemuxSpace.s3,
+                            bottom = bottomClearance,
+                        ),
             )
+            if (!watchOnly) {
+                Box(
+                    modifier =
+                        Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .onSizeChanged { composerOverlayPx = it.height }
+                            .navigationBarsPadding()
+                            .imePadding(),
+                ) {
+                    CallBottomComposer(
+                        store = store,
+                        call = call,
+                        draft = draft,
+                        secret = secret,
+                        canAnswer = canAnswer,
+                        ready = ready,
+                        onSend = go,
+                    )
+                }
+            }
         }
     }
 }
@@ -209,7 +240,8 @@ private fun CallBottomComposer(
         busy = draft.sending,
         enabled = canAnswer,
         allowSendTapWhenDim = draft.attachments.isNotEmpty() && !ready && canAnswer,
-        modifier = Modifier.padding(horizontal = SikemuxSpace.s3, vertical = SikemuxSpace.s2),
+        floating = true,
+        modifier = Modifier.padding(start = SikemuxSpace.s3, end = SikemuxSpace.s3, bottom = SikemuxSpace.s2h),
     )
 }
 
