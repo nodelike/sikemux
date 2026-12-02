@@ -1,5 +1,3 @@
-use std::collections::HashSet;
-
 use gpui_kit::base::Button as BaseButton;
 use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::input::Textarea;
@@ -7,26 +5,21 @@ use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, relative, Anchor, AnyElement, App, Context, Entity, FontWeight, Hsla,
-    InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled,
+    div, px, Anchor, AnyElement, App, Context, Entity, FontWeight, Hsla, InteractiveElement,
+    IntoElement, MouseButton, ParentElement, SharedString, StatefulInteractiveElement, Styled,
 };
 use sikemux_calls::call;
 use sikemux_calls::memory::{
-    DreamChangeParams, DreamNowParams, MemoryAddParams, MemoryCheckStaleParams, MemoryParams,
-    MemoryUpdateParams, NewMemory,
+    MemoryAddParams, MemoryCheckStaleParams, MemoryParams, MemoryUpdateParams, NewMemory,
 };
 use sikemux_view::chat::{KeptRule, RuleChange};
 use sikemux_view::memory::{MoveOffer, Store};
-use sikemux_view::playbook::{
-    DreamChangeKind, DreamChangeView, DreamRunView, DreamState, DreamStatus, Entry, Playbook,
-};
+use sikemux_view::playbook::{Entry, Playbook};
 
 use super::said::{self, Moment};
 use super::{section_head, PlaybookTab, Tab};
 use crate::core::Target;
 use crate::icons::Icon;
-use crate::motion;
 use crate::theme::{
     self, Tokens, SPACE_0, SPACE_1, SPACE_1H, SPACE_2, SPACE_2H, SPACE_3, SPACE_3H, SPACE_4,
     TEXT_2XS, TEXT_2XS_H, TEXT_3XS_H, TEXT_SM, TEXT_XS, TEXT_XS_H,
@@ -36,7 +29,6 @@ use crate::ui::{self, Button, Clicks, IconButton, Segmented, Variant};
 use crate::workbench::Workbench;
 
 const MEM_ROW: &str = "home-mem-row";
-const DREAM_ROW: &str = "home-dream-row";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum MemoryScope {
@@ -145,7 +137,6 @@ pub(super) fn page(
 
     let bar = toolbar(
         settings,
-        playbook.dreaming.as_ref(),
         (project_count, yours_count, all_count),
         pinned_count,
         stale_count,
@@ -153,19 +144,6 @@ pub(super) fn page(
         this,
         cx,
     );
-
-    let dream_panel = settings
-        .dream_log_open
-        .then(|| {
-            dream_log_panel(
-                playbook.dreaming.as_ref(),
-                folder,
-                &settings.dream_changes_open,
-                this,
-                cx,
-            )
-        })
-        .flatten();
 
     let matches_filters = |entry: &&Entry| {
         scope_matches(entry, settings.mem_scope)
@@ -196,9 +174,6 @@ pub(super) fn page(
     let plain = query.is_empty() && !settings.mem_pinned_only && !settings.mem_stale_only;
 
     let mut out = vec![bar];
-    if let Some(panel) = dream_panel {
-        out.push(panel);
-    }
 
     if !rules.is_empty() {
         let agents_md_link = has_project_rules.then(|| {
@@ -344,7 +319,6 @@ pub(super) fn page(
 #[allow(clippy::too_many_arguments)]
 fn toolbar(
     settings: &PlaybookTab,
-    dream: Option<&DreamState>,
     (project_n, yours_n, all_n): (usize, usize, usize),
     pinned_n: usize,
     stale_n: usize,
@@ -469,53 +443,6 @@ fn toolbar(
             )
     });
 
-    let dream_pill = dream.map(|d| {
-        let running = d.status == DreamStatus::Running;
-        let label = if running {
-            if d.total > 0 {
-                format!("{}/{}", d.progress, d.total)
-            } else {
-                t!("Dreaming").to_owned()
-            }
-        } else if let Some(last) = d.runs.first() {
-            when(last.ran_at)
-        } else {
-            t!("Dreaming").to_owned()
-        };
-        let (this, folder) = (this.clone(), folder.to_owned());
-        let open = settings.dream_log_open;
-        BaseButton::new("home-mem-dream-pill")
-            .h(px(26.))
-            .px(px(8.))
-            .rounded(theme::radius_2())
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .when(open, |btn| btn.bg(t.surface_chosen))
-            .text_size(theme::ui_text(TEXT_XS))
-            .font_features(theme::tabular())
-            .text_color(if running || open {
-                t.text_primary
-            } else {
-                t.text_tertiary
-            })
-            .hover({
-                let hover = t.surface_hover;
-                let ink = t.text_primary;
-                move |s| s.bg(hover).text_color(ink)
-            })
-            .on_click(move |_, _, cx| {
-                let folder = folder.clone();
-                this.update(cx, |bench, cx| bench.toggle_dream_log(&folder, cx));
-            })
-            .child(ui::icon(Icon::Moon, 13.).text_color(if running {
-                t.accent
-            } else {
-                t.text_tertiary
-            }))
-            .child(label)
-    });
-
     let add_btn = {
         let (this, folder) = (this.clone(), folder.to_owned());
         Button::new("home-mem-add", t!("Add"), Variant::Outline)
@@ -536,7 +463,6 @@ fn toolbar(
         .child(pin_chip)
         .children(stale_chip)
         .child(div().flex_1().min_w(px(8.)))
-        .children(dream_pill)
         .child(add_btn)
         .into_any_element()
 }
@@ -1705,486 +1631,6 @@ fn small_tag(label: &str, ink: Hsla, bg: Hsla) -> AnyElement {
         .into_any_element()
 }
 
-fn dream_log_panel(
-    dream: Option<&DreamState>,
-    folder: &str,
-    changes_open: &HashSet<String>,
-    this: &Entity<Workbench>,
-    cx: &mut Context<Workbench>,
-) -> Option<AnyElement> {
-    let dream = dream?;
-    let t = Tokens::get(cx).clone();
-    let running = dream.status == DreamStatus::Running;
-    let last = dream.runs.first();
-
-    let action = if running {
-        let (this, folder) = (this.clone(), folder.to_owned());
-        Button::new("home-dream-stop", t!("Stop"), Variant::Outline)
-            .icon(Icon::Stop)
-            .sized(22., 8., TEXT_2XS_H)
-            .on_click(move |_, _, cx| {
-                let folder = folder.clone();
-                this.update(cx, |bench, cx| stop_dream(bench, &folder, cx));
-            })
-            .into_any_element()
-    } else {
-        let (this, folder) = (this.clone(), folder.to_owned());
-        Button::new("home-dream-now", t!("Dream now"), Variant::Outline)
-            .icon(Icon::Moon)
-            .sized(22., 8., TEXT_2XS_H)
-            .on_click(move |_, _, cx| {
-                let folder = folder.clone();
-                this.update(cx, |bench, cx| start_dream(bench, &folder, cx));
-            })
-            .into_any_element()
-    };
-
-    let summary = if running {
-        if dream.total > 0 {
-            t!(
-                "Dreaming · checking {progress} of {total} entries",
-                progress = dream.progress,
-                total = dream.total
-            )
-        } else {
-            t!("Dreaming · checking notes against the code").to_owned()
-        }
-    } else if let Some(run) = last {
-        t!(
-            "Last dream {ago} · {summary}",
-            ago = when(run.ran_at),
-            summary = dream_summary(run)
-        )
-    } else {
-        t!("Not run yet.").to_owned()
-    };
-
-    let last_rows: Vec<AnyElement> = match last {
-        Some(run) if !run.changes.is_empty() => run
-            .changes
-            .iter()
-            .map(|change| {
-                dream_change_row(
-                    folder,
-                    &run.id,
-                    change,
-                    None,
-                    changes_open.contains(&change.id),
-                    this,
-                    cx,
-                )
-            })
-            .collect(),
-        Some(_) => vec![div()
-            .px(SPACE_3H)
-            .py(SPACE_1H)
-            .text_size(theme::ui_text(TEXT_XS))
-            .text_color(t.text_tertiary)
-            .child(t!("Nothing to tidy this time."))
-            .into_any_element()],
-        None => Vec::new(),
-    };
-
-    let earlier: Vec<AnyElement> = dream
-        .runs
-        .iter()
-        .skip(1)
-        .take(5)
-        .map(|run| {
-            div()
-                .flex()
-                .items_center()
-                .gap(SPACE_2)
-                .min_h(px(28.))
-                .px(SPACE_3H)
-                .text_size(theme::ui_text(TEXT_XS))
-                .text_color(t.text_tertiary)
-                .child(ui::icon(Icon::Moon, 11.).text_color(t.text_tertiary))
-                .child(div().flex_1().min_w_0().truncate().child(format!(
-                    "{} · {} · {}",
-                    when(run.ran_at),
-                    run.how,
-                    dream_summary(run)
-                )))
-                .into_any_element()
-        })
-        .collect();
-
-    let progress_bar = running.then(|| {
-        let share = if dream.total > 0 {
-            (dream.progress as f32 / dream.total as f32).clamp(0.08, 1.0)
-        } else {
-            0.35
-        };
-        div()
-            .h(px(1.))
-            .w(relative(share))
-            .bg(t.accent.opacity(0.75))
-    });
-
-    Some(
-        div()
-            .mt(SPACE_2H)
-            .rounded(theme::radius_3())
-            .bg(t.surface_overlay)
-            .border(theme::border())
-            .border_color(t.border)
-            .overflow_hidden()
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .px(SPACE_3H)
-                    .pt(SPACE_2H)
-                    .pb(SPACE_1)
-                    .flex()
-                    .items_center()
-                    .gap(SPACE_2)
-                    .child(ui::icon(Icon::Moon, 13.).text_color(t.text_tertiary))
-                    .child(
-                        div()
-                            .text_size(theme::ui_text(TEXT_SM))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(t.text_primary)
-                            .child(t!("Dreaming")),
-                    )
-                    .child(div().flex_1())
-                    .child(action),
-            )
-            .child(
-                div()
-                    .px(SPACE_3H)
-                    .pb(SPACE_2)
-                    .text_size(theme::ui_text(TEXT_XS))
-                    .text_color(t.text_tertiary)
-                    .child(summary),
-            )
-            .children(progress_bar)
-            .children(last_rows)
-            .when(!earlier.is_empty(), |panel| {
-                panel
-                    .child(div().px(SPACE_3H).pt(SPACE_2).child(section_head(
-                        t!("Earlier"),
-                        None,
-                        None,
-                        None,
-                        cx,
-                    )))
-                    .children(earlier)
-            })
-            .child(
-                div()
-                    .px(SPACE_3H)
-                    .py(SPACE_2)
-                    .border_t(theme::border())
-                    .border_color(t.line_soft)
-                    .text_size(theme::ui_text(TEXT_2XS_H))
-                    .text_color(t.text_tertiary)
-                    .child(t!(
-                        "A dream never changes your rules. Undo puts a change back at once."
-                    )),
-            )
-            .into_any_element(),
-    )
-}
-
-fn dream_change_row(
-    folder: &str,
-    run_id: &str,
-    change: &DreamChangeView,
-    run_ago: Option<String>,
-    open: bool,
-    this: &Entity<Workbench>,
-    cx: &mut Context<Workbench>,
-) -> AnyElement {
-    let t = Tokens::get(cx).clone();
-    let (kind_icon, kind_tint, lead) = match change.kind {
-        DreamChangeKind::Merge => (
-            Icon::Merge,
-            t.text_tertiary,
-            t!("Merged {n} into", n = change.before.len()),
-        ),
-        DreamChangeKind::Retire => (Icon::Stash, t.text_tertiary, t!("Retired").to_owned()),
-        DreamChangeKind::Pin => (Icon::Pin, t.text_tertiary, t!("Pinned").to_owned()),
-        DreamChangeKind::Contradiction => (Icon::Warning, t.warn, t!("Needs a look").to_owned()),
-    };
-    let primary_text = match change.kind {
-        DreamChangeKind::Merge => change
-            .after
-            .as_deref()
-            .or_else(|| change.before.first().map(|b| b.text.as_str()))
-            .unwrap_or_default(),
-        _ => change
-            .before
-            .first()
-            .map(|b| b.text.as_str())
-            .unwrap_or_default(),
-    };
-    let aside = if change.undone {
-        Some(t!("Undone").to_owned())
-    } else {
-        run_ago.or_else(|| change.short.clone())
-    };
-    let undoable = !matches!(change.kind, DreamChangeKind::Contradiction);
-
-    let undo_control = undoable.then(|| {
-        let (undo_this, undo_folder, undo_run, undo_change) = (
-            this.clone(),
-            folder.to_owned(),
-            run_id.to_owned(),
-            change.id.clone(),
-        );
-        let (kind, before_count, redo) = (change.kind, change.before.len(), change.undone);
-        let btn = if redo {
-            Button::new(
-                SharedString::from(format!("home-dream-redo-{}", change.id)),
-                t!("Redo"),
-                Variant::Ghost,
-            )
-            .sized(20., 7., TEXT_2XS_H)
-        } else {
-            Button::new(
-                SharedString::from(format!("home-dream-undo-{}", change.id)),
-                t!("Undo"),
-                Variant::Ghost,
-            )
-            .icon(Icon::Undo)
-            .sized(20., 7., TEXT_2XS_H)
-        };
-        div()
-            .flex_none()
-            .when(!redo, |wrap| {
-                wrap.opacity(0.).group_hover(DREAM_ROW, |s| s.opacity(1.))
-            })
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(btn.on_click(move |_, _, cx| {
-                cx.stop_propagation();
-                undo_this.update(cx, |bench, cx| {
-                    undo_or_redo_dream(
-                        bench,
-                        &undo_folder,
-                        &undo_run,
-                        &undo_change,
-                        redo,
-                        kind,
-                        before_count,
-                        cx,
-                    );
-                });
-            }))
-    });
-
-    let (toggle_this, toggle_folder, toggle_id) =
-        (this.clone(), folder.to_owned(), change.id.clone());
-    let header = div()
-        .id(SharedString::from(format!("home-dream-chg-{}", change.id)))
-        .group(DREAM_ROW)
-        .flex()
-        .items_center()
-        .gap(SPACE_2)
-        .min_h(px(30.))
-        .px(SPACE_3H)
-        .text_size(theme::ui_text(TEXT_XS))
-        .text_color(if change.undone {
-            t.text_tertiary
-        } else {
-            t.text_secondary
-        })
-        .cursor_pointer()
-        .hover(move |s| s.bg(t.surface_hover))
-        .clicks(move |_, _, cx| {
-            toggle_this.update(cx, |bench, cx| {
-                bench.toggle_dream_change(&toggle_folder, toggle_id.clone(), cx)
-            });
-        })
-        .child(motion::turn(
-            SharedString::from(format!("home-dream-chg-chev-{}", change.id)),
-            motion::fold_angle(open),
-            motion::DETAIL_FOLD,
-            ui::icon(Icon::Chevron, 10.).text_color(t.text_tertiary),
-        ))
-        .child(ui::icon(kind_icon, 12.).text_color(kind_tint))
-        .child(
-            div()
-                .flex_none()
-                .font_weight(FontWeight::MEDIUM)
-                .child(lead),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .text_color(if change.undone {
-                    t.text_tertiary
-                } else {
-                    t.text_primary
-                })
-                .when(change.undone, |el| el.line_through())
-                .child(primary_text.to_owned()),
-        )
-        .children(aside.map(|aside| {
-            div()
-                .flex_none()
-                .text_size(theme::ui_text(TEXT_2XS))
-                .text_color(t.text_tertiary)
-                .child(aside)
-        }))
-        .children(undo_control);
-
-    div()
-        .flex()
-        .flex_col()
-        .child(header)
-        .when(open, |wrap| wrap.child(dream_change_diff(change, &t)))
-        .into_any_element()
-}
-
-fn dream_change_diff(change: &DreamChangeView, t: &Tokens) -> AnyElement {
-    let diff_line = |bg: Hsla,
-                     mark: &'static str,
-                     mark_color: Hsla,
-                     text: String,
-                     text_color: Hsla,
-                     meta: Option<String>| {
-        div()
-            .flex()
-            .items_baseline()
-            .gap(SPACE_2)
-            .px(SPACE_2)
-            .py(SPACE_0)
-            .rounded(theme::radius_1())
-            .bg(bg)
-            .text_size(theme::ui_text(TEXT_XS))
-            .line_height(theme::ui_text(17.))
-            .child(
-                div()
-                    .flex_none()
-                    .w(px(8.))
-                    .font(theme::mono())
-                    .text_size(theme::ui_text(TEXT_2XS))
-                    .text_color(mark_color)
-                    .child(mark),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .whitespace_normal()
-                    .text_color(text_color)
-                    .child(text),
-            )
-            .children(meta.map(|meta| {
-                div()
-                    .flex_none()
-                    .pl(SPACE_2)
-                    .text_size(theme::ui_text(TEXT_2XS))
-                    .text_color(t.text_tertiary)
-                    .whitespace_nowrap()
-                    .child(meta)
-            }))
-    };
-
-    let (before_bg, before_mark, before_mark_color, before_text_color) = match change.kind {
-        DreamChangeKind::Pin | DreamChangeKind::Contradiction => (
-            t.surface_hover.opacity(0.6),
-            "·",
-            t.text_tertiary,
-            t.text_primary,
-        ),
-        DreamChangeKind::Merge | DreamChangeKind::Retire => {
-            (t.danger.opacity(0.06), "−", t.danger, t.text_secondary)
-        }
-    };
-
-    let before_lines = change.before.iter().map(|note| {
-        let meta = format!("{} · {}", note.who, said::day(note.at));
-        diff_line(
-            before_bg,
-            before_mark,
-            before_mark_color,
-            note.text.clone(),
-            before_text_color,
-            Some(meta),
-        )
-    });
-
-    let after_line = (change.kind == DreamChangeKind::Merge)
-        .then_some(change.after.as_ref())
-        .flatten()
-        .map(|after| {
-            diff_line(
-                t.live.opacity(0.06),
-                "+",
-                t.live,
-                after.clone(),
-                t.text_primary,
-                None,
-            )
-        });
-
-    let why = if change.undone {
-        Some(match change.kind {
-            DreamChangeKind::Merge => {
-                t!("Undone. The notes above are back as they were, and the merged one is gone.")
-                    .to_owned()
-            }
-            DreamChangeKind::Retire => t!("Undone. It is back in Knowledge.").to_owned(),
-            DreamChangeKind::Pin => t!("Undone. Agents find it by search again.").to_owned(),
-            DreamChangeKind::Contradiction => t!("Dismissed.").to_owned(),
-        })
-    } else {
-        change.why.clone()
-    };
-
-    div()
-        .flex()
-        .flex_col()
-        .gap(SPACE_0)
-        .pl(px(38.))
-        .pr(SPACE_3H)
-        .pt(SPACE_1)
-        .pb(SPACE_2)
-        .children(before_lines)
-        .children(after_line)
-        .children(why.map(|why| {
-            div()
-                .px(SPACE_2)
-                .pt(px(4.))
-                .text_size(theme::ui_text(TEXT_2XS_H))
-                .line_height(theme::ui_text(16.))
-                .text_color(t.text_tertiary)
-                .whitespace_normal()
-                .child(why)
-        }))
-        .into_any_element()
-}
-
-fn dream_summary(run: &DreamRunView) -> String {
-    let mut parts = Vec::new();
-    if run.counts.merged > 0 {
-        parts.push(t!("{n} merged", n = run.counts.merged));
-    }
-    if run.counts.retired > 0 {
-        parts.push(t!("{n} retired", n = run.counts.retired));
-    }
-    if run.counts.pinned > 0 {
-        parts.push(t!("{n} pinned", n = run.counts.pinned));
-    }
-    if run.counts.needs_check > 0 {
-        parts.push(t!("{n} needs check", n = run.counts.needs_check));
-    }
-    if parts.is_empty() {
-        if run.changes.is_empty() {
-            t!("nothing to tidy").to_owned()
-        } else {
-            t!("all undone").to_owned()
-        }
-    } else {
-        parts.join(" · ")
-    }
-}
-
 fn offer_box(
     entry: &Entry,
     offer: &MoveOffer,
@@ -2261,16 +1707,6 @@ fn offer_box(
         .into_any_element()
 }
 
-fn when(at: u64) -> String {
-    let minutes = crate::ui::time::now_ms().saturating_sub(at) / 60_000;
-    match minutes {
-        0 => t!("just now").to_owned(),
-        1..60 => t!("{minutes}m ago", minutes = minutes),
-        60..1440 => t!("{hours}h ago", hours = minutes / 60),
-        _ => said::day(at),
-    }
-}
-
 fn store_name(store: Store, project: &str, org: Option<&str>) -> String {
     match (store, org) {
         (Store::Personal, _) => t!("Yours").to_owned(),
@@ -2293,105 +1729,6 @@ fn write_agents_file(bench: &mut Workbench, folder: &str, cx: &mut Context<Workb
                 toast::success(t!("Written into AGENTS.md, uncommitted for you to review")),
                 cx,
             )
-        },
-        cx,
-    );
-}
-
-fn start_dream(bench: &mut Workbench, folder: &str, cx: &mut Context<Workbench>) {
-    let asked = bench
-        .target()
-        .request_typed::<call::DreamNow>(DreamNowParams {
-            project: folder.to_owned(),
-        });
-    let folder = folder.to_owned();
-    bench.report(
-        asked,
-        t!("Dream could not run"),
-        move |bench, state: DreamState, cx| {
-            let msg = match state.runs.first() {
-                Some(run)
-                    if run.counts.merged > 0
-                        || run.counts.retired > 0
-                        || run.counts.pinned > 0
-                        || run.counts.needs_check > 0 =>
-                {
-                    t!("Dream finished: {summary}.", summary = dream_summary(run))
-                }
-                _ => t!("Dream finished. Nothing new to tidy.").to_owned(),
-            };
-            bench.apply_dream_state(&folder, state, cx);
-            bench.notify(toast::success(msg), cx);
-        },
-        cx,
-    );
-}
-
-fn stop_dream(bench: &mut Workbench, folder: &str, cx: &mut Context<Workbench>) {
-    let asked = bench
-        .target()
-        .request_typed::<call::DreamStop>(MemoryParams {
-            project: folder.to_owned(),
-        });
-    let folder = folder.to_owned();
-    bench.report(
-        asked,
-        t!("Dream could not be stopped"),
-        move |bench, state: DreamState, cx| {
-            bench.apply_dream_state(&folder, state, cx);
-            bench.notify(toast::info(t!("Dream stopped. Nothing was changed.")), cx);
-        },
-        cx,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn undo_or_redo_dream(
-    bench: &mut Workbench,
-    folder: &str,
-    run_id: &str,
-    change_id: &str,
-    redo: bool,
-    kind: DreamChangeKind,
-    before_count: usize,
-    cx: &mut Context<Workbench>,
-) {
-    let asked = bench
-        .target()
-        .request_typed::<call::DreamUndo>(DreamChangeParams {
-            project: folder.to_owned(),
-            run_id: run_id.to_owned(),
-            change_id: change_id.to_owned(),
-            redo,
-        });
-    let folder = folder.to_owned();
-    let msg = if redo {
-        match kind {
-            DreamChangeKind::Merge => t!("Merged again.").to_owned(),
-            DreamChangeKind::Retire => t!("Retired again.").to_owned(),
-            DreamChangeKind::Pin => t!("Pinned again.").to_owned(),
-            DreamChangeKind::Contradiction => t!("Restored.").to_owned(),
-        }
-    } else {
-        match kind {
-            DreamChangeKind::Merge => {
-                t!("Merge undone. The {n} notes are back.", n = before_count)
-            }
-            DreamChangeKind::Retire => t!("Put back in Knowledge.").to_owned(),
-            DreamChangeKind::Pin => t!("Unpinned. Agents find it by search again.").to_owned(),
-            DreamChangeKind::Contradiction => t!("Dismissed.").to_owned(),
-        }
-    };
-    bench.report(
-        asked,
-        if redo {
-            t!("Could not redo change")
-        } else {
-            t!("Could not undo change")
-        },
-        move |bench, state: DreamState, cx| {
-            bench.apply_dream_state(&folder, state, cx);
-            bench.notify(toast::success(msg), cx);
         },
         cx,
     );

@@ -662,9 +662,6 @@ calls! { core, client, method, params;
     "promoteRules" = PromoteRules: Owner => memory::promote_all(&core, client.peer.clone(), params).await?,
     "keepSeededRules" = KeepSeededRules: Owner => memory::keep_seeded(&core, client.peer.clone(), params).await?,
     "seedRules" = SeedRules: Owner => memory::seed_again(&core, client.peer.clone(), params).await?,
-    "dreamNow" = DreamNow: Owner, counted => memory::dream_now(&core, params).await?,
-    "dreamStop" = DreamStop: Owner => memory::dream_stop(&core, params).await?,
-    "dreamUndo" = DreamUndo: Owner, counted => memory::dream_undo(&core, params).await?,
     "memoryCheckStale" = MemoryCheckStale: Owner => memory::check_stale(&core, client.peer.clone(), params).await?,
     "chatGoalUndo" = ChatGoalUndo: Full => {
         board::chat_goal::undo(&core, params.agent_id).await?

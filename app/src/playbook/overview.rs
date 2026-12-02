@@ -11,7 +11,7 @@ use sikemux_agents::harness::runs::RunStatus;
 use sikemux_calls::tasks::{RunView, Source, TaskView};
 use sikemux_corekit::tasks::config::ConfigLoad;
 use sikemux_view::calls::{CallState, PersonCall};
-use sikemux_view::playbook::{DreamStatus, Playbook};
+use sikemux_view::playbook::Playbook;
 use sikemux_wire::protocol::AgentStatus;
 
 use super::{section_head, PlaybookTab, Tab};
@@ -592,18 +592,6 @@ fn stat_strip(
             .filter(|e| e.stale)
             .count()
     });
-    let dream_meta = playbook
-        .and_then(|p| p.dreaming.as_ref())
-        .map(|d| {
-            if d.status == DreamStatus::Running {
-                t!("Dreaming…").to_owned()
-            } else if let Some(last) = d.runs.first() {
-                t!("Dreamed {ago}", ago = ui::time::ago(last.ran_at))
-            } else {
-                t!("Not dreamed yet").to_owned()
-            }
-        })
-        .unwrap_or_else(|| t!("Memory").to_owned());
     let folder_mem = folder.to_owned();
     let cell_memory = cell(
         "home-stat-memory",
@@ -616,7 +604,7 @@ fn stat_strip(
             t!("entries").to_owned()
         }),
         false,
-        dream_meta,
+        t!("Rules & notes").to_owned(),
         Rc::new(move |bench, cx| {
             bench.set_playbook_tab(&folder_mem, Tab::Memory, cx);
         }),

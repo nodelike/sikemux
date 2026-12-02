@@ -265,6 +265,81 @@ impl Meter {
     }
 }
 
+/// Clips `text` to at most `max_chars` without ever slicing mid-word.
+/// Prefers complete line boundaries and appends an explicit clipped-item count.
+pub(crate) fn clip_lines(text: &str, max_chars: usize, clipped_hint: &str) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    let total = lines.len();
+    let mut kept = String::new();
+    let mut kept_lines = 0usize;
+    let mut used = 0usize;
+    for (idx, line) in lines.iter().enumerate() {
+        let remaining = total.saturating_sub(idx + 1);
+        let footer_reserve = if remaining > 0 {
+            format!("\n- and {remaining} more lines clipped; {clipped_hint}")
+                .chars()
+                .count()
+        } else {
+            0
+        };
+        let sep = usize::from(kept_lines > 0);
+        let line_len = line.chars().count();
+        if used + sep + line_len + footer_reserve <= max_chars {
+            if kept_lines > 0 {
+                kept.push('\n');
+                used += 1;
+            }
+            kept.push_str(line);
+            used += line_len;
+            kept_lines += 1;
+        } else {
+            break;
+        }
+    }
+    if kept_lines == 0 {
+        let remaining = total.saturating_sub(1);
+        let footer = if remaining > 0 {
+            format!("\n- and {remaining} more lines clipped; {clipped_hint}")
+        } else {
+            format!(" ({clipped_hint})")
+        };
+        let budget = max_chars.saturating_sub(footer.chars().count() + 1);
+        let first = lines.first().copied().unwrap_or("");
+        let clipped_first = clip_words(first, budget);
+        return format!("{clipped_first}…{footer}");
+    }
+    let clipped = total.saturating_sub(kept_lines);
+    if clipped > 0 {
+        let noun = if clipped == 1 { "line" } else { "lines" };
+        kept.push_str(&format!(
+            "\n- and {clipped} more {noun} clipped; {clipped_hint}"
+        ));
+    }
+    kept
+}
+
+fn clip_words(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    let mut cut_byte = 0usize;
+    let mut last_space = None;
+    for (count, (byte_idx, ch)) in text.char_indices().enumerate() {
+        if count >= max_chars {
+            break;
+        }
+        cut_byte = byte_idx + ch.len_utf8();
+        if ch.is_whitespace() {
+            last_space = Some(byte_idx);
+        }
+    }
+    let end = last_space.filter(|&i| i > 0).unwrap_or(cut_byte);
+    text[..end].trim_end().to_owned()
+}
+
 /// What a compaction must keep: active rules, what is still open, and the person's own words as
 /// the core's record holds them.
 pub fn keep_list(core: &Core, chat: &Chat) -> String {
@@ -275,7 +350,7 @@ pub fn keep_list(core: &Core, chat: &Chat) -> String {
                     was longer: only its start is here, so keep that start and say it was cut."
         .to_owned();
     if let Some(rules) = (core.chat_above().memory_after_compaction)(core, chat.agent_id()) {
-        let kept: String = rules.chars().take(RULES_SHARE).collect();
+        let kept = clip_lines(&rules, RULES_SHARE, "use memory_list for the rest");
         text.push_str("\n\n");
         text.push_str(&kept);
     }
@@ -333,7 +408,11 @@ pub fn after_compaction_text(
     if text.is_empty() {
         return None;
     }
-    Some(text.join("\n\n").chars().take(HOOK_CHARS).collect())
+    Some(clip_lines(
+        &text.join("\n\n"),
+        HOOK_CHARS,
+        "use memory_list for the rest",
+    ))
 }
 
 /// What a Claude session's native `SessionStart:compact` hook hands back after compaction.
