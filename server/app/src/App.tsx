@@ -1,4 +1,11 @@
-import { HandleSSOCallback, useAuth, useClerk, useSignIn } from "@clerk/react";
+import {
+  HandleSSOCallback,
+  useAuth,
+  useClerk,
+  useSignIn,
+  useSignUp,
+} from "@clerk/react";
+import { explain, ssoNext } from "@shared/account/account";
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 
 import { Account } from "./Account.tsx";
@@ -18,12 +25,13 @@ import {
   HOST,
   isPagePath,
   isSharePath,
+  noteSignInProblem,
   PAY,
   takeReturn,
   usePath,
 } from "./navigation.ts";
-import { SignIn } from "./SignIn.tsx";
-import { Hero, Toasts } from "./ui.tsx";
+import { SignIn, UNSUPPORTED_SIGN_IN } from "./SignIn.tsx";
+import { Hero, Toasts, Txt } from "./ui.tsx";
 import "./app.css";
 
 /** The deleted page's address, carrying when the account is deleted for good so it survives signing out. */
@@ -118,7 +126,7 @@ export function App() {
             deletesAt={deleted?.deletesAt ?? deletesAtOf(location.search)}
           />
         ) : path === "/sso-callback" ? (
-          <SsoCallback done={afterSignIn} />
+          <SsoCallback done={afterSignIn} ready={isLoaded} />
         ) : signedIn && path !== SIGNED_IN && !fold.open ? (
           fold.screen
         ) : path === PAY ? (
@@ -158,12 +166,83 @@ export function App() {
 }
 
 /** A new account may first ask the person to prove they're human, in the widget Clerk draws inside the callback. */
-function SsoCallback({ done }: { done: () => void }) {
-  const { signIn } = useSignIn();
+function SsoCallback({ done, ready }: { done: () => void; ready: boolean }) {
+  const { signIn, errors: signInErrors } = useSignIn();
+  const { signUp, errors: signUpErrors } = useSignUp();
+  const [handoff, setHandoff] = useState<"signIn" | "signUp">();
+  const [resume, setResume] = useState<{
+    purpose: "verify" | "trust";
+    email: string;
+  }>();
+  const started = useRef(false);
+
+  const back = () => {
+    void signIn.reset();
+    void signUp.reset();
+    done();
+  };
+
+  const fail = useEffectEvent((message: string) => {
+    noteSignInProblem(message);
+    back();
+  });
+
+  const advance = useEffectEvent(async (kind: "signIn" | "signUp") => {
+    const next = ssoNext(
+      kind,
+      { signIn, signUp, signInErrors, signUpErrors },
+      UNSUPPORTED_SIGN_IN,
+    );
+    if (next.kind === "fail") return fail(next.message);
+    if (next.send) {
+      const answer =
+        next.purpose === "verify"
+          ? await signUp.verifications.sendEmailCode()
+          : await signIn.mfa.sendEmailCode();
+      if (answer.error) return fail(explain(answer.error));
+    }
+    setResume({ purpose: next.purpose, email: next.email });
+  });
+
+  useEffect(() => {
+    if (!handoff || started.current) return;
+    started.current = true;
+    void advance(handoff);
+  }, [handoff]);
+
+  const reloaded =
+    !resume &&
+    ready &&
+    !handoff &&
+    !signIn.isTransferable &&
+    !signUp.isTransferable &&
+    !signIn.existingSession &&
+    !signUp.existingSession &&
+    signIn.status !== "complete" &&
+    signIn.status !== "needs_first_factor" &&
+    signIn.status !== "needs_second_factor" &&
+    signUp.status === "missing_requirements" &&
+    signUp.missingFields.length === 0 &&
+    signUp.unverifiedFields.length === 1 &&
+    signUp.unverifiedFields[0] === "email_address" &&
+    signUp.verifications.emailAddress.strategy === "email_code" &&
+    signUp.verifications.emailAddress.status === "unverified"
+      ? { purpose: "verify" as const, email: signUp.emailAddress ?? "" }
+      : undefined;
+
+  const active = resume ?? reloaded;
+  if (active) {
+    return <SignIn ready={ready} resume={{ ...active, done, back }} />;
+  }
+
   return (
     <Hero
       title={
-        signIn.isTransferable ? "Creating your account…" : "Signing you in…"
+        handoff
+          ? "Sending a code…"
+          : signIn.isTransferable
+            ? "Creating your account…"
+            : "Signing you in…"
       }
       mark={brandMark}
       scene="sign"
@@ -172,13 +251,11 @@ function SsoCallback({ done }: { done: () => void }) {
       <div className="do">
         <HandleSSOCallback
           navigateToApp={done}
-          navigateToSignIn={done}
-          navigateToSignUp={done}
+          navigateToSignIn={() => setHandoff("signIn")}
+          navigateToSignUp={() => setHandoff("signUp")}
         />
         <div>
-          <a className="txt" href="/">
-            Back to sign in
-          </a>
+          <Txt onClick={back}>Back to sign in</Txt>
         </div>
       </div>
     </Hero>

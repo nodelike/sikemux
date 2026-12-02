@@ -52,6 +52,18 @@ export function orgRoute(path: string): { id: string; page: OrgPage } | null {
 
 export const RETURN_KEY = "sikemux.returnTo";
 export const SIGNED_UP_FOR_KEY = "sikemux.signedUpFor";
+const SIGN_IN_PROBLEM_KEY = "sikemux.signInProblem";
+
+export function noteSignInProblem(message: string) {
+  sessionStorage.setItem(SIGN_IN_PROBLEM_KEY, message);
+}
+
+export function takeSignInProblem(): string | undefined {
+  const message = sessionStorage.getItem(SIGN_IN_PROBLEM_KEY);
+  if (message === null) return undefined;
+  sessionStorage.removeItem(SIGN_IN_PROBLEM_KEY);
+  return message;
+}
 
 /** Clerk's own host, which the publishable key carries base64-encoded with a trailing `$`. */
 const CLERK_HOST = atob(config.clerkPublishableKey.split("_")[2] ?? "").replace(

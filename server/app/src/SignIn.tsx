@@ -28,6 +28,7 @@ import {
   JOIN,
   noteSignUpReason,
   rememberReturn,
+  takeSignInProblem,
 } from "./navigation.ts";
 import { Btn, Problem, Txt } from "./ui.tsx";
 
@@ -107,6 +108,11 @@ const CODE_DETAIL: Record<CodePurpose, string> = {
   reset: "so you can choose a new password",
 };
 
+export const UNSUPPORTED_SIGN_IN = {
+  signIn: "This account needs a sign-in step this page does not do yet.",
+  signUp: "The account needs more than this page asks for; try again.",
+};
+
 /** On a shared chat's or page's page or an invite a finished sign-in stays there, where what was shared or the invite then opens, instead of going to the account pages. */
 function staying() {
   return isSharePath(location.pathname) ||
@@ -121,10 +127,17 @@ export function SignIn({
   ready,
   intro,
   notice,
+  resume,
 }: {
   ready: boolean;
   intro?: { title: string; lede: ReactNode };
   notice?: ReactNode;
+  resume?: {
+    purpose: "verify" | "trust";
+    email: string;
+    done: () => void;
+    back: () => void;
+  };
 }) {
   const clerk = useClerk();
   const { signIn } = useSignIn();
@@ -139,13 +152,17 @@ export function SignIn({
     : PROVIDERS.filter((provider) =>
         DEFAULT_PROVIDERS.includes(provider.strategy),
       );
-  const [step, setStep] = useState<SignInStep>({ kind: "email" });
+  const [step, setStep] = useState<SignInStep>(() =>
+    resume ? { kind: "code", purpose: resume.purpose } : { kind: "email" },
+  );
   useEffect(() => noteSignUpReason(), []);
-  const [email, setEmail] = useState("");
+  const [email, setEmail] = useState(() => resume?.email ?? "");
   const [password, setPassword] = useState("");
   const [code, setCode] = useState("");
   const [busy, setBusy] = useState<Action>();
-  const [problem, setProblem] = useState<string>();
+  const [problem, setProblem] = useState<string | undefined>(() =>
+    resume ? undefined : takeSignInProblem(),
+  );
   const [resent, setResent] = useState(false);
   const queued = useRef<{ action: Action; work: () => Promise<void> }>(null);
   const [inviteToken] = useState(() =>
@@ -182,7 +199,9 @@ export function SignIn({
 
   /** A sign-in left from an earlier visit, such as an abandoned provider page, would make the provider buttons do nothing. */
   const dropStale = useEffectEvent(() => {
+    if (resume) return;
     if (signIn.id) void signIn.reset();
+    if (signUp.id) void signUp.reset();
   });
   useEffect(() => {
     if (ready) dropStale();
@@ -199,11 +218,9 @@ export function SignIn({
     signIn,
     signUp,
     go,
-    finalize: staying,
-    unsupported: {
-      signIn: "This account needs a sign-in step this page does not do yet.",
-      signUp: "The account needs more than this page asks for; try again.",
-    },
+    finalize: resume ? () => ({ navigate: () => undefined }) : staying,
+    done: resume?.done,
+    unsupported: UNSUPPORTED_SIGN_IN,
   });
 
   const withProvider = (strategy: Provider) =>
@@ -260,6 +277,8 @@ export function SignIn({
 
   const back = () => {
     void signIn.reset();
+    void signUp.reset();
+    if (resume) return resume.back();
     go({ kind: "email" });
   };
 
@@ -296,9 +315,13 @@ export function SignIn({
         "One account for every device you use with Sikemux. Sign in on each, and they find each other.")
       )
     ) : step.kind === "code" ? (
-      <>
-        Sikemux sent a code to <b>{email}</b>, {CODE_DETAIL[step.purpose]}.
-      </>
+      email ? (
+        <>
+          Sikemux sent a code to <b>{email}</b>, {CODE_DETAIL[step.purpose]}.
+        </>
+      ) : (
+        <>Sikemux sent a code to your email, {CODE_DETAIL[step.purpose]}.</>
+      )
     ) : step.kind === "create" ? (
       <>
         A new account for <b>{email}</b>. At least 15 characters.
