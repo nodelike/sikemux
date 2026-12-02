@@ -29,18 +29,34 @@ pub fn library(data_dir: &Path) -> PathBuf {
     data_dir.join(LIBRARY)
 }
 
+pub const CHIEF_SKILL: &str = "sikemux-chief";
+pub const WORKFLOWS_SKILL: &str = "sikemux-workflows";
+
 /// The skills Sikemux ships, by name, which it puts in the library as they are.
 const BUILT_IN: &[(&str, &str)] = &[(
     "project-setup",
     include_str!("../skills/project-setup/SKILL.md"),
 )];
 
+/// Editable default skills seeded into the library once if missing, never overwritten on restart.
+const DEFAULT_EDITABLE: &[(&str, &str)] = &[
+    (
+        CHIEF_SKILL,
+        include_str!("../skills/sikemux-chief/SKILL.md"),
+    ),
+    (
+        WORKFLOWS_SKILL,
+        include_str!("../skills/sikemux-workflows/SKILL.md"),
+    ),
+];
+
 /// Whether `name` is a skill Sikemux ships, which every host keeps as its own build has it.
 pub fn is_built_in(name: &str) -> bool {
     BUILT_IN.iter().any(|(shipped, _)| *shipped == name)
 }
 
-/// Puts the skills Sikemux ships in the library, replacing an older copy of one.
+/// Puts the skills Sikemux ships in the library, replacing an older copy of built-in skills and
+/// seeding editable default skills only when missing.
 pub fn place_built_in(data_dir: &Path) -> std::io::Result<()> {
     let library = ready_library(data_dir)?;
     for (name, text) in BUILT_IN {
@@ -51,7 +67,32 @@ pub fn place_built_in(data_dir: &Path) -> std::io::Result<()> {
         fs::create_dir_all(library.join(name))?;
         fs::write(file, text)?;
     }
+    for (name, text) in DEFAULT_EDITABLE {
+        let dir = library.join(name);
+        let file = dir.join(SKILL_FILE);
+        if file.exists() {
+            continue;
+        }
+        fs::create_dir_all(&dir)?;
+        fs::write(file, text)?;
+    }
     Ok(())
+}
+
+/// Reads an editable default skill's body from `data_dir` if present, falling back to the shipped default.
+pub fn default_skill_body(data_dir: Option<&Path>, name: &str) -> Option<String> {
+    if let Some(dir) = data_dir {
+        if let Some((_, text)) = read_instructions(dir, name) {
+            if !text.is_empty() {
+                return Some(text);
+            }
+        }
+    }
+    DEFAULT_EDITABLE
+        .iter()
+        .find(|(shipped, _)| *shipped == name)
+        .map(|(_, text)| body(text).trim().to_owned())
+        .filter(|text| !text.is_empty())
 }
 
 /// The library, made if it is missing, so an agent is never pointed at a folder that is not there.

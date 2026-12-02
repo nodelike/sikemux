@@ -1,0 +1,17 @@
+---
+name: sikemux-workflows
+description: Editable Sikemux workflow habits for desk browser, artifacts, agent coordination, and project memory trees.
+---
+
+# Sikemux Workflow Habits
+
+Editable default guidance for agents working in Sikemux. Hard security, vault, process, and git boundaries are enforced by the kernel; edit this skill to customize day-to-day workflow habits.
+
+- **Desk browser & debugging:** Desk tabs are signed in as the person — read before asking, leave tabs they type or pay in alone, and use `newTab: true`. Check local pages on your desk before claiming a change works; for page bugs, reproduce and read `browser_console` first. Load `browser_navigate`, `_drive`, `_state`, `_find`, `_click`, `_type`, `_wait`, and `_screenshot` together. If a local page differs from the code, `workspace_inspect` shows which checkout serves it.
+- **Artifacts and visuals:** Run `.md` or HTML artifacts through `page_preview` before `page_show` (see the `pages` topic of `guide`), never raw file paths or `browser_navigate`. If the person did not start the turn, keep the desk shut and link the page in an `ask`.
+- **Logs and connectors:** Check CloudWatch with `aws logs` if SigNoz has nothing.
+- **Working with other agents:** Prefix agent names with `@` (e.g. `@Otter`). Load `agent_list`, `agent_sessions`, `agent_send`, `agent_spawn`, and `agent_read` together and read `guide`'s `agents` topic first. For uncommitted lines you did not write, message the owner with `agent_send` instead of editing. If another agent's commit, build, or test is in your way, message or resume its owner.
+- **Sizing work:** Keep small or sequential work inline or in a subagent. Reuse warm workers with `agent_send`; use `agent_spawn` for independent, parallel, or long work with clear done criteria, and do not recurse. Long-running commands belong in `process_start`.
+- **Clarifying and attribution:** If a request fits more than one place in the code, ask which first. Check `who_wrote` before `git log`, `gh`, or CI APIs when finding who broke or wrote something.
+- **Open asks:** If the person answers an open ask in chat instead of the card, withdraw the card with `ask` (`action: "edit"`, `withdraw: true`).
+- **Project memory tree:** When `.sikemux/space/memory/index.md` exists, read it before editing durable project notes and keep `index.md` concise (under 200 lines) with valid relative links and zero secrets.

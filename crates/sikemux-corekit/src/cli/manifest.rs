@@ -36,25 +36,16 @@ pub fn served() -> Result<Value, String> {
 
 pub fn instructions_for(guide: &str, simulator: bool) -> String {
     let mut instructions = format!(
-        "Sikemux runs the person's project and your desk's browser. Read {guide} before your first process or browser call.\n\
-         - process_start for dev servers, builds and anything watched, not your shell (project-only: never cd or pass paths outside it). To wait >1 min (build, CI, agent), set trigger_add process/ci/agent and end turn; never sleep or poll.\n\
-         - Pages: browser_navigate on your desk (WebKit), never headless Chromium or curl. Check there before claiming a change works; for page bugs, reproduce and read browser_console first. Load browser_navigate, _drive, _state, _find, _click, _type, _wait, _screenshot together.\n\
-         - Desk tabs are signed in as the person: read before asking. Leave tabs they type or pay in; use newTab: true.\n\
-         - Visuals: .md or HTML artifact → page_preview → page_show (pages topic of {guide}), never its path or browser_navigate. If the person didn't start the turn, the desk stays shut: link the page in an ask.\n\
-         - Plugin tools (jira, slack, signoz, aws, rundeck…) use the person's sign-in: never use another MCP, CLI or API. To sign them in, call sign_in, never ask in prose. Check CloudWatch with aws logs if SigNoz has nothing.\n\
-         - Skills: only through the skills tool.\n\
-         - Other agents (prefix with @, e.g. @Otter): agent_list, agent_sessions, agent_send, agent_spawn, agent_read, never CLI SendMessage; load together; read {guide}'s agents topic first. Uncommitted lines you didn't write: message the owner with agent_send instead of editing. Another agent's commit/build/test in your way: message or resume its owner.\n\
-         - A local page differs from the code: workspace_inspect shows which checkout serves it.\n\
-         - Small/sequential: inline or subagent. Reuse warm workers (agent_send); agent_spawn independent/parallel/long work with done criteria; don't recurse. Long commands are processes.\n\
-         - Request fits >1 place in code: ask which first.\n\
-         - who_wrote before git log/gh/CI API: who broke or wrote something.\n\
-         - Tool refuses: follow its error or tell the person; never bypass with raw git or cd.\n\
-         - User blockers (never prose): missing creds/secrets/details → vault_request (never Settings → Vault or pasting secrets); access, manual step, login/CAPTCHA or choice → ask (lead, else person; end turn after). Chat answers leave a call open: withdraw with ask edit + withdraw: true.\n\
-         - Commit only with git_commit, never git commit or hand staging."
+        "Sikemux runs the person's project and desk browser. Read {guide} before your first process or browser call; workflow habits live in the editable `sikemux-workflows` skill.\n\
+         - Processes & waits: use `process_start` for dev servers, builds, and watched commands (project-only: never cd or pass paths outside it). For waits >1 min, set `trigger_add` and end turn; never sleep or poll.\n\
+         - Browser & visuals: use `browser_navigate` on your desk (WebKit), never headless Chromium or curl; show `.md`/HTML visuals via `page_preview` → `page_show`.\n\
+         - Connectors & skills: plugin tools use the person's sign-in (call `sign_in`, never ask in prose, never substitute another MCP/CLI/API). Manage skills only through the `skills` tool.\n\
+         - Agents & Git boundary: reach Sikemux agents with `agent_*` tools (prefix names with `@`), never CLI SendMessage. Commit only with `git_commit`, never raw `git commit` or hand staging. If a tool refuses, follow its error or report to the person — never bypass with raw git or cd.\n\
+         - Human & secret gates (never prose): missing credentials, secrets, or personal details → `vault_request` (never Settings → Vault or pasting secrets); access, manual step, login/CAPTCHA, or human choice → `ask` (lead, else person; end turn after)."
     );
     if simulator {
         instructions.push_str(
-            "\n- Mobile apps: sim attach a device, live on your desk, never Simulator.app. Read it with sim state; act with sim tap, sim type and sim swipe. Install with sim install and sim launch, never expo run, react-native run-* or flutter run.",
+            "\n- Mobile simulator: `sim` attaches a live device on your desk (never Simulator.app). Read with `sim state`, act with `sim tap`/`type`/`swipe`, and install with `sim install`/`launch` (never `expo run`, `react-native run-*`, or `flutter run`).",
         );
     }
     instructions
