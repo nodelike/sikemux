@@ -163,6 +163,46 @@ impl AgentBrowser {
     }
 }
 
+pub(crate) const STAGED_UPLOAD_TTL: Duration = Duration::from_secs(5 * 60);
+const MAX_RETAINED_STAGED_UPLOADS_PER_TAB: usize = 32;
+
+pub(crate) fn remove_staged_file(path: &Path) {
+    let _ = std::fs::remove_file(path);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::remove_dir(parent);
+    }
+}
+
+pub(crate) struct StagedFilesGuard(pub(crate) Vec<PathBuf>);
+
+impl StagedFilesGuard {
+    pub(crate) fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn push(&mut self, path: PathBuf) {
+        self.0.push(path);
+    }
+}
+
+impl Drop for StagedFilesGuard {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            remove_staged_file(path);
+        }
+    }
+}
+
+pub(crate) struct RetainedStagedUpload {
+    pub(crate) id: u64,
+    pub(crate) load_seq: u64,
+    _files: StagedFilesGuard,
+}
+
 /// What the engine has told about one tab, which goes when the tab closes.
 #[derive(Default)]
 pub(crate) struct TabFacts {
@@ -176,6 +216,9 @@ pub(crate) struct TabFacts {
     pub(crate) stall: Option<TabStall>,
     /// Incremented whenever a top-level provisional navigation starts in this tab.
     pub(crate) nav_seq: u64,
+    pub(crate) load_seq: u64,
+    pub(crate) next_staged_upload: u64,
+    pub(crate) staged_uploads: Vec<RetainedStagedUpload>,
     /// Sensitive strings blind-filled from Vault into this tab; scrubbed from all agent readbacks.
     pub(crate) blind_secrets: Vec<String>,
 }
@@ -946,6 +989,13 @@ impl BrowserManager {
             .map_or(0, |facts| facts.nav_seq)
     }
 
+    pub(crate) fn load_seq(&self, tab_id: &str) -> u64 {
+        self.tabs
+            .locked()
+            .get(tab_id)
+            .map_or(0, |facts| facts.load_seq)
+    }
+
     /// Where a file a page in `tab_id` saves waits, or None to refuse it.
     pub(crate) fn download_started(
         &self,
@@ -1149,6 +1199,115 @@ impl BrowserManager {
         }
     }
 
+    pub(crate) fn retain_staged_upload(
+        &self,
+        agent_id: &str,
+        tab_id: &str,
+        files: StagedFilesGuard,
+        load_seq: u64,
+    ) {
+        self.retain_staged_upload_for(agent_id, tab_id, files, load_seq, STAGED_UPLOAD_TTL);
+    }
+
+    // WebKit opens chosen files lazily when page JS or a form reads them, so staged Vault
+    // files stay on disk until the tab navigates away, closes, or the TTL expires.
+    pub(crate) fn retain_staged_upload_for(
+        &self,
+        agent_id: &str,
+        tab_id: &str,
+        files: StagedFilesGuard,
+        load_seq: u64,
+        ttl: Duration,
+    ) {
+        if files.is_empty() {
+            return;
+        }
+        let tab_alive = self
+            .agents
+            .locked()
+            .get(agent_id)
+            .is_some_and(|agent| agent.strip.pages.contains_key(tab_id));
+        if !tab_alive {
+            return;
+        }
+        let (batch_id, evicted) = {
+            let mut tabs = self.tabs.locked();
+            let facts = tabs.entry(tab_id.to_owned()).or_default();
+            let id = facts.next_staged_upload.wrapping_add(1);
+            facts.next_staged_upload = id;
+            facts.staged_uploads.push(RetainedStagedUpload {
+                id,
+                load_seq,
+                _files: files,
+            });
+            let mut evicted = Vec::new();
+            while facts.staged_uploads.len() > MAX_RETAINED_STAGED_UPLOADS_PER_TAB {
+                evicted.push(facts.staged_uploads.remove(0));
+            }
+            (id, evicted)
+        };
+        drop(evicted);
+        let weak = self.me.clone();
+        let tab_id = tab_id.to_owned();
+        crate::try_spawn(async move {
+            tokio::time::sleep(ttl).await;
+            let Some(manager) = weak.upgrade() else {
+                return;
+            };
+            manager.release_staged_upload(&tab_id, batch_id);
+        });
+    }
+
+    pub(crate) fn release_staged_upload(&self, tab_id: &str, batch_id: u64) {
+        let removed = {
+            let mut tabs = self.tabs.locked();
+            let Some(facts) = tabs.get_mut(tab_id) else {
+                return;
+            };
+            facts
+                .staged_uploads
+                .iter()
+                .position(|batch| batch.id == batch_id)
+                .map(|index| facts.staged_uploads.remove(index))
+        };
+        drop(removed);
+    }
+
+    pub(crate) fn note_tab_load(&self, tab_id: &str, started: bool) {
+        let expired = {
+            let mut tabs = self.tabs.locked();
+            let facts = tabs.entry(tab_id.to_owned()).or_default();
+            if started {
+                facts.load_seq = facts.load_seq.wrapping_add(1);
+                Vec::new()
+            } else {
+                let current_seq = facts.load_seq;
+                let mut kept = Vec::with_capacity(facts.staged_uploads.len());
+                let mut expired = Vec::new();
+                for batch in facts.staged_uploads.drain(..) {
+                    if batch.load_seq == current_seq {
+                        kept.push(batch);
+                    } else {
+                        expired.push(batch);
+                    }
+                }
+                facts.staged_uploads = kept;
+                expired
+            }
+        };
+        drop(expired);
+    }
+
+    pub(crate) fn clear_staged_uploads(&self, tab_id: &str) {
+        let cleared = {
+            let mut tabs = self.tabs.locked();
+            tabs.get_mut(tab_id)
+                .map(|facts| std::mem::take(&mut facts.staged_uploads))
+                .unwrap_or_default()
+        };
+        drop(cleared);
+    }
+
     /// The tab's top-level loads, oldest first; with `since_current`, only
     /// the one that produced the page on screen and any tried after it.
     pub fn documents(&self, tab_id: &str, since_current: bool) -> Vec<documents::DocumentLoad> {
@@ -1314,7 +1473,7 @@ impl BrowserManager {
             (former, next)
         };
         self.takeover_pins.locked().remove(tab_id);
-        let view = {
+        let (view, removed_facts) = {
             let mut agents = self.agents.locked();
             let agent = agents
                 .get_mut(agent_id)
@@ -1343,7 +1502,7 @@ impl BrowserManager {
             agent.zooms.remove(tab_id);
             agent.all_widths.remove(tab_id);
             agent.scroll_y.remove(tab_id);
-            self.tabs.locked().remove(tab_id);
+            let removed_facts = self.tabs.locked().remove(tab_id);
             if agent.strip.order.is_empty() && agent.active_projected.is_none() {
                 agents.remove(agent_id);
             }
@@ -1360,8 +1519,9 @@ impl BrowserManager {
                     }
                 }
             }
-            view
+            (view, removed_facts)
         };
+        drop(removed_facts);
         if let Some(view) = view {
             view.close();
         }
@@ -1438,17 +1598,27 @@ impl BrowserManager {
                 }
             }
         }
-        let views: Vec<Tab> = {
+        let (views, removed_facts): (Vec<Tab>, Vec<TabFacts>) = {
             let mut tabs = self.tabs.locked();
-            views
+            let mut removed_facts = Vec::with_capacity(tab_ids.len());
+            for tab_id in &tab_ids {
+                if let Some(facts) = tabs.remove(tab_id) {
+                    removed_facts.push(facts);
+                }
+            }
+            let views = views
                 .into_iter()
                 .map(|(tab_id, view)| {
                     crate::person::release_person_lock(&tab_id);
-                    tabs.remove(&tab_id);
+                    if let Some(facts) = tabs.remove(&tab_id) {
+                        removed_facts.push(facts);
+                    }
                     view
                 })
-                .collect()
+                .collect();
+            (views, removed_facts)
         };
+        drop(removed_facts);
         if !views.is_empty() {
             eprintln!(
                 "Sikemux closed {} browser tab(s) with agent {agent_id}",
@@ -3213,5 +3383,111 @@ mod tests {
             *closed_events.locked(),
             vec![(worker.to_owned(), "tab-other".to_owned())]
         );
+    }
+
+    #[tokio::test]
+    async fn staged_uploads_survive_same_load_and_clean_up_on_navigation_close_and_ttl() {
+        struct TestHost;
+        impl Host for TestHost {
+            fn window(&self) -> Result<ParentView, String> {
+                Err("headless".into())
+            }
+            fn state_dir(&self) -> Option<PathBuf> {
+                None
+            }
+            fn cache_dir(&self) -> Option<PathBuf> {
+                None
+            }
+            fn videos_dir(&self) -> Option<PathBuf> {
+                None
+            }
+            fn tabs_changed(&self) {}
+            fn downloaded(&self, _: &BrowserDownload) {}
+            fn acting(&self, _: &str) {}
+            fn shortcut(&self, _: BrowserShortcut) {}
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let make_staged = |nonce: &str, name: &str| {
+            let folder = dir.path().join(nonce);
+            std::fs::create_dir_all(&folder).unwrap();
+            let file = folder.join(name);
+            std::fs::write(&file, b"secret-doc").unwrap();
+            (folder, file)
+        };
+
+        let manager = BrowserManager::new(Arc::new(TestHost));
+        let agent_id = "agent-upload";
+        let tab_nav = "tab-nav";
+        let tab_close = "tab-close";
+        let tab_ttl = "tab-ttl";
+        {
+            let mut agents = manager.agents.locked();
+            let agent = agents.entry(agent_id.to_owned()).or_default();
+            for tab in [tab_nav, tab_close, tab_ttl] {
+                agent
+                    .strip
+                    .insert(tab.into(), page("https://kyc.test/form"));
+            }
+        }
+
+        // 1. Same-document load completion does not drop staged files; a new navigation does.
+        manager.note_tab_load(tab_nav, true);
+        let load_seq = manager.load_seq(tab_nav);
+        let (dir_pan, file_pan) = make_staged("nonce-pan", "pan.pdf");
+        let (dir_pass, file_pass) = make_staged("nonce-pass", "passport.pdf");
+        manager.retain_staged_upload(
+            agent_id,
+            tab_nav,
+            StagedFilesGuard(vec![file_pan.clone()]),
+            load_seq,
+        );
+        manager.retain_staged_upload(
+            agent_id,
+            tab_nav,
+            StagedFilesGuard(vec![file_pass.clone()]),
+            load_seq,
+        );
+        manager.note_tab_load(tab_nav, false);
+        assert!(file_pan.is_file());
+        assert!(file_pass.is_file());
+
+        // Provisional start of next navigation keeps files alive while a form POST could stream.
+        manager.note_tab_load(tab_nav, true);
+        assert!(file_pan.is_file());
+        assert!(file_pass.is_file());
+
+        // Completion of the next document removes both files and their nonce dirs.
+        manager.note_tab_load(tab_nav, false);
+        assert!(!file_pan.exists() && !dir_pan.exists());
+        assert!(!file_pass.exists() && !dir_pass.exists());
+
+        // 2. Closing a tab immediately cleans up its retained staged files.
+        let (dir_close, file_close) = make_staged("nonce-close", "id.pdf");
+        manager.retain_staged_upload(
+            agent_id,
+            tab_close,
+            StagedFilesGuard(vec![file_close.clone()]),
+            manager.load_seq(tab_close),
+        );
+        assert!(file_close.is_file());
+        manager.close_tab(agent_id, tab_close).unwrap();
+        assert!(!file_close.exists() && !dir_close.exists());
+
+        // 3. Bounded TTL cleans up retained staged files even if the tab stays open.
+        let (dir_ttl, file_ttl) = make_staged("nonce-ttl", "ttl.pdf");
+        manager.retain_staged_upload_for(
+            agent_id,
+            tab_ttl,
+            StagedFilesGuard(vec![file_ttl.clone()]),
+            manager.load_seq(tab_ttl),
+            Duration::from_millis(40),
+        );
+        assert!(file_ttl.is_file());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while file_ttl.exists() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(!file_ttl.exists() && !dir_ttl.exists());
     }
 }

@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
@@ -22,6 +23,7 @@ const ENTRIES_FILE: &str = "entries.enc";
 const AUDIT_FILE: &str = "audit.json";
 const DOCS_DIR: &str = "docs";
 const STAGING_DIR: &str = "staging";
+const STALE_STAGING_MAX_AGE: Duration = Duration::from_secs(10 * 60);
 const ENTRIES_AAD: &str = "sikemux-agent-vault-entries|v1";
 const MAX_AUDIT_ENTRIES: usize = 500;
 pub(crate) const MAX_DOCUMENT_BYTES: usize = 25 * 1024 * 1024;
@@ -150,6 +152,7 @@ impl VaultStore {
                 }
             }
         }
+        sweep_stale_staging(&root.join(STAGING_DIR), STALE_STAGING_MAX_AGE);
         self.loaded = true;
         Ok(())
     }
@@ -260,6 +263,7 @@ impl VaultStore {
             .as_ref()
             .map(|root| root.join(STAGING_DIR))
             .unwrap_or_else(|| std::env::temp_dir().join("sikemux-agent-vault-staging"));
+        sweep_stale_staging(&stage_base, STALE_STAGING_MAX_AGE);
         let nonce_dir = stage_base.join(uuid::Uuid::new_v4().simple().to_string());
         std::fs::create_dir_all(&nonce_dir).map_err(|error| {
             format!("could not create private document staging folder: {error}")
@@ -933,5 +937,36 @@ fn default_subtitle(
             user.or_else(|| Some(format!("{} fields · sealed", fields.len())))
         }
         VaultCategory::Details => Some(format!("{} fields", fields.len())),
+    }
+}
+
+pub(crate) fn sweep_stale_staging(stage_base: &Path, max_age: Duration) {
+    let Ok(entries) = std::fs::read_dir(stage_base) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        let is_stale = metadata
+            .modified()
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age >= max_age);
+        if !is_stale {
+            continue;
+        }
+        let path = entry.path();
+        if file_type.is_dir() {
+            let _ = std::fs::remove_dir_all(path);
+        } else {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }

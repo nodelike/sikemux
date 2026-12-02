@@ -506,18 +506,7 @@ pub type ResolveProfile =
         String,
     ) -> Pin<Box<dyn Future<Output = Result<ResolvedAgentProfile, String>>>>;
 
-struct StagedFilesGuard(Vec<PathBuf>);
-
-impl Drop for StagedFilesGuard {
-    fn drop(&mut self) {
-        for path in &self.0 {
-            let _ = std::fs::remove_file(path);
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::remove_dir(parent);
-            }
-        }
-    }
-}
+use crate::manager::{remove_staged_file, StagedFilesGuard};
 
 pub fn is_vault_ref(raw: &str) -> bool {
     raw.trim().starts_with("vault:")
@@ -1092,7 +1081,7 @@ async fn run(
                 .unwrap_or_default();
             let mut paths = Vec::with_capacity(raw_paths.len());
             let mut names = Vec::with_capacity(raw_paths.len());
-            let mut staged_guard = StagedFilesGuard(Vec::new());
+            let mut staged_guard = StagedFilesGuard::new();
             let mut had_vault = false;
             for item in raw_paths {
                 let raw = item.as_str().ok_or("paths must be strings")?;
@@ -1112,7 +1101,7 @@ async fn run(
                     else {
                         return Err(format!("{raw} is not a Vault document"));
                     };
-                    staged_guard.0.push(staged_path.clone());
+                    staged_guard.push(staged_path.clone());
                     paths.push(staged_path);
                     names.push(display_name);
                     had_vault = true;
@@ -1147,6 +1136,7 @@ async fn run(
                 ),
                 None => target(&view, params, "index", "x", "y").await?,
             };
+            let upload_load_seq = manager.load_seq(&tab_id);
             call(&view, "uploadLanded", &[json!(true)]).await?;
             manager.offer_upload(&tab_id, paths);
             show_pointer(&view, x, y, true).await;
@@ -1177,12 +1167,12 @@ async fn run(
             if !landed {
                 return Err("a file chooser took the files, but no file input on the page changed, so the page did not get them; pass the selector or number of the button or drop zone that opens its chooser instead".into());
             }
+            manager.retain_staged_upload(agent_id, &tab_id, staged_guard, upload_load_seq);
             put(&mut result, "uploaded", json!(names));
             if had_vault {
                 put(&mut result, "blindUploaded", json!(true));
             }
             settle(manager, agent_id, &tab_id, &view).await;
-            drop(staged_guard);
             merge(
                 result,
                 report(manager, agent_id, &tab_id, params, false).await?,
@@ -1259,7 +1249,7 @@ async fn run(
                         sensitive,
                     } => (value, masked_label, redaction_tokens, sensitive),
                     VaultResolved::File { staged_path, .. } => {
-                        let _ = std::fs::remove_file(staged_path);
+                        remove_staged_file(&staged_path);
                         return Err(format!(
                             "{raw_text} is a Vault document; use browser_upload or vault_fill on a file input"
                         ));
@@ -1526,7 +1516,7 @@ async fn run(
                         } = resolved
                         else {
                             if let VaultResolved::File { staged_path, .. } = resolved {
-                                let _ = std::fs::remove_file(staged_path);
+                                remove_staged_file(&staged_path);
                             }
                             return Err(format!(
                                 "{vref} is not a Vault secrets entry; pass vault:<id> for a Secrets entry or username/password with vault:<id>.<field>"
@@ -1555,7 +1545,7 @@ async fn run(
                                 } = resolved
                                 else {
                                     if let VaultResolved::File { staged_path, .. } = resolved {
-                                        let _ = std::fs::remove_file(staged_path);
+                                        remove_staged_file(&staged_path);
                                     }
                                     return Err(format!(
                                         "{raw} must resolve to a single Vault field (vault:<id>.username), or pass text: \"vault:<id>\""
@@ -1588,7 +1578,7 @@ async fn run(
                                 } = resolved
                                 else {
                                     if let VaultResolved::File { staged_path, .. } = resolved {
-                                        let _ = std::fs::remove_file(staged_path);
+                                        remove_staged_file(&staged_path);
                                     }
                                     return Err(format!(
                                         "{raw} must resolve to a single Vault field (vault:<id>.password), or pass text: \"vault:<id>\""
@@ -2195,7 +2185,7 @@ pub(super) async fn select_option(
                 sensitive,
             } => (value, masked_label, redaction_tokens, sensitive),
             VaultResolved::File { staged_path, .. } => {
-                let _ = std::fs::remove_file(staged_path);
+                remove_staged_file(&staged_path);
                 return Err(format!(
                         "{raw_str} is a Vault document; use browser_upload or vault_fill on a file input"
                     ));

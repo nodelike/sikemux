@@ -1833,3 +1833,24 @@ async fn document_entry_text_fields_blind_fill_and_bare_ref_uploads() {
     assert!(!msg.contains("Kishore"));
     assert!(!msg.contains("Z9876543"));
 }
+
+#[test]
+fn sweep_stale_staging_removes_expired_dirs_and_keeps_fresh_ones() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let staging = dir.path().join("staging");
+    let stale_dir = staging.join("stale-nonce");
+    let fresh_dir = staging.join("fresh-nonce");
+    std::fs::create_dir_all(&stale_dir).expect("create stale dir");
+    std::fs::create_dir_all(&fresh_dir).expect("create fresh dir");
+    std::fs::write(stale_dir.join("old.pdf"), b"old").expect("write old");
+    std::fs::write(fresh_dir.join("new.pdf"), b"new").expect("write new");
+
+    // Zero max-age sweeps existing entries; large max-age keeps fresh entries intact.
+    super::store::sweep_stale_staging(&staging, std::time::Duration::from_secs(600));
+    assert!(stale_dir.exists());
+    assert!(fresh_dir.exists());
+
+    super::store::sweep_stale_staging(&staging, std::time::Duration::ZERO);
+    assert!(!stale_dir.exists());
+    assert!(!fresh_dir.exists());
+}

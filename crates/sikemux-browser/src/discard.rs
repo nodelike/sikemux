@@ -191,9 +191,16 @@ impl BrowserManager {
             }
             view
         };
-        if let Some(facts) = self.tabs.locked().get_mut(tab_id) {
-            facts.stall = None;
-        }
+        let cleared_uploads = self
+            .tabs
+            .locked()
+            .get_mut(tab_id)
+            .map(|facts| {
+                facts.stall = None;
+                std::mem::take(&mut facts.staged_uploads)
+            })
+            .unwrap_or_default();
+        drop(cleared_uploads);
         view.close();
         self.announce();
     }
@@ -277,9 +284,16 @@ impl BrowserManager {
             }
             view
         };
-        if let Some(facts) = self.tabs.locked().get_mut(tab_id) {
-            facts.stall = None;
-        }
+        let cleared_uploads = self
+            .tabs
+            .locked()
+            .get_mut(tab_id)
+            .map(|facts| {
+                facts.stall = None;
+                std::mem::take(&mut facts.staged_uploads)
+            })
+            .unwrap_or_default();
+        drop(cleared_uploads);
         view.close();
         self.announce();
     }

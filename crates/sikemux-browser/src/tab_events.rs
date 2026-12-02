@@ -107,6 +107,7 @@ impl TabEvents for TabListener {
         let Some(manager) = self.manager.upgrade() else {
             return;
         };
+        manager.note_tab_load(&self.tab_id, started);
         let (view, focus_lent) = manager
             .agents
             .locked()
@@ -274,6 +275,7 @@ impl TabEvents for TabListener {
             .or_default()
             .stall = stall;
         if stall == Some(TabStall::Crashed) {
+            manager.clear_staged_uploads(&self.tab_id);
             self.note(|page| page.loading = false);
         }
     }
