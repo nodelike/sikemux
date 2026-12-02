@@ -19,8 +19,8 @@ use crate::agents::rows::AgentRow;
 use crate::calls::list::{self as asks_list, AsksList};
 use crate::icons::Icon;
 use crate::theme::{
-    self, Tokens, SPACE_1, SPACE_1H, SPACE_2, SPACE_2H, TEXT_2XS, TEXT_2XS_H, TEXT_SM, TEXT_XS,
-    TEXT_XS_H,
+    self, Tokens, SPACE_1, SPACE_1H, SPACE_2, SPACE_2H, SPACE_4, TEXT_2XS, TEXT_2XS_H, TEXT_SM,
+    TEXT_XS, TEXT_XS_H,
 };
 use crate::ui::{self, Button, Clicks, IconButton, Variant};
 use crate::workbench::Workbench;
@@ -181,8 +181,6 @@ pub(super) fn page(
                 .into_any_element(),
         );
         sections.push(stat_strip(
-            &all_active,
-            &all_snoozed,
             &all_agents,
             playbook,
             settings.wide_stats(),
@@ -422,10 +420,7 @@ pub(super) fn page(
     sections
 }
 
-#[allow(clippy::too_many_arguments)]
 fn stat_strip(
-    active_asks: &[PersonCall],
-    snoozed_asks: &[PersonCall],
     agents: &[AgentRow],
     playbook: Option<&Playbook>,
     wide: bool,
@@ -434,39 +429,30 @@ fn stat_strip(
     cx: &App,
 ) -> AnyElement {
     let t = Tokens::get(cx).clone();
-    let fill = if crate::see_through::clear(cx) {
-        t.surface_hover.opacity(0.45)
-    } else {
-        t.surface_composer
-    };
 
-    type TileAction = Rc<dyn Fn(&mut Workbench, &mut Context<Workbench>)>;
-    let tile = |id: &'static str,
+    type CellAction = Rc<dyn Fn(&mut Workbench, &mut Context<Workbench>)>;
+    let cell = |id: &'static str,
                 label: &str,
-                icon: Icon,
+                badge: Option<String>,
                 value: String,
                 unit: Option<String>,
                 live_dot: bool,
-                micro: Option<AnyElement>,
                 meta: String,
-                flag: Option<String>,
-                on_click: TileAction| {
+                on_click: CellAction| {
         let this = this.clone();
-        let hover_bg = t.surface_raised;
-        let hover_border = t.border_strong;
+        let hover_bg = t.surface_hover;
         BaseButton::new(id)
-            .flex_1()
-            .min_w_0()
-            .h(px(84.))
-            .px(px(14.))
-            .py(px(11.))
+            .when(wide, |btn| btn.flex_1().min_w_0())
+            .when(!wide, |btn| btn.w_full())
+            .px(px(16.))
+            .pt(px(14.))
+            .pb(px(15.))
             .flex()
             .flex_col()
-            .rounded(theme::radius_3())
-            .bg(fill)
-            .border(theme::border())
-            .border_color(t.border)
-            .hover(move |s| s.bg(hover_bg).border_color(hover_border))
+            .items_start()
+            .justify_start()
+            .line_height(theme::ui_text(17.))
+            .hover(move |s| s.bg(hover_bg))
             .on_click(move |_, _, cx| {
                 let on_click = on_click.clone();
                 this.update(cx, move |bench, cx| on_click(bench, cx));
@@ -478,21 +464,31 @@ fn stat_strip(
                     .items_center()
                     .justify_between()
                     .gap(SPACE_2)
-                    .h(px(14.))
-                    .child(ui::caps(label, cx))
-                    .child(ui::icon(icon, 13.).text_color(t.icon_quiet)),
+                    .child(ui::caps(label, cx).line_height(theme::ui_text(15.)))
+                    .children(badge.map(|text| {
+                        div()
+                            .flex_none()
+                            .text_size(theme::ui_text(TEXT_2XS))
+                            .line_height(theme::ui_text(15.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .font_features(theme::tabular())
+                            .text_color(t.warn)
+                            .whitespace_nowrap()
+                            .child(text)
+                    })),
             )
             .child(
                 div()
-                    .mt(px(5.))
+                    .mt(SPACE_2)
+                    .w_full()
                     .flex()
-                    .items_baseline()
+                    .items_end()
                     .gap(SPACE_1H)
                     .whitespace_nowrap()
                     .child(
                         div()
-                            .text_size(theme::ui_text(24.))
-                            .line_height(theme::ui_text(28.))
+                            .text_size(theme::ui_text(22.))
+                            .line_height(theme::ui_text(24.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .font_features(theme::tabular())
                             .text_color(t.text_primary)
@@ -500,11 +496,14 @@ fn stat_strip(
                     )
                     .children(unit.map(|u| {
                         div()
+                            .pb(px(1.))
                             .flex()
                             .items_center()
                             .gap(px(5.))
                             .text_size(theme::ui_text(TEXT_XS))
+                            .line_height(theme::ui_text(16.))
                             .text_color(t.text_tertiary)
+                            .whitespace_nowrap()
                             .when(live_dot, |row| {
                                 row.child(div().size(px(6.)).rounded_full().bg(t.live))
                             })
@@ -513,71 +512,18 @@ fn stat_strip(
             )
             .child(
                 div()
-                    .mt_auto()
+                    .mt(SPACE_2)
                     .w_full()
-                    .h(px(14.))
-                    .flex()
-                    .items_center()
-                    .gap(px(7.))
-                    .text_size(theme::ui_text(TEXT_2XS_H))
+                    .min_w_0()
+                    .text_size(theme::ui_text(TEXT_XS))
+                    .line_height(theme::ui_text(17.))
                     .font_features(theme::tabular())
                     .text_color(t.text_tertiary)
                     .whitespace_nowrap()
-                    .children(micro)
-                    .child(div().flex_1().min_w_0().truncate().child(meta))
-                    .children(flag.map(|f| div().flex_none().text_color(t.warn).child(f))),
+                    .child(meta),
             )
             .into_any_element()
     };
-
-    let oldest_meta = if let Some(oldest) = active_asks.iter().min_by_key(|c| c.raised_at) {
-        t!("Oldest {age}", age = ui::time::ago(oldest.raised_at))
-    } else if !snoozed_asks.is_empty() {
-        t!("{n} snoozed", n = snoozed_asks.len())
-    } else {
-        t!("All answered").to_owned()
-    };
-    let asks_pips = (!active_asks.is_empty() || !snoozed_asks.is_empty()).then(|| {
-        div()
-            .flex()
-            .flex_none()
-            .gap(px(3.))
-            .children(
-                (0..active_asks.len().min(5))
-                    .map(|_| div().w(px(12.)).h(px(3.)).rounded(px(2.)).bg(t.warn)),
-            )
-            .children((0..snoozed_asks.len().min(3)).map(|_| {
-                div()
-                    .w(px(12.))
-                    .h(px(3.))
-                    .rounded(px(2.))
-                    .bg(t.border_strong)
-            }))
-            .into_any_element()
-    });
-    let first_ask = active_asks
-        .first()
-        .map(|c| (c.id.clone(), c.desk().to_owned()));
-    let tile_asks = tile(
-        "home-stat-asks",
-        t!("Needs you"),
-        Icon::Inbox,
-        active_asks.len().to_string(),
-        Some(if active_asks.len() == 1 {
-            t!("ask").to_owned()
-        } else {
-            t!("asks").to_owned()
-        }),
-        false,
-        asks_pips,
-        oldest_meta,
-        None,
-        Rc::new(move |bench, cx| {
-            if let Some((id, desk)) = &first_ask {
-                bench.open_in_asks(id, desk, cx);
-            }
-        }),
-    );
 
     let working: Vec<&AgentRow> = agents
         .iter()
@@ -599,16 +545,14 @@ fn stat_strip(
         .copied()
         .or_else(|| agents.first())
         .map(|a| a.id.clone());
-    let tile_agents = tile(
+    let cell_agents = cell(
         "home-stat-agents",
         t!("Agents"),
-        Icon::Agent,
+        None,
         working.len().to_string(),
         Some(t!("working").to_owned()),
         !working.is_empty(),
-        None,
         agents_meta,
-        None,
         Rc::new(move |bench, cx| {
             if let Some(id) = &first_agent {
                 bench.open_agent(id, cx);
@@ -622,52 +566,19 @@ fn stat_strip(
         .iter()
         .filter(|d| d.retired.is_none() && d.learned.agent.is_none())
         .count();
-    let agents_decisions = standing_decisions.saturating_sub(yours_decisions);
-    let dec_split = (standing_decisions > 0).then(|| {
-        let total = standing_decisions as f32;
-        let you_w = (44. * (yours_decisions as f32 / total)).clamp(3., 41.);
-        let ag_w = (44. - you_w - 2.).max(0.);
-        div()
-            .flex()
-            .flex_none()
-            .gap(px(2.))
-            .w(px(44.))
-            .h(px(3.))
-            .when(yours_decisions > 0, |row| {
-                row.child(
-                    div()
-                        .w(px(you_w))
-                        .h_full()
-                        .rounded(px(2.))
-                        .bg(t.text_secondary),
-                )
-            })
-            .when(agents_decisions > 0, |row| {
-                row.child(
-                    div()
-                        .w(px(ag_w))
-                        .h_full()
-                        .rounded(px(2.))
-                        .bg(t.border_strong),
-                )
-            })
-            .into_any_element()
-    });
     let folder_dec = folder.to_owned();
-    let tile_decisions = tile(
+    let cell_decisions = cell(
         "home-stat-decisions",
         t!("Decisions"),
-        Icon::Clock,
+        None,
         standing_decisions.to_string(),
         None,
         false,
-        dec_split,
         if standing_decisions == 0 {
             t!("None yet").to_owned()
         } else {
             t!("{n} yours", n = yours_decisions)
         },
-        None,
         Rc::new(move |bench, cx| {
             bench.set_playbook_tab(&folder_dec, Tab::Decisions, cx);
         }),
@@ -694,10 +605,10 @@ fn stat_strip(
         })
         .unwrap_or_else(|| t!("Memory").to_owned());
     let folder_mem = folder.to_owned();
-    let tile_memory = tile(
+    let cell_memory = cell(
         "home-stat-memory",
         t!("Memory"),
-        Icon::Book,
+        (mem_stale > 0).then(|| t!("{n} stale", n = mem_stale)),
         mem_entries.to_string(),
         Some(if mem_entries == 1 {
             t!("entry").to_owned()
@@ -705,46 +616,35 @@ fn stat_strip(
             t!("entries").to_owned()
         }),
         false,
-        None,
         dream_meta,
-        (mem_stale > 0).then(|| t!("{n} stale", n = mem_stale)),
         Rc::new(move |bench, cx| {
             bench.set_playbook_tab(&folder_mem, Tab::Memory, cx);
         }),
     );
 
-    if wide {
-        div()
-            .mt(px(16.))
-            .flex()
-            .gap(SPACE_2H)
-            .child(tile_asks)
-            .child(tile_agents)
-            .child(tile_decisions)
-            .child(tile_memory)
-            .into_any_element()
-    } else {
-        div()
-            .mt(px(16.))
-            .flex()
-            .flex_col()
-            .gap(SPACE_2H)
-            .child(
-                div()
-                    .flex()
-                    .gap(SPACE_2H)
-                    .child(tile_asks)
-                    .child(tile_agents),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap(SPACE_2H)
-                    .child(tile_decisions)
-                    .child(tile_memory),
-            )
-            .into_any_element()
-    }
+    let divider = || {
+        if wide {
+            div().w(theme::border()).flex_none().bg(t.border)
+        } else {
+            div().h(theme::border()).w_full().flex_none().bg(t.border)
+        }
+    };
+
+    div()
+        .mt(SPACE_4)
+        .w_full()
+        .flex()
+        .when(!wide, |bar| bar.flex_col())
+        .rounded(theme::radius_3())
+        .border(theme::border())
+        .border_color(t.border)
+        .overflow_hidden()
+        .child(cell_agents)
+        .child(divider())
+        .child(cell_decisions)
+        .child(divider())
+        .child(cell_memory)
+        .into_any_element()
 }
 
 fn agent_row(

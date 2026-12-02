@@ -54,7 +54,7 @@ const COLUMN_WIDTH: f32 = 768.;
 const WIDE_SETTINGS_WIDTH: f32 = 860.;
 const PAD_X: f32 = 32.;
 const GUTTER_BREAKPOINT: f32 = 780.;
-const STATS_BREAKPOINT: f32 = 640.;
+const STATS_BREAKPOINT: f32 = 540.;
 const ROWS_BREAKPOINT: f32 = 500.;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
