@@ -424,27 +424,10 @@ struct HomeSidebarOverlay<Content: View>: View {
                 content
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .allowsHitTesting(!open)
-
-                if gestureEnabled && !open {
-                    Color.clear
-                        .frame(width: HomeSidebarMetrics.edgeWidth)
-                        .frame(maxHeight: .infinity)
-                        .contentShape(Rectangle())
-                        .highPriorityGesture(
-                            DragGesture(minimumDistance: 10)
-                                .onChanged { value in
-                                    guard value.translation.width > 0 || dragging else { return }
-                                    dragging = true
-                                    dragDelta = max(0, value.translation.width)
-                                }
-                                .onEnded { value in
-                                    let predicted = value.predictedEndTranslation.width
-                                    let shouldOpen =
-                                        predicted > drawerWidth * 0.4 || value.translation.width > drawerWidth * 0.35
-                                    settle(shouldOpen: shouldOpen)
-                                }
-                        )
-                }
+                    .simultaneousGesture(
+                        openEdgeDragGesture(drawerWidth: drawerWidth),
+                        including: gestureEnabled && !open ? .gesture : .none
+                    )
 
                 if visible {
                     Color.black
@@ -465,6 +448,28 @@ struct HomeSidebarOverlay<Content: View>: View {
             }
             .animation(dragging || still ? nil : HomeSidebarMetrics.glide, value: open)
         }
+    }
+
+    private func openEdgeDragGesture(drawerWidth: CGFloat) -> some Gesture {
+        DragGesture(minimumDistance: 16, coordinateSpace: .local)
+            .onChanged { value in
+                guard gestureEnabled, !open else { return }
+                if !dragging {
+                    guard value.startLocation.x <= HomeSidebarMetrics.edgeWidth,
+                        value.translation.width > 12,
+                        value.translation.width > abs(value.translation.height) * 1.2
+                    else { return }
+                    dragging = true
+                }
+                dragDelta = max(0, value.translation.width)
+            }
+            .onEnded { value in
+                guard dragging else { return }
+                let predicted = value.predictedEndTranslation.width
+                let shouldOpen =
+                    predicted > drawerWidth * 0.4 || value.translation.width > drawerWidth * 0.35
+                settle(shouldOpen: shouldOpen)
+            }
     }
 
     private func closeDragGesture(drawerWidth: CGFloat) -> some Gesture {

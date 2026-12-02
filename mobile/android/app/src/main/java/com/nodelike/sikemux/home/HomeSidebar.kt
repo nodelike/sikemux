@@ -8,8 +8,11 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.Orientation
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.awaitHorizontalTouchSlopOrCancellation
 import androidx.compose.foundation.gestures.draggable
+import androidx.compose.foundation.gestures.horizontalDrag
 import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
@@ -35,6 +38,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
@@ -112,19 +116,25 @@ internal fun HomeSidebarOverlay(
     BoxWithConstraints(modifier = modifier.fillMaxSize()) {
         val drawerWidthDp = (maxWidth * DRAWER_WIDTH_FRACTION).coerceAtMost(DRAWER_MAX_WIDTH)
         val drawerWidthPx = with(density) { drawerWidthDp.toPx() }.coerceAtLeast(1f)
+        val edgeHitPx = with(density) { DRAWER_EDGE_HIT_WIDTH.toPx() }
 
-        content()
-
-        if (gestureEnabled && !open) {
-            SidebarEdgeDragZone(
-                drawerWidthPx = drawerWidthPx,
-                reduced = reduced,
-                onDragDelta = { delta ->
-                    scope.launch { progress.snapTo((progress.value + delta / drawerWidthPx).coerceIn(0f, 1f)) }
-                },
-                onDragEnd = { velocity -> settle(velocity, false) },
-                modifier = Modifier.align(Alignment.CenterStart).zIndex(5f),
-            )
+        Box(
+            modifier =
+                Modifier
+                    .fillMaxSize()
+                    .sidebarEdgeDrag(
+                        enabled = gestureEnabled && !open,
+                        edgeHitPx = edgeHitPx,
+                        drawerWidthPx = drawerWidthPx,
+                        onDragDelta = { delta ->
+                            scope.launch {
+                                progress.snapTo((progress.value + delta / drawerWidthPx).coerceIn(0f, 1f))
+                            }
+                        },
+                        onDragEnd = { velocity -> settle(velocity, false) },
+                    ),
+        ) {
+            content()
         }
 
         val currentProgress = progress.value
@@ -272,33 +282,43 @@ private fun shouldOpenAfterDrag(
         else -> progress > DRAWER_SNAP_THRESHOLD
     }
 
-@Composable
-private fun SidebarEdgeDragZone(
+private fun Modifier.sidebarEdgeDrag(
+    enabled: Boolean,
+    edgeHitPx: Float,
     drawerWidthPx: Float,
-    reduced: Boolean,
     onDragDelta: (Float) -> Unit,
     onDragEnd: (Float) -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    Box(
-        modifier =
-            modifier
-                .fillMaxHeight()
-                .width(DRAWER_EDGE_HIT_WIDTH)
-                .pointerInput(drawerWidthPx, reduced) {
-                    var lastVelocity = 0f
-                    detectHorizontalDragGestures(
-                        onDragEnd = { onDragEnd(lastVelocity) },
-                        onDragCancel = { onDragEnd(0f) },
-                        onHorizontalDrag = { change, dragAmount ->
+): Modifier =
+    if (!enabled) {
+        this
+    } else {
+        pointerInput(edgeHitPx, drawerWidthPx) {
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false)
+                if (down.position.x > edgeHitPx) return@awaitEachGesture
+                var lastVelocity = 0f
+                var opened = false
+                val drag =
+                    awaitHorizontalTouchSlopOrCancellation(down.id) { change, over ->
+                        if (over > 0f) {
+                            opened = true
                             change.consume()
-                            lastVelocity = dragAmount * VELOCITY_SCALE
-                            onDragDelta(dragAmount)
-                        },
-                    )
-                },
-    )
-}
+                            lastVelocity = over * VELOCITY_SCALE
+                            onDragDelta(over)
+                        }
+                    }
+                if (drag != null && opened) {
+                    horizontalDrag(drag.id) { change ->
+                        val delta = change.positionChange().x
+                        change.consume()
+                        lastVelocity = delta * VELOCITY_SCALE
+                        onDragDelta(delta)
+                    }
+                    onDragEnd(lastVelocity)
+                }
+            }
+        }
+    }
 
 @Composable
 private fun SidebarScrim(
