@@ -1166,33 +1166,6 @@ pub(crate) fn command_words(words: &[String]) -> Unwrapped<'_> {
     }
 }
 
-/// The folder an `env -C` among the words that start `words`' command moves it to.
-pub(crate) fn env_folder(words: &[String]) -> Option<&str> {
-    let command = match command_words(words) {
-        Unwrapped::Command { prefix_len, .. }
-        | Unwrapped::UnknownWrapperFlag { prefix_len, .. } => prefix_len,
-        Unwrapped::None => words.len(),
-    };
-    let starting = words.get(..command)?;
-    let env = starting.iter().position(|word| base_name(word) == "env")?;
-    let mut options = starting.get(env + 1..)?.iter();
-    let mut folder = None;
-    while let Some(option) = options.next() {
-        match option.as_str() {
-            "-C" | "--chdir" => folder = options.next().map(String::as_str),
-            option => {
-                if let Some(to) = option
-                    .strip_prefix("--chdir=")
-                    .or_else(|| option.strip_prefix("-C").filter(|rest| !rest.is_empty()))
-                {
-                    folder = Some(to);
-                }
-            }
-        }
-    }
-    folder
-}
-
 pub(crate) fn base_name(word: &str) -> &str {
     word.rsplit('/').next().unwrap_or(word)
 }

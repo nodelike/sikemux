@@ -1119,12 +1119,6 @@ impl super::part::Part for PersonCalls {
     }
 }
 
-/// What the agent of the gate's call `id` tried to run.
-pub fn attempt_of(core: &Core, id: &str) -> Option<Attempt> {
-    let book = core.person_calls().book.locked();
-    kept(&book, id)?.attempt.as_deref().cloned()
-}
-
 /// Every call `project` has had, as its file keeps them, newest first, or `None` when its file
 /// could not be read. Reads the disk, so it blocks.
 pub fn history(core: &Core, project: &str) -> Option<Vec<PersonCall>> {

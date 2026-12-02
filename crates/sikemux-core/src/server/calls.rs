@@ -618,12 +618,6 @@ calls! { core, client, method, params;
         signs_if(&core, client, board::raises_spend_ceiling(&core, &params), "Let agents spend more on this project before you hear of it.").await?;
         board::person_settings(&core, params).await?
     },
-    "boardAnswerProposal" = BoardAnswerProposal: Full => {
-        board::person_answer_proposal(&core, params).await?
-    },
-    "boardForgetInherited" = BoardForgetInherited: Full => {
-        board::person_forget_inherited(&core, params).await?
-    },
     "goalSummary" = GoalSummary: Full => {
         goal_summary::read(&core, params).await?
     },

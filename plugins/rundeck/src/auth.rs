@@ -393,9 +393,6 @@ pub async fn set_lists(data_dir: &Path, lists: ListChanges) -> RundeckResult<()>
         if let Some(names) = lists.branch_options {
             settings.branch_options = tidy(names, config::default_branch_options);
         }
-        if let Some(names) = lists.prod_envs {
-            settings.prod_envs = tidy(names, config::default_prod_envs);
-        }
     })
     .await
 }

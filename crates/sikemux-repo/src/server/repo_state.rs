@@ -54,10 +54,6 @@ impl RepoParts for Core {
         &self.kept::<RepoFields>().person_calls
     }
 
-    fn places(&self) -> &places::store::Store {
-        &self.kept::<RepoFields>().places
-    }
-
     fn landing(&self) -> &landing::Histories {
         &self.kept::<RepoFields>().landing
     }

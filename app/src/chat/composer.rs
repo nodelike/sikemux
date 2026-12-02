@@ -1003,12 +1003,8 @@ fn mode_chip(modes: Modes, settable: bool, agent: &str, room: Room, cx: &App) ->
         (first.value != picker.current).then(|| chosen(picker, ""))
     });
     let about = match mode {
-        PermissionMode::Bypass if trust_all => t!(
-            "YOLO mode on — {agent} runs without approvals.",
-            agent = agent
-        ),
         PermissionMode::Bypass => t!(
-            "YOLO mode on — local tools run free, production places still ask.",
+            "YOLO mode on — {agent} runs without approvals.",
             agent = agent
         ),
         PermissionMode::Auto => t!(

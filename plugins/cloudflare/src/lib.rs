@@ -122,18 +122,4 @@ mod tests {
             Err(error) if error.category == sikemux_plugin_api::FailureCategory::BadParams
         ));
     }
-
-    #[tokio::test]
-    async fn resolve_zone_returns_normalized_domain_without_network() -> Result<(), PluginError> {
-        let plugin = plugin();
-        let resolved = plugin
-            .call(
-                &scratch("resolve-domain"),
-                "resolveZone",
-                json!({ "zone": "Sikemux.COM." }),
-            )
-            .await?;
-        assert_eq!(resolved["name"].as_str(), Some("sikemux.com"));
-        Ok(())
-    }
 }

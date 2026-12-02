@@ -202,10 +202,6 @@ pub(super) async fn after_restart(core: &Arc<Core>, left: AfterStart) {
             "Sikemux restarted before the person's yes to \"{}\" was used, so it lapsed. Try it again when you need it; that asks them again.",
         ),
         (
-            unused,
-            "Sikemux restarted. The person's yes to \"{}\" no longer stands, and Sikemux doesn't know whether what it allowed ran before that. Check what happened before you run it again; running it again asks them again if its place still asks.",
-        ),
-        (
             left.interrupted,
             "Sikemux restarted while your action ran after the person's yes to \"{}\", so it may have run. Check what happened before you try it again.",
         ),

@@ -883,15 +883,4 @@ mod tests {
         kept.sort();
         assert_eq!(left, kept);
     }
-
-    #[test]
-    fn shim_fails_closed_without_cli_endpoint() {
-        let ship = crate::ship::Ship {
-            kind: sikemux_view::inbox::ShipKind::Deploy,
-            what: "vercel --prod".to_owned(),
-            target: Some(crate::ship::Target::Vercel { production: true }),
-        };
-        let result = asked_at(None, &ship, Path::new("/nowhere"), true);
-        assert!(matches!(result, Asked::Held(said) if said.contains(vars::CLI_ENDPOINT)));
-    }
 }

@@ -943,12 +943,6 @@ pub(crate) fn withdraw_dialogs(core: &Core, agent_id: &str, only: Option<&str>) 
     }
 }
 
-/// Whether question `id` asks for a change to production, which only its call answers.
-pub(crate) fn asks_production(core: &Core, id: &str) -> bool {
-    (core.harness().questions.state.locked().open.iter())
-        .any(|question| question.id == id && question.production_call())
-}
-
 /// Takes a question asked with a CLI's own tool, such as Claude's
 /// AskUserQuestion or Codex's request_user_input, into the same questions,
 /// and says what the agent is told in place of an answer.

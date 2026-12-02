@@ -2053,21 +2053,6 @@
             target.dispatchEvent(new MouseEvent("mousemove", init));
             return { hovered: describe(target), note: "Sikemux is in the background, so the page got hover events but CSS :hover styles do not apply" };
         },
-        // The write sending the form under this point would make, if any.
-        writeAt(x, y) {
-            const element = elementAt(x, y);
-            const control = element && submitControl(element);
-            return control && control.form ? writeOfForm(control.form, control) : null;
-        },
-        // The write pressing Enter in this field would make, if any.
-        writeOfField(target) {
-            const element = target == null ? focused() : unwrapForType(pick(typeof target === "number" ? target : this.resolve(target, true)));
-            if (!element || isFrame(element)) return null;
-            const control = submitControl(element);
-            if (control) return control.form ? writeOfForm(control.form, control) : null;
-            const entersForm = element.tagName === "INPUT" && !["button", "reset", "file", "hidden"].includes(element.type);
-            return entersForm && element.form ? writeOfForm(element.form, null) : null;
-        },
         // A long value shows its end, where typing lands, with its length.
         valueOf(target) {
             const element = target == null ? focused() : unwrapForType(pick(typeof target === "number" ? target : this.resolve(target, true)));

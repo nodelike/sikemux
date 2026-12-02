@@ -493,41 +493,6 @@ pub fn forget(tab_id: &str) {
     });
 }
 
-pub fn set_write_gate(webview: &WKWebView, allowed: Option<Vec<String>>) {
-    let key = view_key(webview);
-    WRITE_GATES.with(|gates| match allowed {
-        Some(origins) => {
-            gates.borrow_mut().insert(key, origins);
-        }
-        None => {
-            gates.borrow_mut().remove(&key);
-        }
-    });
-}
-
-pub(super) fn navigation_write_blocked(webview: &WKWebView, method: &str, url: &str) -> bool {
-    let verb = method.to_ascii_uppercase();
-    if verb.is_empty() || matches!(verb.as_str(), "GET" | "HEAD" | "OPTIONS") {
-        return false;
-    }
-    let Ok(parsed) = url::Url::parse(url) else {
-        return false;
-    };
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return false;
-    }
-    if parsed.host_str().is_some_and(crate::address::is_local_host) {
-        return false;
-    }
-    let origin = parsed.origin().ascii_serialization();
-    WRITE_GATES.with(|gates| {
-        gates
-            .borrow()
-            .get(&view_key(webview))
-            .is_some_and(|allowed| !allowed.contains(&origin))
-    })
-}
-
 struct AddressObserverIvars {
     events: Arc<dyn TabEvents>,
 }

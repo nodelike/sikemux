@@ -1716,29 +1716,6 @@ fn parse_heavy(
         .collect()
 }
 
-fn parse_ship(value: Option<&Value>, errors: &mut Vec<ConfigError>) -> Vec<String> {
-    let Some(value) = value else {
-        return Vec::new();
-    };
-    let listed = match value {
-        Value::Array(listed) if !listed.is_empty() && listed.len() <= MAX_SHIP => listed,
-        _ => {
-            errors.push(issue(
-                "$.ship",
-                ConfigErrorCode::InvalidValue,
-                format!("ship must list between 1 and {MAX_SHIP} commands."),
-            ));
-            return Vec::new();
-        }
-    };
-    (listed.iter().enumerate())
-        .filter_map(|(index, command)| {
-            let path = format!("$.ship[{index}]");
-            bounded_required(Some(command), &path, "Command", 512, errors)
-        })
-        .collect()
-}
-
 fn parse_plan_first(value: Option<&Value>, errors: &mut Vec<ConfigError>) -> Option<PathGlobs> {
     parse_globs(value?, "$.planFirst", "planFirst", MAX_PLAN_FIRST, errors)
 }

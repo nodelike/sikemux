@@ -1150,17 +1150,6 @@ impl BrowserManager {
         }
     }
 
-    /// Keeps the form write the person was put until the tab's dialog is answered.
-    pub(crate) fn keep_form_write(&self, tab_id: &str, write: Option<&str>) {
-        let mut tabs = self.tabs.locked();
-        let facts = tabs.entry(tab_id.to_owned()).or_default();
-        facts.form_write = write.map(str::to_owned).or(facts.form_write.take());
-    }
-
-    pub(crate) fn take_form_write(&self, tab_id: &str) -> Option<String> {
-        self.tabs.locked().get_mut(tab_id)?.form_write.take()
-    }
-
     /// Files for the tab's file choosers, answered in place of the person
     /// until [`Self::withdraw_upload`]. Every chooser one click opens gets
     /// them, since a page that opens its own on top of the input's would

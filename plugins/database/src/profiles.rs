@@ -326,16 +326,6 @@ pub fn set_agent_writes(data_dir: &Path, id: &str, on: bool) -> DatabaseResult<(
     write_profiles(data_dir, &profiles)
 }
 
-/// Marks the database as production, whose changes by agents wait for the person, or not.
-pub fn set_production(data_dir: &Path, id: &str, on: bool) -> DatabaseResult<()> {
-    let _turn = WRITING.locked();
-    let mut profiles = load(data_dir)?;
-    let mut changed = profiles.get(id)?.clone();
-    changed.production = on;
-    profiles.upsert(changed);
-    write_profiles(data_dir, &profiles)
-}
-
 pub fn remove(data_dir: &Path, id: &str) -> DatabaseResult<()> {
     let _turn = WRITING.locked();
     let mut profiles = load(data_dir)?;

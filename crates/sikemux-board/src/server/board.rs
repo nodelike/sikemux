@@ -643,12 +643,6 @@ impl Boards {
             state.dirty.insert(board.folder.clone());
             state.boards.insert(board.project.clone(), board);
         }
-        for kept in crate::server::places::store::read_all(data_dir) {
-            if let Some(board) = state.of_mut(&kept.project) {
-                board.settings.places = kept.places;
-                board.settings.places_confirmed = kept.confirmed;
-            }
-        }
         if let Some(Err(error)) = folder.as_deref().map(std::fs::create_dir_all) {
             eprintln!("sikemux core: boards will not be saved: {error}");
         }
@@ -664,22 +658,6 @@ impl Boards {
             let mut state = boards.state.locked();
             for project in upgraded {
                 boards.save(&mut state, &project);
-            }
-        }
-        if let Some(file) = folders.filter(|file| file.exists()) {
-            boards.writer.flush();
-            let kept = (boards.folder.as_ref())
-                .map(|folder| folder.join(format!("{FOLDERS_FILE}.v5")))
-                .map(|kept| std::fs::copy(&file, kept));
-            match kept {
-                Some(Err(error)) => {
-                    eprintln!("sikemux core: {} was not kept: {error}", file.display())
-                }
-                _ => {
-                    if let Err(error) = std::fs::remove_file(&file) {
-                        eprintln!("sikemux core: {} was not removed: {error}", file.display());
-                    }
-                }
             }
         }
         boards.wake.now();

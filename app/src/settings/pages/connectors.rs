@@ -1986,14 +1986,6 @@ fn database_row(database: &Database, this: &Entity<Workbench>, cx: &App) -> AnyE
                     "setAgentWrites",
                     this,
                     cx,
-                ))
-                .child(database_switch(
-                    &name,
-                    t!("Production"),
-                    database.production,
-                    "setProduction",
-                    this,
-                    cx,
                 )),
         )
         .into_any_element()

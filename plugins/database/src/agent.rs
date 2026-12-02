@@ -121,13 +121,6 @@ fn describe_profile(profile: &Profile) -> AgentDatabase {
     }
 }
 
-/// Whether a statement an agent runs on the database `database` names may change production
-/// data: the database is production, and agents may change its data.
-pub fn writes_production(data_dir: &Path, database: DatabaseRef) -> DatabaseResult<bool> {
-    let saved = describe_profile(profiles::load(data_dir)?.find(&database.database)?);
-    Ok(saved.production && saved.writable)
-}
-
 pub fn databases(data_dir: &Path) -> DatabaseResult<Vec<AgentDatabase>> {
     Ok(profiles::load(data_dir)?
         .profiles

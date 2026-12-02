@@ -669,21 +669,3 @@ pub struct BoardNoteParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reopens: Option<u64>,
 }
-
-/// Places an agent proposed, for the person to accept or turn down.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PlacesProposal {
-    pub places: Vec<Place>,
-    pub why: String,
-    /// The agent that proposed them, by name.
-    pub by: String,
-    pub at: u64,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BoardProposalParams {
-    pub project: String,
-    pub accept: bool,
-}

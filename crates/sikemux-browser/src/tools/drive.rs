@@ -1554,35 +1554,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn browser_drive_fails_fast_on_held_write_gate_with_step_ledger() {
-        let mut backend = MockBackend::new();
-        backend.call_delay = Duration::ZERO;
-        backend.hold_on_text = Some("Deploy".into());
-        let script = r#"
-            const tab = browser.tab("tab-1");
-            await tab.type("Email", "a@b.test");
-            // Even wrapped in try/catch or optional, a held write gate must fail fast and never be swallowed.
-            try {
-                await tab.click("Deploy", { optional: true });
-            } catch {}
-            await tab.click("AfterDeploy");
-            return "should never reach";
-        "#;
-        let out = run_drive(&backend, script, Duration::from_secs(5)).await;
-        assert_eq!(out["ok"], json!(false), "expected fail-fast: {out}");
-        assert_eq!(out["heldAt"]["method"], json!("browser.click"));
-        assert_eq!(out["heldAt"]["tabId"], json!("tab-1"));
-        assert_eq!(out["heldAt"]["step"], json!(1));
-        assert!(out["error"]
-            .as_str()
-            .unwrap_or_default()
-            .starts_with("Waits for the person"));
-        let completed = out["completedSteps"].as_array().expect("completedSteps");
-        assert_eq!(completed.len(), 1);
-        assert_eq!(completed[0]["method"], json!("browser.type"));
-    }
-
-    #[tokio::test]
     async fn browser_drive_optional_swallows_normal_errors() {
         let mut backend = MockBackend::new();
         backend.call_delay = Duration::ZERO;
@@ -1646,27 +1617,6 @@ mod tests {
         assert_eq!(out["result"]["dl"]["mimeType"], json!("image/jpeg"));
         assert_eq!(out["result"]["dl"]["bytes"], json!(4200));
         assert_eq!(out["result"]["dl"]["filename"], json!("photo.jpg"));
-    }
-
-    #[tokio::test]
-    async fn browser_drive_dialog_respects_fail_fast_write_gate() {
-        let mut backend = MockBackend::new();
-        backend.call_delay = Duration::ZERO;
-        backend.hold_on_text = Some("dialog".into());
-        let script = r#"
-            const tab = browser.tab("tab-1");
-            try {
-                await tab.dialog("accept", { optional: true });
-            } catch {}
-            return "unreachable";
-        "#;
-        let out = run_drive(&backend, script, Duration::from_secs(5)).await;
-        assert_eq!(out["ok"], json!(false), "expected held gate: {out}");
-        assert_eq!(out["heldAt"]["method"], json!("browser.dialog"));
-        assert!(out["error"]
-            .as_str()
-            .unwrap_or_default()
-            .starts_with("Waits for the person"));
     }
 
     #[tokio::test]

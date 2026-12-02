@@ -226,28 +226,3 @@ fn runs_off_their_stage(board: &mut Value) {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Two environments with one id joined into the first, whose being no production stood.
-    #[test]
-    fn of_two_environments_with_one_id_the_stricter_wins() {
-        let board = json!({ "version": 5, "project": "/work/shop", "settings": { "environments": [
-            { "name": "Staging", "passes": "nobody", "recognise": [{ "kind": "rundeckJob", "path": "staging/*" }] },
-        ] } });
-        let folders = vec![(
-            "/work".to_owned(),
-            vec![
-                json!({ "name": "staging", "passes": "person", "recognise": [{ "kind": "rundeckJob", "path": "shared/*" }] }),
-            ],
-        )];
-        let carried = carry_over(board, Some(&folders));
-        let places: Vec<Place> =
-            serde_json::from_value(carried["environmentsToPlaces"].clone()).unwrap();
-        assert_eq!(places.len(), 1);
-        assert!(places[0].shown.production);
-        assert_eq!(places[0].recognise.len(), 2);
-    }
-}

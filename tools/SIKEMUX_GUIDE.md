@@ -1273,14 +1273,6 @@ Pass
 chose it in their answer to your question that started this turn, so it is kept
 as theirs rather than listed as decided without them.
 
-`decide` with `environments` and `why` proposes where the project deploys,
-in order, for the person to accept; only they can set it. Each has a `name`; `passes`, one of `nobody`, `check`, `person` or `production`; `recognise`,
-a list of `{kind: rundeckJob, path}` such as `dev/*`, `{kind: vercelTarget,
-production}`, `{kind: awsProfile, name}`, `{kind: kubeContext, name}`, `{kind:
-terraformWorkspace, name}` or `{kind: command, words}`; and `health`, an address
-that answers once a deploy there is healthy. Anything that reads as production
-must pass `production`.
-
 ## triggers: Prompts your chat gets later
 
 A trigger sends your chat a prompt from `Trigger` when its time comes. Use one

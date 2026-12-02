@@ -365,59 +365,6 @@ pub fn landed_set(core: &Core, project: &str) -> Option<sikemux_view::turn::Land
     state.of(project)?.settings.landed
 }
 
-/// Whether the place called `name` is one of `project`'s production places.
-pub fn is_production(core: &Core, project: &str, name: &str) -> bool {
-    let places = core.places().of(project).places;
-    (places.iter()).any(|place| place.shown.production && place.shown.name == name)
-}
-
-/// Whether `project` deploys somewhere that isn't production, and whether it has a
-/// production place, by its places.
-pub fn deploys_to(core: &Core, project: &str) -> (bool, bool) {
-    let places = core.places().of(project).places;
-    let production = places.iter().any(|place| place.shown.production);
-    let elsewhere = places.iter().any(|place| !place.shown.production);
-    (elsewhere, production)
-}
-
-/// Keeps `project`'s places with its board, where clients read them.
-pub fn mirror_places(
-    core: &Core,
-    project: &str,
-    places: Vec<crate::server::places::Place>,
-    confirmed: Option<u64>,
-) {
-    let mut state = core.boards().state.locked();
-    let Some(board) = state.of_mut(project) else {
-        return;
-    };
-    if board.settings.places == places && board.settings.places_confirmed == confirmed {
-        return;
-    }
-    board.settings.places = places;
-    board.settings.places_confirmed = confirmed;
-    core.boards().save(&mut state, project);
-}
-
-/// A released client removes an environment a folder held. Folders hold none now: each
-/// project keeps what it inherited as its own places.
-pub async fn person_forget_inherited(
-    core: &Arc<Core>,
-    params: ForgetInheritedParams,
-) -> Result<ProjectBoard, String> {
-    let project = project_at(core, &params.project)?;
-    let core = core.clone();
-    blocking(move || Ok(project_view(&core, &project)))
-        .await
-        .map_err(|error| error.to_string())
-}
-
-/// The address a deploy to the place called `name` in `project` is read healthy at.
-pub fn health_of(core: &Core, project: &str, name: &str) -> Option<String> {
-    let state = core.boards().state.locked();
-    state.of(project)?.settings.health(name)
-}
-
 /// What a released client is told when it asks for a part of the board that no longer exists:
 /// Auto, slices and their gates, goal reports and assertions.
 pub fn retired<P>(_: P) -> Result<ProjectBoard, String> {

@@ -380,17 +380,6 @@ impl SinkPort for ChatSink {
         self.chat.approves()
     }
 
-    fn ship_held(&self, command: String, cwd: PathBuf) -> ShipHeld {
-        let Some(core) = self.chat.core.upgrade() else {
-            return Box::pin(std::future::ready(None));
-        };
-        let (agent_id, env) = (
-            self.chat.agent_id().to_owned(),
-            self.chat.current_launch().env,
-        );
-        (core.chat_above().ship_held)(core.clone(), agent_id, command, env, cwd)
-    }
-
     fn hold(&self, mut request: Value, kept: Value, respond: Respond) {
         let option_ids = request
             .get("options")
