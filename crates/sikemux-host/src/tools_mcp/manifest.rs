@@ -235,6 +235,20 @@ impl Manifest {
                 "description": "Tool name to inspect its parameters and description."
             }),
         );
+        guide_props.insert(
+            "connector".into(),
+            json!({
+                "type": "string",
+                "description": "Connector/family name (e.g. notion, sentry, aws) to list its actions and parameters."
+            }),
+        );
+        guide_props.insert(
+            "query".into(),
+            json!({
+                "type": "string",
+                "description": "Search available tools and connected connectors by keyword."
+            }),
+        );
         let mut call_props = Map::new();
         call_props.insert(
             "name".into(),
@@ -247,7 +261,7 @@ impl Manifest {
         vec![
             declaration(
                 &self.guide.name,
-                "Read Sikemux workflow topics, list available tools, or inspect one tool's parameters before calling it.",
+                "Read Sikemux workflow topics, search tools (query), inspect a connector's actions (connector), or inspect one tool's parameters (tool) before calling it.",
                 &guide_props,
                 &[],
             ),
@@ -398,6 +412,85 @@ impl Manifest {
             .iter()
             .find(|tool| tool.name == name)
             .map(|tool| format_tool_schema(tool))
+    }
+
+    pub fn connector_schema_text(
+        &self,
+        plugins: &[Tool],
+        connector: &str,
+    ) -> Result<String, String> {
+        let wanted = connector.trim().to_ascii_lowercase();
+        let tools = self.with(plugins);
+        let families = self.families_with(plugins);
+        if let Some(family) = families.iter().find(|f| {
+            f.name.eq_ignore_ascii_case(&wanted)
+                || f.name
+                    .strip_prefix("mcp_")
+                    .is_some_and(|s| s.eq_ignore_ascii_case(&wanted))
+        }) {
+            let members = family.members(&tools);
+            if !members.is_empty() {
+                return Ok(format_family_schema(family, &members));
+            }
+        }
+        let matching: Vec<&Tool> = tools
+            .iter()
+            .copied()
+            .filter(|t| {
+                t.name.eq_ignore_ascii_case(&wanted)
+                    || t.name
+                        .to_ascii_lowercase()
+                        .starts_with(&format!("{wanted}_"))
+            })
+            .collect();
+        if !matching.is_empty() {
+            let lines: Vec<String> = matching.iter().map(|t| format_tool_schema(t)).collect();
+            return Ok(lines.join("\n\n"));
+        }
+        let available: Vec<&str> = families.iter().map(|f| f.name.as_str()).collect();
+        Err(format!(
+            "No connected connector '{connector}'. Connected tool families: {}. If you need a disconnected connector, call sign_in with it.",
+            if available.is_empty() {
+                "none".to_owned()
+            } else {
+                available.join(", ")
+            }
+        ))
+    }
+
+    pub fn search_tools_text(&self, plugins: &[Tool], query: &str) -> String {
+        let tools = self.with(plugins);
+        let families = self.families_with(plugins);
+        let hits = super::search::search_tools(&families, &tools, query);
+        if hits.is_empty() {
+            return format!(
+                "No available tools match '{query}'. Call {} with no arguments to list available tools, or call sign_in if a connector is not connected yet.",
+                self.guide.name
+            );
+        }
+        let mut lines = Vec::with_capacity(hits.len() + 1);
+        lines.push(format!("Tools matching '{query}':"));
+        for hit in hits {
+            let summary = hit
+                .tool
+                .description()
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .trim();
+            match hit.action {
+                Some(action) => lines.push(format!(
+                    "- {} (action: \"{}\") — {summary}",
+                    hit.call_name, action
+                )),
+                None => lines.push(format!("- {} — {summary}", hit.call_name)),
+            }
+        }
+        lines.push(format!(
+            "Call {} with tool: \"<name>\" to inspect full parameters before calling {GATEWAY_CALL}.",
+            self.guide.name
+        ));
+        lines.join("\n")
     }
 
     pub fn tool(&self, name: &str) -> Option<&Tool> {
@@ -572,6 +665,14 @@ fn declaration(
 }
 
 impl Tool {
+    pub fn description(&self) -> &str {
+        &self.description
+    }
+
+    pub fn property_names(&self) -> impl Iterator<Item = &str> {
+        self.properties.keys().map(String::as_str)
+    }
+
     pub fn takes(&self, argument: &str) -> bool {
         self.properties.contains_key(argument)
     }

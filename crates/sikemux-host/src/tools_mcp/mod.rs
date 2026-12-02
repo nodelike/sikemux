@@ -12,6 +12,7 @@ mod bound;
 mod family;
 mod harness;
 mod manifest;
+mod search;
 mod shrink;
 
 use std::collections::HashMap;
@@ -798,17 +799,17 @@ fn call_gateway(
     if name == guide_name {
         let Some(object) = arguments.as_object() else {
             return invalid(&format!(
-                "{guide_name} arguments must be an object with optional 'topic' or 'tool'"
+                "{guide_name} arguments must be an object with optional 'topic', 'tool', 'connector', or 'query'"
             ));
         };
         let unexpected: Vec<&str> = object
             .keys()
             .map(String::as_str)
-            .filter(|key| !matches!(*key, "topic" | "tool"))
+            .filter(|key| !matches!(*key, "topic" | "tool" | "connector" | "query"))
             .collect();
         if !unexpected.is_empty() {
             return invalid(&format!(
-                "{guide_name} only accepts 'topic' or 'tool' (unexpected: {})",
+                "{guide_name} only accepts 'topic', 'tool', 'connector', or 'query' (unexpected: {})",
                 unexpected.join(", ")
             ));
         }
@@ -822,9 +823,23 @@ fn call_gateway(
             Some(Value::String(topic)) => Some(topic.as_str()),
             Some(_) => return invalid("'topic' must be a string"),
         };
-        if tool.is_some() && topic.is_some() {
+        let connector = match object.get("connector") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(c)) if !c.trim().is_empty() => Some(c.trim()),
+            Some(_) => return invalid("'connector' must be a non-empty connector name"),
+        };
+        let query = match object.get("query") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(q)) if !q.trim().is_empty() => Some(q.trim()),
+            Some(_) => return invalid("'query' must be a non-empty search string"),
+        };
+        let mode_count = usize::from(tool.is_some())
+            + usize::from(topic.is_some())
+            + usize::from(connector.is_some())
+            + usize::from(query.is_some());
+        if mode_count > 1 {
             return invalid(&format!(
-                "Pass either 'topic' or 'tool' to {guide_name}, not both"
+                "Pass at most one of 'topic', 'tool', 'connector', or 'query' to {guide_name}"
             ));
         }
         let manifest = offer.built_in(quick);
@@ -835,6 +850,16 @@ fn call_gateway(
                 Ok(schema) => content(vec![text(&bound::bounded_text(&schema))], false),
                 Err(message) => content(vec![text(&bound::bounded_text(&message))], true),
             };
+        }
+        if let Some(connector_name) = connector {
+            return match manifest.connector_schema_text(&plugins, connector_name) {
+                Ok(schema) => content(vec![text(&bound::bounded_text(&schema))], false),
+                Err(message) => content(vec![text(&bound::bounded_text(&message))], true),
+            };
+        }
+        if let Some(search_query) = query {
+            let results = manifest.search_tools_text(&plugins, search_query);
+            return content(vec![text(&bound::bounded_text(&results))], false);
         }
         return match manifest.guide_text(topic) {
             Ok(guide) if topic == Some(SETUP_OFFER) => {
