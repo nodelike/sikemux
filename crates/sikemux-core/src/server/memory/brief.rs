@@ -524,6 +524,9 @@ fn body(core: &Core, reader: Reader) -> Option<String> {
         let notes = cap_lines(notes, max_count, max_chars, more_notes_hint);
         sections.push(format!("{AGENT_NOTES}\n{}", notes.join("\n")));
     }
+    if let Some(space_note) = super::space::brief_line(&project) {
+        sections.push(space_note);
+    }
     if let Some(profiles) = crate::server::browser_profiles::brief_line(core, &project) {
         sections.push(profiles);
     }
