@@ -4,6 +4,7 @@ import SwiftUI
 struct ChatPlaceInfo {
     /// The host, when the account has more than one to tell apart.
     var host: String?
+    var hostKind: HostKind = .laptop
     var project: String?
     var branch: String?
     /// The account the chat runs on, when its agent has more than one here.
@@ -21,7 +22,8 @@ struct ChatPlace: View {
         HStack(spacing: 4) {
             if let host = place.host {
                 part(
-                    Icons.laptop, 12, palette.tertiary, Text(host).font(Theme.ui(12)).foregroundStyle(palette.tertiary)
+                    place.hostKind.icon, 12, palette.tertiary,
+                    Text(host).font(Theme.ui(12)).foregroundStyle(palette.tertiary)
                 )
                 .layoutPriority(-3)
                 if place.project != nil || place.branch != nil { slash }

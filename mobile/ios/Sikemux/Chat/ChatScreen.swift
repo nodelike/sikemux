@@ -384,6 +384,7 @@ private struct ChatPane: View {
         let branch = saved?.worktree?.branch.nilIfEmpty ?? project?.git?.branch
         return ChatPlaceInfo(
             host: Hub.shared.devices.count > 1 ? hostName : nil,
+            hostKind: resolveHostKind(viewKind: live.view?.hostKind, savedKind: device?.hostKind),
             project: project?.name,
             branch: branch,
             account: accounts.count > 1

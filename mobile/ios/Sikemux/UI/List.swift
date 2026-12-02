@@ -58,6 +58,8 @@ struct Row<Mark: View, End: View, After: View>: View {
     var lead: String?
     /// The linked host the agent runs on, marked before its name as the Mac's rail marks it and said to VoiceOver.
     var host: String?
+    /// The host's mark: a laptop or a server.
+    var hostIcon: IconDef = Icons.laptop
     /// Quiet words after the title on its line, such as what a chief's chat is on.
     var aside: String?
     var detail: String?
@@ -170,7 +172,7 @@ struct Row<Mark: View, End: View, After: View>: View {
                             .frame(maxWidth: 72, alignment: .trailing)
                     }
                     if let host {
-                        IconView(icon: Icons.laptop, size: 11)
+                        IconView(icon: hostIcon, size: 11)
                             .foregroundStyle(palette.host)
                             .opacity(dim ? 0.55 : 1)
                             .accessibilityLabel(host)
@@ -203,15 +205,15 @@ struct Row<Mark: View, End: View, After: View>: View {
 extension Row where After == EmptyView {
     init(
         title: String? = nil, folder: Bool = false, name: String? = nil, lead: String? = nil, host: String? = nil,
-        aside: String? = nil, detail: String? = nil,
+        hostIcon: IconDef = Icons.laptop, aside: String? = nil, detail: String? = nil,
         detailText: Text? = nil, place: String? = nil, inlinePlace: String? = nil, under: String? = nil,
         underText: Text? = nil, dim: Bool = false,
         detailLines: Int = 1, onPress: (() -> Void)? = nil, onLongPress: (() -> Void)? = nil,
         @ViewBuilder mark: () -> Mark, @ViewBuilder end: () -> End
     ) {
         self.init(
-            title: title, folder: folder, name: name, lead: lead, host: host, aside: aside, detail: detail,
-            detailText: detailText, place: place, inlinePlace: inlinePlace,
+            title: title, folder: folder, name: name, lead: lead, host: host, hostIcon: hostIcon, aside: aside,
+            detail: detail, detailText: detailText, place: place, inlinePlace: inlinePlace,
             under: under,
             underText: underText, dim: dim,
             detailLines: detailLines, onPress: onPress, onLongPress: onLongPress, mark: mark, end: end,

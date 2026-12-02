@@ -39,7 +39,7 @@ struct ChiefRow: View {
     private func row<After: View>(@ViewBuilder after: () -> After) -> some View {
         let away = project.chiefHome?.awaySince
         return Row(
-            title: CallWords.chief, host: homeTag, aside: mixed ? project.name : nil,
+            title: CallWords.chief, host: homeTag, hostIcon: homeKind.icon, aside: mixed ? project.name : nil,
             detail: refused ?? away.map { CallWords.outOfReach(ChatWords.clock($0, now: now)) },
             onPress: open,
             mark: { AskerMark(agentId: shown?.agentId ?? "", provider: shown?.cli ?? "", chief: true) },
@@ -67,6 +67,10 @@ struct ChiefRow: View {
             },
             after: after
         )
+    }
+
+    private var homeKind: HostKind {
+        project.chiefHome.flatMap { Hub.shared.device($0.host)?.kind } ?? .laptop
     }
 
     private var homeTag: String? {

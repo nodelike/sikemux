@@ -121,7 +121,12 @@ internal fun HostWithoutSnapshot(
             OutdatedSide.Phone -> "Update this app" to "This host runs a newer Sikemux."
             null -> "Can't reach ${entry.name}" to "It may be asleep, offline, or have remote access turned off."
         }
-    HomePromptState(icon = PhoneIcons.Laptop, title = title, body = body, modifier = modifier.fillMaxSize()) {
+    HomePromptState(
+        icon = hostKindIcon(entry.hostKind),
+        title = title,
+        body = body,
+        modifier = modifier.fillMaxSize(),
+    ) {
         if (outdated == null) {
             ActionButton(
                 title = "Try again",

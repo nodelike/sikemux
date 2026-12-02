@@ -493,6 +493,7 @@ struct WorkerRow: View {
         return Row(
             title: worker.titled == true ? worker.title : nil, name: worker.name, lead: lead,
             host: reachable ? worker.host : "\(worker.host) · \(String(localized: "Out of reach").lowercased())",
+            hostIcon: (Hub.shared.device(worker.hostId)?.kind ?? .laptop).icon,
             inlinePlace: projectTag,
             dim: !reachable,
             onPress: {
