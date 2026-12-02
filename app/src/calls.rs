@@ -1504,7 +1504,12 @@ fn who(
         ))
         .when_some(call.from_person.as_ref(), |who, person| {
             who.child(div().text_color(t.text_disabled).child("·"))
-                .child(teammate_chip(person, true, bench, cx))
+                .child(teammate_chip(
+                    person,
+                    true,
+                    bench.upgrade().as_ref().map(|strong| strong.read(cx)),
+                    cx,
+                ))
         })
         .child(div().text_color(t.text_disabled).child("·"))
         .child(ui::time::age(call.raised_at))
@@ -2454,12 +2459,12 @@ fn snooze_control(
 fn teammate_chip(
     person: &sikemux_view::teammates::Teammate,
     show_name: bool,
-    bench: &WeakEntity<Workbench>,
+    read: Option<&Workbench>,
     cx: &App,
 ) -> AnyElement {
     let t = Tokens::get(cx);
-    let dp = match bench.upgrade() {
-        Some(strong) => crate::task_list::face(person, 16., &strong.read(cx).asks, cx),
+    let dp = match read {
+        Some(read) => crate::task_list::face(person, 16., &read.asks, cx),
         None => ui::initials(&person.name, &person.member, 16., cx).into_any_element(),
     };
     let ring = div()

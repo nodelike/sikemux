@@ -485,11 +485,15 @@ fn queue_list(
             cx.notify();
         });
     });
+    let Some(bench) = through.bench.upgrade() else {
+        return div();
+    };
     let content = list::AsksList::new(
         "call-list",
         calls,
         through.target,
         through.bench,
+        bench.read(cx),
         on_open,
         list::snooze_on_bench(through.bench),
     )
