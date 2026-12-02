@@ -341,7 +341,7 @@ fn clip_words(text: &str, max_chars: usize) -> String {
         }
     }
     let end = last_space.filter(|&i| i > 0).unwrap_or(cut_byte);
-    text[..end].trim_end().to_owned()
+    text.get(..end).unwrap_or(text).trim_end().to_owned()
 }
 
 /// What a compaction must keep: active rules, what is still open, and the person's own words as

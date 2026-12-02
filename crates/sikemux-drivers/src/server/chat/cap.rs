@@ -48,12 +48,8 @@ pub fn effective_window(provider: &str, model: Option<&str>) -> u64 {
         "claude" => claude_window(model),
         "antigravity" => 200_000,
         "gemini" => 1_000_000,
-        "codex" | "openai" => {
-            if m.contains("gpt-5") || m.contains("o3") || m.contains("o4") {
-                400_000
-            } else {
-                200_000
-            }
+        "codex" | "openai" if m.contains("gpt-5") || m.contains("o3") || m.contains("o4") => {
+            400_000
         }
         _ => 200_000,
     }

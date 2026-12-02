@@ -263,29 +263,31 @@ fn extract_markdown_links(line: &str) -> Vec<String> {
     let bytes = line.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b']' && bytes.get(i + 1) == Some(&b'(') {
+        if bytes.get(i) == Some(&b']') && bytes.get(i + 1) == Some(&b'(') {
             let start = i + 2;
             let mut end = start;
             let mut depth = 1usize;
-            while end < bytes.len() && depth > 0 {
-                match bytes[end] {
+            while let Some(&b) = bytes.get(end) {
+                match b {
                     b'(' => depth += 1,
                     b')' => depth -= 1,
                     _ => {}
                 }
-                if depth > 0 {
-                    end += 1;
+                if depth == 0 {
+                    break;
                 }
+                end += 1;
             }
             if depth == 0 && end > start {
-                let raw = line[start..end].trim();
-                let target = raw
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or("")
-                    .trim_matches(|c| c == '<' || c == '>');
-                if !target.is_empty() && !is_external_or_anchor(target) {
-                    out.push(target.to_owned());
+                if let Some(raw) = line.get(start..end).map(str::trim) {
+                    let target = raw
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("")
+                        .trim_matches(|c| c == '<' || c == '>');
+                    if !target.is_empty() && !is_external_or_anchor(target) {
+                        out.push(target.to_owned());
+                    }
                 }
                 i = end + 1;
                 continue;
@@ -299,17 +301,15 @@ fn extract_markdown_links(line: &str) -> Vec<String> {
 fn extract_wikilinks(line: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut rest = line;
-    while let Some(open) = rest.find("[[") {
-        let after = &rest[open + 2..];
-        let Some(close) = after.find("]]") else {
+    while let Some((_, after)) = rest.split_once("[[") {
+        let Some((inside, tail)) = after.split_once("]]") else {
             break;
         };
-        let raw = after[..close].trim();
-        let target = raw.split('|').next().unwrap_or("").trim();
+        let target = inside.trim().split('|').next().unwrap_or("").trim();
         if !target.is_empty() && !is_external_or_anchor(target) {
             out.push(target.to_owned());
         }
-        rest = &after[close + 2..];
+        rest = tail;
     }
     out
 }
