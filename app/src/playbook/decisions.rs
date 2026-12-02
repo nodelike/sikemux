@@ -290,8 +290,9 @@ fn decision_row(
             });
         agent_info.map(|(agent_id, name)| {
             let label = name.unwrap_or(t!("Agent"));
-            let provider = bench.agent_by_id(agent_id).map(|a| a.provider);
-            let mark = ui::mark(provider.as_deref().unwrap_or("claude"), 12., cx);
+            let known = bench.agent_by_id(agent_id);
+            let provider = known.as_ref().map(|a| a.provider.as_str());
+            let mark = ui::mark(provider.unwrap_or("claude"), 12., cx);
             let target = bench.target();
             let bench_weak = this.downgrade();
             div()
@@ -300,15 +301,20 @@ fn decision_row(
                 .flex()
                 .items_center()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(crate::chat::agent_pill_of(
-                    agent_id,
-                    label,
-                    mark,
-                    11.5,
-                    target,
-                    &bench_weak,
-                    cx,
-                ))
+                .child(match known {
+                    Some(known) => {
+                        crate::chat::agent_pill(&known, 11.5, &bench_weak, cx).into_any_element()
+                    }
+                    None => crate::chat::unknown_agent_pill(
+                        agent_id,
+                        label,
+                        mark,
+                        11.5,
+                        target,
+                        &bench_weak,
+                        cx,
+                    ),
+                })
                 .into_any_element()
         })
     };

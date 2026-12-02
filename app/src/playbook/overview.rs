@@ -757,7 +757,12 @@ fn agent_row(
     let mark = ui::mark(&agent.provider, 12., cx);
     let target = bench.target();
     let bench_weak = this.downgrade();
-    let pill = crate::chat::agent_pill_of(&agent.id, name, mark, 11.5, target, &bench_weak, cx);
+    let pill = match bench.agent_by_id(&agent.id) {
+        Some(known) => crate::chat::agent_pill(&known, 11.5, &bench_weak, cx).into_any_element(),
+        None => {
+            crate::chat::unknown_agent_pill(&agent.id, name, mark, 11.5, target, &bench_weak, cx)
+        }
+    };
     let title = if agent.title.is_empty() {
         format!("@{name}")
     } else {
