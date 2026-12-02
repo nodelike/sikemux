@@ -1,6 +1,6 @@
 # Releasing
 
-Releases publish from the **Release** GitHub Actions workflow, never from a laptop. Nightlies build themselves from `main` at most every 3 hours, or immediately via `scripts/nightly.sh now` (see [Version numbers](#version-numbers)). Stable releases run on a **Tuesday & Friday release train** (~200–350 commits per stable), promoted from a soaked nightly with `scripts/promote.sh` or the **Promote nightly to stable** workflow (`.github/workflows/promote.yml`). Only the owner can push a `v*` tag. The tag builds a candidate that only the staff feed serves, and the **Ship** workflow makes it stable by itself once it has soaked there (see [Shipping a stable release](#shipping-a-stable-release)):
+Releases publish from the **Release** GitHub Actions workflow, never from a laptop. Nightlies build themselves from `main` at most every 3 hours, or immediately via `scripts/nightly.sh now` (see [Version numbers](#version-numbers)). Stable releases run on a **Tuesday & Friday release train** (~200–350 commits per stable), promoted from a soaked nightly with `scripts/promote.sh` (or previewed via `.github/workflows/promote.yml` with `dry_run: true`). Only the owner can push `release/*` branches and `v*` tags. The tag builds a candidate that only the staff feed serves, and the **Ship** workflow makes it stable by itself once it has soaked there (see [Shipping a stable release](#shipping-a-stable-release)):
 
 ```bash
 scripts/promote.sh v0.6.4-nightly.1087
@@ -100,7 +100,7 @@ A nightly is a prerelease of the next stable release. After a stable `0.x.y`, `m
 
 ## Promoting a nightly to stable
 
-A nightly that has been in use becomes stable without anything newer from `main`. Run `scripts/promote.sh` (or dispatch `.github/workflows/promote.yml`):
+A nightly that has been in use becomes stable without anything newer from `main`. Run `scripts/promote.sh` locally as the repository owner (`.github/workflows/promote.yml` supports `dry_run: true` previews only, since `release/*` and `v*` tags are owner-only protected refs and `GITHUB_TOKEN` pushes do not trigger `release.yml`):
 
 ```bash
 scripts/promote.sh v0.6.4-nightly.1087 --dry-run

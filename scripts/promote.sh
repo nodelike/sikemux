@@ -186,7 +186,7 @@ if [[ "$DRY_RUN" == "1" ]]; then
   exit 0
 fi
 
-git push origin "${BUMP}:refs/heads/${RELEASE_BRANCH}"
+git push --atomic origin "${BUMP}:refs/heads/${RELEASE_BRANCH}" "${BUMP}:refs/tags/v${VERSION}" ||
+  fail "could not push $RELEASE_BRANCH and tag v$VERSION to origin"
 git tag "v${VERSION}" "$BUMP"
-git push origin "v${VERSION}"
 echo "✓ Pushed $RELEASE_BRANCH and tag v$VERSION"
