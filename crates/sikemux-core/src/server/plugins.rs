@@ -158,6 +158,7 @@ pub(crate) async fn listed(core: &Core) -> Vec<Listed> {
             browser_sign_in: false,
             sign_out: offers("signOut"),
             token_form: manifest.token_form.clone(),
+            remote_mcp: None,
         };
         let browser = offers("signInWithBrowser");
         async move {
@@ -193,7 +194,11 @@ pub(crate) async fn listed(core: &Core) -> Vec<Listed> {
             listed
         }
     });
-    futures_util::future::join_all(asked).await
+    let mut all = futures_util::future::join_all(asked).await;
+    if let Some(Provided(plugins)) = core.config().plugins {
+        all.extend(plugins.remote_listed(setting_up).await);
+    }
+    all
 }
 
 /// A plugin's call may have signed it in or out, or picked another account,
@@ -209,6 +214,19 @@ pub(crate) fn sign_in_moved(
             .account_methods
             .iter()
             .any(|account| account == method)
+    }) || core.config().plugins.is_some_and(|Provided(plugins)| {
+        plugins.is_remote_mcp(plugin)
+            && matches!(
+                method,
+                "signInWithBrowser"
+                    | "signInWithToken"
+                    | "signOut"
+                    | "setTrust"
+                    | "refreshTools"
+                    | "approveDrift"
+                    | "addServer"
+                    | "removeServer"
+            )
     });
     if account_moved {
         core.vault().touched();

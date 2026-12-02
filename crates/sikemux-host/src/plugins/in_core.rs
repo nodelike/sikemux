@@ -64,17 +64,21 @@ impl Plugins for PluginHost {
                 .manifests()
                 .filter_map(|manifest| Some((manifest.id.as_str(), manifest.family.as_ref()?)))
                 .collect();
-            describe(self.agent_tools_for(remotes).await, &families)
+            let mut tools = describe(self.agent_tools_for(remotes).await, &families);
+            tools.extend(self.remote_agent_tools());
+            tools
         })
     }
 
     fn gated(&self, name: &str) -> Option<Gated> {
-        let (plugin, tool) = self.agent_tool(name)?;
-        Some(Gated {
-            plugin: plugin.to_owned(),
-            method: tool.method.clone(),
-            check: tool.approve.as_ref()?.check.clone(),
-        })
+        if let Some((plugin, tool)) = self.agent_tool(name) {
+            return Some(Gated {
+                plugin: plugin.to_owned(),
+                method: tool.method.clone(),
+                check: tool.approve.as_ref()?.check.clone(),
+            });
+        }
+        self.remote_gated(name)
     }
 
     fn call_agent_tool<'a>(&'a self, name: &'a str, arguments: Value) -> Answer<'a, Value> {
@@ -99,6 +103,27 @@ impl Plugins for PluginHost {
 
     fn vault_books(&self) -> Vec<(String, PathBuf, &'static dyn vault::Book)> {
         PluginHost::vault_books(self)
+    }
+
+    fn remote_listed<'a>(
+        &'a self,
+        _setting_up: bool,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Vec<sikemux_view::plugins::Listed>> + Send + 'a>,
+    > {
+        Box::pin(async move { PluginHost::remote_listed(self) })
+    }
+
+    fn remote_lookup(&self, named: &str) -> Option<(String, String)> {
+        PluginHost::remote_lookup(self, named)
+    }
+
+    fn remote_names(&self) -> Vec<String> {
+        PluginHost::remote_names(self)
+    }
+
+    fn is_remote_mcp(&self, plugin: &str) -> bool {
+        PluginHost::is_remote_mcp(self, plugin)
     }
 }
 

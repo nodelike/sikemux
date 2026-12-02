@@ -86,6 +86,41 @@ impl TokenForm {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteTrustLevel {
+    ReadOnly,
+    #[default]
+    ConfirmWrites,
+    Trusted,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteConnectorInfo {
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
+    pub category: String,
+    pub summary: String,
+    #[serde(default)]
+    pub custom: bool,
+    #[serde(default)]
+    pub trust: RemoteTrustLevel,
+    #[serde(default)]
+    pub tool_count: usize,
+    #[serde(default)]
+    pub drift_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub drifted_tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_path: Option<String>,
+    #[serde(default)]
+    pub icon_needs_plate: bool,
+    #[serde(default)]
+    pub auth_mode: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Listed {
@@ -109,4 +144,6 @@ pub struct Listed {
     pub sign_out: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_form: Option<TokenForm>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_mcp: Option<RemoteConnectorInfo>,
 }

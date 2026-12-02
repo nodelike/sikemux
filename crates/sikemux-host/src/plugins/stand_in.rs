@@ -143,4 +143,25 @@ impl Plugins for StandIn {
     fn vault_books(&self) -> Vec<(String, PathBuf, &'static dyn vault::Book)> {
         Plugins::vault_books(&self.host)
     }
+
+    fn remote_listed<'a>(
+        &'a self,
+        setting_up: bool,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Vec<sikemux_view::plugins::Listed>> + Send + 'a>,
+    > {
+        Plugins::remote_listed(&self.host, setting_up)
+    }
+
+    fn remote_lookup(&self, named: &str) -> Option<(String, String)> {
+        Plugins::remote_lookup(&self.host, named)
+    }
+
+    fn remote_names(&self) -> Vec<String> {
+        Plugins::remote_names(&self.host)
+    }
+
+    fn is_remote_mcp(&self, plugin: &str) -> bool {
+        Plugins::is_remote_mcp(&self.host, plugin)
+    }
 }

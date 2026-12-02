@@ -16,6 +16,7 @@ use sikemux_view::chat::{SignInCard, SignInConnector, SignInHarness, SignInState
 use super::activity::{Activity, ActivityCore};
 use super::changed::{ChangedCore, What};
 use super::chief;
+use super::parts::Parts;
 use super::plugins::{manifests, PluginFailure};
 use super::workspace_state::WorkspaceParts;
 use super::{Core, CoreResult};
@@ -82,25 +83,34 @@ pub(crate) async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
     let mut connectors = Vec::new();
     let mut seen_connectors = BTreeSet::new();
     for named in asked_connectors {
-        let found = known.iter().find(|manifest| {
-            manifest.id == named
-                || manifest.id.strip_prefix("sikemux.") == Some(named)
-                || manifest.name.eq_ignore_ascii_case(named)
-        });
-        let Some(manifest) = found else {
-            let names: Vec<&str> = known
-                .iter()
-                .map(|manifest| manifest.name.as_str())
-                .collect();
+        let found = known
+            .iter()
+            .find(|manifest| {
+                manifest.id == named
+                    || manifest.id.strip_prefix("sikemux.") == Some(named)
+                    || manifest.name.eq_ignore_ascii_case(named)
+            })
+            .map(|manifest| (manifest.id.clone(), manifest.name.clone()))
+            .or_else(|| {
+                core.config()
+                    .plugins
+                    .and_then(|provided| provided.0.remote_lookup(named))
+            });
+        let Some((connector_id, connector_name)) = found else {
+            let mut names: Vec<String> =
+                known.iter().map(|manifest| manifest.name.clone()).collect();
+            if let Some(provided) = core.config().plugins {
+                names.extend(provided.0.remote_names());
+            }
             return Err(format!(
-                "no connector is called {named}; the ones built in are {}",
+                "no connector is called {named}; available connectors are {}",
                 names.join(", ")
             ));
         };
-        if seen_connectors.insert(manifest.id.clone()) {
+        if seen_connectors.insert(connector_id.clone()) {
             connectors.push(SignInConnector {
-                id: manifest.id.clone(),
-                name: manifest.name.clone(),
+                id: connector_id,
+                name: connector_name,
                 state: SignInState::Waiting,
             });
         }

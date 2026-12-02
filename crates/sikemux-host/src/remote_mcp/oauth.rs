@@ -1,0 +1,814 @@
+use std::collections::BTreeSet;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, CONTENT_TYPE};
+use reqwest::{Client, Method};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use sikemux_loopback::{Callback, Endings, Finish, SIKEMUX_MARK};
+use sikemux_plugin_api::StreamSink;
+use url::Url;
+
+use super::http::{send_pinned, validate_endpoint_url};
+
+pub const CIMD_CLIENT_ID: &str = "https://sikemux.com/oauth/client-metadata.json";
+pub const CALLBACK_PATH: &str = "/oauth/mcp/callback";
+pub const REFRESH_AHEAD_SECS: u64 = 30;
+const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(300);
+
+#[cfg(not(test))]
+const KEYCHAIN_SERVICE: &str = if cfg!(debug_assertions) {
+    "sikemux-remote-mcp-dev"
+} else {
+    "sikemux-remote-mcp"
+};
+#[cfg(test)]
+const KEYCHAIN_SERVICE: &str = "sikemux-remote-mcp-test";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TokenBundle {
+    pub access_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_unix: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revocation_endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer: Option<String>,
+    #[serde(default)]
+    pub mode: TokenMode,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenMode {
+    #[default]
+    OAuth,
+    Bearer,
+    Open,
+}
+
+impl TokenBundle {
+    pub fn bearer_only(token: String) -> Self {
+        Self {
+            access_token: token,
+            refresh_token: None,
+            expires_at_unix: None,
+            scope: None,
+            token_endpoint: None,
+            revocation_endpoint: None,
+            client_id: None,
+            client_secret: None,
+            resource: None,
+            issuer: None,
+            mode: TokenMode::Bearer,
+        }
+    }
+
+    pub fn open_unauthenticated() -> Self {
+        Self {
+            access_token: String::new(),
+            refresh_token: None,
+            expires_at_unix: None,
+            scope: None,
+            token_endpoint: None,
+            revocation_endpoint: None,
+            client_id: None,
+            client_secret: None,
+            resource: None,
+            issuer: None,
+            mode: TokenMode::Open,
+        }
+    }
+
+    pub fn needs_refresh(&self) -> bool {
+        if self.mode != TokenMode::OAuth || self.refresh_token.is_none() {
+            return false;
+        }
+        let Some(expires_at) = self.expires_at_unix else {
+            return false;
+        };
+        now_unix().saturating_add(REFRESH_AHEAD_SECS) >= expires_at
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AuthChallenge {
+    pub resource_metadata: Option<String>,
+    pub scope: Option<String>,
+    pub error: Option<String>,
+    pub error_description: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct ProtectedResourceMetadata {
+    #[serde(default)]
+    pub resource: Option<String>,
+    #[serde(default)]
+    pub authorization_servers: Vec<String>,
+    #[serde(default)]
+    pub scopes_supported: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct AuthServerMetadata {
+    pub issuer: String,
+    pub authorization_endpoint: String,
+    pub token_endpoint: String,
+    #[serde(default)]
+    pub registration_endpoint: Option<String>,
+    #[serde(default)]
+    pub revocation_endpoint: Option<String>,
+    #[serde(default)]
+    pub scopes_supported: Vec<String>,
+    #[serde(default)]
+    pub code_challenge_methods_supported: Vec<String>,
+    #[serde(default)]
+    pub client_id_metadata_document_supported: Option<bool>,
+    #[serde(default)]
+    pub authorization_response_iss_parameter_supported: Option<bool>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Discovery {
+    pub resource: String,
+    pub auth_server: AuthServerMetadata,
+    pub suggested_scopes: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ByoClient {
+    pub client_id: String,
+    pub client_secret: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct DcrResponse {
+    client_id: String,
+    #[serde(default)]
+    client_secret: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct TokenResponse {
+    access_token: String,
+    #[serde(default)]
+    refresh_token: Option<String>,
+    #[serde(default)]
+    expires_in: Option<u64>,
+    #[serde(default)]
+    scope: Option<String>,
+}
+
+pub fn keychain_account(server_id: &str) -> String {
+    format!("mcp:{server_id}")
+}
+
+pub fn load_tokens(server_id: &str) -> Result<Option<TokenBundle>, String> {
+    let account = keychain_account(server_id);
+    let raw = sikemux_keychain::read(KEYCHAIN_SERVICE, &account)
+        .map_err(|error| format!("Keychain read failed: {error}"))?;
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    serde_json::from_str(&raw)
+        .map(Some)
+        .map_err(|error| format!("stored credentials for {server_id} are unreadable: {error}"))
+}
+
+pub fn save_tokens(server_id: &str, bundle: &TokenBundle) -> Result<(), String> {
+    let account = keychain_account(server_id);
+    let serialized = serde_json::to_string(bundle)
+        .map_err(|error| format!("failed to serialize credentials: {error}"))?;
+    sikemux_keychain::write(KEYCHAIN_SERVICE, &account, &serialized)
+        .map_err(|error| format!("Keychain write failed: {error}"))
+}
+
+pub fn delete_tokens(server_id: &str) -> Result<(), String> {
+    let account = keychain_account(server_id);
+    sikemux_keychain::delete(KEYCHAIN_SERVICE, &account)
+        .map_err(|error| format!("Keychain delete failed: {error}"))
+}
+
+pub fn parse_www_authenticate(header: &str) -> AuthChallenge {
+    let mut challenge = AuthChallenge::default();
+    let trimmed = header.trim();
+    let rest = if trimmed.len() >= 6
+        && trimmed
+            .get(..6)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("bearer"))
+    {
+        trimmed.get(6..).unwrap_or_default().trim()
+    } else {
+        trimmed
+    };
+
+    let mut chars = rest.chars().peekable();
+    while chars.peek().is_some() {
+        while chars.peek().is_some_and(|c| c.is_whitespace() || *c == ',') {
+            chars.next();
+        }
+        let mut key = String::new();
+        while let Some(&c) = chars.peek() {
+            if c == '=' || c.is_whitespace() || c == ',' {
+                break;
+            }
+            key.push(c);
+            chars.next();
+        }
+        while chars.peek().is_some_and(|c| c.is_whitespace()) {
+            chars.next();
+        }
+        if chars.peek() != Some(&'=') {
+            while chars.peek().is_some_and(|c| *c != ',') {
+                chars.next();
+            }
+            continue;
+        }
+        chars.next();
+        while chars.peek().is_some_and(|c| c.is_whitespace()) {
+            chars.next();
+        }
+        let mut value = String::new();
+        if chars.peek() == Some(&'"') {
+            chars.next();
+            while let Some(c) = chars.next() {
+                if c == '\\' {
+                    if let Some(escaped) = chars.next() {
+                        value.push(escaped);
+                    }
+                } else if c == '"' {
+                    break;
+                } else {
+                    value.push(c);
+                }
+            }
+        } else {
+            while let Some(&c) = chars.peek() {
+                if c == ',' || c.is_whitespace() {
+                    break;
+                }
+                value.push(c);
+                chars.next();
+            }
+        }
+
+        match key.to_ascii_lowercase().as_str() {
+            "resource_metadata" if !value.is_empty() => challenge.resource_metadata = Some(value),
+            "scope" if !value.is_empty() => challenge.scope = Some(value),
+            "error" if !value.is_empty() => challenge.error = Some(value),
+            "error_description" if !value.is_empty() => challenge.error_description = Some(value),
+            _ => {}
+        }
+    }
+    challenge
+}
+
+pub fn issuer_matches(expected: &str, actual: &str) -> bool {
+    expected.trim_end_matches('/') == actual.trim_end_matches('/')
+}
+
+pub async fn discover(
+    http: &Client,
+    mcp_url: &Url,
+    challenge: Option<&AuthChallenge>,
+) -> Result<Discovery, String> {
+    let prm = fetch_protected_resource_metadata(http, mcp_url, challenge).await?;
+    let resource = prm
+        .as_ref()
+        .and_then(|meta| meta.resource.clone())
+        .unwrap_or_else(|| canonical_resource_uri(mcp_url));
+    let auth_server_url = prm
+        .as_ref()
+        .and_then(|meta| meta.authorization_servers.first().cloned())
+        .unwrap_or_else(|| origin_url(mcp_url));
+    let as_url = validate_endpoint_url(&auth_server_url)?;
+    let auth_server = fetch_auth_server_metadata(http, &as_url).await?;
+
+    if !auth_server.code_challenge_methods_supported.is_empty()
+        && !auth_server
+            .code_challenge_methods_supported
+            .iter()
+            .any(|method| method.eq_ignore_ascii_case("S256"))
+    {
+        return Err("authorization server does not support PKCE S256".into());
+    }
+
+    let mut suggested_scopes = Vec::new();
+    if let Some(scope) = challenge.and_then(|c| c.scope.as_deref()) {
+        for part in scope.split_whitespace() {
+            suggested_scopes.push(part.to_owned());
+        }
+    }
+    if suggested_scopes.is_empty() {
+        if let Some(prm_meta) = &prm {
+            suggested_scopes.extend(prm_meta.scopes_supported.iter().cloned());
+        }
+    }
+    if suggested_scopes.is_empty() {
+        suggested_scopes.extend(auth_server.scopes_supported.iter().cloned());
+    }
+
+    Ok(Discovery {
+        resource,
+        auth_server,
+        suggested_scopes,
+    })
+}
+
+async fn fetch_protected_resource_metadata(
+    http: &Client,
+    mcp_url: &Url,
+    challenge: Option<&AuthChallenge>,
+) -> Result<Option<ProtectedResourceMetadata>, String> {
+    let mut candidates = Vec::new();
+    if let Some(meta_url) = challenge.and_then(|c| c.resource_metadata.as_deref()) {
+        candidates.push(meta_url.to_owned());
+    }
+    let origin = origin_url(mcp_url);
+    let path = mcp_url.path().trim_end_matches('/');
+    if !path.is_empty() && path != "/" {
+        candidates.push(format!(
+            "{origin}/.well-known/oauth-protected-resource{path}"
+        ));
+    }
+    candidates.push(format!("{origin}/.well-known/oauth-protected-resource"));
+
+    for candidate in candidates {
+        let Ok(url) = validate_endpoint_url(&candidate) else {
+            continue;
+        };
+        if let Ok(meta) = fetch_json::<ProtectedResourceMetadata>(http, &url).await {
+            if !meta.authorization_servers.is_empty() {
+                return Ok(Some(meta));
+            }
+        }
+    }
+    Ok(None)
+}
+
+async fn fetch_auth_server_metadata(
+    http: &Client,
+    as_url: &Url,
+) -> Result<AuthServerMetadata, String> {
+    let origin = origin_url(as_url);
+    let path = as_url.path().trim_end_matches('/');
+    let mut candidates = Vec::new();
+    if !path.is_empty() && path != "/" {
+        candidates.push(format!(
+            "{origin}/.well-known/oauth-authorization-server{path}"
+        ));
+        candidates.push(format!("{origin}/.well-known/openid-configuration{path}"));
+        candidates.push(format!("{origin}{path}/.well-known/openid-configuration"));
+    }
+    candidates.push(format!("{origin}/.well-known/oauth-authorization-server"));
+    candidates.push(format!("{origin}/.well-known/openid-configuration"));
+
+    let expected_issuer = as_url.as_str().trim_end_matches('/').to_owned();
+    let mut last_error = String::new();
+    for candidate in candidates {
+        let Ok(url) = validate_endpoint_url(&candidate) else {
+            continue;
+        };
+        match fetch_json::<AuthServerMetadata>(http, &url).await {
+            Ok(meta) => {
+                if !issuer_matches(&expected_issuer, &meta.issuer) {
+                    last_error = format!(
+                        "authorization server issuer mismatch: expected {expected_issuer}, got {}",
+                        meta.issuer
+                    );
+                    continue;
+                }
+                let _ = validate_endpoint_url(&meta.authorization_endpoint)?;
+                let _ = validate_endpoint_url(&meta.token_endpoint)?;
+                return Ok(meta);
+            }
+            Err(error) => {
+                last_error = error;
+            }
+        }
+    }
+    Err(if last_error.is_empty() {
+        format!("could not discover OAuth metadata for {}", as_url)
+    } else {
+        format!("OAuth metadata discovery failed: {last_error}")
+    })
+}
+
+async fn fetch_json<T: serde::de::DeserializeOwned>(http: &Client, url: &Url) -> Result<T, String> {
+    let mut headers = HeaderMap::new();
+    headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+    let (_, response) = send_pinned(http, Method::GET, url, &headers, &[], None).await?;
+    if !response.status().is_success() {
+        return Err(format!("HTTP {} from {url}", response.status()));
+    }
+    response
+        .json::<T>()
+        .await
+        .map_err(|error| format!("invalid JSON from {url}: {error}"))
+}
+
+pub async fn run_browser_oauth(
+    http: &Client,
+    server_name: &str,
+    discovery: &Discovery,
+    byo: Option<&ByoClient>,
+    request_offline_access: bool,
+    extra_scopes: Option<&str>,
+    sink: &StreamSink,
+) -> Result<(TokenBundle, sikemux_loopback::Landed), String> {
+    let callback = Callback::bind_any(
+        CALLBACK_PATH,
+        Finish::Page(Endings::sign_in("Sikemux", SIKEMUX_MARK)),
+    )
+    .await
+    .map_err(|error| error.0)?;
+    let redirect_uri = callback.redirect_uri().to_owned();
+
+    let (client_id, client_secret) =
+        resolve_client_identity(http, &discovery.auth_server, byo, &redirect_uri).await?;
+
+    let verifier = random_urlsafe(32)?;
+    let challenge = pkce_s256(&verifier);
+    let state = random_urlsafe(24)?;
+
+    let mut scopes = BTreeSet::new();
+    for scope in &discovery.suggested_scopes {
+        if !scope.is_empty() {
+            scopes.insert(scope.clone());
+        }
+    }
+    if let Some(extra) = extra_scopes {
+        for scope in extra.split_whitespace() {
+            if !scope.is_empty() {
+                scopes.insert(scope.to_owned());
+            }
+        }
+    }
+    if request_offline_access
+        && (discovery.auth_server.scopes_supported.is_empty()
+            || discovery
+                .auth_server
+                .scopes_supported
+                .iter()
+                .any(|s| s == "offline_access"))
+    {
+        scopes.insert("offline_access".to_owned());
+    }
+
+    let mut auth_url = validate_endpoint_url(&discovery.auth_server.authorization_endpoint)?;
+    {
+        let mut query = auth_url.query_pairs_mut();
+        query.append_pair("response_type", "code");
+        query.append_pair("client_id", &client_id);
+        query.append_pair("redirect_uri", &redirect_uri);
+        query.append_pair("code_challenge", &challenge);
+        query.append_pair("code_challenge_method", "S256");
+        query.append_pair("state", &state);
+        query.append_pair("resource", &discovery.resource);
+        if !scopes.is_empty() {
+            let joined = scopes.into_iter().collect::<Vec<_>>().join(" ");
+            query.append_pair("scope", &joined);
+        }
+    }
+
+    if sink.send(json!({ "url": auth_url.as_str() })).is_err() {
+        return Err("sign-in was cancelled".into());
+    }
+
+    let landed = tokio::time::timeout(SIGN_IN_TIMEOUT, callback.code(&state))
+        .await
+        .map_err(|_| format!("{server_name} sign-in timed out in the browser"))?
+        .map_err(|error| error.0)?;
+
+    if discovery
+        .auth_server
+        .authorization_response_iss_parameter_supported
+        == Some(true)
+    {
+        match landed.issuer() {
+            Some(iss) if issuer_matches(&discovery.auth_server.issuer, iss) => {}
+            Some(iss) => {
+                let reason = format!(
+                    "OAuth callback issuer mismatch: expected {}, got {iss}",
+                    discovery.auth_server.issuer
+                );
+                landed.answer(Err(reason.clone())).await;
+                return Err(reason);
+            }
+            None => {
+                let reason = "OAuth callback omitted required `iss` parameter".to_owned();
+                landed.answer(Err(reason.clone())).await;
+                return Err(reason);
+            }
+        }
+    }
+
+    let token_url = validate_endpoint_url(&discovery.auth_server.token_endpoint)?;
+    let mut form = vec![
+        ("grant_type", "authorization_code".to_owned()),
+        ("code", landed.code().to_owned()),
+        ("redirect_uri", redirect_uri),
+        ("client_id", client_id.clone()),
+        ("code_verifier", verifier),
+        ("resource", discovery.resource.clone()),
+    ];
+    if let Some(secret) = &client_secret {
+        form.push(("client_secret", secret.clone()));
+    }
+
+    let tokens = match exchange_token_form(http, &token_url, &form).await {
+        Ok(tokens) => tokens,
+        Err(error) => {
+            landed.answer(Err(error.clone())).await;
+            return Err(error);
+        }
+    };
+
+    let expires_at_unix = tokens
+        .expires_in
+        .map(|secs| now_unix().saturating_add(secs));
+    let bundle = TokenBundle {
+        access_token: tokens.access_token,
+        refresh_token: tokens.refresh_token,
+        expires_at_unix,
+        scope: tokens.scope,
+        token_endpoint: Some(discovery.auth_server.token_endpoint.clone()),
+        revocation_endpoint: discovery.auth_server.revocation_endpoint.clone(),
+        client_id: Some(client_id),
+        client_secret,
+        resource: Some(discovery.resource.clone()),
+        issuer: Some(discovery.auth_server.issuer.clone()),
+        mode: TokenMode::OAuth,
+    };
+    Ok((bundle, landed))
+}
+
+async fn resolve_client_identity(
+    http: &Client,
+    auth_server: &AuthServerMetadata,
+    byo: Option<&ByoClient>,
+    redirect_uri: &str,
+) -> Result<(String, Option<String>), String> {
+    if let Some(byo) = byo.filter(|c| !c.client_id.trim().is_empty()) {
+        return Ok((byo.client_id.trim().to_owned(), byo.client_secret.clone()));
+    }
+    if auth_server.client_id_metadata_document_supported == Some(true) {
+        return Ok((CIMD_CLIENT_ID.to_owned(), None));
+    }
+    if let Some(reg_endpoint) = &auth_server.registration_endpoint {
+        let reg_url = validate_endpoint_url(reg_endpoint)?;
+        let body = serde_json::to_vec(&json!({
+            "client_name": "Sikemux",
+            "client_uri": "https://sikemux.com",
+            "redirect_uris": [redirect_uri],
+            "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"],
+            "token_endpoint_auth_method": "none",
+            "application_type": "native"
+        }))
+        .map_err(|error| error.to_string())?;
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+        let (_, response) =
+            send_pinned(http, Method::POST, &reg_url, &headers, &[], Some(body)).await?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let text = response.text().await.unwrap_or_default();
+            return Err(format!(
+                "OAuth Dynamic Client Registration failed (HTTP {status}): {}",
+                short_body(&text)
+            ));
+        }
+        let dcr: DcrResponse = response
+            .json()
+            .await
+            .map_err(|error| format!("invalid DCR response: {error}"))?;
+        return Ok((dcr.client_id, dcr.client_secret));
+    }
+    Err("this server supports neither OAuth Client ID Metadata Document (CIMD) nor Dynamic Client Registration; sign in with a Bearer token instead".into())
+}
+
+pub async fn refresh_tokens(http: &Client, current: &TokenBundle) -> Result<TokenBundle, String> {
+    let refresh_token = current
+        .refresh_token
+        .as_deref()
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| "no refresh token available; sign in again".to_owned())?;
+    let token_endpoint = current
+        .token_endpoint
+        .as_deref()
+        .ok_or_else(|| "missing token endpoint for refresh; sign in again".to_owned())?;
+    let token_url = validate_endpoint_url(token_endpoint)?;
+    let mut form = vec![
+        ("grant_type", "refresh_token".to_owned()),
+        ("refresh_token", refresh_token.to_owned()),
+    ];
+    if let Some(client_id) = &current.client_id {
+        form.push(("client_id", client_id.clone()));
+    }
+    if let Some(client_secret) = &current.client_secret {
+        form.push(("client_secret", client_secret.clone()));
+    }
+    if let Some(resource) = &current.resource {
+        form.push(("resource", resource.clone()));
+    }
+    let refreshed = exchange_token_form(http, &token_url, &form).await?;
+    let mut next = current.clone();
+    next.access_token = refreshed.access_token;
+    if let Some(new_refresh) = refreshed.refresh_token.filter(|t| !t.is_empty()) {
+        next.refresh_token = Some(new_refresh);
+    }
+    next.expires_at_unix = refreshed
+        .expires_in
+        .map(|secs| now_unix().saturating_add(secs));
+    if let Some(scope) = refreshed.scope {
+        next.scope = Some(scope);
+    }
+    Ok(next)
+}
+
+pub async fn revoke_tokens(http: &Client, bundle: &TokenBundle) {
+    let Some(endpoint) = bundle.revocation_endpoint.as_deref() else {
+        return;
+    };
+    let Ok(url) = validate_endpoint_url(endpoint) else {
+        return;
+    };
+    let mut tokens_to_revoke = Vec::new();
+    if let Some(refresh) = bundle.refresh_token.as_deref().filter(|t| !t.is_empty()) {
+        tokens_to_revoke.push(("refresh_token", refresh));
+    }
+    if !bundle.access_token.is_empty() {
+        tokens_to_revoke.push(("access_token", bundle.access_token.as_str()));
+    }
+    for (hint, token) in tokens_to_revoke {
+        let mut form = vec![
+            ("token", token.to_owned()),
+            ("token_type_hint", hint.to_owned()),
+        ];
+        if let Some(client_id) = &bundle.client_id {
+            form.push(("client_id", client_id.clone()));
+        }
+        if let Some(client_secret) = &bundle.client_secret {
+            form.push(("client_secret", client_secret.clone()));
+        }
+        let encoded = form_encode(&form);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/x-www-form-urlencoded"),
+        );
+        let _ = send_pinned(
+            http,
+            Method::POST,
+            &url,
+            &headers,
+            &[],
+            Some(encoded.into_bytes()),
+        )
+        .await;
+    }
+}
+
+async fn exchange_token_form(
+    http: &Client,
+    token_url: &Url,
+    form: &[(&str, String)],
+) -> Result<TokenResponse, String> {
+    let encoded = form_encode(form);
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("application/x-www-form-urlencoded"),
+    );
+    headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+    let (_, response) = send_pinned(
+        http,
+        Method::POST,
+        token_url,
+        &headers,
+        &[],
+        Some(encoded.into_bytes()),
+    )
+    .await?;
+    let status = response.status();
+    let body = response.text().await.unwrap_or_default();
+    if !status.is_success() {
+        if let Ok(err_json) = serde_json::from_str::<Value>(&body) {
+            if let Some(desc) = err_json
+                .get("error_description")
+                .or_else(|| err_json.get("error"))
+                .and_then(Value::as_str)
+            {
+                return Err(format!("OAuth token error ({status}): {desc}"));
+            }
+        }
+        return Err(format!(
+            "OAuth token endpoint returned HTTP {status}: {}",
+            short_body(&body)
+        ));
+    }
+    serde_json::from_str::<TokenResponse>(&body)
+        .map_err(|error| format!("invalid OAuth token response: {error}"))
+}
+
+fn form_encode(pairs: &[(&str, String)]) -> String {
+    let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+    for (k, v) in pairs {
+        serializer.append_pair(k, v);
+    }
+    serializer.finish()
+}
+
+fn canonical_resource_uri(url: &Url) -> String {
+    let mut canonical = url.clone();
+    canonical.set_fragment(None);
+    canonical.set_query(None);
+    canonical.to_string()
+}
+
+fn origin_url(url: &Url) -> String {
+    let mut origin = format!("{}://{}", url.scheme(), url.host_str().unwrap_or_default());
+    if let Some(port) = url.port() {
+        origin.push(':');
+        origin.push_str(&port.to_string());
+    }
+    origin
+}
+
+fn random_urlsafe(bytes: usize) -> Result<String, String> {
+    let mut buf = vec![0u8; bytes];
+    getrandom::fill(&mut buf)
+        .map_err(|error| format!("failed to generate random bytes: {error}"))?;
+    Ok(URL_SAFE_NO_PAD.encode(buf))
+}
+
+fn pkce_s256(verifier: &str) -> String {
+    let digest = Sha256::digest(verifier.as_bytes());
+    URL_SAFE_NO_PAD.encode(digest)
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn short_body(body: &str) -> String {
+    body.trim().chars().take(200).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_rfc9728_www_authenticate_header() {
+        let header = r#"Bearer realm="mcp", resource_metadata="https://mcp.notion.com/.well-known/oauth-protected-resource", scope="read write", error="insufficient_scope""#;
+        let parsed = parse_www_authenticate(header);
+        assert_eq!(
+            parsed.resource_metadata.as_deref(),
+            Some("https://mcp.notion.com/.well-known/oauth-protected-resource")
+        );
+        assert_eq!(parsed.scope.as_deref(), Some("read write"));
+        assert_eq!(parsed.error.as_deref(), Some("insufficient_scope"));
+    }
+
+    #[test]
+    fn forgives_trailing_slash_only_issuer_difference() {
+        assert!(issuer_matches(
+            "https://auth.notion.com",
+            "https://auth.notion.com/"
+        ));
+        assert!(!issuer_matches(
+            "https://auth.notion.com",
+            "https://evil.example.com"
+        ));
+    }
+
+    #[test]
+    fn pkce_s256_matches_rfc7636_vector() {
+        let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+        assert_eq!(
+            pkce_s256(verifier),
+            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        );
+    }
+}

@@ -87,6 +87,7 @@ impl Finish {
 /// sign-in ended, and told it stopped when nothing does.
 pub struct Landed {
     code: String,
+    iss: Option<String>,
     /// None when the browser came back on another machine.
     browser: Option<Browser>,
 }
@@ -99,6 +100,10 @@ struct Browser {
 impl Landed {
     pub fn code(&self) -> &str {
         &self.code
+    }
+
+    pub fn issuer(&self) -> Option<&str> {
+        self.iss.as_deref()
     }
 
     /// Shows the browser that the sign-in worked, or why it did not.
@@ -328,7 +333,7 @@ impl Callback {
                 accepted = self.accept() => accepted,
                 Some(target) = relayed.recv() => match answer_of(&target, self.path, state) {
                     Some(Answer::Done(answer)) => {
-                        return answer.map(|code| Landed { code, browser: None });
+                        return answer.map(|(code, iss)| Landed { code, iss, browser: None });
                     }
                     Some(Answer::NoCode) => return Err(no_code()),
                     Some(Answer::Stray) => return Err(not_this_sign_in()),
@@ -360,9 +365,10 @@ impl Callback {
                     self.browser(stream).refuse(&error.0).await;
                     return Err(error);
                 }
-                Some(Answer::Done(Ok(code))) => {
+                Some(Answer::Done(Ok((code, iss)))) => {
                     return Ok(Landed {
                         code,
+                        iss,
                         browser: Some(self.browser(stream)),
                     });
                 }
@@ -434,8 +440,8 @@ async fn request_target(stream: &mut TcpStream) -> std::io::Result<String> {
 
 #[derive(Debug, PartialEq)]
 enum Answer {
-    /// The code, or what the service said instead.
-    Done(LoopbackResult<String>),
+    /// The code and optional RFC 9207 issuer, or what the service said instead.
+    Done(LoopbackResult<(String, Option<String>)>),
     NoCode,
     /// Any page can send the browser here, so a callback without this sign-in's state changes nothing.
     Stray,
@@ -468,7 +474,8 @@ fn answer_of(target: &str, path: &str, state: &str) -> Option<Answer> {
             value("error_description").unwrap_or(error),
         ))));
     }
-    Some(value("code").map_or(Answer::NoCode, |code| Answer::Done(Ok(code))))
+    let iss = value("iss");
+    Some(value("code").map_or(Answer::NoCode, |code| Answer::Done(Ok((code, iss)))))
 }
 
 async fn redirect(stream: &mut TcpStream, location: &str) {
@@ -510,7 +517,7 @@ mod tests {
     #[test]
     fn the_callback_carries_the_code_when_the_state_matches() {
         let answer = answer_of("/jira/callback?code=abc&state=s1", "/jira/callback", "s1");
-        assert_eq!(answer, Some(Answer::Done(Ok("abc".into()))));
+        assert_eq!(answer, Some(Answer::Done(Ok(("abc".into(), None)))));
     }
 
     #[test]
