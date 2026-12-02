@@ -142,10 +142,11 @@ impl Saving {
     }
 }
 
-/// Takes the drafts the core keeps into every composer, of chats on this host or `elsewhere`,
-/// that has not moved on.
+/// Takes the drafts the core keeps into every composer, of chats and rooms on this host or
+/// `elsewhere`, that has not moved on.
 pub fn take(
     chats: &mut super::Chats,
+    rooms: &mut crate::rooms::Rooms,
     drafts: &Drafts,
     elsewhere: bool,
     cx: &mut Context<Workbench>,
@@ -155,26 +156,40 @@ pub fn take(
         .filter(|(_, chat)| is_elsewhere(chat) == elsewhere)
         .filter_map(|(agent, chat)| Some((agent.as_str(), chat.composer.as_mut()?)));
     for (owner, composing) in open {
-        if composing.saving.on_its_way() {
-            continue;
-        }
-        let draft = held(drafts, owner);
-        if draft == composing.synced {
-            composing.read_rev = rev(drafts, owner);
-            continue;
-        }
-        let shown = kept(composing, cx);
-        let untouched = match composing.arrived.take() {
-            Some((_, was, _)) => shown == was,
-            None => shown == composing.synced,
-        };
-        if untouched {
-            composing.arrived = Some((restored(&draft), shown, rev(drafts, owner)));
-            gpui_kit::App::notify(cx, composing.view.entity_id());
-            arrived = true;
-        }
-        composing.synced = draft;
+        arrived |= take_one(owner, composing, drafts, cx);
     }
+    for (owner, composing) in rooms.composers_mut_at(elsewhere) {
+        arrived |= take_one(owner, composing, drafts, cx);
+    }
+    arrived
+}
+
+fn take_one(
+    owner: &str,
+    composing: &mut Composing,
+    drafts: &Drafts,
+    cx: &mut Context<Workbench>,
+) -> bool {
+    if composing.saving.on_its_way() {
+        return false;
+    }
+    let draft = held(drafts, owner);
+    if draft == composing.synced {
+        composing.read_rev = rev(drafts, owner);
+        return false;
+    }
+    let shown = kept(composing, cx);
+    let untouched = match composing.arrived.take() {
+        Some((_, was, _)) => shown == was,
+        None => shown == composing.synced,
+    };
+    let mut arrived = false;
+    if untouched {
+        composing.arrived = Some((restored(&draft), shown, rev(drafts, owner)));
+        gpui_kit::App::notify(cx, composing.view.entity_id());
+        arrived = true;
+    }
+    composing.synced = draft;
     arrived
 }
 
@@ -187,7 +202,9 @@ impl Workbench {
     /// The person began writing, so a new chat's agent starts while they write. A host whose
     /// core predates this answers that it does not know the method, which nobody needs to hear.
     pub fn began_writing(&self, agent: &str) {
-        if crate::calls::reply::About::of(agent).is_some() {
+        if crate::calls::reply::About::of(agent).is_some()
+            || sikemux_view::chat::is_room_composer(agent)
+        {
             return;
         }
         drop(

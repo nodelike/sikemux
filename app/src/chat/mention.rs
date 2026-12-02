@@ -1183,6 +1183,9 @@ const SCOPES: [(char, Icon, &str); 6] = [
 /// Whether `owner`'s draft names things with `trigger`. A composer outside a chat names
 /// agents and files alone: a call's answer carries no issue, and a command acts on a chat.
 fn names(owner: &str, trigger: char) -> bool {
+    if sikemux_view::chat::is_room_composer(owner) {
+        return matches!(trigger, '@' | '+' | '&');
+    }
     crate::calls::reply::About::of(owner).is_none() || matches!(trigger, '@' | '+')
 }
 

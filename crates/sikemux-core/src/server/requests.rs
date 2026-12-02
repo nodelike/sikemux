@@ -415,12 +415,16 @@ pub(super) async fn run(
                     .attachment_dir
                     .clone()
                     .ok_or_else(|| CoreError::from("this host has nowhere to keep files"));
-                let open = core.chats().running(&agent_id).map(drop).or_else(|error| {
-                    core.open_agents()
-                        .contains(&agent_id)
-                        .then_some(())
-                        .ok_or(error)
-                });
+                let open = if sikemux_view::chat::is_room_composer(&agent_id) {
+                    Ok(())
+                } else {
+                    core.chats().running(&agent_id).map(drop).or_else(|error| {
+                        core.open_agents()
+                            .contains(&agent_id)
+                            .then_some(())
+                            .ok_or(error)
+                    })
+                };
                 match open.and(dir) {
                     Ok(dir) => {
                         tokio::spawn(async move {

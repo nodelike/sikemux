@@ -6,10 +6,8 @@ pub mod pane;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use gpui_kit::component::input::{InputEvent, TextareaState};
-use gpui_kit::{
-    AnyElement, App, AppContext, Context, Entity, Focusable, ScrollHandle, Subscription, Window,
-};
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::{AnyElement, App, Context, Focusable, IntoElement, ScrollHandle, Window};
 use gpui_transcript::Markdown;
 use sikemux_calls::call;
 use sikemux_calls::rooms::{RoomArtifactParams, RoomFeedParams, RoomPauseParams, RoomPostParams};
@@ -18,6 +16,7 @@ use sikemux_view::rooms::{
     RoomArtifactData, RoomFeed, RoomScoreboard, RoomSummary, VerifiedMetric,
 };
 
+use crate::chat::Composing;
 use crate::core::Target;
 use crate::hosts::Place;
 use crate::toast;
@@ -39,6 +38,19 @@ impl RoomKey {
             topic: normalize_topic(topic),
         }
     }
+
+    pub fn owner_id(&self) -> String {
+        let host = match &self.place {
+            Place::This => "this",
+            Place::Account(key) => key.as_str(),
+        };
+        format!(
+            "{}{host}:{}:{}",
+            sikemux_view::chat::ROOM_COMPOSER,
+            topic_name(&self.topic),
+            self.project
+        )
+    }
 }
 
 /// What the client fetched for one inline room artifact card.
@@ -58,8 +70,8 @@ pub struct RoomState {
     pub scroll: ScrollHandle,
     pub stick_to_bottom: bool,
     pub markdown: HashMap<String, Rc<Markdown>>,
-    pub composer: Option<Entity<TextareaState>>,
-    pub composer_sub: Option<Subscription>,
+    pub owner: String,
+    pub composer: Option<Composing>,
     pub sending: bool,
     pub pausing: bool,
     pub expanded_artifacts: HashSet<String>,
@@ -78,8 +90,8 @@ impl Default for RoomState {
             scroll: ScrollHandle::new(),
             stick_to_bottom: true,
             markdown: HashMap::new(),
+            owner: String::new(),
             composer: None,
-            composer_sub: None,
             sending: false,
             pausing: false,
             expanded_artifacts: HashSet::new(),
@@ -95,6 +107,7 @@ impl Default for RoomState {
 pub struct Rooms {
     collapsed: HashSet<String>,
     seen_seq: HashMap<RoomKey, u64>,
+    owners: HashMap<String, RoomKey>,
     pub(crate) panes: HashMap<RoomKey, RoomState>,
 }
 
@@ -129,6 +142,45 @@ impl Rooms {
 
     pub fn get_mut(&mut self, key: &RoomKey) -> &mut RoomState {
         self.panes.entry(key.clone()).or_default()
+    }
+
+    pub fn key_of(&self, owner: &str) -> Option<&RoomKey> {
+        self.owners.get(owner)
+    }
+
+    pub fn composing(&self, owner: &str) -> Option<&Composing> {
+        let key = self.owners.get(owner)?;
+        self.panes.get(key)?.composer.as_ref()
+    }
+
+    pub fn composing_mut(&mut self, owner: &str) -> Option<&mut Composing> {
+        let key = self.owners.get(owner)?.clone();
+        self.panes.get_mut(&key)?.composer.as_mut()
+    }
+
+    pub fn composers(&self) -> impl Iterator<Item = (&str, &Composing)> {
+        self.panes
+            .values()
+            .filter_map(|state| Some((state.owner.as_str(), state.composer.as_ref()?)))
+    }
+
+    pub fn composers_mut_at(
+        &mut self,
+        elsewhere: bool,
+    ) -> impl Iterator<Item = (&str, &mut Composing)> {
+        self.panes
+            .iter_mut()
+            .filter(move |(key, _)| (key.place != Place::This) == elsewhere)
+            .filter_map(|(_, state)| Some((state.owner.as_str(), state.composer.as_mut()?)))
+    }
+
+    pub fn owner_ids_at(&self, elsewhere: bool) -> impl Iterator<Item = &str> {
+        self.panes
+            .iter()
+            .filter(move |(key, state)| {
+                state.composer.is_some() && (key.place != Place::This) == elsewhere
+            })
+            .map(|(_, state)| state.owner.as_str())
     }
 }
 
@@ -254,16 +306,40 @@ pub fn pane(
 /// Focuses the room composer if ready, otherwise the window focus handle.
 pub fn focus(bench: &Workbench, target: &str, window: &mut Window, cx: &mut App) {
     if let Some(key) = bench.front_room_key(target) {
-        if let Some(composer) = bench
+        if let Some(composing) = bench
             .rooms
             .get(&key)
             .and_then(|state| state.composer.as_ref())
         {
-            composer.read(cx).focus_handle(cx).focus(window, cx);
+            composing.draft.read(cx).focus_handle(cx).focus(window, cx);
             return;
         }
     }
     bench.keys.focus.focus(window, cx);
+}
+
+/// Renders the shared composer for the room identified by `owner`.
+pub fn composer(bench: &Workbench, owner: &str, cx: &mut Context<Workbench>) -> Option<AnyElement> {
+    let key = bench.rooms.key_of(owner)?;
+    let composing = bench.rooms.composing(owner)?;
+    let this = cx.weak_entity();
+    let on_send: crate::chat::composer::Act = {
+        let (this, owner) = (this.clone(), owner.to_owned());
+        Rc::new(move |window: &mut Window, cx: &mut App| {
+            this.update(cx, |bench, cx| bench.send(&owner, false, window, cx))
+                .ok();
+        })
+    };
+    let on_stop: crate::chat::composer::Act = Rc::new(|_, _| {});
+    let (composer, offering) =
+        crate::chat::drafting(bench, owner, "", key.topic.clone(), (on_send, on_stop), cx)?;
+    let composer = composer
+        .when(cfg!(target_os = "macos"), |composer| {
+            composer.snapshot(crate::chat::snapshot(owner, &this))
+        })
+        .dictation(composing.mic.clone(), bench.voice.read(cx).heard_for(owner));
+    let (composer, tray_open) = crate::chat::with_stash(bench, owner, composer, cx);
+    Some(crate::chat::mounted(owner, composer, offering || tray_open, cx).into_any_element())
 }
 
 impl Workbench {
@@ -380,40 +456,40 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self
+        if let Some(composing) = self
             .rooms
-            .get(key)
-            .is_some_and(|state| state.composer.is_some())
+            .panes
+            .get_mut(key)
+            .and_then(|state| state.composer.as_mut())
         {
+            composing.take_arrived(window, cx);
             return;
         }
+        let owner = key.owner_id();
+        let mut composing = self.new_composing(&owner, 2, window, cx);
         let placeholder = t!(
             "Message {topic}… Use @name to wake an agent",
             topic = key.topic
         );
-        let draft = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .auto_grow(1, 5)
-                .submit_on_enter(true)
-                .placeholder(placeholder)
+        composing.hint = placeholder.clone().into();
+        composing.draft.update(cx, |draft, cx| {
+            draft.set_placeholder(placeholder, window, cx)
         });
-        let submit_key = key.clone();
-        let sub = cx.subscribe_in(
-            &draft,
-            window,
-            move |bench, _, event: &InputEvent, window, cx| match event {
-                InputEvent::PressEnter { shift: false, .. } => {
-                    bench.post_to_room(submit_key.clone(), window, cx);
-                }
-                InputEvent::Change => {
-                    bench.parts.redraw_stage(cx);
-                }
-                _ => {}
-            },
-        );
+        if let Some(drafts) = self
+            .feeds
+            .at(&key.place)
+            .and_then(|feed| feed.drafts.as_ref())
+        {
+            composing.start_from(drafts, &owner, window, cx);
+        }
+        self.rooms.owners.insert(owner.clone(), key.clone());
         let state = self.rooms.get_mut(key);
-        state.composer = Some(draft);
-        state.composer_sub = Some(sub);
+        state.owner = owner.clone();
+        state.composer = Some(composing);
+        self.watch_drafts();
+        if let Some((paths, notes)) = self.chats.held_files.remove(&owner) {
+            self.attach_there(&owner, paths, notes, window, cx);
+        }
     }
 
     /// Called when `Read::Rooms` answers with the updated room list.
@@ -536,37 +612,82 @@ impl Workbench {
         .detach();
     }
 
-    /// Posts the person's message from the room composer via `call::RoomPost`.
+    /// Posts what is in the room composer identified by `owner`.
+    pub fn post_room_composer(&mut self, owner: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(key) = self.rooms.key_of(owner).cloned() else {
+            return;
+        };
+        self.post_to_room(key, window, cx);
+    }
+
+    /// Posts the person's message and attachments from the room composer via `call::RoomPost`.
     pub fn post_to_room(&mut self, key: RoomKey, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((draft, text)) = self.rooms.get(&key).and_then(|state| {
-            if state.sending {
-                return None;
-            }
-            let draft = state.composer.clone()?;
-            let text = draft.read(cx).value().trim().to_owned();
-            (!text.is_empty()).then_some((draft, text))
-        }) else {
+        let Some((owner, sent, post_text, mentions, files)) =
+            self.rooms.get(&key).and_then(|state| {
+                if state.sending {
+                    return None;
+                }
+                let composing = state.composer.as_ref()?;
+                let (files, context) = composing.outgoing(cx);
+                let typed = composing.content(cx).text().trim().to_owned();
+                let mut mentions = Vec::new();
+                let mut parts = Vec::new();
+                if !typed.is_empty() {
+                    parts.push(typed);
+                }
+                for item in context {
+                    if item.uri.starts_with(sikemux_view::chat::AGENT_URI) {
+                        let name = item.title.trim().trim_start_matches('@');
+                        if !name.is_empty() && !mentions.iter().any(|held: &String| held == name) {
+                            mentions.push(name.to_owned());
+                        }
+                        continue;
+                    }
+                    if item.for_agent_only() {
+                        continue;
+                    }
+                    let extra = item.text.trim();
+                    if !extra.is_empty() {
+                        parts.push(extra.to_owned());
+                    }
+                }
+                let post_text = parts.join("\n\n");
+                if post_text.is_empty() && files.is_empty() {
+                    return None;
+                }
+                Some((
+                    state.owner.clone(),
+                    composing.held(cx),
+                    post_text,
+                    mentions,
+                    files,
+                ))
+            })
+        else {
             return;
         };
 
+        if let Some(composing) = self.rooms.composing_mut(&owner) {
+            composing.refusal = None;
+        }
         let state = self.rooms.get_mut(&key);
         state.sending = true;
         state.stick_to_bottom = true;
-        draft.update(cx, |input, cx| input.set_value("", window, cx));
+        self.emptied(&owner, window, cx);
+        self.redraw_composer(&owner, cx);
         self.parts.redraw_stage(cx);
 
         let target = Target::new(&self.asks, key.place.clone());
         let asked = target.request_typed::<call::RoomPost>(RoomPostParams {
             project: key.project.clone(),
             topic: key.topic.clone(),
-            text: text.clone(),
+            text: post_text,
             kind: None,
             reply_to: None,
-            mentions: Vec::new(),
-            files: Vec::new(),
+            mentions,
+            files,
         });
 
-        let restore_text = text;
         cx.spawn_in(window, async move |bench, cx| {
             let answer = asked.await;
             bench
@@ -593,13 +714,28 @@ impl Workbench {
                             bench.fetch_room_feed(key, cx);
                         }
                         Err(error) => {
-                            if let Some(draft) = state.composer.clone() {
-                                if draft.read(cx).value().trim().is_empty() {
-                                    draft.update(cx, |input, cx| {
-                                        input.set_value(restore_text, window, cx)
-                                    });
-                                }
+                            let restored =
+                                if let Some(composing) = bench.rooms.composing_mut(&owner) {
+                                    let put = composing.is_empty(cx);
+                                    if put {
+                                        composing.put(sent, window, cx);
+                                    }
+                                    composing.refusal = Some(
+                                        t!(
+                                            "Could not post to {topic}: {error}",
+                                            topic = key.topic,
+                                            error = error
+                                        )
+                                        .into(),
+                                    );
+                                    put
+                                } else {
+                                    false
+                                };
+                            if restored {
+                                bench.keep_draft(&owner, cx);
                             }
+                            bench.redraw_composer(&owner, cx);
                             bench.notify(
                                 toast::error(t!(
                                     "Could not post to {topic}: {error}",

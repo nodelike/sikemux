@@ -4,7 +4,6 @@
 use std::collections::HashSet;
 use std::rc::Rc;
 
-use gpui_kit::component::input::Textarea;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
@@ -24,13 +23,11 @@ use super::{
 };
 use crate::icons::Icon;
 use crate::theme::{
-    self, radius_2, radius_3, Tokens, SPACE_0, SPACE_1, SPACE_1H, SPACE_2, SPACE_2H, SPACE_3,
-    SPACE_3H, SPACE_5, TEXT_2XS, TEXT_3XS, TEXT_SM, TEXT_XS, TEXT_XS_H,
+    self, radius_2, Tokens, SPACE_0, SPACE_1, SPACE_1H, SPACE_2, SPACE_2H, SPACE_3, SPACE_4,
+    SPACE_5, TEXT_2XS, TEXT_3XS, TEXT_SM, TEXT_XS, TEXT_XS_H,
 };
 use crate::ui::{self, Button, Clicks, Variant};
 use crate::workbench::Workbench;
-
-const COLUMN_MAX: f32 = 720.;
 
 pub fn draw(
     bench: &Workbench,
@@ -104,30 +101,51 @@ pub fn draw(
     let files_float = (files_open && !artifacts.is_empty())
         .then(|| files_popover(&key, artifacts, weak.clone(), cx));
 
-    ui::pane(cx)
-        .child(
-            div()
-                .id(SharedString::from(format!("room-pane:{topic}")))
-                .relative()
-                .size_full()
-                .flex()
-                .flex_col()
-                .when(score_open || files_open, |pane| {
-                    let close_bench = weak.clone();
-                    pane.on_mouse_down(gpui_kit::MouseButton::Left, move |_, _, cx| {
-                        let key = close_key.clone();
-                        let _ =
-                            close_bench.update(cx, |bench, cx| bench.close_room_popovers(&key, cx));
-                    })
-                })
-                .child(header)
-                .children(score_row)
-                .child(body)
-                .child(footer)
-                .children(score_float)
-                .children(files_float),
-        )
-        .into_any_element()
+    let owner = key.owner_id();
+    let composing = state.is_some_and(|s| s.composer.is_some());
+    let content = div()
+        .id(SharedString::from(format!("room-pane:{topic}")))
+        .relative()
+        .size_full()
+        .flex()
+        .flex_col()
+        .when(score_open || files_open, |pane| {
+            let close_bench = weak.clone();
+            pane.on_mouse_down(gpui_kit::MouseButton::Left, move |_, _, cx| {
+                let key = close_key.clone();
+                let _ = close_bench.update(cx, |bench, cx| bench.close_room_popovers(&key, cx));
+            })
+        })
+        .child(header)
+        .children(score_row)
+        .child(body)
+        .child(footer)
+        .children(score_float)
+        .children(files_float);
+
+    let pane = div()
+        .relative()
+        .size_full()
+        .when(composing, |pane| {
+            let bench = cx.weak_entity();
+            crate::stash::takes_drops(
+                crate::chat::takes_drops(pane, &owner, bench.clone()),
+                &owner,
+                bench,
+            )
+        })
+        .child(content)
+        .when(composing && cx.has_active_drag(), |pane| {
+            let hint = crate::chat::drop_hint(
+                t!("Drop files or folders into this room"),
+                &owner,
+                bench,
+                cx,
+            );
+            pane.child(gpui_kit::deferred(hint))
+        });
+
+    ui::pane(cx).child(pane).into_any_element()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -764,7 +782,7 @@ fn feed_area(
             div().w_full().flex().justify_center().child(
                 div()
                     .w_full()
-                    .max_w(px(COLUMN_MAX))
+                    .max_w(crate::chat::column::rows(cx))
                     .px(px(20.))
                     .py(px(22.))
                     .flex()
@@ -846,26 +864,28 @@ fn person_post(
         .flex_col()
         .items_end()
         .gap(SPACE_1)
-        .child(
-            div()
-                .max_w(relative(0.8))
-                .px(px(14.))
-                .py(SPACE_2H)
-                .rounded(px(16.))
-                .rounded_br(SPACE_1H)
-                .bg(bubble_bg)
-                .child(match md {
-                    Some(doc) => {
-                        RoomMarkdown(SharedString::from(format!("room-md:{}", post.id)), doc)
-                            .into_any_element()
-                    }
-                    None => div()
-                        .text_size(theme::ui_text(13.5))
-                        .text_color(t.text_primary)
-                        .child(post.text.clone())
-                        .into_any_element(),
-                }),
-        )
+        .when(!post.text.trim().is_empty(), |col| {
+            col.child(
+                div()
+                    .max_w(relative(0.8))
+                    .px(px(14.))
+                    .py(SPACE_2H)
+                    .rounded(px(16.))
+                    .rounded_br(SPACE_1H)
+                    .bg(bubble_bg)
+                    .child(match md {
+                        Some(doc) => {
+                            RoomMarkdown(SharedString::from(format!("room-md:{}", post.id)), doc)
+                                .into_any_element()
+                        }
+                        None => div()
+                            .text_size(theme::ui_text(13.5))
+                            .text_color(t.text_primary)
+                            .child(post.text.clone())
+                            .into_any_element(),
+                    }),
+            )
+        })
         .when(!post.files.is_empty(), |col| {
             col.child(
                 div()
@@ -1213,128 +1233,71 @@ fn composer_area(
     cx: &App,
 ) -> AnyElement {
     let t = Tokens::get(cx).clone();
-    let draft = state.and_then(|s| s.composer.clone());
-    let sending = state.is_some_and(|s| s.sending);
-    let has_text = draft
-        .as_ref()
-        .is_some_and(|input| !input.read(cx).value().trim().is_empty());
-
     let paused_banner = paused.then(|| {
         let resume_key = key.clone();
         let resume_bench = weak.clone();
         div()
             .w_full()
-            .px(SPACE_3)
-            .py(SPACE_2)
-            .rounded(radius_2())
-            .border(theme::border())
-            .border_color(Hsla { a: 0.3, ..t.warn })
-            .bg(Hsla { a: 0.08, ..t.warn })
+            .px(SPACE_4)
+            .pb(SPACE_2)
             .flex()
-            .items_center()
-            .gap(SPACE_2)
-            .child(ui::icon(Icon::Pause, 12.).text_color(t.warn).flex_none())
+            .justify_center()
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(theme::ui_text(TEXT_XS))
-                    .text_color(t.text_secondary)
-                    .child(t!(
-                        "Paused. Agents here hold their posts and aren't woken until you resume."
-                    )),
-            )
-            .child(
-                div()
-                    .id(SharedString::from(format!("room-banner-resume:{topic}")))
-                    .flex_none()
-                    .px(SPACE_2)
-                    .py(SPACE_0)
+                    .w_full()
+                    .max_w(crate::chat::column::composer(cx))
+                    .px(SPACE_3)
+                    .py(SPACE_2)
                     .rounded(radius_2())
-                    .cursor_pointer()
-                    .text_size(theme::ui_text(TEXT_2XS))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(t.warn)
-                    .hover(move |el| el.bg(Hsla { a: 0.16, ..t.warn }))
-                    .clicks(move |_, _, cx| {
-                        let key = resume_key.clone();
-                        let _ = resume_bench
-                            .update(cx, |bench, cx| bench.set_room_paused(key, false, cx));
-                    })
-                    .child(t!("Resume")),
+                    .border(theme::border())
+                    .border_color(Hsla { a: 0.3, ..t.warn })
+                    .bg(Hsla { a: 0.08, ..t.warn })
+                    .flex()
+                    .items_center()
+                    .gap(SPACE_2)
+                    .child(ui::icon(Icon::Pause, 12.).text_color(t.warn).flex_none())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(theme::ui_text(TEXT_XS))
+                            .text_color(t.text_secondary)
+                            .child(t!(
+                                "Paused. Agents here hold their posts and aren't woken until you resume."
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("room-banner-resume:{topic}")))
+                            .flex_none()
+                            .px(SPACE_2)
+                            .py(SPACE_0)
+                            .rounded(radius_2())
+                            .cursor_pointer()
+                            .text_size(theme::ui_text(TEXT_2XS))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.warn)
+                            .hover(move |el| el.bg(Hsla { a: 0.16, ..t.warn }))
+                            .clicks(move |_, _, cx| {
+                                let key = resume_key.clone();
+                                let _ = resume_bench
+                                    .update(cx, |bench, cx| bench.set_room_paused(key, false, cx));
+                            })
+                            .child(t!("Resume")),
+                    ),
             )
     });
-
-    let send_key = key.clone();
-    let send_bench = weak.clone();
-    let can_send = has_text && !sending;
-    let send_btn = div()
-        .id(SharedString::from(format!("room-send:{topic}")))
-        .flex_none()
-        .size(px(26.))
-        .rounded_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .bg(if can_send { t.accent } else { t.surface_hover })
-        .when(can_send, |el| {
-            el.cursor_pointer()
-                .hover(move |el| el.bg(theme::mix(t.accent, t.on_accent, 0.14)))
-        })
-        .tooltip(ui::tooltip(t!("Post to room")))
-        .clicks(move |_, window, cx| {
-            if !can_send {
-                return;
-            }
-            let key = send_key.clone();
-            let _ = send_bench.update(cx, |bench, cx| bench.post_to_room(key, window, cx));
-        })
-        .child(ui::icon(Icon::ArrowUp, 13.).text_color(if can_send {
-            t.on_accent
-        } else {
-            t.text_disabled
-        }));
-
-    let input_box = div()
-        .w_full()
-        .px(SPACE_3)
-        .py(SPACE_2)
-        .rounded(radius_3())
-        .border(theme::border())
-        .border_color(t.line)
-        .bg(crate::see_through::field_fill(&t))
-        .flex()
-        .items_end()
-        .gap(SPACE_2)
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .text_size(theme::ui_text(13.))
-                .text_color(t.text_primary)
-                .children(
-                    draft.map(|draft| Textarea::new(&draft).appearance(false).bordered(false)),
-                ),
-        )
-        .child(send_btn);
 
     div()
         .flex_none()
         .w_full()
         .flex()
-        .justify_center()
-        .px(px(20.))
-        .pt(SPACE_2)
-        .pb(SPACE_3H)
-        .child(
-            div()
-                .w_full()
-                .max_w(px(COLUMN_MAX))
-                .flex()
-                .flex_col()
-                .gap(SPACE_2)
-                .children(paused_banner)
-                .child(input_box),
+        .flex_col()
+        .children(paused_banner)
+        .children(
+            state
+                .and_then(|s| s.composer.as_ref())
+                .map(|composing| composing.view.clone().into_element().isolated()),
         )
         .into_any_element()
 }

@@ -599,7 +599,13 @@ impl Workbench {
                     return;
                 }
                 if let Some(drafts) = &feed.drafts {
-                    if crate::chat::draft::take(&mut self.chats, drafts, elsewhere, cx) {
+                    if crate::chat::draft::take(
+                        &mut self.chats,
+                        &mut self.rooms,
+                        drafts,
+                        elsewhere,
+                        cx,
+                    ) {
                         self.parts.redraw(&self.parts.stage, cx);
                     }
                 }

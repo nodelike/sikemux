@@ -716,6 +716,7 @@ impl Workbench {
                     chat.composer.is_some() && crate::chat::draft::is_elsewhere(chat) == elsewhere
                 })
                 .map(|(agent, _)| agent.as_str())
+                .chain(self.rooms.owner_ids_at(elsewhere))
                 .map(sikemux_view::chat::chat_draft_key)
                 .collect()
         };

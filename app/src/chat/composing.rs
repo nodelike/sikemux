@@ -50,15 +50,22 @@ impl Workbench {
     pub fn composing(&self, owner: &str) -> Option<&Composing> {
         match self.chats.open.get(owner) {
             Some(chat) => chat.composer.as_ref(),
-            None => self.chats.replies.get(owner),
+            None => self
+                .chats
+                .replies
+                .get(owner)
+                .or_else(|| self.rooms.composing(owner)),
         }
     }
 
     pub fn composing_mut(&mut self, owner: &str) -> Option<&mut Composing> {
-        match self.chats.open.get_mut(owner) {
-            Some(chat) => chat.composer.as_mut(),
-            None => self.chats.replies.get_mut(owner),
+        if let Some(chat) = self.chats.open.get_mut(owner) {
+            return chat.composer.as_mut();
         }
+        if let Some(reply) = self.chats.replies.get_mut(owner) {
+            return Some(reply);
+        }
+        self.rooms.composing_mut(owner)
     }
 
     /// Empties `owner`'s composer once what it held has gone, and keeps it so.
@@ -80,6 +87,7 @@ impl Workbench {
         (self.chats.open.iter())
             .filter_map(|(agent, chat)| Some((agent.as_str(), chat.composer.as_ref()?)))
             .chain((self.chats.replies.iter()).map(|(owner, reply)| (owner.as_str(), reply)))
+            .chain(self.rooms.composers())
     }
 }
 
@@ -345,13 +353,19 @@ pub struct ComposerView {
 }
 
 impl gpui::Render for ComposerView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (owner, agent) = (self.owner.clone(), self.agent.clone());
         self.bench
             .update(cx, |bench, cx| match agent {
                 Some(agent) => {
                     let chat = bench.chats.open.get(&agent.id)?;
                     mounted_composer(bench, &agent, chat, cx)
+                }
+                None if sikemux_view::chat::is_room_composer(&owner) => {
+                    if let Some(composing) = bench.rooms.composing_mut(&owner) {
+                        composing.take_arrived(window, cx);
+                    }
+                    crate::rooms::composer(bench, &owner, cx)
                 }
                 None => crate::calls::reply::composer(bench, &owner, cx),
             })
@@ -539,7 +553,7 @@ pub fn drafting(
 }
 
 /// Takes a SnapShot into `owner`'s draft.
-fn snapshot(owner: &str, this: &WeakEntity<Workbench>) -> Act {
+pub fn snapshot(owner: &str, this: &WeakEntity<Workbench>) -> Act {
     let (this, owner) = (this.clone(), owner.to_owned());
     Rc::new(move |window: &mut Window, cx: &mut App| {
         crate::keymap::counted(crate::snapshot::COMMAND, cx);
@@ -1618,6 +1632,9 @@ impl Workbench {
             .update(cx, |voice, cx| voice.send_after_words(agent, primary, cx));
         if waits {
             return;
+        }
+        if sikemux_view::chat::is_room_composer(agent) {
+            return self.post_room_composer(agent, window, cx);
         }
         let preparing = self
             .chats
