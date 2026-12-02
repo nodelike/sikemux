@@ -17,7 +17,6 @@ use sikemux_base::pages::ShareAsset;
 use sikemux_corekit::accounts::protocol::{
     PageUploadAssetInput, PageUploadSession, PageUploadStartRequest,
 };
-use sikemux_process::clock::epoch_ms;
 use tokio::sync::{mpsc, Semaphore};
 use tokio::task::JoinSet;
 
@@ -32,7 +31,6 @@ pub const UNREACHABLE_PROBLEM: &str =
 const TOO_LARGE_PROBLEM: &str = "This artifact is too large to share (limit is 25 MiB).";
 const MAX_SEALED_BYTES: usize = 25 * 1024 * 1024;
 const HEADER_CHARS: usize = 200;
-const CLOCK_SLACK_MS: u64 = 120_000;
 const UPLOAD_CONCURRENCY: usize = 4;
 const UPLOAD_ATTEMPTS: usize = 3;
 const DIRECT_PUT_MIN_TIMEOUT: Duration = Duration::from_secs(60);
@@ -123,8 +121,6 @@ pub fn url(id: &str, key: &str) -> String {
 
 /// How a link shows its page.
 pub struct Sharing {
-    pub anyone: bool,
-    pub expires_at: u64,
     /// Whether the title and the sharer's name go unsealed, for the link's preview.
     pub told: bool,
 }
@@ -158,11 +154,7 @@ pub async fn put(
     if sealed.len() > MAX_SEALED_BYTES {
         return Err(PutError::Refused(TOO_LARGE_PROBLEM.into()));
     }
-    let mut headers = vec![
-        ("x-page-viewer-check", seal.viewer_check().to_owned()),
-        ("x-page-anyone", sharing.anyone.to_string()),
-        ("x-page-expires", sharing.expires_at.to_string()),
-    ];
+    let mut headers = vec![("x-page-viewer-check", seal.viewer_check().to_owned())];
     if sharing.told {
         headers.push(("x-page-title", encoded(title)));
         let name = core.account().shown().and_then(|person| person.name);
@@ -194,14 +186,13 @@ pub async fn put(
     }
     let hint = retry_after(&response);
     let body = response.text().await.unwrap_or_default();
-    Err(map_api_error(status, hint, &body, sharing.expires_at, true))
+    Err(map_api_error(status, hint, &body, true))
 }
 
 fn map_api_error(
     status: StatusCode,
     hint: Option<Duration>,
     body: &str,
-    expires_at: u64,
     legacy_size_limit: bool,
 ) -> PutError {
     let message = error_message(status, body);
@@ -223,9 +214,6 @@ fn map_api_error(
             retry_after: hint,
             unreachable: false,
         },
-        StatusCode::BAD_REQUEST if expires_at <= epoch_ms().saturating_add(CLOCK_SLACK_MS) => {
-            PutError::Ended
-        }
         _ => PutError::Refused(message),
     }
 }
@@ -518,8 +506,8 @@ pub async fn put_chunked(
 
     let start_req = PageUploadStartRequest {
         viewer_check: seal.viewer_check().to_owned(),
-        anyone: sharing.anyone,
-        expires_at: sharing.expires_at as i64,
+        anyone: None,
+        expires_at: None,
         title: preview_title,
         shared_by: preview_shared_by,
         manifest_size: sealed_manifest.len() as i64,
@@ -566,13 +554,7 @@ pub async fn put_chunked(
         {
             return Err(PutError::DirectUnavailable);
         }
-        return Err(map_api_error(
-            start_status,
-            hint,
-            &body,
-            sharing.expires_at,
-            false,
-        ));
+        return Err(map_api_error(start_status, hint, &body, false));
     }
     let session: PageUploadSession = start_resp
         .json()
@@ -661,13 +643,7 @@ pub async fn put_chunked(
     }
     let hint = retry_after(&commit_resp);
     let body = commit_resp.text().await.unwrap_or_default();
-    Err(map_api_error(
-        commit_status,
-        hint,
-        &body,
-        sharing.expires_at,
-        false,
-    ))
+    Err(map_api_error(commit_status, hint, &body, false))
 }
 
 /// Ends link `id`. One the server no longer holds has ended already.

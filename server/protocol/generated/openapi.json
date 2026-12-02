@@ -10323,7 +10323,7 @@
             "items": { "$ref": "#/components/schemas/PageUploadAssetInput" }
           }
         },
-        "required": ["viewerCheck", "anyone", "expiresAt", "manifestSize"],
+        "required": ["viewerCheck", "manifestSize"],
         "additionalProperties": false
       },
       "PageUploadTarget": {

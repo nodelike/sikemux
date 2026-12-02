@@ -57,7 +57,7 @@ class ArtifactStoreTest {
         override suspend fun share(
             core: String,
             params: SharePageParams,
-        ): PageShare = PageShare(url = "https://example.test/x", expiresAt = 0, anyone = params.anyone)
+        ): PageShare = PageShare(url = "https://example.test/x", expiresAt = 0, anyone = true)
 
         override suspend fun stopShare(
             core: String,

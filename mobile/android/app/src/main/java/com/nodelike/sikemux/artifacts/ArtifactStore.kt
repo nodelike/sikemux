@@ -166,8 +166,6 @@ class ArtifactStore(
 
     fun share(
         item: ArtifactItem,
-        lifetimeMs: Long,
-        anyone: Boolean,
         done: (Result<PageShare>) -> Unit,
     ) {
         scope.launch {
@@ -175,7 +173,7 @@ class ArtifactStore(
                 runCatchingHost {
                     source.share(
                         item.core,
-                        SharePageParams(id = item.id, lifetimeMs = lifetimeMs, anyone = anyone, told = true),
+                        SharePageParams(id = item.id, lifetimeMs = 0, anyone = true, told = true),
                     )
                 }
             shared.onSuccess { record(item.copy(shared = it)) }

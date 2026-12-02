@@ -365,11 +365,9 @@ Artifacts expire after a week (or a day after their `ask` settles). Showing the
 same title again creates a new version. `page_list` finds artifacts by title
 words (including any live `shared` link), and `page_show` with `id` reopens one.
 
-`page_share` creates or updates a sealed `/p/<id>#<key>` link (key stays after
-`#`; title and sharer's name go unsealed, never email). Defaults:
-`anyone: false` (signed-in Sikemux accounts), `expiresIn: "7d"` (`"1h"`,
-`"24h"`, `"7d"`, `"30d"`). Pass `anyone: true` only when the person wants a
-public link; `stop: true` ends it.
+`page_share` creates or updates a public sealed `/p/<id>#<key>` link (key stays
+after `#`; title and sharer's name go unsealed, never email). Anyone with the
+link can view it without signing in, and it stays live until `stop: true`.
 
 ### GIFs
 

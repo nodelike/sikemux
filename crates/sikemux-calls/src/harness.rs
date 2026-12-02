@@ -142,13 +142,14 @@ pub struct ListedPage {
     pub shared: Option<PageShare>,
 }
 
-/// A page's link, which shows its latest version until it ends or sharing stops.
+/// A page's link, which shows its latest version until sharing stops.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PageShare {
     pub url: String,
+    // phone-compat: 0.2.0
     pub expires_at: u64,
-    /// Whether anyone with the link may read it, or only people signed in to Sikemux.
+    // phone-compat: 0.2.0
     pub anyone: bool,
     /// Why the latest version could not update the link, once the core stopped retrying.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -165,12 +166,16 @@ pub enum PageLife {
     WithCall,
 }
 
-/// Shares page `id` through a link. A page already shared keeps its link and when it ends.
+/// Shares page `id` through a public link. A page already shared keeps its link.
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SharePageParams {
     pub id: String,
+    // phone-compat: 0.2.0
+    #[serde(default)]
     pub lifetime_ms: u64,
+    // phone-compat: 0.2.0
+    #[serde(default)]
     pub anyone: bool,
     /// The person was told that our server and chat apps can read the page's title and their name.
     #[serde(default)]

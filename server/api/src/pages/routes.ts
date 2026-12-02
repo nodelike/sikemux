@@ -10,7 +10,6 @@ import { plainName, plainTitle } from "./preview/words.ts";
 import {
   ASSET_GET_PRESIGN_SECONDS,
   commitPageUpload,
-  MAX_PAGE_DAYS,
   PageViewBatcher,
   pageState,
   putPage,
@@ -23,13 +22,9 @@ import {
 
 export const PAGE_ID = /^[A-Za-z0-9_-]{22}$/;
 const HEX_64 = /^[0-9a-f]{64}$/;
-/** How far a host's clock may run ahead when it sets the longest expiry. */
-const CLOCK_SLACK_MS = 60_000;
 
 export const PAGE_HEADERS = {
   viewerCheck: "x-page-viewer-check",
-  anyone: "x-page-anyone",
-  expires: "x-page-expires",
   title: "x-page-title",
   sharedBy: "x-page-shared-by",
   proof: "x-page-proof",
@@ -58,25 +53,10 @@ function readSettings(c: Context): PageSettings {
     throw badRequest(
       "X-Page-Viewer-Check is the viewer proof's SHA-256, in lowercase hex.",
     );
-  const anyone = c.req.header(PAGE_HEADERS.anyone);
-  if (anyone !== "true" && anyone !== "false")
-    throw badRequest("X-Page-Anyone is true or false.");
-  const expires = Number(c.req.header(PAGE_HEADERS.expires) ?? NaN);
-  const now = Date.now();
-  if (
-    !Number.isSafeInteger(expires) ||
-    expires <= now ||
-    expires > now + MAX_PAGE_DAYS * 86_400_000 + CLOCK_SLACK_MS
-  )
-    throw badRequest(
-      `X-Page-Expires is a time in Unix milliseconds, within ${MAX_PAGE_DAYS} days from now.`,
-    );
   const title = readText(c, PAGE_HEADERS.title);
   const sharedBy = readText(c, PAGE_HEADERS.sharedBy);
   return {
     viewerCheck,
-    anyone: anyone === "true",
-    expiresAt: new Date(expires),
     title: title && plainTitle(title),
     sharedBy: sharedBy && plainName(sharedBy),
   };
@@ -118,18 +98,6 @@ async function readStartUploadBody(c: Context): Promise<StartUploadBody> {
     throw badRequest(
       "viewerCheck is the viewer proof's SHA-256, in lowercase hex.",
     );
-  if (typeof body.anyone !== "boolean")
-    throw badRequest("anyone must be a boolean.");
-  const expires = typeof body.expiresAt === "number" ? body.expiresAt : NaN;
-  const now = Date.now();
-  if (
-    !Number.isSafeInteger(expires) ||
-    expires <= now ||
-    expires > now + MAX_PAGE_DAYS * 86_400_000 + CLOCK_SLACK_MS
-  )
-    throw badRequest(
-      `expiresAt is a time in Unix milliseconds, within ${MAX_PAGE_DAYS} days from now.`,
-    );
   const title =
     body.title === undefined || body.title === null
       ? null
@@ -161,8 +129,6 @@ async function readStartUploadBody(c: Context): Promise<StartUploadBody> {
   return {
     settings: {
       viewerCheck,
-      anyone: body.anyone,
-      expiresAt: new Date(expires),
       title,
       sharedBy,
     },
@@ -205,7 +171,6 @@ export function pageRoutes({
     accept: ["host"],
     streamed: () => true,
   });
-  const signedIn = requireIdentity(verifier, db);
   const stored = (): StashFiles => {
     if (!stash)
       throw new ApiFailure(
@@ -308,7 +273,6 @@ export function pageRoutes({
         if (!HEX_64.test(proof))
           throw notFound("No page is shared under that link.");
         const page = await shownPage(db, id, proof);
-        if (!page.anyone) await signedIn(c, async () => {});
         const url = stored().presignPageAssetGet(
           page.storedAs,
           asset,
@@ -337,7 +301,6 @@ export function pageRoutes({
         if (!HEX_64.test(proof))
           throw notFound("No page is shared under that link.");
         const page = await shownPage(db, id, proof);
-        if (!page.anyone) await signedIn(c, async () => {});
         const etag = `"${page.storedAs}"`;
         if (matchesEtag(c.req.header("if-none-match"), etag)) {
           return c.body(null, 304, {

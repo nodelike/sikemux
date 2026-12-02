@@ -11,7 +11,7 @@ import type { Tables } from "../db.ts";
 import { signInOf } from "../devices/register.ts";
 import { ApiFailure, badRequest, conflict, notFound } from "../http.ts";
 import type { Logger } from "../log.ts";
-import type { StashFiles, StashTarget } from "../stash/files.ts";
+import type { StashFiles } from "../stash/files.ts";
 import { PAGE_ASSET_ID, removePageFiles } from "../stash/files.ts";
 
 /** A sealed page as the host sends it: 25 MiB of base64url text. */
@@ -27,7 +27,6 @@ const MIN_CHUNKED_ASSET_BYTES = 16;
 const MANIFEST_CONTENT_TYPE = "text/plain; charset=utf-8";
 const ASSET_CONTENT_TYPE = "application/octet-stream";
 export const MAX_LIVE_PAGES = 50;
-export const MAX_PAGE_DAYS = 30;
 /** How long a page's row outlives its link, so its host can still read how it ended. */
 const KEPT_AFTER_DAYS = 30;
 
@@ -38,8 +37,6 @@ export interface PageUploadAsset {
 
 export interface PageSettings {
   viewerCheck: string;
-  anyone: boolean;
-  expiresAt: Date;
   /** What the link previews as, when the host sent it: these two are all the server can read. */
   title: string | null;
   sharedBy: string | null;
@@ -49,11 +46,15 @@ interface PageRow {
   id: string;
   views: number;
   ended_at: Date | null;
-  expires_at: Date;
+  expires_at: Date | null;
 }
 
 function share(row: PageRow): PageShare {
-  return { id: row.id, expiresAt: row.expires_at.getTime(), views: row.views };
+  return {
+    id: row.id,
+    expiresAt: row.expires_at ? row.expires_at.getTime() : 0,
+    views: row.views,
+  };
 }
 
 function state(row: PageRow): PageShareState {
@@ -108,16 +109,13 @@ export async function putPage(
       await signInOf(trx, userId, hostKey);
       const before = await trx
         .selectFrom("pages")
-        .select(["user_id", "stored_as", "ended_at", "expires_at"])
+        .select(["user_id", "stored_as", "ended_at"])
         .where("id", "=", id)
         .forUpdate()
         .executeTakeFirst();
       if (before && before.user_id !== userId)
         throw conflict("Another account shares a page under that id.");
-      if (
-        before &&
-        (before.ended_at !== null || before.expires_at <= new Date())
-      )
+      if (before && before.ended_at !== null)
         throw notFound("That share has ended.");
       const { live } = await trx
         .selectFrom("pages")
@@ -125,7 +123,6 @@ export async function putPage(
         .where("user_id", "=", userId)
         .where("id", "!=", id)
         .where("ended_at", "is", null)
-        .where("expires_at", ">", new Date())
         .executeTakeFirstOrThrow();
       if (Number(live) >= MAX_LIVE_PAGES)
         throw conflict(
@@ -135,8 +132,8 @@ export async function putPage(
         stored_as: name,
         size: written.size,
         viewer_check: settings.viewerCheck,
-        anyone: settings.anyone,
-        expires_at: settings.expiresAt,
+        anyone: true,
+        expires_at: null,
         title: settings.title,
         shared_by: settings.sharedBy,
         stored_by: hostKey,
@@ -260,13 +257,13 @@ export async function startPageUpload(
     await signInOf(trx, userId, hostKey);
     const before = await trx
       .selectFrom("pages")
-      .select(["user_id", "ended_at", "expires_at"])
+      .select(["user_id", "ended_at"])
       .where("id", "=", id)
       .forUpdate()
       .executeTakeFirst();
     if (before && before.user_id !== userId)
       throw conflict("Another account shares a page under that id.");
-    if (before && (before.ended_at !== null || before.expires_at <= new Date()))
+    if (before && before.ended_at !== null)
       throw notFound("That share has ended.");
     const { live } = await trx
       .selectFrom("pages")
@@ -274,7 +271,6 @@ export async function startPageUpload(
       .where("user_id", "=", userId)
       .where("id", "!=", id)
       .where("ended_at", "is", null)
-      .where("expires_at", ">", new Date())
       .executeTakeFirstOrThrow();
     if (Number(live) >= MAX_LIVE_PAGES)
       throw conflict(
@@ -306,10 +302,10 @@ export async function startPageUpload(
         user_id: userId,
         stored_by: hostKey,
         viewer_check: settings.viewerCheck,
-        anyone: settings.anyone,
+        anyone: true,
         title: settings.title,
         shared_by: settings.sharedBy,
-        page_expires_at: settings.expiresAt,
+        page_expires_at: null,
         manifest_size: manifestSize,
         assets: JSON.stringify(normalizedAssets),
         expires_at: sessionExpiresAt,
@@ -426,13 +422,13 @@ export async function commitPageUpload(
 
     const before = await trx
       .selectFrom("pages")
-      .select(["user_id", "stored_as", "ended_at", "expires_at"])
+      .select(["user_id", "stored_as", "ended_at"])
       .where("id", "=", id)
       .forUpdate()
       .executeTakeFirst();
     if (before && before.user_id !== userId)
       throw conflict("Another account shares a page under that id.");
-    if (before && (before.ended_at !== null || before.expires_at <= new Date()))
+    if (before && before.ended_at !== null)
       throw notFound("That share has ended.");
     const { live } = await trx
       .selectFrom("pages")
@@ -440,7 +436,6 @@ export async function commitPageUpload(
       .where("user_id", "=", userId)
       .where("id", "!=", id)
       .where("ended_at", "is", null)
-      .where("expires_at", ">", new Date())
       .executeTakeFirstOrThrow();
     if (Number(live) >= MAX_LIVE_PAGES)
       throw conflict(
@@ -451,8 +446,8 @@ export async function commitPageUpload(
       stored_as: revision,
       size: totalSize,
       viewer_check: session.viewer_check,
-      anyone: session.anyone,
-      expires_at: session.page_expires_at,
+      anyone: true,
+      expires_at: null,
       title: session.title,
       shared_by: session.shared_by,
       stored_by: hostKey,
@@ -559,7 +554,6 @@ function proves(proof: string, viewerCheck: string): boolean {
 
 export interface ShownPage {
   storedAs: string;
-  anyone: boolean;
 }
 
 /**
@@ -573,14 +567,13 @@ export async function shownPage(
 ): Promise<ShownPage> {
   const row = await db
     .selectFrom("pages")
-    .select(["stored_as", "viewer_check", "anyone"])
+    .select(["stored_as", "viewer_check"])
     .where("id", "=", id)
     .where("ended_at", "is", null)
-    .where("expires_at", ">", new Date())
     .executeTakeFirst();
   if (!row?.stored_as || !proves(proof, row.viewer_check))
     throw notFound("No page is shared under that link.");
-  return { storedAs: row.stored_as, anyone: row.anyone };
+  return { storedAs: row.stored_as };
 }
 
 export interface PreviewedPage {
@@ -600,7 +593,6 @@ export async function previewedPage(
     .where("id", "=", id)
     .where("stored_as", "is not", null)
     .where("ended_at", "is", null)
-    .where("expires_at", ">", new Date())
     .executeTakeFirst();
   if (!row?.title) return null;
   return { userId: row.user_id, title: row.title, sharedBy: row.shared_by };
@@ -682,38 +674,17 @@ export async function countView(db: Kysely<Tables>, id: string): Promise<void> {
 }
 
 /**
- * Deletes the sealed pages, titles and sharers of expired shares, and the rows of shares that ended or expired more
- * than 30 days ago, so the host could read how each ended until then.
+ * Deletes the rows of shares that ended more than 30 days ago, so the host could read how each
+ * ended until then, plus expired presigned upload sessions.
  */
 export async function purgePages(
   db: Kysely<Tables>,
-  target: string | StashTarget | null,
   log: Logger,
 ): Promise<void> {
-  const expired = await db
-    .with("old", (qb) =>
-      qb
-        .selectFrom("pages")
-        .select(["id", "stored_as"])
-        .where("stored_as", "is not", null)
-        .where("expires_at", "<=", new Date())
-        .forUpdate(),
-    )
-    .updateTable("pages")
-    .set(clearedFields())
-    .from("old")
-    .whereRef("pages.id", "=", "old.id")
-    .returning("old.stored_as as stored")
-    .execute();
-  const files = expired.flatMap((row) => (row.stored ? [row.stored] : []));
-  if (target) await removePageFiles(target, files);
-  if (files.length) log.info({ pages: files.length }, "deleted expired pages");
   const kept = sql<Date>`now() - make_interval(days => ${KEPT_AFTER_DAYS})`;
   const gone = await db
     .deleteFrom("pages")
-    .where((eb) =>
-      eb.or([eb("expires_at", "<", kept), eb("ended_at", "<", kept)]),
-    )
+    .where("ended_at", "<", kept)
     .executeTakeFirst();
   if (gone.numDeletedRows > 0n)
     log.info({ pages: Number(gone.numDeletedRows) }, "purged old shared pages");

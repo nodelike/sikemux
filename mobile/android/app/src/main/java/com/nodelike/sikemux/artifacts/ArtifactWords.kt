@@ -32,30 +32,20 @@ object ArtifactWords {
     const val COPIED = "Link copied"
     const val COPY_LINK = "Copy link"
     const val LINK_FOR = "Link"
-    const val WHO_CAN_VIEW = "Who can view"
-    const val LASTS = "Link lasts"
-    const val ACCOUNTS = "Sikemux accounts"
-    const val ANYONE = "Anyone with link"
     const val ANYONE_EXPLAINER = "Anyone with the link can view this artifact, without signing in."
-    const val ACCOUNTS_EXPLAINER = "Only people signed in to Sikemux with the link can view this artifact."
     const val SEALED =
-        "The artifact stays sealed with the key in the link and is kept while shared. " +
+        "The artifact stays sealed with the key in the link and stays shared until you stop sharing. " +
             "Link previews show its title and your name — never your email."
+    const val STAYS_SHARED = "Stays shared until you stop sharing"
     const val WITH_ASK = "with its ask"
 
     fun noneIn(project: String): String = "No artifacts in $project."
-
-    fun endsIn(
-        atMs: Long,
-        nowMs: Long,
-    ): String = "Ends in ${timeLeft(atMs - nowMs)}"
 
     fun lifeCompact(
         item: ArtifactItem,
         nowMs: Long,
     ): String {
-        val shared = item.shared
-        if (shared != null) return "${leftShort(shared.expiresAt, nowMs)} left"
+        if (item.shared != null) return SHARED.lowercase()
         return when (val life = item.life) {
             ArtifactLife.WithAsk -> WITH_ASK
             is ArtifactLife.Goes -> "${leftShort(life.atMs, nowMs)} left"
@@ -73,17 +63,6 @@ object ArtifactWords {
         if (hours < HOURS_AS_HOURS) return "${hours}h"
         val days = (hours.toDouble() / HOURS_PER_DAY).roundToLong()
         return "${days}d"
-    }
-
-    fun timeLeft(leftMs: Long): String {
-        val minutes = (leftMs / MINUTE_MS).coerceAtLeast(1)
-        val hours = minutes / MINUTES_PER_HOUR
-        return when {
-            hours < 1 -> "$minutes min"
-            hours == 1L -> "1 hour"
-            hours < HOURS_AS_HOURS -> "$hours hours"
-            else -> "${hours / HOURS_PER_DAY} days"
-        }
     }
 
     private const val MINUTE_MS = 60_000L

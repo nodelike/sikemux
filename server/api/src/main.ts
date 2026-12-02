@@ -118,7 +118,7 @@ const COMMANDS: Record<string, () => void | Promise<void>> = {
     return withDatabase(config, "purging failed", async (database, log) => {
       await purgeAccounts(database.db, log);
       await pruneHistory(database.db, log);
-      await purgePages(database.db, stashTarget, log);
+      await purgePages(database.db, log);
       await purgeStash(database.db, stashTarget, log);
       await purgeHookDeliveries(database.db, log);
       await purgeVaultUses(database.db, log);

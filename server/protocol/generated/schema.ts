@@ -3195,7 +3195,7 @@ export const schema = {
           items: { $ref: "#/$defs/PageUploadAssetInput" },
         },
       },
-      required: ["viewerCheck", "anyone", "expiresAt", "manifestSize"],
+      required: ["viewerCheck", "manifestSize"],
       additionalProperties: false,
     },
     PageUploadTarget: {

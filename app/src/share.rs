@@ -31,12 +31,6 @@ const LIFETIMES: [(&str, u64); 3] = [
     (n!("24 hours"), 24 * HOUR_MS),
     (n!("7 days"), 7 * 24 * HOUR_MS),
 ];
-const PAGE_LIFETIMES: [(&str, u64); 4] = [
-    LIFETIMES[0],
-    LIFETIMES[1],
-    LIFETIMES[2],
-    (n!("30 days"), 30 * 24 * HOUR_MS),
-];
 const READERS: [(&str, bool); 2] = [
     (n!("Anyone with the link"), true),
     (n!("Sikemux accounts"), false),
@@ -83,14 +77,13 @@ impl Workbench {
 
     /// Opens the dialog that shares page `id`, or shows the link it has.
     pub(crate) fn open_page_share(&mut self, id: &str, title: &str, cx: &mut Context<Self>) {
-        let anyone = (self.pages.share_of(id)).is_none_or(|share| share.anyone);
         self.overlays.sharing = Some(Sharing {
             shared: Shared::Page {
                 id: id.to_owned(),
                 title: title.to_owned(),
             },
-            lifetime: 2,
-            anyone,
+            lifetime: 0,
+            anyone: true,
             activity: None,
             copied: 0,
             copied_shown: false,
@@ -176,13 +169,13 @@ impl Workbench {
         let Some(sharing) = self.overlays.sharing.as_ref() else {
             return;
         };
-        let Some(&(_, lifetime_ms)) = sharing.lifetimes().get(sharing.lifetime) else {
-            return;
-        };
         let anyone = sharing.anyone;
         type Started = Pin<Box<dyn Future<Output = Result<(String, Option<PageShare>), String>>>>;
         let started: Started = match &shared {
             Shared::Chat(agent) => {
+                let Some(&(_, lifetime_ms)) = LIFETIMES.get(sharing.lifetime) else {
+                    return;
+                };
                 let asked = crate::core::Target::here(&self.asks).request_typed::<call::ShareChat>(
                     ShareChatParams {
                         agent_id: agent.clone(),
@@ -198,8 +191,8 @@ impl Workbench {
                     .target()
                     .request_typed::<call::SharePage>(SharePageParams {
                         id: id.clone(),
-                        lifetime_ms,
-                        anyone,
+                        lifetime_ms: 0,
+                        anyone: true,
                         told: true,
                         theme: String::new(),
                     });
@@ -349,8 +342,8 @@ struct Link {
     stop: Shared,
 }
 
-/// The share dialog while it is open: what it shares, the lifetime picked from its lifetimes by
-/// place, who may read it, and how the last ask went.
+/// The share dialog while it is open: what it shares, the lifetime picked from `LIFETIMES`,
+/// who may read it, and how the last ask went.
 pub struct Sharing {
     shared: Shared,
     lifetime: usize,
@@ -359,15 +352,6 @@ pub struct Sharing {
     copied: u64,
     copied_shown: bool,
     problem: Option<String>,
-}
-
-impl Sharing {
-    fn lifetimes(&self) -> &'static [(&'static str, u64)] {
-        match self.shared {
-            Shared::Chat(_) => &LIFETIMES,
-            Shared::Page { .. } => &PAGE_LIFETIMES,
-        }
-    }
 }
 
 /// The share dialog, as the Mac's sheet draws it: what sharing shows, then how long the link
@@ -396,20 +380,20 @@ pub fn view(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement
     let label = |words: &'static str| {
         ui::text(words, TEXT_XS, FontWeight::MEDIUM).text_color(t.text_tertiary)
     };
-    let field =
-        match &share {
-            Some(share) => {
-                let url = share.url.clone();
-                let copy = if sharing.copied_shown {
-                    Button::new("share-copy", t!("Copied"), Variant::Outline)
-                        .lead(ui::icon(Icon::Check, 11.).text_color(t.live))
-                } else {
-                    Button::new("share-copy", t!("Copy"), Variant::Outline).icon(Icon::Copy)
-                }
-                .disabled(stopping)
-                .on_click(cx.listener(move |bench, _, window, cx| {
-                    bench.copy_link(url.clone(), window, cx);
-                }));
+    let field: Option<Div> = match &share {
+        Some(share) => {
+            let url = share.url.clone();
+            let copy = if sharing.copied_shown {
+                Button::new("share-copy", t!("Copied"), Variant::Outline)
+                    .lead(ui::icon(Icon::Check, 11.).text_color(t.live))
+            } else {
+                Button::new("share-copy", t!("Copy"), Variant::Outline).icon(Icon::Copy)
+            }
+            .disabled(stopping)
+            .on_click(cx.listener(move |bench, _, window, cx| {
+                bench.copy_link(url.clone(), window, cx);
+            }));
+            Some(
                 div()
                     .flex()
                     .flex_col()
@@ -446,102 +430,99 @@ pub fn view(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement
                                     watching = watching,
                                     left = crate::ui::time::left(share.expires_at)
                                 ),
-                                None => t!(
-                                    "Ends in {left}",
-                                    left = crate::ui::time::left(share.expires_at)
-                                ),
+                                None => t!("Stays shared until you stop sharing").to_owned(),
                             },
                             TEXT_XS,
                             FontWeight::NORMAL,
                         )
                         .text_color(t.text_tertiary),
-                    )
-            }
-            None => div()
+                    ),
+            )
+        }
+        None if !page => Some(
+            div()
                 .flex()
                 .flex_col()
                 .gap(SPACE_2)
                 .child(label(t!("Link works for")))
                 .child(
-                    div().flex().gap(SPACE_1H).children(
-                        sharing
-                            .lifetimes()
-                            .iter()
-                            .enumerate()
-                            .map(|(at, (words, _))| {
-                                pill(
-                                    ("share-lifetime", at),
-                                    words,
-                                    at == sharing.lifetime,
-                                    busy,
-                                    &t,
-                                )
-                                .when(!busy, |el| {
-                                    el.clicks(cx.listener(move |bench, _, _, cx| {
-                                        if let Some(sharing) = bench.overlays.sharing.as_mut() {
-                                            if sharing.activity.is_some() {
-                                                return;
-                                            }
-                                            sharing.lifetime = at;
+                    div()
+                        .flex()
+                        .gap(SPACE_1H)
+                        .children(LIFETIMES.iter().enumerate().map(|(at, (words, _))| {
+                            pill(
+                                ("share-lifetime", at),
+                                words,
+                                at == sharing.lifetime,
+                                busy,
+                                &t,
+                            )
+                            .when(!busy, |el| {
+                                el.clicks(cx.listener(move |bench, _, _, cx| {
+                                    if let Some(sharing) = bench.overlays.sharing.as_mut() {
+                                        if sharing.activity.is_some() {
+                                            return;
                                         }
-                                        cx.notify();
-                                    }))
-                                })
-                            }),
-                    ),
+                                        sharing.lifetime = at;
+                                    }
+                                    cx.notify();
+                                }))
+                            })
+                        })),
                 ),
-        };
-    let readers = div()
-        .flex()
-        .flex_col()
-        .gap(SPACE_2)
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(SPACE_1H)
-                .child(label(match page {
-                    true => t!("Who can view"),
-                    false => t!("Who can read"),
-                }))
-                .when(updating, |row| {
-                    row.child(ui::working(11., t.text_tertiary)).child(
-                        ui::text(t!("Saving…"), TEXT_XS, FontWeight::NORMAL)
-                            .text_color(t.text_tertiary),
-                    )
-                }),
-        )
-        .child(
-            div()
-                .flex()
-                .gap(SPACE_1H)
-                .children(READERS.iter().enumerate().map(|(at, &(words, anyone))| {
-                    pill(
-                        ("share-readers", at),
-                        words,
-                        anyone == sharing.anyone,
-                        busy,
-                        &t,
-                    )
-                    .when(!busy, |el| {
-                        el.clicks(cx.listener(move |bench, _, window, cx| {
-                            let Some(sharing) = bench.overlays.sharing.as_mut() else {
-                                return;
-                            };
-                            if sharing.anyone == anyone || sharing.activity.is_some() {
-                                return;
-                            }
-                            let previous = sharing.anyone;
-                            sharing.anyone = anyone;
-                            let shared = sharing.shared.clone();
-                            if bench.link_of(&shared).is_some() {
-                                bench.start_share(Some(previous), window, cx);
-                            }
-                            cx.notify();
-                        }))
-                    })
-                })),
-        );
+        ),
+        None => None,
+    };
+    let readers = (!page).then(|| {
+        div()
+            .flex()
+            .flex_col()
+            .gap(SPACE_2)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(SPACE_1H)
+                    .child(label(t!("Who can read")))
+                    .when(updating, |row| {
+                        row.child(ui::working(11., t.text_tertiary)).child(
+                            ui::text(t!("Saving…"), TEXT_XS, FontWeight::NORMAL)
+                                .text_color(t.text_tertiary),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(SPACE_1H)
+                    .children(READERS.iter().enumerate().map(|(at, &(words, anyone))| {
+                        pill(
+                            ("share-readers", at),
+                            words,
+                            anyone == sharing.anyone,
+                            busy,
+                            &t,
+                        )
+                        .when(!busy, |el| {
+                            el.clicks(cx.listener(move |bench, _, window, cx| {
+                                let Some(sharing) = bench.overlays.sharing.as_mut() else {
+                                    return;
+                                };
+                                if sharing.anyone == anyone || sharing.activity.is_some() {
+                                    return;
+                                }
+                                let previous = sharing.anyone;
+                                sharing.anyone = anyone;
+                                let shared = sharing.shared.clone();
+                                if bench.link_of(&shared).is_some() {
+                                    bench.start_share(Some(previous), window, cx);
+                                }
+                                cx.notify();
+                            }))
+                        })
+                    })),
+            )
+    });
     let (who, what) = match (page, sharing.anyone) {
         (false, true) => (
             t!("Anyone who has the link can read this chat as it happens, from its start, without signing in. They cannot type in it or answer its requests."),
@@ -551,13 +532,9 @@ pub fn view(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement
             t!("Anyone signed in to Sikemux who has the link can read this chat as it happens, from its start. They cannot type in it or answer its requests."),
             t!("It shows everything the agent read and ran, including the contents of files and any secrets in them. The key stays in the link, so our server cannot read it."),
         ),
-        (true, true) => (
-            t!("Anyone who has the link can view this artifact, without signing in."),
-            t!("The link shows the artifact's latest version, and Sikemux keeps the artifact while it is shared. It is sealed on this Mac with the key in the link, so our server cannot read it."),
-        ),
-        (true, false) => (
-            t!("Anyone signed in to Sikemux who has the link can view this artifact."),
-            t!("The link shows the artifact's latest version, and Sikemux keeps the artifact while it is shared. It is sealed on this Mac with the key in the link, so our server cannot read it."),
+        (true, _) => (
+            t!("Anyone with the link can view this artifact, without signing in."),
+            t!("The link shows the artifact's latest version and stays shared until you stop sharing. It is sealed on this Mac with the key in the link, so our server cannot read it."),
         ),
     };
     let body = dialog::marked_body()
@@ -575,8 +552,8 @@ pub fn view(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement
                     ))
                 }),
         )
-        .child(div().pt(SPACE_3).child(readers))
-        .child(div().pt(SPACE_3).child(field))
+        .children(readers.map(|readers| div().pt(SPACE_3).child(readers)))
+        .children(field.map(|field| div().pt(SPACE_3).child(field)))
         .children(problem.map(|problem| {
             div()
                 .pt(SPACE_3)

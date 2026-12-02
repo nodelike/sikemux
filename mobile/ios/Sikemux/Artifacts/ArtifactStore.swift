@@ -215,10 +215,8 @@ enum ArtifactAPI {
         _ = try await send(connection, method: "pinPage", params: params)
     }
 
-    static func share(
-        _ connection: Connection, id: String, lifetimeMs: Int, anyone: Bool
-    ) async throws -> ArtifactShare {
-        let params = ShareParams(id: id, lifetimeMs: lifetimeMs, anyone: anyone, told: true)
+    static func share(_ connection: Connection, id: String) async throws -> ArtifactShare {
+        let params = ShareParams(id: id, lifetimeMs: 0, anyone: true, told: true)
         return try await request(connection, method: "sharePage", params: params)
     }
 
@@ -589,9 +587,9 @@ final class HostArtifacts {
         }
     }
 
-    func share(_ id: String, lifetimeMs: Int, anyone: Bool) async throws -> ArtifactShare {
+    func share(_ id: String) async throws -> ArtifactShare {
         guard let connection = Hub.shared.live(core).connection else { throw ChatProblem.notConnected }
-        let shared = try await ArtifactAPI.share(connection, id: id, lifetimeMs: lifetimeMs, anyone: anyone)
+        let shared = try await ArtifactAPI.share(connection, id: id)
         if var existing = item(id) {
             existing.shared = shared
             record(existing)
@@ -636,8 +634,8 @@ enum ArtifactWords {
     }
 
     static func lifeCompact(_ item: ArtifactItem, now: Date = Date()) -> String {
-        if let share = item.shared {
-            return String(localized: "\(shortLeft(until: share.expiresAt, now: now)) left")
+        if item.shared != nil {
+            return String(localized: "shared")
         }
         switch item.life {
         case .withCall:

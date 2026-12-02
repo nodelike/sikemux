@@ -190,7 +190,7 @@ fn row(
 ) -> AnyElement {
     let t = Tokens::get(cx).clone();
     let stays = match &page.shared {
-        Some(share) => t!("{left} left", left = ui::time::left_short(share.expires_at)),
+        Some(_) => t!("shared").to_owned(),
         None => life_words(page.life, page.shown_at),
     };
     let ink = match (open_on.is_some(), page.pinned) {

@@ -830,9 +830,9 @@ Table pages {
   stored_as text [unique, note: 'stored_as ~ \'^[A-Za-z0-9_-]{22}$\'']
   size bigint [not null, note: 'size >= 0']
   viewer_check text [not null, note: 'viewer_check ~ \'^[0-9a-f]{64}$\'']
-  anyone boolean [not null]
+  anyone boolean [not null, default: `true`]
   views integer [not null, default: 0]
-  expires_at timestamptz [not null]
+  expires_at timestamptz
   ended_at timestamptz
   stored_by text [not null]
   created_at timestamptz [not null, default: `now()`]
@@ -899,10 +899,10 @@ Table page_uploads {
   user_id text [not null]
   stored_by text [not null]
   viewer_check text [not null, note: 'viewer_check ~ \'^[0-9a-f]{64}$\'']
-  anyone boolean [not null]
+  anyone boolean [not null, default: `true`]
   title text
   shared_by text
-  page_expires_at timestamptz [not null]
+  page_expires_at timestamptz
   manifest_size bigint [not null, note: 'manifest_size > 0']
   assets jsonb [not null]
   expires_at timestamptz [not null]

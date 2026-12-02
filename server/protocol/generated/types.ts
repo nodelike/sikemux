@@ -1698,9 +1698,9 @@ export interface PageUploadSession {
 export interface PageUploadStartRequest {
   /** SHA-256 hex of the viewer proof derived from the link key. */
   viewerCheck: string;
-  anyone: boolean;
+  anyone?: boolean;
   /** When the share link stops working, in Unix milliseconds. */
-  expiresAt: number;
+  expiresAt?: number;
   title?: string;
   sharedBy?: string;
   /** Byte length of the sealed manifest text to upload directly to R2. */

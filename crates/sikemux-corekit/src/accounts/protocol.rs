@@ -1652,9 +1652,11 @@ pub struct PageUploadSession {
 pub struct PageUploadStartRequest {
     /// SHA-256 hex of the viewer proof derived from the link key.
     pub viewer_check: String,
-    pub anyone: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub anyone: Option<bool>,
     /// When the share link stops working, in Unix milliseconds.
-    pub expires_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

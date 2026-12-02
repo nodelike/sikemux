@@ -1665,17 +1665,6 @@
           "type": "string",
           "maxLength": 32
         },
-        "anyone": {
-          "type": "boolean"
-        },
-        "expiresIn": {
-          "enum": [
-            "1h",
-            "24h",
-            "7d",
-            "30d"
-          ]
-        },
         "stop": {
           "type": "boolean"
         }

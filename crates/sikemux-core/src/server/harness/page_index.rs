@@ -45,8 +45,6 @@ pub(crate) struct Shown {
 pub(crate) struct Link {
     pub id: String,
     pub key: String,
-    pub anyone: bool,
-    pub expires: u64,
     /// The `:root` rule of the theme the page was shared in, which each new version is sealed in.
     pub theme: String,
     /// Whether the page's title and the sharer's name go with it unsealed, for the link's preview.
@@ -118,8 +116,8 @@ impl PageIndex {
             tx.execute(
                 "UPDATE page_shares
                  SET behind = behind + 1, problem = NULL
-                 WHERE agent = ?1 AND title = ?2 AND expires > ?3",
-                params![shown.agent, shown.title, now],
+                 WHERE agent = ?1 AND title = ?2",
+                params![shown.agent, shown.title],
             )
             .map_err(|error| error.to_string())?;
             tx.commit().map_err(|error| error.to_string())
@@ -155,9 +153,8 @@ impl PageIndex {
                 tx.execute(
                     "UPDATE page_shares
                      SET behind = behind + 1, problem = NULL
-                     WHERE (agent, title) = (SELECT agent, title FROM pages WHERE id = ?1)
-                       AND expires > ?2",
-                    params![id, now],
+                     WHERE (agent, title) = (SELECT agent, title FROM pages WHERE id = ?1)",
+                    params![id],
                 )
                 .map_err(|error| error.to_string())?;
             }
@@ -270,15 +267,15 @@ impl PageIndex {
             settle(connection, open_calls).map_err(|error| error.to_string())?;
             let mut sql = String::from(
                 "SELECT p.id, p.title, p.project, p.name, p.at, p.versions, p.pinned, p.call, p.settled,
-                    p.seen, s.id, s.key, s.anyone, s.expires, s.problem, p.agent FROM (
+                    p.seen, s.id, s.key, s.problem, p.agent FROM (
                     SELECT *, COUNT(*) OVER version AS versions,
                         ROW_NUMBER() OVER (version ORDER BY at DESC, rowid DESC) AS newest
                     FROM pages WINDOW version AS (PARTITION BY agent, title)
                 ) AS p LEFT JOIN page_shares AS s
-                    ON (s.agent, s.title) = (p.agent, p.title) AND s.expires > ?1
+                    ON (s.agent, s.title) = (p.agent, p.title)
                 WHERE p.newest = 1",
             );
-            let mut values: Vec<String> = vec![epoch_ms().to_string()];
+            let mut values: Vec<String> = Vec::new();
             if let Some(project) = project {
                 values.push(project.to_owned());
                 sql.push_str(&format!(" AND p.project = ?{}", values.len()));
@@ -332,12 +329,12 @@ impl PageIndex {
                     "SELECT p.id, p.title, p.project, p.name, p.at,
                         (SELECT COUNT(*) FROM pages AS v WHERE v.agent = p.agent AND v.title = p.title),
                         p.pinned, p.call, p.settled, p.seen,
-                        s.id, s.key, s.anyone, s.expires, s.problem, p.agent
+                        s.id, s.key, s.problem, p.agent
                      FROM pages AS p
                      LEFT JOIN page_shares AS s
-                         ON (s.agent, s.title) = (p.agent, p.title) AND s.expires > ?2
+                         ON (s.agent, s.title) = (p.agent, p.title)
                      WHERE p.id = ?1",
-                    params![id, epoch_ms() as i64],
+                    params![id],
                     listed_row,
                 )
                 .optional()
@@ -362,11 +359,11 @@ impl PageIndex {
                      JOIN pages AS latest
                          ON latest.agent = target.agent AND latest.title = target.title
                      LEFT JOIN page_shares AS s
-                         ON s.agent = target.agent AND s.title = target.title AND s.expires > ?2
+                         ON s.agent = target.agent AND s.title = target.title
                      WHERE target.id = ?1
                      ORDER BY latest.at DESC, latest.rowid DESC
                      LIMIT 1",
-                    params![id, epoch_ms() as i64],
+                    params![id],
                     |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
                 .optional()
@@ -417,8 +414,8 @@ impl PageIndex {
                     id,
                     link.id,
                     link.key,
-                    link.anyone,
-                    link.expires as i64,
+                    true,
+                    0_i64,
                     link.theme,
                     expected_behind.unwrap_or(0),
                     link.told
@@ -439,15 +436,9 @@ impl PageIndex {
         })
     }
 
-    /// Drops expired shares and lists the link ids of live shares waiting to upload.
-    pub(crate) fn pending_shares(&self) -> Result<(Vec<String>, bool), String> {
+    /// Lists the link ids of live shares waiting to upload.
+    pub(crate) fn pending_shares(&self) -> Result<Vec<String>, String> {
         self.with(|connection| {
-            let dropped = connection
-                .execute(
-                    "DELETE FROM page_shares WHERE expires <= ?1",
-                    [epoch_ms() as i64],
-                )
-                .map_err(|error| error.to_string())?;
             let mut statement = connection
                 .prepare_cached("SELECT id FROM page_shares WHERE behind > 0 AND problem IS NULL")
                 .map_err(|error| error.to_string())?;
@@ -456,7 +447,7 @@ impl PageIndex {
                 .map_err(|error| error.to_string())?
                 .collect::<rusqlite::Result<Vec<String>>>()
                 .map_err(|error| error.to_string())?;
-            Ok((ids, dropped > 0))
+            Ok(ids)
         })
     }
 
@@ -465,7 +456,7 @@ impl PageIndex {
         self.with(|connection| {
             connection
                 .query_row(
-                    "SELECT s.id, s.key, s.anyone, s.expires, s.theme, s.behind, s.title, p.id, p.title, s.told
+                    "SELECT s.id, s.key, s.theme, s.behind, s.title, p.id, p.title, s.told
                      FROM page_shares AS s
                      LEFT JOIN pages AS p
                          ON p.agent = s.agent AND p.title = s.title
@@ -474,19 +465,17 @@ impl PageIndex {
                      LIMIT 1",
                     [link_id],
                     |row| {
-                        let page_title: Option<String> = row.get(8)?;
+                        let page_title: Option<String> = row.get(6)?;
                         Ok(PendingShare {
                             link: Link {
                                 id: row.get(0)?,
                                 key: row.get(1)?,
-                                anyone: row.get(2)?,
-                                expires: row.get::<_, i64>(3)? as u64,
-                                theme: row.get(4)?,
-                                told: row.get(9)?,
+                                theme: row.get(2)?,
+                                told: row.get(7)?,
                             },
-                            behind: row.get(5)?,
-                            title: page_title.unwrap_or(row.get(6)?),
-                            page_id: row.get(7)?,
+                            behind: row.get(3)?,
+                            title: page_title.unwrap_or(row.get(4)?),
+                            page_id: row.get(5)?,
                         })
                     },
                 )
@@ -800,18 +789,16 @@ fn add_lifetimes(connection: &mut Connection) -> rusqlite::Result<()> {
 fn share_of_with(connection: &Connection, id: &str) -> Result<Option<Link>, String> {
     connection
         .query_row(
-            "SELECT s.id, s.key, s.anyone, s.expires, s.theme, s.told FROM page_shares AS s
+            "SELECT s.id, s.key, s.theme, s.told FROM page_shares AS s
              JOIN pages AS p ON (s.agent, s.title) = (p.agent, p.title)
-             WHERE p.id = ?1 AND s.expires > ?2",
-            params![id, epoch_ms() as i64],
+             WHERE p.id = ?1",
+            params![id],
             |row| {
                 Ok(Link {
                     id: row.get(0)?,
                     key: row.get(1)?,
-                    anyone: row.get(2)?,
-                    expires: row.get::<_, i64>(3)? as u64,
-                    theme: row.get(4)?,
-                    told: row.get(5)?,
+                    theme: row.get(2)?,
+                    told: row.get(3)?,
                 })
             },
         )
@@ -825,7 +812,7 @@ fn listed_row(row: &rusqlite::Row) -> rusqlite::Result<ListedPage> {
         title: row.get(1)?,
         project: row.get(2)?,
         agent: row.get(3)?,
-        agent_id: row.get(15)?,
+        agent_id: row.get(13)?,
         shown_at: row.get::<_, i64>(4)? as u64,
         versions: row.get::<_, i64>(5)? as u64,
         pinned: row.get(6)?,
@@ -833,9 +820,9 @@ fn listed_row(row: &rusqlite::Row) -> rusqlite::Result<ListedPage> {
         shared: match row.get::<_, Option<String>>(10)? {
             Some(link) => Some(PageShare {
                 url: crate::server::share::page::url(&link, &row.get::<_, String>(11)?),
-                anyone: row.get(12)?,
-                expires_at: row.get::<_, i64>(13)? as u64,
-                problem: row.get(14)?,
+                anyone: true,
+                expires_at: 0,
+                problem: row.get(12)?,
             }),
             None => None,
         },
@@ -894,12 +881,12 @@ fn sweep(connection: &mut Connection, pages: &Path) -> Result<(usize, bool), Str
         .prepare_cached(
             "SELECT p.id, p.call, p.settled, p.seen,
                 EXISTS(SELECT 1 FROM page_shares AS s
-                       WHERE s.agent = p.agent AND s.title = p.title AND s.expires > ?1)
+                       WHERE s.agent = p.agent AND s.title = p.title)
              FROM pages AS p",
         )
         .and_then(|mut statement| {
             statement
-                .query_map([now as i64], |row| {
+                .query_map([], |row| {
                     Ok((
                         row.get::<_, String>(0)?,
                         life_of(row, 1)?,
@@ -932,11 +919,8 @@ fn sweep(connection: &mut Connection, pages: &Path) -> Result<(usize, bool), Str
             let _ = remove.execute([id]);
         }
     }
-    let ended = tx
-        .execute("DELETE FROM page_shares WHERE expires <= ?1", [now as i64])
-        .map_err(|error| error.to_string())?;
     tx.commit().map_err(|error| error.to_string())?;
-    Ok((gone.len() + ended, removed_files))
+    Ok((gone.len(), removed_files))
 }
 
 /// Indexes the pages kept before the index, then each hour marks the pages whose call settled,

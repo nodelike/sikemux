@@ -10,26 +10,10 @@ struct ArtifactShareSheet: View {
     let onShared: (ArtifactShare?) -> Void
     let onClose: () -> Void
 
-    private enum Lifetime: Int, CaseIterable, Hashable {
-        case day = 86_400_000
-        case week = 604_800_000
-        case month = 2_592_000_000
-
-        var label: String {
-            switch self {
-            case .day: String(localized: "24h")
-            case .week: String(localized: "7d")
-            case .month: String(localized: "30d")
-            }
-        }
-    }
-
     private enum Activity: Equatable {
-        case creating, updating, stopping
+        case creating, stopping
     }
 
-    @State private var anyone: Bool
-    @State private var lifetime: Lifetime = .week
     @State private var activity: Activity?
     @State private var errorText: String?
     @State private var statusNote: String?
@@ -45,7 +29,6 @@ struct ArtifactShareSheet: View {
         self.share = share
         self.onShared = onShared
         self.onClose = onClose
-        _anyone = State(initialValue: share?.anyone ?? true)
     }
 
     private var busy: Bool { activity != nil }
@@ -73,44 +56,19 @@ struct ArtifactShareSheet: View {
             .padding(.bottom, 12)
 
             VStack(alignment: .leading, spacing: 6) {
-                Text(
-                    anyone
-                        ? "Anyone with the link can view this artifact, without signing in."
-                        : "Only people signed in to Sikemux with the link can view this artifact."
-                )
-                .font(Theme.ui(13.5))
-                .lineSpacing(3)
-                .foregroundStyle(palette.secondary)
+                Text("Anyone with the link can view this artifact, without signing in.")
+                    .font(Theme.ui(13.5))
+                    .lineSpacing(3)
+                    .foregroundStyle(palette.secondary)
 
                 Text(
-                    "The artifact stays sealed with the key in the link and is kept while shared. Link previews show its title and your name — never your email."
+                    "The artifact stays sealed with the key in the link and stays shared until you stop sharing. Link previews show its title and your name — never your email."
                 )
                 .font(Theme.ui(12.5))
                 .lineSpacing(3)
                 .foregroundStyle(palette.tertiary)
             }
             .padding(.horizontal, 4)
-
-            HStack(spacing: 8) {
-                SheetLabel("Who can view")
-                if activity == .updating {
-                    Working()
-                    Text("Saving…").font(Theme.ui(12)).foregroundStyle(palette.tertiary)
-                }
-            }
-
-            Track(
-                options: [
-                    .init(value: false, label: "Sikemux accounts"),
-                    .init(value: true, label: "Anyone with link"),
-                ],
-                value: Binding(
-                    get: { anyone },
-                    set: { next in changeVisibility(to: next) }
-                )
-            )
-            .disabled(busy || !canAct)
-            .opacity(busy || !canAct ? 0.6 : 1)
 
             if let share {
                 SheetLabel("Link")
@@ -132,7 +90,7 @@ struct ArtifactShareSheet: View {
                     RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(palette.border, lineWidth: 1))
 
                 HStack(spacing: 6) {
-                    Text("Ends in \(Format.timeLeft(until: Format.date(millis: share.expiresAt)))")
+                    Text("Stays shared until you stop sharing")
                         .font(Theme.ui(12.5))
                         .foregroundStyle(palette.tertiary)
                     if let statusNote {
@@ -142,14 +100,6 @@ struct ArtifactShareSheet: View {
                 }
                 .padding(.horizontal, 4)
                 .padding(.top, 8)
-            } else {
-                SheetLabel("Link works for")
-                Track(
-                    options: Lifetime.allCases.map { .init(value: $0, label: $0.label) },
-                    value: $lifetime
-                )
-                .disabled(busy || !canAct)
-                .opacity(busy || !canAct ? 0.6 : 1)
             }
 
             if let shownProblem, !shownProblem.isEmpty {
@@ -195,9 +145,6 @@ struct ArtifactShareSheet: View {
             .padding(.top, 18)
             .padding(.bottom, 4)
         }
-        .onChange(of: share?.anyone) { _, next in
-            if let next, activity == nil { anyone = next }
-        }
     }
 
     private func createLink() {
@@ -206,42 +153,14 @@ struct ArtifactShareSheet: View {
         errorText = nil
         statusNote = nil
         activity = .creating
-        let chosenLifetime = lifetime.rawValue
-        let chosenAnyone = anyone
         Task {
             defer { activity = nil }
             do {
-                let created = try await HostArtifacts.of(core).share(
-                    id, lifetimeMs: chosenLifetime, anyone: chosenAnyone)
+                let created = try await HostArtifacts.of(core).share(id)
                 Haptics.success()
                 statusNote = String(localized: "Link ready")
                 onShared(created)
             } catch {
-                Haptics.failure()
-                errorText = problem(error)
-            }
-        }
-    }
-
-    private func changeVisibility(to next: Bool) {
-        guard next != anyone, !busy, canAct else { return }
-        let previous = anyone
-        anyone = next
-        errorText = nil
-        guard share != nil else { return }
-        activity = .updating
-        statusNote = nil
-        let chosenLifetime = lifetime.rawValue
-        Task {
-            defer { activity = nil }
-            do {
-                let updated = try await HostArtifacts.of(core).share(
-                    id, lifetimeMs: chosenLifetime, anyone: next)
-                Haptics.success()
-                statusNote = String(localized: "Updated")
-                onShared(updated)
-            } catch {
-                anyone = previous
                 Haptics.failure()
                 errorText = problem(error)
             }

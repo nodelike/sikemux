@@ -158,7 +158,6 @@ async function readPrefixBytes(
 export class ChunkedAssetLoader {
   private readonly link: ShareLink;
   private readonly proof: string;
-  private readonly getToken: () => Promise<string | null>;
   private readonly page: SealedPage;
   private readonly ciphers = new Map<string, ChunkedAssetCipher>();
   private readonly urls = new Map<string, { url: string; expiresAt: number }>();
@@ -166,15 +165,9 @@ export class ChunkedAssetLoader {
   private readonly chunkCache = new Map<string, Uint8Array>();
   private chunkCacheBytes = 0;
 
-  constructor(
-    link: ShareLink,
-    proof: string,
-    getToken: () => Promise<string | null>,
-    page: SealedPage,
-  ) {
+  constructor(link: ShareLink, proof: string, page: SealedPage) {
     this.link = link;
     this.proof = proof;
-    this.getToken = getToken;
     this.page = page;
   }
 
@@ -240,7 +233,6 @@ export class ChunkedAssetLoader {
     if (inFlight && !forceRefresh) return inFlight;
 
     const task = (async () => {
-      const token = await this.getToken();
       const response = await fetch(
         `${config.apiUrl}/v1/pages/${this.link.id}/assets/${encodeURIComponent(assetId)}`,
         {
@@ -248,7 +240,6 @@ export class ChunkedAssetLoader {
           signal,
           headers: {
             "x-page-proof": this.proof,
-            ...(token ? { authorization: `Bearer ${token}` } : {}),
           },
         },
       );

@@ -34,10 +34,8 @@ import {
   type TestDevice,
 } from "./accounts.ts";
 import { log, testApp } from "./support.ts";
-import { sessionToken } from "./tokens.ts";
 
 const ARJUN = "user_arjun";
-const DAY = 86_400_000;
 
 let database: Database;
 let drop: () => Promise<void>;
@@ -87,26 +85,20 @@ function asHost(path: string, method: string, init: RequestInit = {}) {
   });
 }
 
-function share(
-  page: ReturnType<typeof link>,
-  { anyone = true, expires = Date.now() + DAY, sealed = "c2VhbGVk" } = {},
-) {
+function share(page: ReturnType<typeof link>, { sealed = "c2VhbGVk" } = {}) {
   return asHost(`/v1/pages/${page.id}`, "PUT", {
     body: sealed,
     headers: {
       "content-type": "application/octet-stream",
       "x-page-viewer-check": page.check,
-      "x-page-anyone": String(anyone),
-      "x-page-expires": String(expires),
     },
   });
 }
 
-function view(id: string, proof: string, token?: string) {
+function view(id: string, proof: string) {
   return app.request(`/v1/pages/${id}`, {
     headers: {
       "x-page-proof": proof,
-      ...(token ? { authorization: `Bearer ${token}` } : {}),
     },
   });
 }
@@ -164,8 +156,6 @@ describe("shared pages", () => {
         "content-type": "application/octet-stream",
         "x-body-sha256": sha,
         "x-page-viewer-check": page.check,
-        "x-page-anyone": "true",
-        "x-page-expires": String(Date.now() + DAY),
       },
     } as RequestInit);
 
@@ -173,15 +163,7 @@ describe("shared pages", () => {
     expect((await view(page.id, page.proof)).status).toBe(404);
   });
 
-  it("asks a viewer to sign in when the page is not open to anyone", async () => {
-    const page = link();
-    await share(page, { anyone: false });
-    expect((await view(page.id, page.proof)).status).toBe(401);
-    const token = await sessionToken("user_viewer");
-    expect((await view(page.id, page.proof, token)).status).toBe(200);
-  });
-
-  it("answers the same 404 once the share is stopped or expired", async () => {
+  it("answers the same 404 once the share is stopped and keeps live shares across purge", async () => {
     const stopped = link();
     await share(stopped);
     expect((await asHost(`/v1/pages/${stopped.id}`, "DELETE")).status).toBe(
@@ -189,43 +171,20 @@ describe("shared pages", () => {
     );
     const afterStop = await view(stopped.id, stopped.proof);
 
-    const expired = link();
-    await share(expired);
-    await database.db
-      .updateTable("pages")
-      .set({ expires_at: new Date(Date.now() - 1000) })
-      .where("id", "=", expired.id)
-      .execute();
-    const afterExpiry = await view(expired.id, expired.proof);
+    const live = link();
+    await share(live);
+    await purgePages(database.db, log);
+    expect((await view(live.id, live.proof)).status).toBe(200);
 
     const never = await view(link().id, stopped.proof);
-    expect([afterStop.status, afterExpiry.status, never.status]).toEqual([
-      404, 404, 404,
-    ]);
+    expect([afterStop.status, never.status]).toEqual([404, 404]);
     const said = async (response: Response) => {
       const { error } = (await response.json()) as {
         error: { code: string; message: string };
       };
       return [error.code, error.message];
     };
-    const neverSaid = await said(never);
-    expect(await said(afterStop)).toEqual(neverSaid);
-    expect(await said(afterExpiry)).toEqual(neverSaid);
-
-    await purgePages(database.db, null, log);
-    const row = await database.db
-      .selectFrom("pages")
-      .select("stored_as")
-      .where("id", "=", expired.id)
-      .executeTakeFirstOrThrow();
-    expect(row.stored_as).toBeNull();
-  });
-
-  it("refuses an expiry past 30 days or already gone", async () => {
-    expect(
-      (await share(link(), { expires: Date.now() + 31 * DAY })).status,
-    ).toBe(400);
-    expect((await share(link(), { expires: Date.now() - 1 })).status).toBe(400);
+    expect(await said(afterStop)).toEqual(await said(never));
   });
 
   it("lets a second put replace the page under the same link", async () => {
@@ -235,7 +194,7 @@ describe("shared pages", () => {
     expect(await (await view(page.id, page.proof)).text()).toBe("bmV3ZXI");
   });
 
-  it("refuses a put on a stopped or expired share instead of reviving it", async () => {
+  it("refuses a put on a stopped share instead of reviving it", async () => {
     const stopped = link();
     await share(stopped);
     expect((await asHost(`/v1/pages/${stopped.id}`, "DELETE")).status).toBe(
@@ -243,16 +202,6 @@ describe("shared pages", () => {
     );
     expect((await share(stopped, { sealed: "cmV2aXZlZA" })).status).toBe(404);
     expect((await view(stopped.id, stopped.proof)).status).toBe(404);
-
-    const expired = link();
-    await share(expired);
-    await database.db
-      .updateTable("pages")
-      .set({ expires_at: new Date(Date.now() - 1000) })
-      .where("id", "=", expired.id)
-      .execute();
-    expect((await share(expired, { sealed: "cmV2aXZlZA" })).status).toBe(404);
-    expect((await view(expired.id, expired.proof)).status).toBe(404);
   });
 
   it("stops shared pages and deletes their stored files when the account is deleted", async () => {
@@ -513,8 +462,6 @@ describe("direct-to-R2 chunked shared pages", () => {
 
     const startRes = await hostReq(`/v1/pages/${page.id}/uploads`, "POST", {
       viewerCheck: page.check,
-      anyone: false,
-      expiresAt: Date.now() + DAY,
       title: "Ad deck",
       manifestSize: manifestBytes.byteLength,
       assets: [{ id: "a0", size: assetBytes.byteLength }],
@@ -580,19 +527,17 @@ describe("direct-to-R2 chunked shared pages", () => {
     expect(objects.has(`pages/${session.revision}`)).toBe(true);
     expect(objects.has(`pages/${session.revision}/a0`)).toBe(true);
 
-    // Asset endpoint enforces auth & proof and does not increment views.
+    // Asset endpoint enforces proof without requiring sign-in and does not increment views.
     expect(
       (
         await r2App.request(`/v1/pages/${page.id}/assets/a0`, {
-          headers: { "x-page-proof": page.proof },
+          headers: { "x-page-proof": link().proof },
         })
       ).status,
-    ).toBe(401);
-    const viewerToken = await sessionToken("user_viewer_r2");
+    ).toBe(404);
     const assetUrlRes = await r2App.request(`/v1/pages/${page.id}/assets/a0`, {
       headers: {
         "x-page-proof": page.proof,
-        authorization: `Bearer ${viewerToken}`,
       },
     });
     expect(assetUrlRes.status).toBe(200);
@@ -612,7 +557,6 @@ describe("direct-to-R2 chunked shared pages", () => {
       headers: {
         accept: "application/vnd.sikemux.page-url+json",
         "x-page-proof": page.proof,
-        authorization: `Bearer ${viewerToken}`,
       },
     });
     expect(manifestRes.status).toBe(200);
@@ -624,8 +568,6 @@ describe("direct-to-R2 chunked shared pages", () => {
     // Replacing the page deletes the old revision's manifest and assets from R2.
     const rev2Start = await hostReq(`/v1/pages/${page.id}/uploads`, "POST", {
       viewerCheck: page.check,
-      anyone: true,
-      expiresAt: Date.now() + DAY,
       manifestSize: manifestBytes.byteLength,
       assets: [{ id: "a0", size: assetBytes.byteLength }],
     });
@@ -685,8 +627,6 @@ describe("direct-to-R2 chunked shared pages", () => {
       "POST",
       {
         viewerCheck: activePage.check,
-        anyone: true,
-        expiresAt: Date.now() + DAY,
         manifestSize: manifestBytes.byteLength,
         assets: [{ id: "a0", size: assetBytes.byteLength }],
       },
@@ -710,8 +650,6 @@ describe("direct-to-R2 chunked shared pages", () => {
     const noR2 = await asHost(`/v1/pages/${page.id}/uploads`, "POST", {
       body: JSON.stringify({
         viewerCheck: page.check,
-        anyone: true,
-        expiresAt: Date.now() + DAY,
         manifestSize: 64,
         assets: [{ id: "a0", size: 64 }],
       }),
@@ -741,8 +679,6 @@ describe("direct-to-R2 chunked shared pages", () => {
 
     const base = {
       viewerCheck: page.check,
-      anyone: true,
-      expiresAt: Date.now() + DAY,
     };
     expect(
       (await start({ ...base, manifestSize: MAX_PAGE_BYTES + 1, assets: [] }))

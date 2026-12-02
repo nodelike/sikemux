@@ -14,7 +14,6 @@ pub use sikemux_calls::harness::{
 };
 use sikemux_calls::harness::{PageShare, SharePageParams};
 use sikemux_corekit::backoff::Backoff;
-use sikemux_process::clock::epoch_ms;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Notify;
@@ -22,8 +21,6 @@ use tokio::sync::Notify;
 pub(super) const PAGE_IN_TAB: &str = "The page is open in a tab on your desk, and your reply shows a card that brings it forward. Do not describe or restate it; write only what it does not already say.";
 pub(super) const PAGE_ON_DESK: &str =
     "The page is open on your desk, beside your terminal, where the person can see it.";
-const HOUR_MS: u64 = 60 * 60 * 1000;
-const SHARED_AT_MOST_MS: u64 = 30 * 24 * HOUR_MS;
 const UPLOAD_BACKOFF: Backoff = Backoff {
     first: Duration::from_secs(2),
     cap: Duration::from_secs(5 * 60),
@@ -231,8 +228,8 @@ pub(super) async fn show_page(
             .flatten()
             .map(|link| PageShare {
                 url: crate::server::share::page::url(&link.id, &link.key),
-                expires_at: link.expires,
-                anyone: link.anyone,
+                expires_at: 0,
+                anyone: true,
                 problem: None,
             })
     };
@@ -299,35 +296,12 @@ pub(super) async fn share_page_tool(
             .map_err(|error| error.to_string())?;
         return Ok(json!({ "id": id, "stopped": true }));
     }
-    let lifetime_ms = match request.params.get("expiresIn").and_then(Value::as_str) {
-        Some("1h") => HOUR_MS,
-        Some("24h") => 24 * HOUR_MS,
-        None | Some("7d") => 7 * 24 * HOUR_MS,
-        Some("30d") => SHARED_AT_MOST_MS,
-        Some(other) => {
-            return Err(format!(
-                "expiresIn must be one of 1h, 24h, 7d or 30d (got {other})"
-            ));
-        }
-    };
-    let anyone = match request.params.get("anyone").and_then(Value::as_bool) {
-        Some(anyone) => anyone,
-        None => {
-            let index = core.harness().page_index.clone();
-            let lookup = id.clone();
-            blocking(move || Ok(index.share_of(&lookup).ok().flatten()))
-                .await
-                .ok()
-                .flatten()
-                .is_some_and(|link| link.anyone)
-        }
-    };
     let share = share_page(
         core,
         SharePageParams {
             id: id.clone(),
-            lifetime_ms,
-            anyone,
+            lifetime_ms: 0,
+            anyone: true,
             told: true,
             theme: String::new(),
         },
@@ -337,9 +311,6 @@ pub(super) async fn share_page_tool(
     Ok(json!({
         "id": id,
         "url": share.url,
-        "anyone": share.anyone,
-        "visibility": if share.anyone { "anyone" } else { "accounts" },
-        "expiresAt": share.expires_at,
     }))
 }
 
@@ -419,8 +390,7 @@ pub(crate) async fn keep_page(core: &Core, params: KeepPageParams) -> CoreResult
     .await
 }
 
-/// Shares a page through a link of its own, which keeps it. A page already shared keeps its link
-/// and when it ends.
+/// Shares a page through a public link of its own, which keeps it until sharing stops.
 pub(crate) async fn share_page(core: &Core, params: SharePageParams) -> CoreResult<PageShare> {
     let (_, dir) = pages_dir(core)?;
     let index = core.harness().page_index.clone();
@@ -428,7 +398,6 @@ pub(crate) async fn share_page(core: &Core, params: SharePageParams) -> CoreResu
     let (link, existing) = match initial.link {
         Some(link) => (
             page_index::Link {
-                anyone: params.anyone,
                 theme: String::new(),
                 told: link.told || params.told,
                 ..link
@@ -437,13 +406,10 @@ pub(crate) async fn share_page(core: &Core, params: SharePageParams) -> CoreResu
         ),
         None => {
             let (id, key) = crate::server::share::page::new_link()?;
-            let lifetime = params.lifetime_ms.clamp(HOUR_MS, SHARED_AT_MOST_MS);
             (
                 page_index::Link {
                     id,
                     key,
-                    anyone: params.anyone,
-                    expires: epoch_ms() + lifetime,
                     theme: String::new(),
                     told: params.told,
                 },
@@ -486,8 +452,8 @@ pub(crate) async fn share_page(core: &Core, params: SharePageParams) -> CoreResu
     core.changed(What::Read(Topic::Pages));
     Ok(PageShare {
         url: crate::server::share::page::url(&link.id, &link.key),
-        expires_at: link.expires,
-        anyone: link.anyone,
+        expires_at: 0,
+        anyone: true,
         problem: None,
     })
 }
@@ -576,11 +542,7 @@ async fn upload_prepared(
 ) -> Result<(), PutError> {
     let html = crate::pages::network_closed(&crate::pages::prepare(&prepared.html), &[]);
     let at = (link.id.as_str(), link.key.as_str());
-    let sharing = Sharing {
-        anyone: link.anyone,
-        expires_at: link.expires,
-        told: link.told,
-    };
+    let sharing = Sharing { told: link.told };
     if prepared.assets.is_empty() {
         return crate::server::share::page::put(core, at, title, &html, sharing).await;
     }
@@ -590,11 +552,7 @@ async fn upload_prepared(
         title,
         &html,
         &prepared.assets,
-        Sharing {
-            anyone: sharing.anyone,
-            expires_at: sharing.expires_at,
-            told: sharing.told,
-        },
+        Sharing { told: sharing.told },
     )
     .await
     {
@@ -690,7 +648,7 @@ async fn serve_uploads_with(core: Arc<Core>, data_dir: PathBuf, backoff: Backoff
 
 async fn sync_pending(core: &Arc<Core>, data_dir: &Path, failures: u32) -> SyncOutcome {
     let index = core.harness().page_index.clone();
-    let (pending, expired_dropped) = match blocking({
+    let pending = match blocking({
         let index = index.clone();
         move || index.pending_shares().map_err(CoreError::from)
     })
@@ -702,9 +660,6 @@ async fn sync_pending(core: &Arc<Core>, data_dir: &Path, failures: u32) -> SyncO
             return SyncOutcome::Retry(None);
         }
     };
-    if expired_dropped {
-        core.changed(What::Read(Topic::Pages));
-    }
     if pending.is_empty() {
         return SyncOutcome::Idle;
     }
@@ -726,17 +681,6 @@ async fn sync_pending(core: &Arc<Core>, data_dir: &Path, failures: u32) -> SyncO
         else {
             continue;
         };
-        if share.link.expires <= epoch_ms() {
-            let (index_drop, id) = (index.clone(), link_id.clone());
-            if matches!(
-                blocking(move || index_drop.drop_share(&id).map_err(CoreError::from)).await,
-                Ok(true)
-            ) {
-                core.harness().page_shares.forget_gate(&link_id);
-                core.changed(What::Read(Topic::Pages));
-            }
-            continue;
-        }
         let prepared = match share.page_id.clone() {
             Some(page_id) => {
                 let dir = pages_folder.clone();
@@ -1085,7 +1029,8 @@ mod tests {
                                         .insert(link_id.clone(), String::from_utf8(body).unwrap());
                                     (
                                         200,
-                                        json!({ "id": link_id, "expiresAt": epoch_ms() + HOUR_MS, "views": 0 }).to_string(),
+                                        json!({ "id": link_id, "expiresAt": 0, "views": 0 })
+                                            .to_string(),
                                     )
                                 }
                             }
@@ -1094,7 +1039,7 @@ mod tests {
                                 s.stored.remove(&link_id);
                                 (
                                     200,
-                                    json!({ "id": link_id, "expiresAt": epoch_ms() + HOUR_MS, "views": 0, "ended": true }).to_string(),
+                                    json!({ "id": link_id, "expiresAt": 0, "views": 0, "ended": true }).to_string(),
                                 )
                             }
                             _ => (404, "{}".to_owned()),
@@ -1170,7 +1115,7 @@ mod tests {
             &core,
             SharePageParams {
                 id: v1_id,
-                lifetime_ms: HOUR_MS,
+                lifetime_ms: 0,
                 anyone: true,
                 told: false,
                 theme: String::new(),

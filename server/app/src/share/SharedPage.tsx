@@ -1,7 +1,7 @@
 import { useAuth } from "@clerk/react";
 import { fromBase64Url, webCipher } from "@shared/share/cipher";
 import { parsePageLink, type ShareLink } from "@shared/share/link";
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import { config } from "../config.ts";
 import { DEFAULT_PALETTE, wearPicked } from "../chat/themes/bus.ts";
@@ -18,7 +18,6 @@ import { homeAction, ShareGate } from "./ShareGate.tsx";
 import "../chat/styles.css";
 import "../chat/styles/share.css";
 
-const ShareSignIn = lazy(() => import("./ShareSignIn.tsx"));
 const SCROLL_MESSAGE = "sikemux-page-scroll";
 
 interface ScrollPos {
@@ -29,14 +28,12 @@ interface ScrollPos {
 type Loaded =
   | { kind: "loading" }
   | { kind: "page"; page: SealedPage; proof: string; srcDoc: string }
-  | { kind: "signIn" }
   | { kind: "gone" }
   | { kind: "failed" };
 
 type FetchResult =
   | { kind: "unchanged" }
   | { kind: "page"; page: SealedPage; proof: string; etag: string | null }
-  | { kind: "signIn" }
   | { kind: "gone" }
   | { kind: "failed" };
 
@@ -85,7 +82,6 @@ function hex(bytes: Uint8Array): string {
 
 async function fetchPage(
   link: ShareLink,
-  token: string | null,
   ifNoneMatch: string | null,
 ): Promise<FetchResult> {
   const cipher = webCipher(link);
@@ -95,12 +91,10 @@ async function fetchPage(
     headers: {
       accept: "application/vnd.sikemux.page-url+json, text/plain",
       "x-page-proof": proof,
-      ...(token ? { authorization: `Bearer ${token}` } : {}),
       ...(ifNoneMatch ? { "if-none-match": ifNoneMatch } : {}),
     },
   });
   if (response.status === 304) return { kind: "unchanged" };
-  if (response.status === 401) return { kind: "signIn" };
   if (response.status === 404) return { kind: "gone" };
   if (!response.ok) return { kind: "failed" };
   const etag = response.headers.get("etag");
@@ -133,11 +127,11 @@ async function fetchPage(
 
 /**
  * A page someone shared, at `/p/<id>#<key>`: their HTML in a sandboxed frame under one thin bar.
- * A page open to anyone is read without signing in; any other asks for a sign-in first. The key
- * after `#` never leaves the browser. Returning to the tab checks for a newer version with ETag.
+ * Anyone with the link can view it without signing in. The key after `#` never leaves the browser.
+ * Returning to the tab checks for a newer version with ETag.
  */
 export default function SharedPage() {
-  const { isLoaded, isSignedIn, getToken } = useAuth();
+  const { isSignedIn } = useAuth();
   const link = useMemo(() => parsePageLink(location.href), []);
   const [loaded, setLoaded] = useState<Loaded>({ kind: "loading" });
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
@@ -177,12 +171,7 @@ export default function SharedPage() {
   useEffect(() => {
     if (!link || loaded.kind !== "page" || loaded.page.version !== 2) return;
     if (Object.keys(loaded.page.assets).length === 0) return;
-    const loader = new ChunkedAssetLoader(
-      link,
-      loaded.proof,
-      () => getToken(),
-      loaded.page,
-    );
+    const loader = new ChunkedAssetLoader(link, loaded.proof, loaded.page);
     const abort = new AbortController();
 
     function onAssetMessage(event: MessageEvent) {
@@ -279,15 +268,14 @@ export default function SharedPage() {
       abort.abort();
       window.removeEventListener("message", onAssetMessage);
     };
-  }, [link, loaded, getToken]);
+  }, [link, loaded]);
 
   useEffect(() => {
-    if (!link || !isLoaded) return;
+    if (!link) return;
     let current = true;
     etagRef.current = null;
     scrollRef.current = { x: 0, y: 0 };
-    void getToken()
-      .then((token) => fetchPage(link, token, null))
+    void fetchPage(link, null)
       .catch((): FetchResult => ({ kind: "failed" }))
       .then((result) => {
         if (!current) return;
@@ -306,10 +294,10 @@ export default function SharedPage() {
     return () => {
       current = false;
     };
-  }, [link, isLoaded, getToken]);
+  }, [link]);
 
   useEffect(() => {
-    if (!link || !isLoaded) return;
+    if (!link) return;
     const shareLink = link;
     let active = true;
     function refresh() {
@@ -320,8 +308,7 @@ export default function SharedPage() {
       )
         return;
       checkingRef.current = true;
-      void getToken()
-        .then((token) => fetchPage(shareLink, token, etagRef.current))
+      void fetchPage(shareLink, etagRef.current)
         .catch((): FetchResult => ({ kind: "failed" }))
         .then((result) => {
           if (!active) return;
@@ -333,7 +320,7 @@ export default function SharedPage() {
               proof: result.proof,
               srcDoc: framed(result.page, scrollRef.current),
             });
-          } else if (result.kind === "gone" || result.kind === "signIn") {
+          } else if (result.kind === "gone") {
             etagRef.current = null;
             setLoaded(result);
           }
@@ -352,7 +339,7 @@ export default function SharedPage() {
       window.removeEventListener("focus", refresh);
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [link, isLoaded, getToken]);
+  }, [link]);
 
   const title = loaded.kind === "page" ? loaded.page.title.trim() : "";
   useEffect(() => {
@@ -368,13 +355,6 @@ export default function SharedPage() {
         tone="failed"
         action={homeAction(Boolean(isSignedIn))}
       />
-    );
-
-  if (loaded.kind === "signIn")
-    return (
-      <Suspense fallback={null}>
-        <ShareSignIn lede="Sign in to read the artifact shared with you." />
-      </Suspense>
     );
 
   if (loaded.kind === "loading")
@@ -402,7 +382,7 @@ export default function SharedPage() {
     return (
       <ShareGate
         title="This artifact isn’t shared any more"
-        lede="The sharer stopped sharing it or the link expired. Ask whoever shared it for a new link."
+        lede="The sharer stopped sharing it. Ask whoever shared it for a new link."
         icon="file"
         tone="waiting"
         action={homeAction(Boolean(isSignedIn))}

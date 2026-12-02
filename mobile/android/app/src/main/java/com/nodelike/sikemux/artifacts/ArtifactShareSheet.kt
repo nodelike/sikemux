@@ -20,7 +20,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -33,35 +32,11 @@ import com.nodelike.sikemux.design.ActionButton
 import com.nodelike.sikemux.design.ButtonKind
 import com.nodelike.sikemux.design.IconActionButton
 import com.nodelike.sikemux.design.PhoneIcons
-import com.nodelike.sikemux.design.SegmentedTrack
-import com.nodelike.sikemux.design.SheetLabel
 import com.nodelike.sikemux.design.SikemuxRadius
 import com.nodelike.sikemux.design.SikemuxSheet
 import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
-import com.nodelike.sikemux.design.TrackOption
-import com.nodelike.sikemux.design.TrackOptions
 import com.nodelike.sikemux.haptics.Haptics
-
-private const val HOUR_MS = 3_600_000L
-private const val DAY_MS = 24 * HOUR_MS
-
-private val lifetimes =
-    TrackOptions(
-        listOf(
-            TrackOption(DAY_MS, "24h"),
-            TrackOption(7 * DAY_MS, "7d"),
-            TrackOption(30 * DAY_MS, "30d"),
-        ),
-    )
-
-private val viewers =
-    TrackOptions(
-        listOf(
-            TrackOption(false, ArtifactWords.ACCOUNTS),
-            TrackOption(true, ArtifactWords.ANYONE),
-        ),
-    )
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -73,8 +48,6 @@ fun ArtifactShareSheet(
     val context = LocalContext.current
     val palette = SikemuxTheme.palette
     val typography = SikemuxTheme.typography
-    var lifetimeMs by rememberSaveable { mutableStateOf(7 * DAY_MS) }
-    var anyone by rememberSaveable { mutableStateOf(item.shared?.anyone ?: true) }
     var busy by remember { mutableStateOf<String?>(null) }
     val shared = item.shared
     SikemuxSheet(onDismissRequest = onDismiss) {
@@ -83,47 +56,37 @@ fun ArtifactShareSheet(
             modifier = Modifier.padding(vertical = SikemuxSpace.s2),
         ) {
             if (shared != null) LinkRow(context, shared)
-            SheetLabel(ArtifactWords.LASTS)
-            SegmentedTrack(lifetimes, lifetimeMs, onSelect = {
-                Haptics.tabSwitch()
-                lifetimeMs = it
-            })
-            SheetLabel(ArtifactWords.WHO_CAN_VIEW)
-            SegmentedTrack(viewers, anyone, onSelect = {
-                Haptics.tabSwitch()
-                anyone = it
-            })
             Text(
-                text = if (anyone) ArtifactWords.ANYONE_EXPLAINER else ArtifactWords.ACCOUNTS_EXPLAINER,
+                text = ArtifactWords.ANYONE_EXPLAINER,
                 style = typography.meta,
                 color = palette.secondary,
             )
             Text(text = ArtifactWords.SEALED, style = typography.meta, color = palette.tertiary)
             shared?.problem?.let { Text(text = it, style = typography.meta, color = palette.danger) }
-            val create = {
-                busy = ArtifactWords.CREATING_LINK
-                store.share(item, lifetimeMs, anyone) { result ->
-                    busy = null
-                    result
-                        .onSuccess {
-                            Haptics.askApprove()
-                            toast(context, ArtifactWords.LINK_READY)
-                            sendLink(context, item, it)
-                        }.onFailure {
-                            Haptics.errorReject()
-                            toast(context, it.message ?: ArtifactWords.COULD_NOT_SHARE)
+            if (shared == null) {
+                ActionButton(
+                    title = busy.takeIf { it == ArtifactWords.CREATING_LINK } ?: ArtifactWords.CREATE_LINK,
+                    onClick = {
+                        busy = ArtifactWords.CREATING_LINK
+                        store.share(item) { result ->
+                            busy = null
+                            result
+                                .onSuccess {
+                                    Haptics.askApprove()
+                                    toast(context, ArtifactWords.LINK_READY)
+                                    sendLink(context, item, it)
+                                }.onFailure {
+                                    Haptics.errorReject()
+                                    toast(context, it.message ?: ArtifactWords.COULD_NOT_SHARE)
+                                }
                         }
-                }
-            }
-            ActionButton(
-                title = busy.takeIf { it == ArtifactWords.CREATING_LINK } ?: ArtifactWords.CREATE_LINK,
-                onClick = create,
-                kind = if (shared == null) ButtonKind.Primary else ButtonKind.Neutral,
-                busy = busy == ArtifactWords.CREATING_LINK,
-                enabled = busy == null,
-                modifier = Modifier.fillMaxWidth(),
-            )
-            if (shared != null) {
+                    },
+                    kind = ButtonKind.Primary,
+                    busy = busy == ArtifactWords.CREATING_LINK,
+                    enabled = busy == null,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            } else {
                 ActionButton(
                     title = ArtifactWords.SHARE_LINK,
                     onClick = {
@@ -183,7 +146,7 @@ private fun LinkRow(
                 overflow = TextOverflow.Ellipsis,
             )
             Text(
-                text = ArtifactWords.endsIn(shared.expiresAt, System.currentTimeMillis()),
+                text = ArtifactWords.STAYS_SHARED,
                 style = SikemuxTheme.typography.meta,
                 color = palette.tertiary,
             )
