@@ -3,11 +3,12 @@
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
+use gpui_kit::component::menu::{ContextMenuExt, PopupMenuItem};
 use gpui_kit::{
     canvas, div, AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled,
 };
-use sikemux_calls::harness::{ListedPage, PageLife};
+use sikemux_calls::harness::ListedPage;
 
 use super::{folder_of, life_words};
 use crate::agents::searched;
@@ -68,7 +69,7 @@ pub(crate) fn page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement
     let in_front = bench.front_page_id(cx);
     let open = bench.open_pages(&project.id, cx);
     let sections = partition_sections(found, &open);
-    let [working, shared, kept, going] = arranged(bench, (place, folder, words), sections);
+    let [pinned, working, shared, going] = arranged(bench, (place, folder, words), sections);
     let mut rows = |pages: Vec<&ListedPage>| {
         (pages.into_iter())
             .map(|page| {
@@ -79,9 +80,9 @@ pub(crate) fn page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement
             .collect()
     };
     let sections = [
+        (t!("Pinned").into(), rows(pinned)),
         (t!("Working").into(), rows(working)),
         (t!("Shared").into(), rows(shared)),
-        (t!("Kept").into(), rows(kept)),
         (t!("Expiring").into(), rows(going)),
     ];
     let listed = searched::list(
@@ -131,13 +132,13 @@ fn partition_sections<'a>(
     found: Vec<&'a ListedPage>,
     open: &HashMap<String, String>,
 ) -> [Vec<&'a ListedPage>; SECTIONS] {
+    let (pinned, found): (Vec<&ListedPage>, Vec<&ListedPage>) =
+        (found.into_iter()).partition(|page| page.pinned);
     let (working, found): (Vec<&ListedPage>, Vec<&ListedPage>) =
         (found.into_iter()).partition(|page| open.contains_key(&page.id));
-    let (shared, rest): (Vec<&ListedPage>, Vec<&ListedPage>) =
+    let (shared, going): (Vec<&ListedPage>, Vec<&ListedPage>) =
         (found.into_iter()).partition(|page| page.shared.is_some());
-    let (kept, going): (Vec<&ListedPage>, Vec<&ListedPage>) =
-        (rest.into_iter()).partition(|page| page.life == PageLife::Kept);
-    [working, shared, kept, going]
+    [pinned, working, shared, going]
 }
 
 /// `sections` as they are drawn: as they were while the pointer is over them, so no row moves
@@ -192,40 +193,73 @@ fn row(
         Some(share) => t!("{left} left", left = ui::time::left_short(share.expires_at)),
         None => life_words(page.life, page.shown_at),
     };
-    let ink = match open_on {
-        Some(_) => t.accent,
-        None => t.text_tertiary,
+    let ink = match (open_on.is_some(), page.pinned) {
+        (true, _) => t.accent,
+        (false, true) => t.text_secondary,
+        (false, false) => t.text_tertiary,
+    };
+    let mark = if page.pinned {
+        Icon::Pin
+    } else {
+        Icon::Presentation
     };
     let (id, open_on) = (page.id.clone(), open_on.map(str::to_owned));
-    Row::new(
-        SharedString::from(format!("page-{}", page.id)),
-        page.title.clone(),
-    )
-    .mark(22., ui::icon(Icon::Presentation, 15.).text_color(ink))
-    .compact(bench.rail_compact())
-    .chosen(chosen)
-    .child(
-        ui::mono(stays, TEXT_2XS, cx)
-            .flex_none()
-            .whitespace_nowrap(),
-    )
-    .on_click(
-        cx.listener(move |bench, event: &gpui_kit::ClickEvent, _, cx| {
-            let (at, front) = (bench.target(), bench.front_agent());
-            let agent = open_on.clone().or(front.map(|(.., agent)| agent));
-            let pin = event.modifiers().platform || event.modifiers().control;
-            bench.open_page_with(&id, agent.as_deref(), at, pin, cx)
-        }),
-    )
-    .into_any_element()
+    let (menu_id, pinned, bench_menu) = (page.id.clone(), page.pinned, cx.weak_entity());
+    div()
+        .child(
+            Row::new(
+                SharedString::from(format!("page-{}", page.id)),
+                page.title.clone(),
+            )
+            .mark(22., ui::icon(mark, 15.).text_color(ink))
+            .compact(bench.rail_compact())
+            .chosen(chosen)
+            .child(
+                ui::mono(stays, TEXT_2XS, cx)
+                    .flex_none()
+                    .whitespace_nowrap(),
+            )
+            .on_click(cx.listener(
+                move |bench, event: &gpui_kit::ClickEvent, _, cx| {
+                    let (at, front) = (bench.target(), bench.front_agent());
+                    let agent = open_on.clone().or(front.map(|(.., agent)| agent));
+                    let pin = event.modifiers().platform || event.modifiers().control;
+                    bench.open_page_with(&id, agent.as_deref(), at, pin, cx)
+                },
+            )),
+        )
+        .context_menu(ui::menu(move |popup, _, _| {
+            let (bench_pin, pin_id) = (bench_menu.clone(), menu_id.clone());
+            let (label, icon) = if pinned {
+                (t!("Unpin"), Icon::PinOff)
+            } else {
+                (t!("Pin to top"), Icon::Pin)
+            };
+            popup.item(
+                PopupMenuItem::new(label)
+                    .icon(icon)
+                    .on_click(move |_, _, cx| {
+                        let _ =
+                            bench_pin.update(cx, |bench, cx| bench.pin_page(&pin_id, !pinned, cx));
+                    }),
+            )
+        }))
+        .into_any_element()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sikemux_calls::harness::PageShare;
+    use sikemux_calls::harness::{PageLife, PageShare};
 
-    fn sample(id: &str, title: &str, life: PageLife, shared: bool, shown_at: u64) -> ListedPage {
+    fn sample(
+        id: &str,
+        title: &str,
+        pinned: bool,
+        life: PageLife,
+        shared: bool,
+        shown_at: u64,
+    ) -> ListedPage {
         ListedPage {
             id: id.to_owned(),
             title: title.to_owned(),
@@ -234,6 +268,7 @@ mod tests {
             agent_id: "agent-hayasaka".to_owned(),
             shown_at,
             versions: 1,
+            pinned,
             life,
             shared: shared.then(|| PageShare {
                 url: "https://sikemux.com/p/test".to_owned(),
@@ -245,31 +280,35 @@ mod tests {
     }
 
     #[test]
-    fn kept_artifacts_appear_before_expiring_and_open_kept_goes_to_working() {
-        let open_kept = sample(
+    fn pinned_artifacts_appear_first_followed_by_working_shared_and_expiring() {
+        let pinned_open = sample(
+            "3626a1c01bc04badb3b02e69eb3af812",
+            "Multiplayer Multi-Agent Scale Benchmark",
+            true,
+            PageLife::Goes { at: 9999 },
+            false,
+            300,
+        );
+        let open_working = sample(
             "ad6ecfe630924d5a876c16a107d6e051",
             "Dreaming in the Playbook: three directions",
-            PageLife::Kept,
+            false,
+            PageLife::Goes { at: 9999 },
             false,
             500,
         );
-        let shared_kept = sample(
+        let shared_page = sample(
             "78f0690063d44ce4b989c33f8dd45378",
             "Anthropic Antique",
-            PageLife::Kept,
+            false,
+            PageLife::Goes { at: 9999 },
             true,
             400,
-        );
-        let kept = sample(
-            "3626a1c01bc04badb3b02e69eb3af812",
-            "Multiplayer Multi-Agent Scale Benchmark",
-            PageLife::Kept,
-            false,
-            300,
         );
         let expiring = sample(
             "2a0105f4c5724cdeb7df1eb8c300fb2e",
             "Digest 30 Nov",
+            false,
             PageLife::Goes { at: 9999 },
             false,
             200,
@@ -277,31 +316,39 @@ mod tests {
         let with_call = sample(
             "981f1e56dc57458da467ffb8f9dad21f",
             "Composer model + effort picker",
+            false,
             PageLife::WithCall,
             false,
             100,
         );
 
-        let all = vec![&open_kept, &shared_kept, &kept, &expiring, &with_call];
+        let all = vec![
+            &pinned_open,
+            &open_working,
+            &shared_page,
+            &expiring,
+            &with_call,
+        ];
         let mut open = HashMap::new();
-        open.insert(open_kept.id.clone(), "agent-chief".to_owned());
+        open.insert(pinned_open.id.clone(), "agent-chief".to_owned());
+        open.insert(open_working.id.clone(), "agent-chief".to_owned());
 
-        let [working, shared, kept_section, expiring_section] = partition_sections(all, &open);
+        let [pinned_section, working, shared, expiring_section] = partition_sections(all, &open);
 
         assert_eq!(
-            working.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
-            vec![open_kept.id.as_str()]
-        );
-        assert_eq!(
-            shared.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
-            vec![shared_kept.id.as_str()]
-        );
-        assert_eq!(
-            kept_section
+            pinned_section
                 .iter()
                 .map(|p| p.id.as_str())
                 .collect::<Vec<_>>(),
-            vec![kept.id.as_str()]
+            vec![pinned_open.id.as_str()]
+        );
+        assert_eq!(
+            working.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            vec![open_working.id.as_str()]
+        );
+        assert_eq!(
+            shared.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            vec![shared_page.id.as_str()]
         );
         assert_eq!(
             expiring_section

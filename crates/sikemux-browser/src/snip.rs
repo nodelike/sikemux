@@ -36,7 +36,6 @@ impl Snip {
 pub enum SnipMode {
     Snip,
     Pin,
-    Edit,
 }
 
 impl SnipMode {
@@ -44,7 +43,6 @@ impl SnipMode {
         match self {
             SnipMode::Snip => "snip",
             SnipMode::Pin => "pin",
-            SnipMode::Edit => "edit",
         }
     }
 }
@@ -58,15 +56,13 @@ pub enum Snipped {
     DraftPinned { tab_id: String, pin: Value },
     /// The person picked an element to attach as a chip in the chat composer.
     ElementPicked { tab_id: String, element: Value },
-    /// The person made a direct lightweight DOM edit (inline text or hide) on the preview.
-    DomEdited { tab_id: String, edit: Value },
     /// The person pressed Escape on the page.
     Ended,
     /// The wait ran out, or another took it over.
     Nothing,
 }
 
-/// Puts the agent's shown page in `mode` (`snip`, `pin`, or `edit`), drawn in `accent` (`#rrggbb`),
+/// Puts the agent's shown page in `mode` (`snip` or `pin`), drawn in `accent` (`#rrggbb`),
 /// and waits for the person's next interaction, flashing `taken`, the box taken last, first.
 pub async fn wait(
     manager: &BrowserManager,
@@ -110,20 +106,7 @@ pub async fn wait(
             element: element.clone(),
         });
     }
-    if let Some(edit) = page.get("domEdit").filter(|ed| ed.is_object()) {
-        return Ok(Snipped::DomEdited {
-            tab_id,
-            edit: edit.clone(),
-        });
-    }
     Ok(Snipped::Boxed { tab_id, page })
-}
-
-/// Restores all temporary direct DOM edits made on the active tab.
-pub async fn reset_edits(manager: &BrowserManager, agent_id: &str) {
-    if let Ok((_, view)) = active(manager, agent_id) {
-        let _ = call(&view, "resetEdits", &[]).await;
-    }
 }
 
 /// The picture of a box [`wait`] brought back.

@@ -11,11 +11,8 @@ struct ArtifactShare: Codable, Equatable, Sendable {
 }
 
 enum ArtifactLife: Equatable, Sendable {
-    case kept
     case withCall
     case goes(at: Int)
-
-    var isKept: Bool { self == .kept }
 }
 
 struct ArtifactItem: Identifiable, Equatable, Sendable, Codable {
@@ -26,16 +23,17 @@ struct ArtifactItem: Identifiable, Equatable, Sendable, Codable {
     let agentId: String?
     let shownAt: Int
     let versions: Int
+    var pinned: Bool
     var life: ArtifactLife
     var shared: ArtifactShare?
 
     private enum CodingKeys: String, CodingKey {
-        case id, title, project, agent, agentId, shownAt, versions, life, at, shared
+        case id, title, project, agent, agentId, shownAt, versions, pinned, life, at, shared
     }
 
     init(
         id: String, title: String, project: String?, agent: String?, agentId: String? = nil, shownAt: Int,
-        versions: Int = 1, life: ArtifactLife, shared: ArtifactShare? = nil
+        versions: Int = 1, pinned: Bool = false, life: ArtifactLife, shared: ArtifactShare? = nil
     ) {
         self.id = id
         self.title = title
@@ -44,6 +42,7 @@ struct ArtifactItem: Identifiable, Equatable, Sendable, Codable {
         self.agentId = agentId?.isEmpty == false ? agentId : nil
         self.shownAt = shownAt
         self.versions = versions
+        self.pinned = pinned
         self.life = life
         self.shared = shared
     }
@@ -60,18 +59,17 @@ struct ArtifactItem: Identifiable, Equatable, Sendable, Codable {
         agentId = rawAgentId?.isEmpty == false ? rawAgentId : nil
         shownAt = try container.decode(Int.self, forKey: .shownAt)
         versions = try container.decodeIfPresent(Int.self, forKey: .versions) ?? 1
+        pinned = try container.decodeIfPresent(Bool.self, forKey: .pinned) ?? false
         shared = try container.decodeIfPresent(ArtifactShare.self, forKey: .shared)
         let rawLife = try container.decodeIfPresent(String.self, forKey: .life)
         switch rawLife {
-        case "kept":
-            life = .kept
         case "withCall":
             life = .withCall
         case "goes":
             let at = try container.decodeIfPresent(Int.self, forKey: .at) ?? 0
             life = .goes(at: at)
         default:
-            life = shared != nil ? .kept : .withCall
+            life = .withCall
         }
     }
 
@@ -84,10 +82,11 @@ struct ArtifactItem: Identifiable, Equatable, Sendable, Codable {
         try container.encodeIfPresent(agentId, forKey: .agentId)
         try container.encode(shownAt, forKey: .shownAt)
         try container.encode(versions, forKey: .versions)
+        if pinned {
+            try container.encode(pinned, forKey: .pinned)
+        }
         try container.encodeIfPresent(shared, forKey: .shared)
         switch life {
-        case .kept:
-            try container.encode("kept", forKey: .life)
         case .withCall:
             try container.encode("withCall", forKey: .life)
         case .goes(let at):
@@ -165,9 +164,9 @@ enum ArtifactAPI {
         let skipPicture: Bool
     }
 
-    private struct KeepParams: Encodable, Sendable {
+    private struct PinParams: Encodable, Sendable {
         let id: String
-        let keep: Bool
+        let pinned: Bool
     }
 
     private struct ShareParams: Encodable, Sendable {
@@ -211,9 +210,9 @@ enum ArtifactAPI {
         return doc.picture
     }
 
-    static func keep(_ connection: Connection, id: String, keep: Bool) async throws {
-        let params = KeepParams(id: id, keep: keep)
-        _ = try await send(connection, method: "keepPage", params: params)
+    static func pin(_ connection: Connection, id: String, pinned: Bool) async throws {
+        let params = PinParams(id: id, pinned: pinned)
+        _ = try await send(connection, method: "pinPage", params: params)
     }
 
     static func share(
@@ -573,15 +572,15 @@ final class HostArtifacts {
         await load(project: lastProject, words: lastWords, silent: hasLoaded, force: true)
     }
 
-    func keep(_ id: String, keep: Bool) async throws {
+    func pin(_ id: String, pinned: Bool) async throws {
         guard let connection = Hub.shared.live(core).connection else { throw ChatProblem.notConnected }
         let previous = item(id)
         if var optimistic = previous {
-            optimistic.life = keep ? .kept : .withCall
+            optimistic.pinned = pinned
             record(optimistic)
         }
         do {
-            try await ArtifactAPI.keep(connection, id: id, keep: keep)
+            try await ArtifactAPI.pin(connection, id: id, pinned: pinned)
             updatedByScope.removeAll()
             Task { await refresh() }
         } catch {
@@ -594,7 +593,6 @@ final class HostArtifacts {
         guard let connection = Hub.shared.live(core).connection else { throw ChatProblem.notConnected }
         let shared = try await ArtifactAPI.share(connection, id: id, lifetimeMs: lifetimeMs, anyone: anyone)
         if var existing = item(id) {
-            existing.life = .kept
             existing.shared = shared
             record(existing)
         }
@@ -625,7 +623,6 @@ enum ArtifactWords {
     static let artifacts = String(localized: "Artifacts")
     static let loadingArtifact = String(localized: "Loading artifact…")
     static let loadingArtifacts = String(localized: "Loading artifacts…")
-    static let keptWhileShared = String(localized: "Kept while it is shared")
     static let withAsk = String(localized: "with its ask")
 
     static func shortLeft(until millis: Int, now: Date = Date()) -> String {
@@ -643,8 +640,6 @@ enum ArtifactWords {
             return String(localized: "\(shortLeft(until: share.expiresAt, now: now)) left")
         }
         switch item.life {
-        case .kept:
-            return Format.age(Format.date(millis: item.shownAt), now: now)
         case .withCall:
             return withAsk
         case .goes(let at):
@@ -652,17 +647,8 @@ enum ArtifactWords {
         }
     }
 
-    static func keepAccessibility(_ item: ArtifactItem?, now: Date = Date()) -> String {
-        guard let item else { return String(localized: "Keep artifact") }
-        if item.shared != nil { return keptWhileShared }
-        switch item.life {
-        case .kept:
-            return String(localized: "Kept, tap to let it go")
-        case .withCall:
-            return String(localized: "Keep artifact, expires a day after its ask settles")
-        case .goes(let at):
-            return String(localized: "Keep artifact, expires in \(shortLeft(until: at, now: now))")
-        }
+    static func pinAccessibility(_ item: ArtifactItem?) -> String {
+        item?.pinned == true ? String(localized: "Unpin") : String(localized: "Pin to top")
     }
 }
 

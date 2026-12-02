@@ -177,6 +177,8 @@ calls! { core, client, method, params;
     "page" = ReadPage: Watch, any_program => super::harness::read_page(&core, params).await?,
     "pageAsset" = ReadPageAsset: Watch, any_program => super::harness::read_page_asset(&core, params).await?,
     "pages" = ListPages: Watch => super::harness::library(&core, params).await?,
+    "pinPage" = PinPage: Owner => super::harness::pin_page(&core, params).await?,
+    // phone-compat: 0.2.0
     "keepPage" = KeepPage: Owner => super::harness::keep_page(&core, params).await?,
     "sharePage" = SharePage: Owner, signs("Share a page through a link."), counted => super::harness::share_page(&core, params).await?,
     "stopPageShare" = StopPageShare: Owner => super::harness::stop_page_share(&core, params).await?,

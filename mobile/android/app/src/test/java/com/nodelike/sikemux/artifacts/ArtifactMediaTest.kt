@@ -135,10 +135,10 @@ class ArtifactMediaTest {
                     )
                 }
 
-                override suspend fun keep(
+                override suspend fun pin(
                     core: String,
                     id: String,
-                    keep: Boolean,
+                    pinned: Boolean,
                 ) = Unit
 
                 override suspend fun share(

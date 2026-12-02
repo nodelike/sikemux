@@ -17,9 +17,9 @@ struct ArtifactsTab: View {
         let live = Hub.shared.live(core)
         let words = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let items = filtered(store.items, words: words)
-        let shared = items.filter { $0.shared != nil }
-        let expiring = items.filter { $0.shared == nil && !$0.life.isKept }
-        let kept = items.filter { $0.shared == nil && $0.life.isKept }
+        let pinned = items.filter { $0.pinned }
+        let shared = items.filter { !$0.pinned && $0.shared != nil }
+        let expiring = items.filter { !$0.pinned && $0.shared == nil }
 
         MinuteClock { now in
             VStack(alignment: .leading, spacing: 0) {
@@ -56,6 +56,14 @@ struct ArtifactsTab: View {
                         icon: words.isEmpty ? Icons.presentation : Icons.search,
                         text: emptyText(words: words))
                 } else {
+                    if !pinned.isEmpty {
+                        SectionLabel("Pinned", count: pinned.count)
+                        Rows {
+                            ForEach(pinned) { item in
+                                ArtifactRow(core: core, item: item, now: now)
+                            }
+                        }
+                    }
                     if !shared.isEmpty {
                         SectionLabel("Shared", count: shared.count)
                         Rows {
@@ -68,14 +76,6 @@ struct ArtifactsTab: View {
                         SectionLabel("Expiring", count: expiring.count)
                         Rows {
                             ForEach(expiring) { item in
-                                ArtifactRow(core: core, item: item, now: now)
-                            }
-                        }
-                    }
-                    if !kept.isEmpty {
-                        SectionLabel("Kept", count: kept.count)
-                        Rows {
-                            ForEach(kept) { item in
                                 ArtifactRow(core: core, item: item, now: now)
                             }
                         }
@@ -159,8 +159,8 @@ struct ArtifactRow: View {
             Router.shared.push(.artifact(core: core, id: item.id, title: item.title))
         } label: {
             HStack(spacing: 10) {
-                IconView(icon: Icons.presentation, size: 15)
-                    .foregroundStyle(shared ? palette.accent : palette.tertiary)
+                IconView(icon: item.pinned ? ArtifactIcons.pinFilled : Icons.presentation, size: 15)
+                    .foregroundStyle(item.pinned || shared ? palette.accent : palette.tertiary)
                     .frame(width: 20, height: 20)
                 Text(item.title)
                     .font(Theme.ui(14.5, .medium))
@@ -188,5 +188,14 @@ struct ArtifactRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(RowPressStyle())
+        .contextMenu {
+            Button {
+                Haptics.select()
+                let next = !item.pinned
+                Task { try? await HostArtifacts.of(core).pin(item.id, pinned: next) }
+            } label: {
+                Text(item.pinned ? "Unpin" : "Pin to top")
+            }
+        }
     }
 }

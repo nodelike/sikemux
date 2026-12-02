@@ -361,11 +361,9 @@ the domain calls for it or user memory asks for it).
 
 ### Lifecycle & sharing
 
-Artifacts expire after a week (or a day after their `ask` settles) unless kept.
-Pass `keep: true` for specs, reports, or dashboards they will return to.
-Showing the same title again creates a new version. `page_list` finds kept
-artifacts by title words (including any live `shared` link), and `page_show`
-with `id` reopens one.
+Artifacts expire after a week (or a day after their `ask` settles). Showing the
+same title again creates a new version. `page_list` finds artifacts by title
+words (including any live `shared` link), and `page_show` with `id` reopens one.
 
 `page_share` creates or updates a sealed `/p/<id>#<key>` link (key stays after
 `#`; title and sharer's name go unsealed, never email). Defaults:

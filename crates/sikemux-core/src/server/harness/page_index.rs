@@ -1,8 +1,7 @@
 //! Every page an agent showed, findable again: one row per page, saying who showed it, in which
 //! project, when, and the ask or call it went with. The same agent showing the same title again
-//! makes a new version of that page. Pages are thrown away unless kept: a call's a day after the
-//! call settles, any other a week after it was last shown. A page shared through a link is kept,
-//! and its link shows its latest version.
+//! makes a new version of that page. Pages expire on their own: a call's a day after the call
+//! settles, any other a week after it was last shown. Pinned pages surface at the top of lists.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -20,6 +19,7 @@ use crate::server::parts::Parts;
 const DATABASE: &str = "pages.sqlite3";
 const SCHEMA_VERSION: i64 = 2;
 const BACKFILLED_VERSION: i64 = 3;
+const PINNED_VERSION: i64 = 4;
 const WAL_SIZE_LIMIT: i64 = 8 * 1024 * 1024;
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 const CALL_PAGE_STAYS_MS: u64 = DAY_MS;
@@ -93,17 +93,17 @@ impl PageIndex {
         work(connection)
     }
 
-    /// Indexes a page just shown. A new version of a kept page is kept too.
-    pub(crate) fn add(&self, shown: &Shown, keep: bool) -> Result<(), String> {
+    /// Indexes a page just shown. A new version of a pinned page stays pinned.
+    pub(crate) fn add(&self, shown: &Shown) -> Result<(), String> {
         let now = epoch_ms() as i64;
         self.with(|connection| {
             let tx = connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|error| error.to_string())?;
             tx.execute(
-                "INSERT OR REPLACE INTO pages (id, title, project, agent, name, at, ask, seen, kept)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?6, CASE WHEN ?8 THEN 1 ELSE COALESCE(
-                    (SELECT MAX(kept) FROM pages WHERE agent = ?4 AND title = ?2), 0) END)",
+                "INSERT OR REPLACE INTO pages (id, title, project, agent, name, at, ask, seen, pinned)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?6, COALESCE(
+                    (SELECT MAX(pinned) FROM pages WHERE agent = ?4 AND title = ?2), 0))",
                 params![
                     shown.id,
                     shown.title,
@@ -112,20 +112,9 @@ impl PageIndex {
                     shown.name,
                     now,
                     shown.ask.map(|ask| ask as i64),
-                    keep
                 ],
             )
             .map_err(|error| error.to_string())?;
-            if keep {
-                tx.execute(
-                    "UPDATE pages SET kept = 1,
-                        seen = ?3,
-                        settled = CASE WHEN settled IS NULL THEN NULL ELSE ?3 END
-                     WHERE agent = ?1 AND title = ?2",
-                    params![shown.agent, shown.title, now],
-                )
-                .map_err(|error| error.to_string())?;
-            }
             tx.execute(
                 "UPDATE page_shares
                  SET behind = behind + 1, problem = NULL
@@ -144,7 +133,6 @@ impl PageIndex {
         id: &str,
         ask: Option<u64>,
         changed: bool,
-        keep: bool,
     ) -> Result<Option<String>, String> {
         let now = epoch_ms() as i64;
         self.with(|connection| {
@@ -163,16 +151,6 @@ impl PageIndex {
                 params![id, ask.map(|ask| ask as i64), now, changed],
             )
             .map_err(|error| error.to_string())?;
-            if keep {
-                tx.execute(
-                    "UPDATE pages SET kept = 1,
-                        seen = ?2,
-                        settled = CASE WHEN settled IS NULL THEN NULL ELSE ?2 END
-                     WHERE (agent, title) = (SELECT agent, title FROM pages WHERE id = ?1)",
-                    params![id, now],
-                )
-                .map_err(|error| error.to_string())?;
-            }
             if changed {
                 tx.execute(
                     "UPDATE page_shares
@@ -188,23 +166,17 @@ impl PageIndex {
         })
     }
 
-    /// Keeps every version of page `id`, or lets them go again, each starting its time over. A
-    /// shared page stays kept until sharing stops.
-    pub(crate) fn keep(&self, id: &str, keep: bool) -> Result<(), String> {
+    /// Pins or unpins every version of page `id` so it surfaces at the top of lists.
+    pub(crate) fn pin(&self, id: &str, pinned: bool) -> Result<(), String> {
         self.with(|connection| {
             let tx = connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|error| error.to_string())?;
-            if !keep && share_of_with(&tx, id)?.is_some() {
-                return Err("the page is shared; stop sharing it first".into());
-            }
             let changed = tx
                 .execute(
-                    "UPDATE pages SET kept = ?2,
-                        seen = ?3,
-                        settled = CASE WHEN settled IS NULL THEN NULL ELSE ?3 END
+                    "UPDATE pages SET pinned = ?2
                      WHERE (agent, title) = (SELECT agent, title FROM pages WHERE id = ?1)",
-                    params![id, keep, epoch_ms() as i64],
+                    params![id, pinned],
                 )
                 .map_err(|error| error.to_string())?;
             if changed == 0 {
@@ -297,7 +269,7 @@ impl PageIndex {
         self.with(|connection| {
             settle(connection, open_calls).map_err(|error| error.to_string())?;
             let mut sql = String::from(
-                "SELECT p.id, p.title, p.project, p.name, p.at, p.versions, p.kept, p.call, p.settled,
+                "SELECT p.id, p.title, p.project, p.name, p.at, p.versions, p.pinned, p.call, p.settled,
                     p.seen, s.id, s.key, s.anyone, s.expires, s.problem, p.agent FROM (
                     SELECT *, COUNT(*) OVER version AS versions,
                         ROW_NUMBER() OVER (version ORDER BY at DESC, rowid DESC) AS newest
@@ -336,7 +308,7 @@ impl PageIndex {
                     sql.push_str(&format!(" AND p.title LIKE ?{like_param} ESCAPE '\\'"));
                 }
             }
-            sql.push_str(&format!(" ORDER BY p.at DESC LIMIT {most}"));
+            sql.push_str(&format!(" ORDER BY p.pinned DESC, p.at DESC LIMIT {most}"));
             let mut statement = connection
                 .prepare(&sql)
                 .map_err(|error| error.to_string())?;
@@ -359,7 +331,7 @@ impl PageIndex {
                 .query_row(
                     "SELECT p.id, p.title, p.project, p.name, p.at,
                         (SELECT COUNT(*) FROM pages AS v WHERE v.agent = p.agent AND v.title = p.title),
-                        p.kept, p.call, p.settled, p.seen,
+                        p.pinned, p.call, p.settled, p.seen,
                         s.id, s.key, s.anyone, s.expires, s.problem, p.agent
                      FROM pages AS p
                      LEFT JOIN page_shares AS s
@@ -416,8 +388,7 @@ impl PageIndex {
                 .map_err(|error| error.to_string())?;
             let changed = tx
                 .execute(
-                    "UPDATE pages SET kept = 1,
-                        seen = ?2,
+                    "UPDATE pages SET seen = ?2,
                         settled = CASE WHEN settled IS NULL THEN NULL ELSE ?2 END
                      WHERE (agent, title) = (SELECT agent, title FROM pages WHERE id = ?1)",
                     params![id, epoch_ms() as i64],
@@ -648,7 +619,7 @@ impl PageIndex {
                     let _ = insert.execute(params![id, title, at, now]);
                 }
             }
-            tx.execute_batch(&format!("PRAGMA user_version = {BACKFILLED_VERSION};"))
+            tx.execute_batch(&format!("PRAGMA user_version = {PINNED_VERSION};"))
                 .map_err(|error| error.to_string())?;
             tx.commit().map_err(|error| error.to_string())
         })
@@ -698,6 +669,7 @@ fn open(path: &Path) -> Result<Connection, String> {
                     ask INTEGER,
                     call TEXT,
                     kept INTEGER NOT NULL DEFAULT 0,
+                    pinned INTEGER NOT NULL DEFAULT 0,
                     settled INTEGER,
                     seen INTEGER NOT NULL DEFAULT 0
                 );
@@ -721,16 +693,42 @@ fn open(path: &Path) -> Result<Connection, String> {
         add_lifetimes(&mut connection).map_err(failed)?;
         add_share_sync(&mut connection).map_err(failed)?;
         add_told(&mut connection).map_err(failed)?;
+        add_pinned(&mut connection).map_err(failed)?;
         let next = if version == 1 {
-            BACKFILLED_VERSION
+            PINNED_VERSION
         } else {
             SCHEMA_VERSION
         };
         connection
             .execute_batch(&format!("PRAGMA user_version = {next};"))
             .map_err(failed)?;
+    } else if version < PINNED_VERSION {
+        add_pinned(&mut connection).map_err(failed)?;
+        if version >= BACKFILLED_VERSION {
+            connection
+                .execute_batch(&format!("PRAGMA user_version = {PINNED_VERSION};"))
+                .map_err(failed)?;
+        }
     }
     Ok(connection)
+}
+
+fn add_pinned(connection: &mut Connection) -> rusqlite::Result<()> {
+    let has = |connection: &Connection| {
+        connection.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('pages') WHERE name = 'pinned'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+    };
+    if has(connection)? > 0 {
+        return Ok(());
+    }
+    let adding = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if has(&adding)? == 0 {
+        adding.execute_batch("ALTER TABLE pages ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;")?;
+    }
+    adding.commit()
 }
 
 fn add_share_sync(connection: &mut Connection) -> rusqlite::Result<()> {
@@ -830,7 +828,8 @@ fn listed_row(row: &rusqlite::Row) -> rusqlite::Result<ListedPage> {
         agent_id: row.get(15)?,
         shown_at: row.get::<_, i64>(4)? as u64,
         versions: row.get::<_, i64>(5)? as u64,
-        life: life_of(row, 6)?,
+        pinned: row.get(6)?,
+        life: life_of(row, 7)?,
         shared: match row.get::<_, Option<String>>(10)? {
             Some(link) => Some(PageShare {
                 url: crate::server::share::page::url(&link, &row.get::<_, String>(11)?),
@@ -843,20 +842,18 @@ fn listed_row(row: &rusqlite::Row) -> rusqlite::Result<ListedPage> {
     })
 }
 
-/// How long the page in `row` stays, from its `kept`, `call`, `settled` and `seen` columns,
+/// How long the page in `row` stays, from its `call`, `settled` and `seen` columns,
 /// which start at column `from`.
 fn life_of(row: &rusqlite::Row, from: usize) -> rusqlite::Result<PageLife> {
-    let kept: bool = row.get(from)?;
-    let call: Option<String> = row.get(from + 1)?;
-    let settled: Option<i64> = row.get(from + 2)?;
-    let seen: i64 = row.get(from + 3)?;
-    Ok(match (kept, call, settled) {
-        (true, ..) => PageLife::Kept,
-        (false, Some(_), None) => PageLife::WithCall,
-        (false, Some(_), Some(settled)) => PageLife::Goes {
+    let call: Option<String> = row.get(from)?;
+    let settled: Option<i64> = row.get(from + 1)?;
+    let seen: i64 = row.get(from + 2)?;
+    Ok(match (call, settled) {
+        (Some(_), None) => PageLife::WithCall,
+        (Some(_), Some(settled)) => PageLife::Goes {
             at: settled as u64 + CALL_PAGE_STAYS_MS,
         },
-        (false, None, _) => PageLife::Goes {
+        (None, _) => PageLife::Goes {
             at: seen as u64 + PAGE_STAYS_MS,
         },
     })
@@ -893,18 +890,29 @@ fn settle(connection: &mut Connection, open_calls: &HashSet<String>) -> rusqlite
 /// file is gone. Answers how many rows went and whether any page files were removed.
 fn sweep(connection: &mut Connection, pages: &Path) -> Result<(usize, bool), String> {
     let now = epoch_ms();
-    let rows: Vec<(String, PageLife)> = connection
-        .prepare_cached("SELECT id, kept, call, settled, seen FROM pages")
+    let rows: Vec<(String, PageLife, bool)> = connection
+        .prepare_cached(
+            "SELECT p.id, p.call, p.settled, p.seen,
+                EXISTS(SELECT 1 FROM page_shares AS s
+                       WHERE s.agent = p.agent AND s.title = p.title AND s.expires > ?1)
+             FROM pages AS p",
+        )
         .and_then(|mut statement| {
             statement
-                .query_map([], |row| Ok((row.get::<_, String>(0)?, life_of(row, 1)?)))?
+                .query_map([now as i64], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        life_of(row, 1)?,
+                        row.get::<_, bool>(4)?,
+                    ))
+                })?
                 .collect::<rusqlite::Result<_>>()
         })
         .map_err(|error| error.to_string())?;
     let mut gone = Vec::new();
     let mut removed_files = false;
-    for (id, life) in rows {
-        let over = matches!(life, PageLife::Goes { at } if at <= now);
+    for (id, life, is_shared) in rows {
+        let over = !is_shared && matches!(life, PageLife::Goes { at } if at <= now);
         if over {
             crate::pages::remove_page_files(pages, &id);
             removed_files = true;
@@ -1021,7 +1029,7 @@ mod tests {
     }
 
     #[test]
-    fn page_list_finds_kept_page_by_id_and_preserves_latest_version() {
+    fn page_list_finds_pinned_page_by_id_and_preserves_latest_version() {
         let dir = tempfile::tempdir().unwrap();
         let index = PageIndex::new(Some(dir.path()));
         let v1_id = "11111111111111111111111111111111".to_owned();
@@ -1029,43 +1037,35 @@ mod tests {
         let other_id = "22222222222222222222222222222222".to_owned();
 
         index
-            .add(
-                &Shown {
-                    id: v1_id.clone(),
-                    title: "Multiplayer Multi-Agent Scale Benchmark".into(),
-                    project: "/proj/sikemux".into(),
-                    agent: "agent-higuchi".into(),
-                    name: "Higuchi".into(),
-                    ask: None,
-                },
-                true,
-            )
+            .add(&Shown {
+                id: v1_id.clone(),
+                title: "Multiplayer Multi-Agent Scale Benchmark".into(),
+                project: "/proj/sikemux".into(),
+                agent: "agent-higuchi".into(),
+                name: "Higuchi".into(),
+                ask: None,
+            })
+            .unwrap();
+        index.pin(&v1_id, true).unwrap();
+        index
+            .add(&Shown {
+                id: v2_id.clone(),
+                title: "Multiplayer Multi-Agent Scale Benchmark".into(),
+                project: "/proj/sikemux".into(),
+                agent: "agent-higuchi".into(),
+                name: "Higuchi".into(),
+                ask: None,
+            })
             .unwrap();
         index
-            .add(
-                &Shown {
-                    id: v2_id.clone(),
-                    title: "Multiplayer Multi-Agent Scale Benchmark".into(),
-                    project: "/proj/sikemux".into(),
-                    agent: "agent-higuchi".into(),
-                    name: "Higuchi".into(),
-                    ask: None,
-                },
-                true,
-            )
-            .unwrap();
-        index
-            .add(
-                &Shown {
-                    id: other_id,
-                    title: "Digest 30 Nov".into(),
-                    project: "/proj/sikemux".into(),
-                    agent: "agent-mami".into(),
-                    name: "Mami".into(),
-                    ask: None,
-                },
-                false,
-            )
+            .add(&Shown {
+                id: other_id,
+                title: "Digest 30 Nov".into(),
+                project: "/proj/sikemux".into(),
+                agent: "agent-mami".into(),
+                name: "Mami".into(),
+                ask: None,
+            })
             .unwrap();
 
         let by_latest_id = index
@@ -1078,7 +1078,7 @@ mod tests {
             .unwrap();
         assert_eq!(by_latest_id.len(), 1);
         assert_eq!(by_latest_id[0].id, v2_id);
-        assert_eq!(by_latest_id[0].life, PageLife::Kept);
+        assert!(by_latest_id[0].pinned);
         assert_eq!(by_latest_id[0].versions, 2);
 
         let by_older_id = index

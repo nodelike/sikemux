@@ -6,8 +6,6 @@ import com.nodelike.sikemux.core.PageShare
 
 @Immutable
 sealed interface ArtifactLife {
-    data object Kept : ArtifactLife
-
     data object WithAsk : ArtifactLife
 
     data class Goes(val atMs: Long) : ArtifactLife
@@ -16,10 +14,8 @@ sealed interface ArtifactLife {
         fun of(page: ListedPage): ArtifactLife {
             val at = page.at
             return when {
-                page.life == "kept" -> Kept
                 page.life == "withCall" -> WithAsk
                 page.life == "goes" && at != null -> Goes(at)
-                page.shared != null -> Kept
                 else -> WithAsk
             }
         }
@@ -35,6 +31,7 @@ data class ArtifactItem(
     val agent: String?,
     val shownAtMs: Long,
     val versions: Long,
+    val pinned: Boolean = false,
     val life: ArtifactLife,
     val shared: PageShare?,
     val agentId: String? = null,
@@ -44,8 +41,8 @@ data class ArtifactItem(
     val section: ArtifactSection
         get() =
             when {
+                pinned -> ArtifactSection.Pinned
                 shared != null -> ArtifactSection.Shared
-                life == ArtifactLife.Kept -> ArtifactSection.Kept
                 else -> ArtifactSection.Expiring
             }
 
@@ -62,6 +59,7 @@ data class ArtifactItem(
                 agent = page.agent?.takeIf { it.isNotBlank() },
                 shownAtMs = page.shownAt,
                 versions = page.versions,
+                pinned = page.pinned == true,
                 life = ArtifactLife.of(page),
                 shared = page.shared,
                 agentId = page.agentId?.takeIf { it.isNotBlank() },
@@ -70,9 +68,9 @@ data class ArtifactItem(
 }
 
 enum class ArtifactSection(val title: String) {
+    Pinned("Pinned"),
     Shared("Shared"),
     Expiring("Expiring"),
-    Kept("Kept"),
 }
 
 @Immutable

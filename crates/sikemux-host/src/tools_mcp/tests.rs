@@ -1865,7 +1865,7 @@ fn gateway_instructions_inline_compact_signatures_for_top_5_hot_tools_within_bud
         ("agent_send", &["to*", "text*"][..]),
         ("agent_list", &["allProjects?", "full?", "models?"][..]),
         ("git_commit", &["message?", "land?", "push?"][..]),
-        ("page_show", &["path?", "title?", "id?", "keep?"][..]),
+        ("page_show", &["path?", "title?", "id?"][..]),
     ] {
         let line = gw
             .lines()

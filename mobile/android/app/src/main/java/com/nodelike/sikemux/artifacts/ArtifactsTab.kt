@@ -79,7 +79,11 @@ fun artifactShelf(
         held
             .flatMap { it.items }
             .filter { words.isEmpty() || it.matches(words) }
-            .sortedWith(compareByDescending<ArtifactItem> { it.shownAtMs }.thenBy { it.key })
+            .sortedWith(
+                compareByDescending<ArtifactItem> { it.pinned }
+                    .thenByDescending { it.shownAtMs }
+                    .thenBy { it.key },
+            )
     val sections =
         ArtifactSection.entries.mapNotNull { section ->
             items.filter { it.section == section }.takeIf { it.isNotEmpty() }?.let { section to it }
@@ -217,9 +221,9 @@ private fun ArtifactRow(
     ) {
         Box(contentAlignment = Alignment.Center, modifier = Modifier.size(20.dp)) {
             Icon(
-                imageVector = PhoneIcons.Presentation,
+                imageVector = if (item.pinned) PhoneIcons.Pin else PhoneIcons.Presentation,
                 contentDescription = null,
-                tint = if (shared) palette.accent else palette.tertiary,
+                tint = if (item.pinned || shared) palette.accent else palette.tertiary,
                 modifier = Modifier.size(16.dp),
             )
         }

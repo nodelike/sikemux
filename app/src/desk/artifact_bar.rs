@@ -1,5 +1,5 @@
-//! Direction A artifact header bar: clickable title opening the session-scoped artifact switcher,
-//! version badge, quiet accent update pill, ‹ i/N › stepper, and Bookmark / Share controls.
+//! Artifact header bar: clickable title opening the session-scoped artifact switcher,
+//! version badge, quiet accent update pill, Pin review notes, Export, and Share controls.
 
 use gpui_kit::base::Selectable;
 use gpui_kit::component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
@@ -9,7 +9,6 @@ use gpui_kit::{
     InteractiveElement, Interactivity, IntoElement, ParentElement, RenderOnce, SharedString,
     Stateful, StatefulInteractiveElement, StyleRefinement, Styled, WeakEntity, Window,
 };
-use sikemux_calls::harness::PageLife;
 
 use crate::icons::Icon;
 use crate::theme::{
@@ -19,7 +18,7 @@ use crate::theme::{
 use crate::ui::{self, Clicks, IconButton, MenuRow};
 use crate::workbench::Workbench;
 
-/// Desk width below which secondary bar metadata (version tag, +/- zoom steppers) folds away
+/// Desk width below which secondary bar metadata folds away
 /// so the bar stays legible beside a chat pane (~520px).
 const NARROW_BAR: f32 = 640.;
 
@@ -64,31 +63,21 @@ pub(super) fn populate(
     let desks = bench.desks.read(cx);
     let narrow = desks.bar_narrow(agent);
     let pinning = desks.pinning(agent);
-    let editing = desks.editing(agent);
     let draft_pins = desks.draft_pin_count(agent);
-    let draft_edits = desks.draft_edit_count(agent);
-    let zoom = input
-        .tab_id
-        .as_deref()
-        .and_then(|tab_id| Some(desks.engine.as_ref()?.zoom(&input.owner, tab_id)))
-        .unwrap_or(1.0);
     let pending = desks
         .pending_artifact(agent)
         .filter(|pending| pending.id != input.id)
         .cloned();
 
-    let session_items = bench.session_artifacts(agent, cx);
-    let total = session_items.len();
-    let current_idx = session_items
-        .iter()
-        .position(|item| item.id == input.id || item.is_active);
     let versions = bench
         .pages
         .page(&input.id)
         .map(|page| page.versions)
         .or_else(|| {
-            current_idx
-                .and_then(|idx| session_items.get(idx))
+            bench
+                .session_artifacts(agent, cx)
+                .into_iter()
+                .find(|item| item.id == input.id || item.is_active)
                 .map(|item| item.versions)
         })
         .unwrap_or(1)
@@ -106,30 +95,19 @@ pub(super) fn populate(
         quiet_update_pill(agent, pending, is_revision, narrow, cx)
     });
 
-    let review_controls =
-        review_cluster(agent, pinning, editing, draft_pins, draft_edits, narrow, cx);
-
-    let zoom_controls = input
-        .tab_id
-        .as_deref()
-        .map(|tab_id| zoom_cluster(&input.owner, tab_id, zoom, narrow, cx));
+    let review_controls = review_cluster(agent, pinning, draft_pins, narrow, cx);
 
     let export_control = input
         .tab_id
         .as_deref()
         .map(|tab_id| export_menu(&input.owner, tab_id, &input.title, cx));
 
-    let stepper = (total > 0).then(|| {
-        let ids: Vec<String> = session_items.iter().map(|item| item.id.clone()).collect();
-        artifact_stepper(agent, ids, current_idx, cx)
-    });
-
     let asked = input.asked_call_id.map(|call_id| {
         div()
             .flex_none()
             .child(super::back_to_ask(call_id, agent, cx))
     });
-    let keeping = bookmark_and_share(bench, &input.id, &input.title, cx);
+    let share = share_button(bench, &input.id, &input.title, cx);
 
     let hairline = |t: &Tokens| {
         div()
@@ -162,30 +140,23 @@ pub(super) fn populate(
         .children(quiet_pill)
         .children(asked)
         .child(review_controls)
-        .when(zoom_controls.is_some(), |row| row.child(hairline(&t)))
-        .children(zoom_controls)
-        .children(export_control)
-        .when(total > 0, |row| row.child(hairline(&t)))
-        .children(stepper)
-        .when(total > 0 && keeping.is_some(), |row| {
+        .when(export_control.is_some() || share.is_some(), |row| {
             row.child(hairline(&t))
         })
-        .children(keeping.into_iter().flatten())
+        .children(export_control)
+        .children(share)
 }
 
-/// Borderless Aura Noir Pin CTA, light Direct-Edit toggle, and multi-pin batch send pill.
+/// Borderless Aura Noir Pin CTA and multi-pin batch send pill.
 fn review_cluster(
     agent: &str,
     pinning: bool,
-    editing: bool,
     draft_pins: usize,
-    draft_edits: usize,
     narrow: bool,
     cx: &Context<Workbench>,
 ) -> AnyElement {
     let t = Tokens::get(cx).clone();
     let pin_agent = agent.to_owned();
-    let edit_agent = agent.to_owned();
     let pin_btn = div()
         .id(SharedString::from(format!("artifact-pin-cta-{agent}")))
         .flex_none()
@@ -217,25 +188,10 @@ fn review_cluster(
         })
         .clicks(cx.listener(move |bench, _, _, cx| bench.toggle_pin_mode(&pin_agent, cx)));
 
-    let edit_btn = IconButton::new(
-        SharedString::from(format!("artifact-direct-edit-{agent}")),
-        Icon::Pencil,
-        t!("Quick edit text or hide elements"),
-    )
-    .glyph(12.5)
-    .width(24.)
-    .height(24.)
-    .pressed(editing)
-    .when(editing, |btn| btn.tint(t.accent))
-    .on_click(cx.listener(move |bench, _, _, cx| bench.toggle_edit_mode(&edit_agent, cx)));
-
-    let batch_pill = (draft_pins > 0 || draft_edits > 0).then(|| {
-        let label = match (draft_pins, draft_edits) {
-            (1, 0) => t!("Send 1 pin").to_owned(),
-            (p, 0) => t!("Send {p} pins", p = p),
-            (0, 1) => t!("Send 1 edit").to_owned(),
-            (0, e) => t!("Send {e} edits", e = e),
-            (p, e) => t!("Send {p}p · {e}e", p = p, e = e),
+    let batch_pill = (draft_pins > 0).then(|| {
+        let label = match draft_pins {
+            1 => t!("Send 1 pin").to_owned(),
+            p => t!("Send {p} pins", p = p),
         };
         let send_agent = agent.to_owned();
         let clear_agent = agent.to_owned();
@@ -266,7 +222,7 @@ fn review_cluster(
                     .text_size(ui_text(TEXT_2XS))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(t.accent)
-                    .tooltip(ui::tooltip(t!("Send all queued notes & edits in one turn")))
+                    .tooltip(ui::tooltip(t!("Send all queued review notes in one turn")))
                     .child(label)
                     .clicks(cx.listener(move |bench, _, _, cx| {
                         bench.send_review_batch(&send_agent, cx);
@@ -293,183 +249,7 @@ fn review_cluster(
         .items_center()
         .gap(px(2.))
         .child(pin_btn)
-        .child(edit_btn)
         .children(batch_pill)
-        .into_any_element()
-}
-
-#[derive(IntoElement)]
-struct ZoomMenuTrigger {
-    frame: Stateful<Div>,
-    label: SharedString,
-    accented: bool,
-    selected: bool,
-}
-
-impl Styled for ZoomMenuTrigger {
-    fn style(&mut self) -> &mut StyleRefinement {
-        self.frame.style()
-    }
-}
-
-impl InteractiveElement for ZoomMenuTrigger {
-    fn interactivity(&mut self) -> &mut Interactivity {
-        self.frame.interactivity()
-    }
-}
-
-impl Selectable for ZoomMenuTrigger {
-    fn selected(mut self, selected: bool) -> Self {
-        self.selected = selected;
-        self
-    }
-
-    fn is_selected(&self) -> bool {
-        self.selected
-    }
-}
-
-impl RenderOnce for ZoomMenuTrigger {
-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
-        let t = Tokens::get(cx).clone();
-        self.frame
-            .h(px(24.))
-            .px(SPACE_1H)
-            .rounded(radius_2())
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .when(self.selected, |btn| btn.bg(t.surface_hover))
-            .hover(move |btn| btn.bg(t.surface_hover))
-            .tooltip(ui::tooltip(t!(
-                "Zoom level (⌘+ / ⌘- / ⌘0 · Space+drag pan)"
-            )))
-            .child(
-                ui::mono(self.label, TEXT_3XS_H, cx).text_color(if self.accented {
-                    t.accent
-                } else {
-                    t.text_secondary
-                }),
-            )
-    }
-}
-
-/// Compact Aura Noir zoom controls (`- 100% + Fit`, folding to `100%` menu when narrow).
-fn zoom_cluster(
-    owner: &str,
-    tab_id: &str,
-    zoom: f64,
-    narrow: bool,
-    cx: &Context<Workbench>,
-) -> AnyElement {
-    let t = Tokens::get(cx).clone();
-    let pct = format!("{}%", (zoom * 100.0).round() as i32);
-    let bench_menu = cx.weak_entity();
-    let (owner_menu, tab_menu) = (owner.to_owned(), tab_id.to_owned());
-
-    let pct_face = ZoomMenuTrigger {
-        frame: div().id(SharedString::from(format!("artifact-zoom-pct-{tab_id}"))),
-        label: pct.into(),
-        accented: (zoom - 1.0).abs() > 0.01,
-        selected: false,
-    };
-
-    let pct_menu = ui::menu_button(
-        SharedString::from(format!("artifact-zoom-menu-{tab_id}")),
-        Anchor::TopRight,
-        pct_face,
-        move |mut popup, _, cx| {
-            popup = popup.min_w(px(148.));
-            for level in [0.5, 0.75, 1.0, 1.25, 1.5, 2.0] {
-                let chosen = (zoom - level).abs() < 0.02;
-                let (bench, owner, tab_id) =
-                    (bench_menu.clone(), owner_menu.clone(), tab_menu.clone());
-                popup = popup.item(
-                    MenuRow::new(format!("{}%", (level * 100.0).round() as i32))
-                        .chosen(chosen)
-                        .item(cx)
-                        .on_click(move |_, _, cx| {
-                            let _ = bench.update(cx, |bench, cx| {
-                                bench.set_desk_zoom(&owner, &tab_id, level, cx);
-                            });
-                        }),
-                );
-            }
-            let (bench, owner, tab_id) = (bench_menu.clone(), owner_menu.clone(), tab_menu.clone());
-            popup.separator().item(
-                MenuRow::new(t!("Fit to pane"))
-                    .icon(Icon::Maximize)
-                    .item(cx)
-                    .on_click(move |_, _, cx| {
-                        let _ = bench.update(cx, |bench, cx| {
-                            bench.fit_desk_zoom(&owner, &tab_id, cx);
-                        });
-                    }),
-            )
-        },
-    );
-
-    if narrow {
-        return div().flex_none().child(pct_menu).into_any_element();
-    }
-
-    let (o_out, t_out) = (owner.to_owned(), tab_id.to_owned());
-    let (o_in, t_in) = (owner.to_owned(), tab_id.to_owned());
-    let (o_fit, t_fit) = (owner.to_owned(), tab_id.to_owned());
-
-    div()
-        .flex_none()
-        .flex()
-        .items_center()
-        .gap(px(1.))
-        .child(
-            IconButton::new(
-                SharedString::from(format!("artifact-zoom-out-{tab_id}")),
-                Icon::Minus,
-                t!("Zoom out (⌘-)"),
-            )
-            .glyph(11.)
-            .width(20.)
-            .height(24.)
-            .disabled(zoom <= 0.26)
-            .on_click(cx.listener(move |bench, _, _, cx| {
-                bench.step_desk_zoom(&o_out, &t_out, -0.15, cx);
-            })),
-        )
-        .child(pct_menu)
-        .child(
-            IconButton::new(
-                SharedString::from(format!("artifact-zoom-in-{tab_id}")),
-                Icon::Plus,
-                t!("Zoom in (⌘+)"),
-            )
-            .glyph(11.)
-            .width(20.)
-            .height(24.)
-            .disabled(zoom >= 2.99)
-            .on_click(cx.listener(move |bench, _, _, cx| {
-                bench.step_desk_zoom(&o_in, &t_in, 0.15, cx);
-            })),
-        )
-        .child(
-            div()
-                .id(SharedString::from(format!("artifact-zoom-fit-{tab_id}")))
-                .h(px(24.))
-                .px(SPACE_1H)
-                .rounded(radius_2())
-                .flex()
-                .items_center()
-                .cursor_pointer()
-                .text_size(ui_text(TEXT_3XS_H))
-                .text_color(t.text_tertiary)
-                .hover(move |btn| btn.bg(t.surface_hover).text_color(t.text_primary))
-                .tooltip(ui::tooltip(t!("Fit artboards to pane")))
-                .child(t!("Fit"))
-                .clicks(cx.listener(move |bench, _, _, cx| {
-                    bench.fit_desk_zoom(&o_fit, &t_fit, cx);
-                })),
-        )
         .into_any_element()
 }
 
@@ -690,7 +470,6 @@ fn switcher_menu(
             let chosen = item.id == current_id || item.is_active;
             let is_pending = pending_id.as_deref() == Some(item.id.as_str());
             let is_pinned = item.is_pinned;
-            let is_kept = item.life == PageLife::Kept;
             let num = format!("{}", index + 1);
             let row_title: SharedString = if item.title.is_empty() {
                 t!("Artifact").into()
@@ -757,11 +536,7 @@ fn switcher_menu(
                                     marks.child(div().size(px(6.)).rounded_full().bg(t.accent))
                                 })
                                 .when(is_pinned, |marks| {
-                                    marks
-                                        .child(ui::icon(Icon::Pin, 11.).text_color(t.text_tertiary))
-                                })
-                                .when(is_kept, |marks| {
-                                    marks.child(ui::icon(Icon::Bookmark, 11.).text_color(t.accent))
+                                    marks.child(ui::icon(Icon::Pin, 11.).text_color(t.accent))
                                 }),
                         )
                 })
@@ -913,111 +688,28 @@ fn quiet_update_pill(
         .into_any_element()
 }
 
-fn artifact_stepper(
-    agent: &str,
-    ids: Vec<String>,
-    current_idx: Option<usize>,
-    cx: &Context<Workbench>,
-) -> AnyElement {
-    let total = ids.len();
-    let can_step = total > 1;
-    let count_text = match current_idx {
-        Some(idx) => format!("{}/{}", idx + 1, total),
-        None => format!("–/{total}"),
-    };
-    let prev_id = can_step
-        .then(|| {
-            let next = match current_idx {
-                Some(idx) => (idx + total - 1) % total,
-                None => 0,
-            };
-            ids.get(next).cloned()
-        })
-        .flatten();
-    let next_id = can_step
-        .then(|| {
-            let next = match current_idx {
-                Some(idx) => (idx + 1) % total,
-                None => 0,
-            };
-            ids.get(next).cloned()
-        })
-        .flatten();
-    let (prev_agent, next_agent) = (agent.to_owned(), agent.to_owned());
-
-    div()
-        .flex_none()
-        .flex()
-        .items_center()
-        .child(
-            IconButton::new("artifact-prev", Icon::Chevron, t!("Previous artifact"))
-                .glyph(11.)
-                .width(22.)
-                .height(24.)
-                .turned(std::f32::consts::PI)
-                .disabled(!can_step)
-                .on_click(cx.listener(move |bench, _, _, cx| {
-                    if let Some(id) = prev_id.as_deref() {
-                        let target = bench.chat_target(&prev_agent);
-                        bench.open_page(id, Some(&prev_agent), target, cx);
-                    }
-                })),
-        )
-        .child(
-            ui::mono(count_text, TEXT_3XS_H, cx)
-                .min_w(px(28.))
-                .text_center()
-                .flex_none(),
-        )
-        .child(
-            IconButton::new("artifact-next", Icon::Chevron, t!("Next artifact"))
-                .glyph(11.)
-                .width(22.)
-                .height(24.)
-                .disabled(!can_step)
-                .on_click(cx.listener(move |bench, _, _, cx| {
-                    if let Some(id) = next_id.as_deref() {
-                        let target = bench.chat_target(&next_agent);
-                        bench.open_page(id, Some(&next_agent), target, cx);
-                    }
-                })),
-        )
-        .into_any_element()
-}
-
-/// Bookmark (Keep in Artifacts) and Share for the artifact of the agent's tab in front.
-fn bookmark_and_share(
+fn share_button(
     bench: &Workbench,
     id: &str,
     title: &str,
     cx: &mut Context<Workbench>,
-) -> Option<[IconButton; 2]> {
+) -> Option<IconButton> {
     let listed = bench.pages.page(id)?;
-    let (life, shared) = (listed.life, listed.shared.is_some());
-    let kept = life == PageLife::Kept;
+    let shared = listed.shared.is_some();
     let accent = Tokens::get(cx).accent;
-    let keep_tip = match shared {
-        true => t!("Kept in Artifacts while shared").to_owned(),
-        false => crate::pages::keep_label(life),
-    };
-    let page = id.to_owned();
-    let keep = IconButton::new("page-keep", Icon::Bookmark, keep_tip)
-        .glyph(13.)
-        .when(kept, |button| button.tint(accent))
-        .disabled(shared)
-        .on_click(cx.listener(move |bench, _, _, cx| bench.keep_page(&page, !kept, cx)));
     let share_tip = match shared {
         true => t!("Shared"),
         false => t!("Share"),
     };
     let (share_id, share_title) = (id.to_owned(), title.to_owned());
-    let share = IconButton::new("page-share", Icon::Share, share_tip)
-        .glyph(13.)
-        .when(shared, |button| button.tint(accent))
-        .on_click(
-            cx.listener(move |bench, _, _, cx| bench.open_page_share(&share_id, &share_title, cx)),
-        );
-    Some([keep, share])
+    Some(
+        IconButton::new("page-share", Icon::Share, share_tip)
+            .glyph(13.)
+            .when(shared, |button| button.tint(accent))
+            .on_click(cx.listener(move |bench, _, _, cx| {
+                bench.open_page_share(&share_id, &share_title, cx)
+            })),
+    )
 }
 
 fn title_cluster(switcher: impl IntoElement, versions: u64, narrow: bool, cx: &App) -> Div {

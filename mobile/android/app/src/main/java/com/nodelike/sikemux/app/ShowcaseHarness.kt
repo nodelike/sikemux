@@ -98,7 +98,7 @@ internal object ShowcaseHarness {
                     "answerCall" to "null",
                     "askSnoozePresets" to ShowcaseFixtures.snoozePresetsJson(now),
                     "callSeen" to "null",
-                    "keepPage" to "null",
+                    "pinPage" to "null",
                     "steerQueued" to "null",
                     "snoozeCall" to "null",
                     "snoozePresets" to ShowcaseFixtures.snoozePresetsJson(now),

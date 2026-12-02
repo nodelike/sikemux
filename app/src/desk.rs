@@ -43,7 +43,6 @@ use sikemux_wire::protocol::AgentStatus;
 use tokio::sync::mpsc;
 
 use sikemux_calls::call;
-use sikemux_calls::harness::PageLife;
 use sikemux_calls::layout::DeskModParams;
 
 use crate::agents::rows::AgentRow;
@@ -426,8 +425,6 @@ pub(crate) enum Heard {
     DraftPinned(String, String, serde_json::Value),
     /// An element picked from `agent`'s page to attach as a chip in the composer.
     ElementPicked(String, String, serde_json::Value),
-    /// A lightweight direct DOM edit made on `agent`'s preview.
-    DomEdited(String, String, serde_json::Value),
     PinAnswered(sikemux_browser::pins::PinAnswer),
     BlindFill {
         agent: String,
@@ -1259,7 +1256,6 @@ impl Workbench {
             Heard::ElementPicked(agent, tab, element) => {
                 self.element_picked(&agent, tab, element, window, cx)
             }
-            Heard::DomEdited(agent, tab, edit) => self.dom_edited(&agent, tab, edit, cx),
             Heard::PinAnswered(answer) => self.pin_answered(answer, cx),
             Heard::Snipped(snip) => self.snipped(snip, window, cx),
             Heard::SnipEnded(agent) => self.snip_ended(&agent, cx),
@@ -2528,23 +2524,6 @@ impl Workbench {
         self.parts.redraw_stage(cx);
     }
 
-    pub(crate) fn fit_desk_zoom(&mut self, owner: &str, tab_id: &str, cx: &mut Context<Self>) {
-        let Some(engine) = self.desks.read(cx).engine.clone() else {
-            return;
-        };
-        let (owner, tab_id) = (owner.to_owned(), tab_id.to_owned());
-        cx.spawn(async move |bench, cx| {
-            let result = run(async move { engine.fit_zoom(&owner, &tab_id).await }).await;
-            let _ = bench.update(cx, |bench, cx| {
-                if let Some(Err(error)) = result {
-                    bench.notify(toast::error(error), cx);
-                }
-                bench.parts.redraw_stage(cx);
-            });
-        })
-        .detach();
-    }
-
     /// Zooms the focused desk page when Cmd+=/Cmd+-/Cmd+0 is pressed while a browser/artifact
     /// pane holds keyboard focus.
     pub(crate) fn zoom_focused_desk_page(
@@ -2954,28 +2933,40 @@ impl Workbench {
     }
 
     pub(crate) fn set_tab_pinned(
-        &self,
+        &mut self,
         agent: &str,
         tab: &str,
         title: &str,
         pinned: bool,
         cx: &mut Context<Self>,
     ) {
-        let Some(engine) = self.desks.read(cx).engine.clone() else {
+        let (engine, artifact_page_id) = {
+            let desks = self.desks.read(cx);
+            let page_id = desks
+                .live_tab(agent, tab)
+                .and_then(|t| t.local_file.as_deref())
+                .and_then(sikemux_base::pages::page_id_of)
+                .map(str::to_owned);
+            (desks.engine.clone(), page_id)
+        };
+        let Some(engine) = engine else {
             return;
         };
         if let Err(error) = engine.set_pinned(agent, tab, pinned) {
             eprintln!("sikemux: the desk's browser refused: {error}");
             return;
         }
+        if let Some(page_id) = artifact_page_id {
+            self.pin_page_in_core(&page_id, pinned, false, cx);
+        }
         let note = if pinned {
             if title.is_empty() {
-                t!("Pinned tab").to_owned()
+                t!("Pinned").to_owned()
             } else {
                 t!("Pinned · {title}", title = title)
             }
         } else {
-            t!("Unpinned · now the preview tab").to_owned()
+            t!("Unpinned").to_owned()
         };
         self.notify(toast::info(note), cx);
     }
@@ -5432,7 +5423,7 @@ fn tab_menu(
                 url,
                 artifact: Some(artifact),
             } => {
-                let (has_unpinned, other_tabs, kept, shared, share_url) = bench
+                let (has_unpinned, other_tabs, share_url) = bench
                     .upgrade()
                     .map(|workbench| {
                         let read = workbench.read(cx);
@@ -5442,14 +5433,12 @@ fn tab_menu(
                             .page_id
                             .as_deref()
                             .and_then(|page_id| read.pages.page(page_id));
-                        let kept = listed.is_some_and(|p| p.life == PageLife::Kept);
-                        let shared = listed.is_some_and(|p| p.shared.is_some());
                         let share_url = listed
                             .and_then(|p| p.shared.as_ref())
                             .map(|share| share.url.clone());
-                        (has_unpinned, other_tabs, kept, shared, share_url)
+                        (has_unpinned, other_tabs, share_url)
                     })
-                    .unwrap_or((false, 0, false, false, None));
+                    .unwrap_or((false, 0, None));
 
                 let copy_target = share_url
                     .or_else(|| {
@@ -5484,23 +5473,6 @@ fn tab_menu(
                     });
                 });
 
-                let keep_item = artifact.page_id.as_ref().map(|page_id| {
-                    let (bench_keep, page_id) = (bench.clone(), page_id.clone());
-                    let label = if kept {
-                        t!("Kept in Artifacts")
-                    } else {
-                        t!("Keep in Artifacts")
-                    };
-                    PopupMenuItem::new(label)
-                        .icon(Icon::Bookmark)
-                        .checked(kept)
-                        .disabled(shared)
-                        .on_click(move |_, _, cx| {
-                            let _ = bench_keep
-                                .update(cx, |bench, cx| bench.keep_page(&page_id, !kept, cx));
-                        })
-                });
-
                 let (bench_others, agent_others, tab_others) =
                     (bench.clone(), agent.clone(), id.clone());
                 let (bench_unpinned, agent_unpinned) = (bench.clone(), agent.clone());
@@ -5508,7 +5480,6 @@ fn tab_menu(
                 popup
                     .min_w(px(220.))
                     .item(pin_item)
-                    .when_some(keep_item, |menu, item| menu.item(item))
                     .separator()
                     .item(
                         PopupMenuItem::new(t!("Close other tabs"))

@@ -2365,16 +2365,6 @@ impl BrowserManager {
         clamped
     }
 
-    pub async fn fit_zoom(&self, agent_id: &str, tab_id: &str) -> Result<f64, String> {
-        let view = self
-            .loaded_view(agent_id, tab_id)
-            .ok_or_else(|| "the tab is not loaded".to_string())?;
-        let current = self.zoom(agent_id, tab_id);
-        let value = crate::tools::call(&view, "fitZoom", &[serde_json::json!(current)]).await?;
-        let scale = value.as_f64().unwrap_or(1.0).clamp(0.25, 1.0);
-        Ok(self.set_zoom(agent_id, tab_id, scale))
-    }
-
     /// Tab `tab_id` of the agent, while its page is loaded.
     pub(crate) fn loaded_view(&self, agent_id: &str, tab_id: &str) -> Option<Tab> {
         self.agents

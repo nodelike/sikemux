@@ -9,7 +9,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use gpui_kit::{App, Context, Window};
 use sikemux_calls::call;
 use sikemux_calls::harness::{
-    KeepPageParams, ListedPage, PageLife, PageParams, PageShare, PagesParams,
+    ListedPage, PageLife, PageParams, PageShare, PagesParams, PinPageParams,
 };
 use sikemux_view::workspace::ProjectInfo;
 
@@ -147,10 +147,38 @@ impl Pages {
             .flatten()
         {
             if page.id == id {
-                if share.is_some() {
-                    page.life = PageLife::Kept;
-                }
                 page.shared = share.clone();
+            }
+        }
+    }
+
+    pub(crate) fn pinned_now(&mut self, id: &str, pinned: bool) {
+        let group = self
+            .page(id)
+            .map(|p| (p.agent_id.clone(), p.agent.clone(), p.title.clone()));
+        for list in self
+            .listed
+            .values_mut()
+            .chain(self.session_listed.values_mut())
+            .flatten()
+        {
+            let mut changed = false;
+            for page in list.iter_mut() {
+                let matches = page.id == id
+                    || group.as_ref().is_some_and(|(agent_id, agent, title)| {
+                        if !agent_id.is_empty() && !page.agent_id.is_empty() {
+                            page.agent_id == *agent_id && page.title == *title
+                        } else {
+                            !agent.is_empty() && page.agent == *agent && page.title == *title
+                        }
+                    });
+                if matches && page.pinned != pinned {
+                    page.pinned = pinned;
+                    changed = true;
+                }
+            }
+            if changed {
+                sort_listed_vec(list);
             }
         }
     }
@@ -480,10 +508,10 @@ impl Workbench {
         };
 
         if let Some(listed) = self.pages.session_listed_for(agent) {
-            return listed
+            let mut items: Vec<SessionArtifact> = listed
                 .iter()
                 .map(|page| {
-                    let (is_open, is_pinned, is_active) = tab_state(page);
+                    let (is_open, tab_pinned, is_active) = tab_state(page);
                     SessionArtifact {
                         id: page.id.clone(),
                         title: page.title.clone(),
@@ -495,17 +523,23 @@ impl Workbench {
                         shared: page.shared.clone(),
                         is_worker: !page.agent_id.is_empty() && page.agent_id != agent,
                         is_open,
-                        is_pinned,
+                        is_pinned: page.pinned || tab_pinned,
                         is_active,
                     }
                 })
                 .collect();
+            items.sort_by(|a, b| {
+                b.is_pinned
+                    .cmp(&a.is_pinned)
+                    .then_with(|| b.shown_at.cmp(&a.shown_at))
+            });
+            return items;
         }
 
         let Some(strip) = strip else {
             return Vec::new();
         };
-        strip
+        let mut items: Vec<SessionArtifact> = strip
             .tabs
             .iter()
             .rev()
@@ -534,11 +568,17 @@ impl Workbench {
                     life: listed.map_or(PageLife::WithCall, |p| p.life),
                     shared: listed.and_then(|p| p.shared.clone()),
                     is_open: true,
-                    is_pinned: tab.pinned,
+                    is_pinned: tab.pinned || listed.is_some_and(|p| p.pinned),
                     is_active: tab.active,
                 })
             })
-            .collect()
+            .collect();
+        items.sort_by(|a, b| {
+            b.is_pinned
+                .cmp(&a.is_pinned)
+                .then_with(|| b.shown_at.cmp(&a.shown_at))
+        });
+        items
     }
 
     fn reload_pages(&mut self, folder: &str, target: Target, cx: &mut Context<Self>) {
@@ -612,26 +652,58 @@ impl Workbench {
         .detach();
     }
 
-    /// Keeps page `id` until the person lets it go, or lets it go again.
-    pub(crate) fn keep_page(&self, id: &str, keep: bool, cx: &mut Context<Self>) {
-        let keeping = self
-            .target()
-            .request_typed::<call::KeepPage>(KeepPageParams {
-                id: id.to_owned(),
-                keep,
-            });
-        let what = match keep {
-            true => t!("The artifact was not kept"),
-            false => t!("The artifact was not let go"),
+    /// Pins page `id` to the top of artifact lists, or unpins it, syncing any open desk tab.
+    pub(crate) fn pin_page(&mut self, id: &str, pinned: bool, cx: &mut Context<Self>) {
+        let tabs: Vec<(String, String)> = {
+            let desks = self.desks.read(cx);
+            desks
+                .strips
+                .iter()
+                .flat_map(|(agent, strip)| {
+                    strip.tabs.iter().filter_map(move |tab| {
+                        let page_id = sikemux_base::pages::page_id_of(tab.local_file.as_deref()?)?;
+                        (page_id == id).then(|| (agent.clone(), tab.id.clone()))
+                    })
+                })
+                .collect()
         };
-        let done = match keep {
-            true => t!("Kept in Artifacts"),
-            false => t!("Not kept · goes after 7 days"),
+        if let Some(engine) = self.desks.read(cx).engine.clone() {
+            for (agent, tab_id) in tabs {
+                let _ = engine.set_pinned(&agent, &tab_id, pinned);
+            }
+        }
+        self.pin_page_in_core(id, pinned, true, cx);
+    }
+
+    pub(crate) fn pin_page_in_core(
+        &mut self,
+        id: &str,
+        pinned: bool,
+        announce: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.pages.pinned_now(id, pinned);
+        self.redraw_pages(cx);
+        let pinning = self.target().request_typed::<call::PinPage>(PinPageParams {
+            id: id.to_owned(),
+            pinned,
+        });
+        let what = match pinned {
+            true => t!("The artifact was not pinned"),
+            false => t!("The artifact was not unpinned"),
+        };
+        let done = match pinned {
+            true => t!("Pinned to top"),
+            false => t!("Unpinned"),
         };
         self.report(
-            keeping,
+            pinning,
             what,
-            move |bench, _, cx| bench.notify(toast::info(done), cx),
+            move |bench, _, cx| {
+                if announce {
+                    bench.notify(toast::info(done), cx);
+                }
+            },
             cx,
         );
     }
@@ -658,14 +730,19 @@ fn same_page_group(a: &ListedPage, b: &ListedPage) -> bool {
     }
 }
 
+fn sort_listed_vec(pages: &mut [ListedPage]) {
+    pages.sort_by(|a, b| {
+        b.pinned
+            .cmp(&a.pinned)
+            .then_with(|| b.shown_at.cmp(&a.shown_at))
+    });
+}
+
 fn upsert_listed_vec(pages: &mut Vec<ListedPage>, page: ListedPage) -> bool {
     let had_exact = pages.iter().any(|existing| existing.id == page.id);
     pages.retain(|existing| !same_page_group(existing, &page));
-    let pos = pages
-        .iter()
-        .position(|existing| existing.shown_at < page.shown_at)
-        .unwrap_or(pages.len());
-    pages.insert(pos, page);
+    pages.push(page);
+    sort_listed_vec(pages);
     had_exact
 }
 
@@ -678,25 +755,18 @@ pub(crate) fn life_words(life: PageLife, shown_at: u64) -> String {
     }
 }
 
-/// What an open page's Bookmark button says: how long the page has left, or that it is kept.
-pub(crate) fn keep_label(life: PageLife) -> String {
-    match life {
-        PageLife::Kept => t!("Kept in Artifacts · press to let it go").into(),
-        PageLife::WithCall => t!("Keep in Artifacts · goes a day after you answer").into(),
-        PageLife::Goes { at } => {
-            t!(
-                "Keep in Artifacts · goes in {left}",
-                left = ui::time::left_short(at)
-            )
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn page(id: &str, agent_id: &str, title: &str, shown_at: u64, life: PageLife) -> ListedPage {
+    fn page(
+        id: &str,
+        agent_id: &str,
+        title: &str,
+        shown_at: u64,
+        pinned: bool,
+        life: PageLife,
+    ) -> ListedPage {
         ListedPage {
             id: id.to_owned(),
             title: title.to_owned(),
@@ -705,19 +775,21 @@ mod tests {
             agent_id: agent_id.to_owned(),
             shown_at,
             versions: 1,
+            pinned,
             life,
             shared: None,
         }
     }
 
     #[test]
-    fn upsert_listed_inserts_missing_kept_page_newest_first_and_replaces_same_group() {
+    fn upsert_listed_inserts_pinned_first_then_newest_and_replaces_same_group() {
         let mut pages = vec![
             page(
                 "old-digest",
                 "agent-mami",
                 "Digest 30 Nov",
                 100,
+                false,
                 PageLife::Goes { at: 999 },
             ),
             page(
@@ -725,7 +797,8 @@ mod tests {
                 "agent-hayasaka",
                 "Dreaming in the Playbook",
                 50,
-                PageLife::Kept,
+                true,
+                PageLife::Goes { at: 999 },
             ),
         ];
 
@@ -734,7 +807,8 @@ mod tests {
             "agent-hayasaka",
             "Dreaming in the Playbook",
             200,
-            PageLife::Kept,
+            true,
+            PageLife::Goes { at: 999 },
         );
         let had = upsert_listed_vec(&mut pages, fresh.clone());
         assert!(!had);

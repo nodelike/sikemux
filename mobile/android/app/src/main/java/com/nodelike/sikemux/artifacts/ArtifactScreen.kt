@@ -175,7 +175,7 @@ private fun ArtifactHeader(
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f),
         )
-        KeepButton(store, item)
+        PinButton(store, item)
         IconActionButton(
             onClick = {
                 Haptics.tabSwitch()
@@ -189,34 +189,30 @@ private fun ArtifactHeader(
 }
 
 @Composable
-private fun KeepButton(
+private fun PinButton(
     store: ArtifactStore,
     item: ArtifactItem,
 ) {
     val context = LocalContext.current
     val palette = SikemuxTheme.palette
-    val kept = item.life == ArtifactLife.Kept
+    val pinned = item.pinned
     IconActionButton(
         onClick = {
-            if (item.shared != null) {
-                Toast.makeText(context, ArtifactWords.KEPT_SHARED, Toast.LENGTH_SHORT).show()
-                return@IconActionButton
-            }
-            Haptics.pinToggle(!kept)
+            Haptics.pinToggle(!pinned)
             Toast.makeText(
                 context,
-                if (kept) ArtifactWords.WILL_EXPIRE else ArtifactWords.KEPT,
+                if (pinned) ArtifactWords.UNPINNED else ArtifactWords.PINNED,
                 Toast.LENGTH_SHORT,
             ).show()
-            store.keep(item, !kept) { problem ->
-                if (problem == null) return@keep
+            store.pin(item, !pinned) { problem ->
+                if (problem == null) return@pin
                 Haptics.errorReject()
-                val words = if (kept) ArtifactWords.COULD_NOT_LET_GO else ArtifactWords.COULD_NOT_KEEP
+                val words = if (pinned) ArtifactWords.COULD_NOT_UNPIN else ArtifactWords.COULD_NOT_PIN
                 Toast.makeText(context, words, Toast.LENGTH_SHORT).show()
             }
         },
-        contentDescription = ArtifactWords.keepTitle(item.life, System.currentTimeMillis()),
-        tint = if (kept || item.shared != null) palette.accent else palette.secondary,
+        contentDescription = if (pinned) ArtifactWords.UNPIN else ArtifactWords.PIN,
+        tint = if (pinned) palette.accent else palette.secondary,
         icon = { Icon(PhoneIcons.Pin, contentDescription = null, modifier = Modifier.size(18.dp)) },
     )
 }

@@ -114,20 +114,6 @@ pub struct PlacePinParams {
     pub note: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PinDomEdit {
-    pub kind: String,
-    pub selector: String,
-    pub label: String,
-    #[serde(default)]
-    pub before: String,
-    #[serde(default)]
-    pub after: String,
-    #[serde(default)]
-    pub html: String,
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlacePinsParams {
@@ -144,8 +130,6 @@ pub struct PlacePinsParams {
     pub height: u32,
     #[serde(default)]
     pub pins: Vec<PlacePinParams>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub edits: Vec<PinDomEdit>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

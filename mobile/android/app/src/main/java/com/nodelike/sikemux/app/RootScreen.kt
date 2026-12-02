@@ -366,7 +366,7 @@ internal fun resolveArtifactItem(
                 agent = null,
                 shownAtMs = System.currentTimeMillis(),
                 versions = 0L,
-                life = ArtifactLife.Kept,
+                life = ArtifactLife.WithAsk,
                 shared = null,
             )
     }

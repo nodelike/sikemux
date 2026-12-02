@@ -1633,10 +1633,6 @@
           "type": "string",
           "minLength": 32,
           "maxLength": 32
-        },
-        "keep": {
-          "description": "Keep past 7 days",
-          "type": "boolean"
         }
       },
       "required": []

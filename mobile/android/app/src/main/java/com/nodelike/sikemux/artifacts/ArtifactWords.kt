@@ -1,6 +1,5 @@
 package com.nodelike.sikemux.artifacts
 
-import com.nodelike.sikemux.core.formatAgeShort
 import kotlin.math.roundToLong
 
 object ArtifactWords {
@@ -15,12 +14,13 @@ object ArtifactWords {
     const val TIMED_OUT = "Timed out loading artifact."
     const val COULD_NOT_LOAD = "The host sent no artifact."
     const val TRY_AGAIN = "Try again"
-    const val COULD_NOT_KEEP = "Could not keep artifact"
-    const val COULD_NOT_LET_GO = "Could not let go"
-    const val KEEP = "Keep artifact"
-    const val KEPT_SHARED = "Kept while it is shared"
-    const val KEPT = "Kept, tap to let it go"
-    const val WILL_EXPIRE = "Will expire"
+    const val COULD_NOT_PIN = "Could not pin artifact"
+    const val COULD_NOT_UNPIN = "Could not unpin artifact"
+    const val COULD_NOT_SHARE = "Could not share artifact"
+    const val PIN = "Pin to top"
+    const val UNPIN = "Unpin"
+    const val PINNED = "Pinned to top"
+    const val UNPINNED = "Unpinned"
     const val SHARE = "Share"
     const val SHARED = "Shared"
     const val SHARE_LINK = "Share link"
@@ -50,16 +50,6 @@ object ArtifactWords {
         nowMs: Long,
     ): String = "Ends in ${timeLeft(atMs - nowMs)}"
 
-    fun keepTitle(
-        life: ArtifactLife,
-        nowMs: Long,
-    ): String =
-        when (life) {
-            ArtifactLife.Kept -> KEPT
-            ArtifactLife.WithAsk -> "Keep artifact, expires a day after its ask settles"
-            is ArtifactLife.Goes -> "Keep artifact, expires in ${timeLeft(life.atMs - nowMs)}"
-        }
-
     fun lifeCompact(
         item: ArtifactItem,
         nowMs: Long,
@@ -67,7 +57,6 @@ object ArtifactWords {
         val shared = item.shared
         if (shared != null) return "${leftShort(shared.expiresAt, nowMs)} left"
         return when (val life = item.life) {
-            ArtifactLife.Kept -> formatAgeShort(item.shownAtMs, nowMs)
             ArtifactLife.WithAsk -> WITH_ASK
             is ArtifactLife.Goes -> "${leftShort(life.atMs, nowMs)} left"
         }

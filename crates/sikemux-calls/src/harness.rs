@@ -133,6 +133,8 @@ pub struct ListedPage {
     pub agent_id: String,
     pub shown_at: u64,
     pub versions: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
     #[serde(flatten)]
     pub life: PageLife,
     /// The link it is shared through, while it is.
@@ -157,12 +159,9 @@ pub struct PageShare {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "life", rename_all = "camelCase")]
 pub enum PageLife {
+    // phone-compat: 0.2.0
     Kept,
-    /// It goes at `at`, in milliseconds since the epoch, unless it is kept first.
-    Goes {
-        at: u64,
-    },
-    /// It stays while the call it went with is open, and goes a day after that call settles.
+    Goes { at: u64 },
     WithCall,
 }
 
@@ -181,6 +180,13 @@ pub struct SharePageParams {
     pub theme: String,
 }
 
+#[derive(Deserialize, Serialize)]
+pub struct PinPageParams {
+    pub id: String,
+    pub pinned: bool,
+}
+
+// phone-compat: 0.2.0
 #[derive(Deserialize, Serialize)]
 pub struct KeepPageParams {
     pub id: String,

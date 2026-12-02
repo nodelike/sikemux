@@ -48,10 +48,10 @@ class ArtifactStoreTest {
             return PageHtml(html = html, page = listed(id, versions))
         }
 
-        override suspend fun keep(
+        override suspend fun pin(
             core: String,
             id: String,
-            keep: Boolean,
+            pinned: Boolean,
         ) = Unit
 
         override suspend fun share(
@@ -174,6 +174,6 @@ class ArtifactStoreTest {
         fun listed(
             id: String,
             versions: Long,
-        ) = ListedPage(id = id, title = "Page $id", shownAt = 100, versions = versions, life = "kept")
+        ) = ListedPage(id = id, title = "Page $id", shownAt = 100, versions = versions, life = "goes", at = 9_999)
     }
 }

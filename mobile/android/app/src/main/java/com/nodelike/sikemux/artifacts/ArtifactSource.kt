@@ -2,7 +2,6 @@ package com.nodelike.sikemux.artifacts
 
 import com.nodelike.sikemux.core.HostCallError
 import com.nodelike.sikemux.core.Hub
-import com.nodelike.sikemux.core.KeepPageParams
 import com.nodelike.sikemux.core.ListedPage
 import com.nodelike.sikemux.core.PageAsset
 import com.nodelike.sikemux.core.PageAssetParams
@@ -11,6 +10,7 @@ import com.nodelike.sikemux.core.PageParams
 import com.nodelike.sikemux.core.PageShare
 import com.nodelike.sikemux.core.PagesParams
 import com.nodelike.sikemux.core.PhoneCall
+import com.nodelike.sikemux.core.PinPageParams
 import com.nodelike.sikemux.core.SharePageParams
 import com.nodelike.sikemux.core.call
 import uniffi.sikemux_mobile.ConnectionInterface
@@ -36,10 +36,10 @@ interface ArtifactSource {
         timeoutMs: Long,
     ): PageAsset = throw UnsupportedOperationException("pageAsset is not implemented by this source")
 
-    suspend fun keep(
+    suspend fun pin(
         core: String,
         id: String,
-        keep: Boolean,
+        pinned: Boolean,
     )
 
     suspend fun share(
@@ -95,12 +95,12 @@ class HubArtifactSource(
             timeoutMs,
         )
 
-    override suspend fun keep(
+    override suspend fun pin(
         core: String,
         id: String,
-        keep: Boolean,
+        pinned: Boolean,
     ) {
-        connection(core).call(PhoneCall.KeepPage, KeepPageParams(id = id, keep = keep))
+        connection(core).call(PhoneCall.PinPage, PinPageParams(id = id, pinned = pinned))
     }
 
     override suspend fun share(

@@ -92,7 +92,9 @@ internal object ShowcaseFixtures {
             "agent": "Lynx",
             "shownAt": ${now - 360_000},
             "versions": 2,
-            "life": "kept"
+            "pinned": true,
+            "life": "goes",
+            "at": ${now + 7 * 86_400_000L}
           },
           {
             "id": "$PAGE_DIFF_AUDIT",
@@ -101,7 +103,7 @@ internal object ShowcaseFixtures {
             "agent": "Otter",
             "shownAt": ${now - 120_000},
             "versions": 1,
-            "life": "expiring",
+            "life": "goes",
             "at": ${now + 3_600_000}
           }
         ]
@@ -132,7 +134,9 @@ internal object ShowcaseFixtures {
                 "agent": "Lynx",
                 "shownAt": ${now - 360_000},
                 "versions": 2,
-                "life": "kept"
+                "pinned": true,
+                "life": "goes",
+                "at": ${now + 7 * 86_400_000L}
               }
             }
             """.trimIndent()

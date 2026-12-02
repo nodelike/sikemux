@@ -10,6 +10,7 @@ use crate::server::serving::ServeParts;
 use crate::server::share::page::{PutError, Sharing, SIGNED_OUT_PROBLEM};
 pub use sikemux_calls::harness::{
     KeepPageParams, ListedPage, PageAsset, PageAssetParams, PageHtml, PageParams, PagesParams,
+    PinPageParams,
 };
 use sikemux_calls::harness::{PageShare, SharePageParams};
 use sikemux_corekit::backoff::Backoff;
@@ -113,7 +114,6 @@ pub(super) async fn show_page(
     let index = core.harness().page_index.clone();
     let asker = request.agent_id.clone();
     let ask = (asker.as_deref()).and_then(|agent_id| core.chats().get(agent_id)?.answering());
-    let keep = request.params.get("keep").and_then(Value::as_bool) == Some(true);
     let (page, owner_agent) = match request.params.get("id").and_then(Value::as_str) {
         Some(id) => {
             let id = id.trim().to_owned();
@@ -134,7 +134,7 @@ pub(super) async fn show_page(
                     .map(|(agent, _)| agent)
                     .unwrap_or(fallback_agent);
                 let title = index
-                    .shown_again(&id, ask, changed, keep)
+                    .shown_again(&id, ask, changed)
                     .ok()
                     .flatten()
                     .or_else(|| crate::pages::title(&dir, &id))
@@ -166,7 +166,7 @@ pub(super) async fn show_page(
                 if let Ok(page) = &page {
                     shown.id = page.id.clone();
                     shown.title = page.title.clone();
-                    if let Err(error) = index.add(&shown, keep) {
+                    if let Err(error) = index.add(&shown) {
                         eprintln!("sikemux core: page {} was not indexed: {error}", page.id);
                     }
                 }
@@ -218,17 +218,10 @@ pub(super) async fn show_page(
         (true, false) => PAGE_ON_DESK,
         (false, _) => PAGE_NO_WINDOW,
     };
-    let kept = if keep {
-        format!(
-            "Sikemux keeps it as page {} until the person lets it go: page_list finds it and page_show with that id opens it again.",
-            page.id
-        )
-    } else {
-        format!(
-            "Sikemux keeps it as page {} for a week, or a day after the call it goes with settles, unless it is kept: page_list finds it and page_show with that id opens it again.",
-            page.id
-        )
-    };
+    let kept = format!(
+        "Sikemux keeps it as page {} for a week, or a day after the call it goes with settles: page_list finds it and page_show with that id opens it again.",
+        page.id
+    );
     let existing_share = {
         let index = core.harness().page_index.clone();
         let id = page.id.clone();
@@ -401,13 +394,29 @@ fn session_agents(core: &Core, lead: &str) -> Vec<String> {
     team
 }
 
-/// Keeps a page, or lets it go again.
-pub(crate) async fn keep_page(core: &Core, params: KeepPageParams) -> CoreResult<()> {
+pub(crate) async fn pin_page(core: &Core, params: PinPageParams) -> CoreResult<()> {
     let _ = pages_dir(core)?;
     let index = core.harness().page_index.clone();
-    blocking(move || index.keep(&params.id, params.keep).map_err(CoreError::from)).await?;
+    blocking(move || {
+        index
+            .pin(&params.id, params.pinned)
+            .map_err(CoreError::from)
+    })
+    .await?;
     core.changed(What::Read(Topic::Pages));
     Ok(())
+}
+
+// phone-compat: 0.2.0
+pub(crate) async fn keep_page(core: &Core, params: KeepPageParams) -> CoreResult<()> {
+    pin_page(
+        core,
+        PinPageParams {
+            id: params.id,
+            pinned: params.keep,
+        },
+    )
+    .await
 }
 
 /// Shares a page through a link of its own, which keeps it. A page already shared keeps its link
@@ -1339,13 +1348,12 @@ mod tests {
         let src = dir.path().join("dreaming.html");
         std::fs::write(&src, "<p>Dreaming in the Playbook</p>").unwrap();
 
-        let mut req = show_request(
+        let req = show_request(
             &real_project.to_string_lossy(),
             "agent-hayasaka",
             &src,
             "Dreaming in the Playbook: three directions",
         );
-        req.params["keep"] = json!(true);
         let shown = show_page(&core, req).await.unwrap();
         let page_id = shown["page"]["id"].as_str().unwrap().to_owned();
 
@@ -1362,7 +1370,10 @@ mod tests {
 
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id, page_id);
-        assert_eq!(listed[0].life, sikemux_calls::harness::PageLife::Kept);
+        assert!(matches!(
+            listed[0].life,
+            sikemux_calls::harness::PageLife::Goes { .. }
+        ));
     }
 
     #[tokio::test]

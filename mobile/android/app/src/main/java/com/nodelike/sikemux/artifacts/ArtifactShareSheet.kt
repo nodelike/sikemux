@@ -111,7 +111,7 @@ fun ArtifactShareSheet(
                             sendLink(context, item, it)
                         }.onFailure {
                             Haptics.errorReject()
-                            toast(context, it.message ?: ArtifactWords.COULD_NOT_KEEP)
+                            toast(context, it.message ?: ArtifactWords.COULD_NOT_SHARE)
                         }
                 }
             }

@@ -151,12 +151,12 @@ class ArtifactStore(
         return ArtifactPage.Ready(cached.html, cached.versions, cached.lazyAssets, cached.desk).also { flow.value = it }
     }
 
-    fun keep(
+    fun pin(
         item: ArtifactItem,
-        keep: Boolean,
+        pinned: Boolean,
         done: (String?) -> Unit,
-    ) = change(item, item.copy(life = if (keep) ArtifactLife.Kept else ArtifactLife.WithAsk), done) {
-        source.keep(item.core, item.id, keep)
+    ) = change(item, item.copy(pinned = pinned), done) {
+        source.pin(item.core, item.id, pinned)
     }
 
     fun stopShare(
@@ -178,7 +178,7 @@ class ArtifactStore(
                         SharePageParams(id = item.id, lifetimeMs = lifetimeMs, anyone = anyone, told = true),
                     )
                 }
-            shared.onSuccess { record(item.copy(shared = it, life = ArtifactLife.Kept)) }
+            shared.onSuccess { record(item.copy(shared = it)) }
             done(shared)
         }
     }

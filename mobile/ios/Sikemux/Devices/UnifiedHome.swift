@@ -798,10 +798,13 @@ private struct UnifiedArtifacts: View {
                 return Entry(host: host, item: item)
             }
         }
-        .sorted { $0.item.shownAt > $1.item.shownAt }
-        let shared = all.filter { $0.item.shared != nil }
-        let expiring = all.filter { $0.item.shared == nil && !$0.item.life.isKept }
-        let kept = all.filter { $0.item.shared == nil && $0.item.life.isKept }
+        .sorted {
+            if $0.item.pinned != $1.item.pinned { return $0.item.pinned }
+            return $0.item.shownAt > $1.item.shownAt
+        }
+        let pinned = all.filter { $0.item.pinned }
+        let shared = all.filter { !$0.item.pinned && $0.item.shared != nil }
+        let expiring = all.filter { !$0.item.pinned && $0.item.shared == nil }
         let loading = hosts.contains { $0.live.isOpen && HostArtifacts.of($0.core).loading } && all.isEmpty
         let openKey = hosts.filter(\.live.isOpen).map(\.core).joined(separator: ",")
 
@@ -824,6 +827,10 @@ private struct UnifiedArtifacts: View {
                     words.isEmpty ? String(localized: "No artifacts yet.") : String(localized: "No artifacts match.")
                 EmptyState(icon: words.isEmpty ? Icons.presentation : Icons.search, text: empty)
             } else {
+                if !pinned.isEmpty {
+                    SectionLabel("Pinned", count: pinned.count)
+                    Rows { ForEach(pinned) { ArtifactRow(core: $0.host.core, item: $0.item, now: now) } }
+                }
                 if !shared.isEmpty {
                     SectionLabel("Shared", count: shared.count)
                     Rows { ForEach(shared) { ArtifactRow(core: $0.host.core, item: $0.item, now: now) } }
@@ -831,10 +838,6 @@ private struct UnifiedArtifacts: View {
                 if !expiring.isEmpty {
                     SectionLabel("Expiring", count: expiring.count)
                     Rows { ForEach(expiring) { ArtifactRow(core: $0.host.core, item: $0.item, now: now) } }
-                }
-                if !kept.isEmpty {
-                    SectionLabel("Kept", count: kept.count)
-                    Rows { ForEach(kept) { ArtifactRow(core: $0.host.core, item: $0.item, now: now) } }
                 }
             }
         }

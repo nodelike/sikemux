@@ -34,7 +34,7 @@ private struct ArtifactViewer: View {
     private var canAct: Bool { Hub.shared.device(core)?.access != .watch && live.isOpen }
     private var currentItem: ArtifactItem? { item ?? store.item(id) }
     private var title: String { currentItem?.title ?? initialTitle ?? String(localized: "Artifact") }
-    private var kept: Bool { currentItem?.life.isKept == true }
+    private var pinned: Bool { currentItem?.pinned == true }
     private var isShared: Bool { currentItem?.shared != nil }
     private var isLoading: Bool { fetching || (html != nil && !webFinished) }
 
@@ -108,7 +108,6 @@ private struct ArtifactViewer: View {
                 onShared: { updated in
                     if var meta = currentItem {
                         meta.shared = updated
-                        if updated != nil { meta.life = .kept }
                         item = meta
                         store.record(meta)
                     } else {
@@ -150,17 +149,16 @@ private struct ArtifactViewer: View {
 
     @ViewBuilder
     private var headerActions: some View {
-        Button(action: toggleKeep) {
-            IconView(icon: kept ? ArtifactIcons.pinFilled : Icons.timer, size: 17)
-                .foregroundStyle(kept ? palette.accent : palette.tertiary)
-                .opacity(isShared ? 0.65 : 1)
+        Button(action: togglePin) {
+            IconView(icon: pinned ? ArtifactIcons.pinFilled : ArtifactIcons.pin, size: 17)
+                .foregroundStyle(pinned ? palette.accent : palette.tertiary)
                 .frame(width: 40, height: 44)
                 .contentShape(Circle())
         }
         .buttonStyle(PressFade())
         .disabled(!canAct)
         .opacity(canAct ? 1 : 0.4)
-        .accessibilityLabel(ArtifactWords.keepAccessibility(currentItem))
+        .accessibilityLabel(ArtifactWords.pinAccessibility(currentItem))
 
         Button {
             Haptics.tap()
@@ -245,30 +243,25 @@ private struct ArtifactViewer: View {
         }
     }
 
-    private func toggleKeep() {
+    private func togglePin() {
         guard canAct else { return }
-        if isShared {
-            Haptics.warning()
-            toast.offer(ArtifactWords.keptWhileShared)
-            return
-        }
-        let targetKeep = !kept
+        let targetPin = !pinned
         let previous = currentItem
         Haptics.select()
         if var optimistic = previous {
-            optimistic.life = targetKeep ? .kept : .withCall
+            optimistic.pinned = targetPin
             item = optimistic
         }
-        toast.offer(targetKeep ? String(localized: "Kept") : String(localized: "Will expire"))
+        toast.offer(targetPin ? String(localized: "Pinned to top") : String(localized: "Unpinned"))
         Task {
             do {
-                try await store.keep(id, keep: targetKeep)
+                try await store.pin(id, pinned: targetPin)
                 if let refreshed = store.item(id) { item = refreshed }
             } catch {
                 item = previous
                 Haptics.failure()
                 failure = Failure(
-                    targetKeep ? String(localized: "Could not keep artifact") : String(localized: "Could not let go"),
+                    targetPin ? String(localized: "Could not pin artifact") : String(localized: "Could not unpin"),
                     error)
             }
         }

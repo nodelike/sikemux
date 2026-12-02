@@ -906,11 +906,6 @@
         ".draft-badge { position: absolute; min-width: 20px; height: 20px; padding: 0 5px; margin: -10px 0 0 -10px; box-sizing: border-box; border-radius: 10px; background: var(--pin-accent); color: #fff; font: 600 11px/20px Figtree, -apple-system, system-ui, sans-serif; text-align: center; box-shadow: 0 0 0 2px var(--pin-ground, #1c1b21), 0 2px 8px rgba(0, 0, 0, .35); pointer-events: auto; cursor: pointer; }",
         ".unanchored-tray { position: fixed; top: 10px; right: 10px; display: flex; flex-direction: column; align-items: flex-end; gap: 6px; max-width: 260px; pointer-events: none; z-index: 2; }",
         ".unanchored-pill { position: static !important; max-width: 240px; overflow: hidden; text-overflow: ellipsis; }",
-        ".edit-bar { position: absolute; display: flex; align-items: center; gap: 4px; padding: 4px; border-radius: 8px; background: var(--pin-ground, #1c1b21); border: 1px solid var(--pin-line, #2c2b33); box-shadow: 0 8px 24px rgba(0, 0, 0, .38); pointer-events: auto; }",
-        ".edit-bar button { all: unset; height: 24px; padding: 0 9px; border-radius: 5px; font: 500 11.5px/24px Figtree, -apple-system, system-ui, sans-serif; color: var(--pin-ink, #e7e5ef); cursor: pointer; }",
-        ".edit-bar button:hover { background: rgba(255, 255, 255, .08); }",
-        ".edit-bar button.primary { background: color-mix(in srgb, var(--pin-accent, #a277ff) 20%, transparent); color: var(--pin-accent, #a277ff); }",
-        ".edit-bar button.danger { color: #ff6b7a; }",
         ".ring { position: absolute; border: 1.5px dashed var(--pin-accent); border-radius: 6px; pointer-events: auto; cursor: pointer; }",
         ".pill, .float { font: 500 12px/1.4 Figtree, -apple-system, system-ui, sans-serif; color: var(--pin-ink); background: var(--pin-ground); border: 1px solid var(--pin-line); box-shadow: 0 8px 24px rgba(0, 0, 0, .35); }",
         ".pill { position: absolute; display: flex; align-items: center; gap: 5px; height: 22px; padding: 0 8px; border-radius: 11px; white-space: nowrap; pointer-events: auto; cursor: pointer; }",
@@ -998,8 +993,6 @@
     let snipWaiter = null;
     let snipMissed = null;
     let snipMode = null;
-    const domEdits = [];
-    let activeEditSession = null;
     const answerSnip = (value) => {
         if (!snipWaiter) return (snipMissed = value);
         const waiter = snipWaiter;
@@ -1085,21 +1078,9 @@
             `<circle cx='12' cy='12' r='1.2' fill='${accent}'/></svg>`;
         return `url("data:image/svg+xml;utf8,${encodeURIComponent(svg)}") 12 12, crosshair`;
     };
-    const finishActiveEdit = (commit) => {
-        if (!activeEditSession) return;
-        const session = activeEditSession;
-        activeEditSession = null;
-        session.finish(commit);
-    };
     const endOnEscape = (event) => {
         if (event.key !== "Escape") return;
-        if (activeEditSession) {
-            event.preventDefault();
-            event.stopPropagation();
-            finishActiveEdit(false);
-            return;
-        }
-        if (overlay && overlay.layer.querySelector(".float, .edit-bar")) {
+        if (overlay && overlay.layer.querySelector(".float")) {
             event.preventDefault();
             event.stopPropagation();
             closeFloat();
@@ -1111,124 +1092,11 @@
         answerSnip({ ended: true });
     };
     const stopSnipping = () => {
-        finishActiveEdit(true);
         snipMode = null;
-        if (overlay) overlay.layer.querySelectorAll(".snip, .snip-box, .hover, .hover-tag, .float.asking, .edit-bar").forEach((node) => node.remove());
+        if (overlay) overlay.layer.querySelectorAll(".snip, .snip-box, .hover, .hover-tag, .float.asking").forEach((node) => node.remove());
         hovered = null;
         hoverTag = null;
         removeEventListener("keydown", endOnEscape, true);
-    };
-    const openEditBar = (element) => {
-        closeFloat();
-        const bar = document.createElement("div");
-        bar.className = "edit-bar";
-        bar.innerHTML = `<button class="primary" data-act="text">Edit text</button><button class="danger" data-act="hide">Hide</button><button data-act="attach">Attach chip</button><button data-act="cancel">✕</button>`;
-        layer().layer.append(bar);
-        floatNear(bar, rectOf(element));
-        outlineOn(element, false);
-        const startInlineText = () => {
-            bar.remove();
-            outlineOn(null);
-            const catcher = overlay && overlay.layer.querySelector(".snip");
-            if (catcher) catcher.style.pointerEvents = "none";
-            const prevAttr = element.getAttribute("contenteditable");
-            const prevOutline = element.style.outline;
-            const prevOffset = element.style.outlineOffset;
-            const beforeText = compact(element.innerText || element.textContent || "");
-            const originalText = element.textContent;
-            element.setAttribute("contenteditable", "plaintext-only");
-            element.style.outline = "2px solid var(--pin-accent, #a277ff)";
-            element.style.outlineOffset = "2px";
-            element.focus();
-            try {
-                const range = document.createRange();
-                range.selectNodeContents(element);
-                const sel = window.getSelection();
-                sel.removeAllRanges();
-                sel.addRange(range);
-            } catch {}
-            const onKey = (ev) => {
-                if (ev.key === "Enter" && !ev.shiftKey) {
-                    ev.preventDefault();
-                    ev.stopPropagation();
-                    finishActiveEdit(true);
-                } else if (ev.key === "Escape") {
-                    ev.preventDefault();
-                    ev.stopPropagation();
-                    finishActiveEdit(false);
-                }
-            };
-            const onBlur = () => finishActiveEdit(true);
-            element.addEventListener("keydown", onKey, true);
-            element.addEventListener("blur", onBlur, true);
-            activeEditSession = {
-                finish(commit) {
-                    element.removeEventListener("keydown", onKey, true);
-                    element.removeEventListener("blur", onBlur, true);
-                    if (prevAttr == null) element.removeAttribute("contenteditable");
-                    else element.setAttribute("contenteditable", prevAttr);
-                    element.style.outline = prevOutline;
-                    element.style.outlineOffset = prevOffset;
-                    if (catcher) catcher.style.pointerEvents = "";
-                    if (!commit) {
-                        element.textContent = originalText;
-                        return;
-                    }
-                    const afterText = compact(element.innerText || element.textContent || "");
-                    if (afterText === beforeText) return;
-                    domEdits.push({ kind: "text", element, restoreText: originalText });
-                    answerSnip({
-                        domEdit: {
-                            kind: "text",
-                            selector: selectorOf(element),
-                            label: pinLabel(element),
-                            before: beforeText,
-                            after: afterText,
-                            html: clip(compact(element.outerHTML), SNIP_HTML),
-                            url: location.href,
-                            page: pageName(),
-                            title: document.title,
-                            viewport: { width: innerWidth, height: innerHeight },
-                        },
-                    });
-                },
-            };
-        };
-        bar.addEventListener("click", (ev) => {
-            const btn = ev.target && ev.target.closest && ev.target.closest("button[data-act]");
-            if (!btn) return;
-            ev.stopPropagation();
-            const act = btn.dataset.act;
-            if (act === "cancel") return closeFloat();
-            if (act === "text") return startInlineText();
-            if (act === "attach") {
-                closeFloat();
-                const payload = elementPayload(element);
-                flashTaken(payload.rect);
-                return answerSnip({ element: payload });
-            }
-            if (act === "hide") {
-                const payload = elementPayload(element);
-                const prevDisplay = element.style.display;
-                element.style.display = "none";
-                domEdits.push({ kind: "hide", element, restoreDisplay: prevDisplay });
-                closeFloat();
-                answerSnip({
-                    domEdit: {
-                        kind: "hide",
-                        selector: payload.selector,
-                        label: payload.label,
-                        before: payload.text,
-                        after: "",
-                        html: payload.html,
-                        url: payload.url,
-                        page: payload.page,
-                        title: payload.title,
-                        viewport: payload.viewport,
-                    },
-                });
-            }
-        });
     };
     const snipLayer = (mode) => {
         const { layer: root } = layer();
@@ -1262,7 +1130,6 @@
             }
             const element = hitUnder(catcher, event);
             if (!element) return;
-            if (snipMode === "edit") return openEditBar(element);
             if (event.shiftKey) {
                 closeFloat();
                 const payload = elementPayload(element);
@@ -1356,7 +1223,7 @@
         const rect = visibleRect(element) || rectOf(element);
         const tag = element.tagName.toLowerCase();
         const name = clip(pinLabel(element), 34);
-        const hint = snipMode === "pin" ? "Click to pin · ⇧Click attach" : "Click to edit or hide";
+        const hint = "Click to pin · ⇧Click attach";
         hoverTag.innerHTML = `<span></span><span class="dim"></span>`;
         hoverTag.firstChild.textContent = name && name !== tag ? `<${tag}> ${name}` : `<${tag}>`;
         hoverTag.lastChild.textContent = hint;
@@ -1365,7 +1232,7 @@
         Object.assign(hoverTag.style, { left: `${left}px`, top: `${top}px` });
     };
     const outline = (catcher, event) => {
-        if (layer().layer.querySelector(".float.asking, .edit-bar")) return;
+        if (layer().layer.querySelector(".float.asking")) return;
         outlineOn(event ? hitUnder(catcher, event) : null, snipMode !== "snip");
     };
     const kindOf = (element) => {
@@ -1394,8 +1261,8 @@
         Object.assign(node.style, { left: `${left}px`, top: `${top}px` });
     };
     const closeFloat = () => {
-        if (layer().layer.querySelector(".float.asking, .edit-bar")) outlineOn(null);
-        layer().layer.querySelectorAll(".float, .edit-bar").forEach((node) => node.remove());
+        if (layer().layer.querySelector(".float.asking")) outlineOn(null);
+        layer().layer.querySelectorAll(".float").forEach((node) => node.remove());
         pinState.open = null;
         pinState.marks.forEach(placePinMark);
     };
@@ -2409,7 +2276,7 @@
         contentHeight() {
             return Math.ceil(document.documentElement.getBoundingClientRect().height);
         },
-        // Turns snip, pin, or direct-edit mode on or off.
+        // Turns snip or pin mode on or off.
         snip(mode, taken, accent) {
             const missed = snipMissed;
             snipMissed = null;
@@ -2424,41 +2291,13 @@
             const color = /^#[0-9a-f]{6}$/i.test(accent || "") ? accent : "#a277ff";
             overlay.layer.style.setProperty("--snip", color);
             const catcher = overlay.layer.querySelector(".snip");
-            catcher.style.cursor = resolved === "snip" ? snipCursor(color) : resolved === "edit" ? "cell" : "pointer";
+            catcher.style.cursor = resolved === "snip" ? snipCursor(color) : "pointer";
             overlay.layer.classList.remove("quiet");
             if (taken) flashTaken(taken);
             if (missed) return missed;
             return new Promise((resolve) => {
                 snipWaiter = resolve;
             });
-        },
-        // Restores all temporary direct DOM edits made in edit mode.
-        resetEdits() {
-            finishActiveEdit(false);
-            while (domEdits.length) {
-                const edit = domEdits.pop();
-                if (!edit.element || !edit.element.isConnected) continue;
-                if (edit.kind === "text") edit.element.textContent = edit.restoreText;
-                else if (edit.kind === "hide") edit.element.style.display = edit.restoreDisplay;
-            }
-            return {};
-        },
-        // Measures the page's natural content width to compute a fit-to-pane zoom factor.
-        fitZoom(currentZoom) {
-            const z = Number(currentZoom) > 0.05 ? Number(currentZoom) : 1.0;
-            const viewportWidth = Math.max(innerWidth * z, 1);
-            let contentWidth = Math.max(
-                document.documentElement ? document.documentElement.scrollWidth : 0,
-                document.body ? document.body.scrollWidth : 0,
-            );
-            const boards = document.querySelectorAll("[data-artboard], .artboard");
-            for (const board of boards) {
-                const r = board.getBoundingClientRect();
-                contentWidth = Math.max(contentWidth, r.right + scrollX);
-            }
-            if (contentWidth <= 1) return 1.0;
-            const scale = (viewportWidth - 16) / contentWidth;
-            return Math.max(0.25, Math.min(1.0, Math.round(scale * 100) / 100));
         },
         // The pins and queued draft pins placed on this page, drawn over it.
         pins(list, look, drafts) {

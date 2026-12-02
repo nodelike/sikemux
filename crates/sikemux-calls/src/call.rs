@@ -114,6 +114,8 @@ crate::calls! {
     "page" ReadPage (crate::harness::PageParams) -> crate::harness::PageHtml;
     "pageAsset" ReadPageAsset (crate::harness::PageAssetParams) -> crate::harness::PageAsset;
     "pages" ListPages (crate::harness::PagesParams) -> Vec<crate::harness::ListedPage>;
+    "pinPage" PinPage (crate::harness::PinPageParams) -> ();
+    // phone-compat: 0.2.0
     "keepPage" KeepPage (crate::harness::KeepPageParams) -> ();
     "sharePage" SharePage (crate::harness::SharePageParams) -> crate::harness::PageShare;
     "stopPageShare" StopPageShare (crate::harness::PageParams) -> ();

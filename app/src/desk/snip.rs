@@ -22,7 +22,7 @@ use crate::workbench::Workbench;
 /// take a box, as while it loads.
 const RETRY: Duration = Duration::from_secs(1);
 
-/// One desk's active review overlay mode (snip, pin, or direct edit), which ends when dropped.
+/// One desk's active review overlay mode (snip or pin), which ends when dropped.
 pub(crate) struct Snipper {
     mode: SnipMode,
     on: Arc<AtomicBool>,
@@ -47,10 +47,6 @@ impl Desks {
 
     pub(crate) fn pinning(&self, agent: &str) -> bool {
         self.snip_mode(agent) == Some(SnipMode::Pin)
-    }
-
-    pub(crate) fn editing(&self, agent: &str) -> bool {
-        self.snip_mode(agent) == Some(SnipMode::Edit)
     }
 
     pub(crate) fn stop_review_mode(&mut self, agent: &str, cx: &mut Context<Self>) {
@@ -144,9 +140,6 @@ async fn waiting(
             Some(Ok(Snipped::ElementPicked { tab_id, element })) => {
                 let _ = told.send(Heard::ElementPicked(agent.clone(), tab_id, element));
             }
-            Some(Ok(Snipped::DomEdited { tab_id, edit })) => {
-                let _ = told.send(Heard::DomEdited(agent.clone(), tab_id, edit));
-            }
             Some(Ok(Snipped::Ended)) => {
                 let _ = told.send(Heard::SnipEnded(agent));
                 return;
@@ -173,13 +166,6 @@ impl Workbench {
     pub(crate) fn toggle_pin_mode(&mut self, agent: &str, cx: &mut Context<Self>) {
         self.desks.update(cx, |desks, cx| {
             desks.toggle_review_mode(agent, SnipMode::Pin, cx)
-        });
-        self.parts.redraw_stage(cx);
-    }
-
-    pub(crate) fn toggle_edit_mode(&mut self, agent: &str, cx: &mut Context<Self>) {
-        self.desks.update(cx, |desks, cx| {
-            desks.toggle_review_mode(agent, SnipMode::Edit, cx)
         });
         self.parts.redraw_stage(cx);
     }
