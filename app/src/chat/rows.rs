@@ -1037,6 +1037,7 @@ pub(super) fn work(fold: &WorkFold, open: bool, looks: &Drawn, cx: &App) -> AnyE
         1 => t!("· 1 tool call").to_owned(),
         calls => t!("· {calls} tool calls", calls = calls),
     });
+    let aria = SharedString::from(calls.clone().unwrap_or_else(|| worked.clone()));
     let toggle = fold_toggle(
         &fold.id,
         open,
@@ -1048,7 +1049,9 @@ pub(super) fn work(fold: &WorkFold, open: bool, looks: &Drawn, cx: &App) -> AnyE
         .chain(calls.map(IntoElement::into_any_element))
         .collect(),
         looks,
-    );
+    )
+    .role(gpui::Role::Button)
+    .aria_label(aria);
     div()
         .mt(px(3.))
         .flex()

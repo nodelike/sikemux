@@ -4,6 +4,8 @@
 stage 1440 900
 window 1440 900
 prefer themeId aura-noir
+prefer paneImage null
+prefer starAsked true
 replies rooms.json
 project storefront shop
 core roomScoreRecord "{\"project\":\"$project\",\"topic\":\"#latency\",\"metric\":\"p95_ms\",\"value\":318,\"cmd\":\"pnpm bench:checkout\",\"exitCode\":0,\"output\":\"p95=318ms · 500 reqs (baseline)\",\"verified\":true}"
@@ -21,6 +23,8 @@ hold 6
 core roomScoreRecord "{\"project\":\"$project\",\"topic\":\"#latency\",\"metric\":\"p95_ms\",\"value\":142,\"cmd\":\"pnpm bench:checkout\",\"exitCode\":0,\"output\":\"p95=142ms · 500 reqs (pooled prepared statements)\",\"verified\":true}"
 front Kai
 settle 3
+click "· 3 tool calls"
+settle 2
 snap chat-room-rows
 click "#latency"
 settle 3

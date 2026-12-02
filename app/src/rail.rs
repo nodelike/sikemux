@@ -1609,6 +1609,7 @@ fn room_tree_row(
     let label = SharedString::from(topic.to_owned());
     div()
         .id(id)
+        .role(gpui::Role::Button)
         .aria_label(label)
         .relative()
         .h(px(23.))
