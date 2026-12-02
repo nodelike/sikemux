@@ -643,7 +643,12 @@ async fn dispatch(
     if let Some(answered) = super::hosts::record::tool_write(core, &request).await {
         return answered;
     }
-    match request.method.as_str() {
+    if let Some(agent_id) = request.agent_id.as_deref() {
+        check_egress_taint(core, agent_id, &request.method, &request.params)?;
+    }
+    let agent_for_taint = request.agent_id.clone();
+    let method_for_taint = request.method.clone();
+    let outcome = match request.method.as_str() {
         "process.read" => process_read(core, &request).await,
         "process.stop" => {
             let execution_id = core
@@ -766,7 +771,70 @@ async fn dispatch(
         "room.call" => super::rooms::tool(core, &request).await,
         "space.call" => super::space::tool(core, &request).await,
         _ => forward(core, request).await,
+    };
+    if outcome.is_ok() {
+        if let Some(agent_id) = agent_for_taint.as_deref() {
+            record_taint(core, agent_id, &method_for_taint);
+        }
     }
+    outcome
+}
+
+fn check_egress_taint(
+    core: &Core,
+    agent_id: &str,
+    method: &str,
+    params: &Value,
+) -> Result<(), String> {
+    match method {
+        "browser.navigate" => {
+            if let Some(url) = params.get("url").and_then(Value::as_str) {
+                if is_external_url(url) {
+                    core.space()
+                        .taint()
+                        .check_egress(agent_id, &format!("external URL `{url}`"))?;
+                }
+            }
+        }
+        "plugins.call" => {
+            let tool = params
+                .get("tool")
+                .or_else(|| params.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("remote plugin");
+            core.space()
+                .taint()
+                .check_egress(agent_id, &format!("external connector `{tool}`"))?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn record_taint(core: &Core, agent_id: &str, method: &str) {
+    match method {
+        "vault.list" | "vault.fill" | "vault.request" | "memory.list" => {
+            core.space().taint().mark_private(agent_id, method);
+        }
+        "browser.state" | "browser.find" | "browser.evaluate" | "browser.network"
+        | "browser.console" | "browser.screenshot" | "browser.drive" | "plugins.call" => {
+            core.space().taint().mark_untrusted(agent_id, method);
+        }
+        _ => {}
+    }
+}
+
+fn is_external_url(raw: &str) -> bool {
+    let Ok(url) = url::Url::parse(raw.trim()) else {
+        return false;
+    };
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    !matches!(
+        url.host_str(),
+        Some("localhost" | "127.0.0.1" | "::1" | "[::1]")
+    )
 }
 
 /// The agents a start or a message reached take the asks it names, and those of the caller's turn

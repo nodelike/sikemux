@@ -22,7 +22,6 @@ pub(crate) struct TaintState {
 }
 
 impl TaintState {
-    #[allow(dead_code)]
     pub(crate) fn is_lethal_trifecta(&self) -> bool {
         self.read_private && self.read_untrusted
     }
@@ -45,7 +44,6 @@ impl TaintRegistry {
         entry.updated_at = epoch_ms();
     }
 
-    #[allow(dead_code)]
     pub(crate) fn mark_untrusted(&self, agent_id: &str, source: &str) {
         if agent_id.is_empty() {
             return;
@@ -68,7 +66,6 @@ impl TaintRegistry {
             .unwrap_or_default()
     }
 
-    #[allow(dead_code)]
     pub(crate) fn clear(&self, agent_id: &str) {
         if agent_id.is_empty() {
             return;
@@ -76,7 +73,6 @@ impl TaintRegistry {
         self.sessions.locked().remove(agent_id);
     }
 
-    #[allow(dead_code)]
     pub(crate) fn check_egress(&self, agent_id: &str, target: &str) -> Result<(), String> {
         let state = self.state(agent_id);
         if state.is_lethal_trifecta() {

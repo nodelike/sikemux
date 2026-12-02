@@ -592,6 +592,20 @@ pub(crate) async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
                 agent_id: agent_id.clone(),
                 host_id,
             };
+            let is_team_room = {
+                let mut store = core.rooms().store.locked();
+                let state = store.project_mut(&project);
+                state
+                    .meta
+                    .topics
+                    .get(&topic)
+                    .is_some_and(|meta| matches!(meta.scope, RoomScope::Team { .. }))
+            };
+            if is_team_room {
+                core.space()
+                    .taint()
+                    .check_egress(&agent_id, &format!("team room #{topic}"))?;
+            }
             let (post, woken) = write_post(
                 core,
                 project,
@@ -615,12 +629,24 @@ pub(crate) async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
         "read" => {
             let topic = normalize_topic(request.params.get("topic").and_then(Value::as_str))?;
             let filter = filter_from_params(&request.params, Some(topic.clone()))?;
-            let core = core.clone();
+            let core_for_feed = core.clone();
+            let topic_for_taint = topic.clone();
             let feed = blocking(move || {
-                build_feed(&core, &project, Some(&topic), &filter).map_err(CoreError::from)
+                build_feed(&core_for_feed, &project, Some(&topic), &filter).map_err(CoreError::from)
             })
             .await
             .map_err(|error| error.to_string())?;
+            if let Some(agent_id) = request.agent_id.as_deref() {
+                if feed
+                    .posts
+                    .iter()
+                    .any(|post| !matches!(post.origin, RoomOrigin::Local))
+                {
+                    core.space()
+                        .taint()
+                        .mark_untrusted(agent_id, &format!("room:remote/{topic_for_taint}"));
+                }
+            }
             Ok(serde_json::to_value(feed).unwrap_or_default())
         }
         "search" => {
@@ -638,12 +664,24 @@ pub(crate) async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
                 .to_owned();
             let mut filter = filter_from_params(&request.params, topic.clone())?;
             filter.query = Some(query);
-            let core = core.clone();
+            let core_for_search = core.clone();
             let feed = blocking(move || {
-                build_feed(&core, &project, topic.as_deref(), &filter).map_err(CoreError::from)
+                build_feed(&core_for_search, &project, topic.as_deref(), &filter)
+                    .map_err(CoreError::from)
             })
             .await
             .map_err(|error| error.to_string())?;
+            if let Some(agent_id) = request.agent_id.as_deref() {
+                if feed
+                    .posts
+                    .iter()
+                    .any(|post| !matches!(post.origin, RoomOrigin::Local))
+                {
+                    core.space()
+                        .taint()
+                        .mark_untrusted(agent_id, "room:remote/search");
+                }
+            }
             Ok(serde_json::to_value(feed).unwrap_or_default())
         }
         "subscribe" => {
