@@ -4,8 +4,8 @@ use gpui_kit::base::Button as BaseButton;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, AnyElement, App, ClipboardItem, Context, Entity, FontWeight, Hsla, InteractiveElement,
-    IntoElement, ParentElement, SharedString, Styled,
+    div, px, AnyElement, App, ClipboardItem, Context, Div, Entity, FontWeight, Hsla,
+    InteractiveElement, IntoElement, ParentElement, SharedString, Styled,
 };
 use sikemux_calls::board::{BoardSettingsParams, Landing};
 use sikemux_calls::call;
@@ -34,6 +34,8 @@ use crate::ui::{self, select, Button, Clicks, Field, IconButton, Pick, Segmented
 use crate::workbench::Workbench;
 
 const EXAMPLE_PORT: u16 = 21040;
+const GUTTER_WIDTH: f32 = 168.;
+const GUTTER_GAP: f32 = 28.;
 
 const MEANS: [(Landed, &str); 3] = [
     (Landed::Committed, n!("Committed")),
@@ -266,6 +268,8 @@ pub(super) fn page(
         .map(|form| new_trigger::sheet(form, folder, this, cx));
 
     vec![div()
+        .w_full()
+        .min_w_0()
         .relative()
         .when(form.is_some(), |wrap| wrap.min_h(px(600.)))
         .flex()
@@ -290,6 +294,8 @@ fn gutter_group(
     let body = hairline_stack(rows, t.line_soft);
     if wide {
         div()
+            .w_full()
+            .min_w_0()
             .when(!first, |sec| {
                 sec.border_t(theme::border())
                     .border_color(t.border)
@@ -298,10 +304,10 @@ fn gutter_group(
             .pb(px(20.))
             .flex()
             .items_start()
-            .gap(px(24.))
+            .gap(px(GUTTER_GAP))
             .child(
                 div()
-                    .w(px(128.))
+                    .w(px(GUTTER_WIDTH))
                     .flex_none()
                     .pt(px(6.))
                     .flex()
@@ -310,12 +316,15 @@ fn gutter_group(
                     .gap(SPACE_1H)
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .flex()
                             .items_baseline()
                             .gap(SPACE_2)
-                            .child(ui::caps(title, cx))
+                            .child(ui::caps(title, cx).min_w_0().whitespace_normal())
                             .children(count.map(|c| {
                                 div()
+                                    .flex_none()
                                     .text_size(theme::ui_text(TEXT_2XS))
                                     .font_features(theme::tabular())
                                     .text_color(t.text_tertiary)
@@ -324,6 +333,8 @@ fn gutter_group(
                     )
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .text_size(theme::ui_text(TEXT_2XS_H))
                             .line_height(theme::ui_text(16.))
                             .text_color(t.text_tertiary)
@@ -336,11 +347,13 @@ fn gutter_group(
             .into_any_element()
     } else {
         div()
+            .w_full()
+            .min_w_0()
             .pb(px(22.))
             .flex()
             .flex_col()
             .child(section_head(title, count, None, action, cx))
-            .child(div().mx(px(-10.)).child(body))
+            .child(div().min_w_0().mx(px(-10.)).child(body))
             .into_any_element()
     }
 }
@@ -360,6 +373,8 @@ fn hairline_stack(rows: Vec<AnyElement>, line: Hsla) -> AnyElement {
         children.push(row);
     }
     div()
+        .w_full()
+        .min_w_0()
         .flex()
         .flex_col()
         .children(children)
@@ -374,10 +389,35 @@ fn setting_row(
     control: AnyElement,
     cx: &App,
 ) -> AnyElement {
+    layout_row(label, hint, keep_hint, narrow, false, control, cx)
+}
+
+fn value_row(
+    label: impl Into<SharedString>,
+    hint: Option<SharedString>,
+    narrow: bool,
+    control: AnyElement,
+    cx: &App,
+) -> AnyElement {
+    layout_row(label, hint, false, narrow, true, control, cx)
+}
+
+fn layout_row(
+    label: impl Into<SharedString>,
+    hint: Option<SharedString>,
+    keep_hint: bool,
+    narrow: bool,
+    shrink_control: bool,
+    control: AnyElement,
+    cx: &App,
+) -> AnyElement {
     let t = Tokens::get(cx);
     let label: SharedString = label.into();
     if narrow && keep_hint {
         div()
+            .w_full()
+            .min_w_0()
+            .overflow_hidden()
             .px(px(10.))
             .py(px(6.))
             .flex()
@@ -385,6 +425,8 @@ fn setting_row(
             .gap(SPACE_1)
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
                     .items_center()
                     .gap(SPACE_2H)
@@ -408,6 +450,7 @@ fn setting_row(
             )
             .children(hint.map(|h| {
                 div()
+                    .min_w_0()
                     .text_size(theme::ui_text(TEXT_2XS_H))
                     .line_height(theme::ui_text(15.))
                     .text_color(t.text_tertiary)
@@ -419,7 +462,10 @@ fn setting_row(
         let shown_hint = (!narrow).then_some(hint).flatten();
         let has_hint = shown_hint.is_some();
         div()
+            .w_full()
+            .min_w_0()
             .min_h(px(34.))
+            .overflow_hidden()
             .px(px(10.))
             .py(px(4.))
             .flex()
@@ -427,8 +473,13 @@ fn setting_row(
             .gap(SPACE_2H)
             .child(
                 div()
-                    .when(narrow, |el| el.flex_1().min_w_0().truncate())
-                    .when(!narrow, |el| el.flex_none())
+                    .when(shrink_control, |el| el.flex_none())
+                    .when(!shrink_control && !has_hint, |el| {
+                        el.flex_1().min_w_0().truncate()
+                    })
+                    .when(!shrink_control && has_hint, |el| {
+                        el.min_w_0().flex_shrink(1.).truncate()
+                    })
                     .text_size(theme::ui_text(TEXT_SM))
                     .text_color(t.text_primary)
                     .whitespace_nowrap()
@@ -443,10 +494,15 @@ fn setting_row(
                     .text_color(t.text_tertiary)
                     .child(h)
             }))
-            .when(!has_hint && !narrow, |row| row.child(div().flex_1()))
             .child(
                 div()
-                    .flex_none()
+                    .when(shrink_control && !has_hint, |el| {
+                        el.flex_1().min_w_0().justify_end()
+                    })
+                    .when(shrink_control && has_hint, |el| {
+                        el.min_w_0().flex_shrink(1.).justify_end()
+                    })
+                    .when(!shrink_control, |el| el.flex_none())
                     .flex()
                     .items_center()
                     .gap(SPACE_1H)
@@ -456,11 +512,14 @@ fn setting_row(
     }
 }
 
-fn value_pill(text: impl Into<SharedString>, mono: bool, cx: &App) -> AnyElement {
+fn value_pill(text: impl Into<SharedString>, mono: bool, cx: &App) -> Div {
     let t = Tokens::get(cx);
     div()
         .h(px(24.))
         .px(px(8.))
+        .min_w_0()
+        .max_w_full()
+        .overflow_hidden()
         .rounded(theme::radius_2())
         .bg(t.surface_hover.opacity(0.75))
         .flex()
@@ -471,9 +530,7 @@ fn value_pill(text: impl Into<SharedString>, mono: bool, cx: &App) -> AnyElement
         })
         .when(!mono, |el| el.text_size(theme::ui_text(TEXT_XS)))
         .text_color(t.text_secondary)
-        .whitespace_nowrap()
-        .child(text.into())
-        .into_any_element()
+        .child(div().min_w_0().truncate().child(text.into()))
 }
 
 fn match_row(query: &str, hay: &str) -> bool {
@@ -497,32 +554,34 @@ fn general_group(
         let copy_this = this.clone();
         let reveal_path = PathBuf::from(folder);
         let controls = div()
+            .min_w_0()
+            .max_w_full()
             .flex()
             .items_center()
+            .justify_end()
             .gap(SPACE_1)
+            .child(value_pill(short_path(folder), true, cx).max_w(px(240.)))
             .child(
-                div()
-                    .max_w(px(240.))
-                    .truncate()
-                    .child(value_pill(short_path(folder), true, cx)),
+                div().flex_none().child(
+                    IconButton::new("home-set-copy-path", Icon::Copy, t!("Copy path"))
+                        .small()
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()));
+                            copy_this.update(cx, |bench, cx| {
+                                bench.notify(toast::success(t!("Path copied")), cx)
+                            });
+                        }),
+                ),
             )
             .child(
-                IconButton::new("home-set-copy-path", Icon::Copy, t!("Copy path"))
-                    .small()
-                    .on_click(move |_, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()));
-                        copy_this.update(cx, |bench, cx| {
-                            bench.notify(toast::success(t!("Path copied")), cx)
-                        });
-                    }),
-            )
-            .child(
-                IconButton::new("home-set-reveal-path", Icon::Folder, t!("Reveal in Finder"))
-                    .small()
-                    .on_click(move |_, _, cx| cx.reveal_path(&reveal_path)),
+                div().flex_none().child(
+                    IconButton::new("home-set-reveal-path", Icon::Folder, t!("Reveal in Finder"))
+                        .small()
+                        .on_click(move |_, _, cx| cx.reveal_path(&reveal_path)),
+                ),
             )
             .into_any_element();
-        rows.push(setting_row(t!("Folder"), None, false, narrow, controls, cx));
+        rows.push(value_row(t!("Folder"), None, narrow, controls, cx));
     }
 
     if match_row(query, "space") {
@@ -801,21 +860,19 @@ fn work_landing_group(
             })
             .filter(|b| !b.is_empty());
         if let Some(branch) = branch.filter(|b| match_row(query, &format!("branch {b}"))) {
-            rows.push(setting_row(
+            rows.push(value_row(
                 t!("Branch"),
                 None,
-                false,
                 narrow,
-                value_pill(branch.to_owned(), true, cx),
+                value_pill(branch.to_owned(), true, cx).into_any_element(),
                 cx,
             ));
         }
 
         if match_row(query, "when a turn ends done checks pass") {
-            rows.push(setting_row(
+            rows.push(value_row(
                 t!("When a turn ends"),
                 None,
-                false,
                 narrow,
                 done_chip(lands, means.map(|m| m.means), cx),
                 cx,
@@ -970,23 +1027,21 @@ fn checkouts_setup_group(
                 } else {
                     summarize_hooks(created)
                 };
-                rows.push(setting_row(
+                rows.push(value_row(
                     t!("New checkouts"),
                     None,
-                    false,
                     narrow,
-                    value_pill(summary, !created.is_empty(), cx),
+                    value_pill(summary, !created.is_empty(), cx).into_any_element(),
                     cx,
                 ));
             }
 
             if !removed.is_empty() && match_row(query, "when removed checkout hooks") {
-                rows.push(setting_row(
+                rows.push(value_row(
                     t!("When removed"),
                     None,
-                    false,
                     narrow,
-                    value_pill(summarize_hooks(removed), true, cx),
+                    value_pill(summarize_hooks(removed), true, cx).into_any_element(),
                     cx,
                 ));
             }
@@ -1017,12 +1072,11 @@ fn checkouts_setup_group(
                         p = EXAMPLE_PORT,
                         end = EXAMPLE_PORT + 9
                     );
-                    rows.push(setting_row(
+                    rows.push(value_row(
                         t!("Ports"),
                         Some(hint.into()),
-                        false,
                         narrow,
-                        value_pill(summary, true, cx),
+                        value_pill(summary, true, cx).into_any_element(),
                         cx,
                     ));
                 }
@@ -1034,12 +1088,11 @@ fn checkouts_setup_group(
                             .map(|c| c.command.as_str())
                             .collect::<Vec<_>>()
                             .join(" · ");
-                        rows.push(setting_row(
+                        rows.push(value_row(
                             t!("Heavy commands"),
                             Some(t!("One at a time across checkouts").into()),
-                            false,
                             narrow,
-                            value_pill(summary, true, cx),
+                            value_pill(summary, true, cx).into_any_element(),
                             cx,
                         ));
                     }
@@ -1052,12 +1105,11 @@ fn checkouts_setup_group(
                         .map(|r| r.label.as_str())
                         .collect::<Vec<_>>()
                         .join(" · ");
-                    rows.push(setting_row(
+                    rows.push(value_row(
                         t!("One at a time"),
                         None,
-                        false,
                         narrow,
-                        value_pill(summary, false, cx),
+                        value_pill(summary, false, cx).into_any_element(),
                         cx,
                     ));
                 }
@@ -1147,26 +1199,34 @@ fn setup_status_row(
         });
 
     let control = div()
+        .min_w_0()
+        .max_w_full()
         .flex()
         .items_center()
+        .justify_end()
         .gap(SPACE_2)
         .child(
             div()
+                .min_w_0()
+                .truncate()
                 .text_size(theme::ui_text(TEXT_XS))
                 .text_color(status_color)
                 .child(status_text),
         )
-        .child(verify_btn)
-        .children(fix_btn)
+        .child(div().flex_none().child(verify_btn))
+        .children(fix_btn.map(|btn| div().flex_none().child(btn)))
         .into_any_element();
 
-    setting_row(t!("Setup"), None, false, narrow, control, cx)
+    value_row(t!("Setup"), None, narrow, control, cx)
 }
 
 fn failed_step_row(step: &SetupStep, cx: &App) -> AnyElement {
     let t = Tokens::get(cx);
     let log = step.log.clone();
     div()
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
         .px(px(10.))
         .py(SPACE_1H)
         .flex()
@@ -1189,9 +1249,11 @@ fn failed_step_row(step: &SetupStep, cx: &App) -> AnyElement {
                 ),
         )
         .children(log.map(|log| {
-            ui::sign_in::link("home-setup-open-log", t!("Open log"), cx)
-                .underline()
-                .clicks(move |_, _, cx| cx.open_with_system(&log))
+            div().flex_none().child(
+                ui::sign_in::link("home-setup-open-log", t!("Open log"), cx)
+                    .underline()
+                    .clicks(move |_, _, cx| cx.open_with_system(&log)),
+            )
         }))
         .into_any_element()
 }
@@ -1199,6 +1261,9 @@ fn failed_step_row(step: &SetupStep, cx: &App) -> AnyElement {
 fn config_error_row(error: &ConfigError, cx: &App) -> AnyElement {
     let t = Tokens::get(cx);
     div()
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
         .px(px(10.))
         .py(SPACE_1)
         .flex()
@@ -1207,6 +1272,10 @@ fn config_error_row(error: &ConfigError, cx: &App) -> AnyElement {
         .text_size(theme::ui_text(TEXT_XS))
         .child(
             div()
+                .max_w(px(220.))
+                .min_w_0()
+                .truncate()
+                .flex_none()
                 .font_family(theme::mono_font())
                 .text_color(t.text_secondary)
                 .child(error.path.clone()),
@@ -1358,9 +1427,10 @@ fn trigger_row(line: &RunsAlone, narrow: bool, this: &Entity<Workbench>, cx: &Ap
         .when(!narrow, |row| {
             row.child(
                 div()
+                    .max_w(px(220.))
+                    .truncate()
                     .text_size(theme::ui_text(TEXT_XS))
                     .text_color(t.text_tertiary)
-                    .whitespace_nowrap()
                     .child(when_label.clone()),
             )
         })
@@ -1505,17 +1575,21 @@ fn remove_footer(
 
     Some(if wide {
         div()
+            .w_full()
+            .min_w_0()
             .border_t(theme::border())
             .border_color(t.border)
             .py(px(10.))
             .flex()
             .items_start()
-            .gap(px(24.))
-            .child(div().w(px(128.)).flex_none())
+            .gap(px(GUTTER_GAP))
+            .child(div().w(px(GUTTER_WIDTH)).flex_none())
             .child(div().flex_1().min_w_0().mx(px(-10.)).child(row))
             .into_any_element()
     } else {
         div()
+            .w_full()
+            .min_w_0()
             .border_t(theme::border())
             .border_color(t.border)
             .pt(px(8.))
@@ -1641,6 +1715,9 @@ fn done_chip(lands: Lands, means: Option<Landed>, cx: &App) -> AnyElement {
     div()
         .h(px(24.))
         .px(SPACE_2)
+        .min_w_0()
+        .max_w_full()
+        .overflow_hidden()
         .rounded(theme::radius_2())
         .bg(t.surface_hover.opacity(0.75))
         .flex()
@@ -1648,8 +1725,8 @@ fn done_chip(lands: Lands, means: Option<Landed>, cx: &App) -> AnyElement {
         .gap(SPACE_1H)
         .text_size(theme::ui_text(TEXT_2XS_H))
         .text_color(t.text_secondary)
-        .child(div().size(px(6.)).rounded_full().bg(t.accent))
-        .child(words)
+        .child(div().size(px(6.)).flex_none().rounded_full().bg(t.accent))
+        .child(div().min_w_0().truncate().child(words))
         .into_any_element()
 }
 
