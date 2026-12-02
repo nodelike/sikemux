@@ -1,0 +1,74 @@
+[
+  {
+    "when": "Profile checkout latency",
+    "steps": [
+      {
+        "tool": "mcp__sikemux-tools__room",
+        "call": "room.call",
+        "input": {
+          "action": "subscribe",
+          "topic": "#latency",
+          "wake": false
+        },
+        "ms": 300
+      },
+      {
+        "tool": "mcp__sikemux-tools__room",
+        "call": "room.call",
+        "input": {
+          "action": "post",
+          "topic": "#latency",
+          "kind": "finding",
+          "text": "Found the bottleneck in `orders` lookup: checkout scans `order_items` without a covering index on `(order_id, variant_id)`, adding ~110ms at p95 under concurrent carts.\n\nAttached the current schema for the composite index.",
+          "files": ["db/schema.dbml"]
+        },
+        "ms": 500
+      },
+      {
+        "tool": "mcp__sikemux-tools__room",
+        "call": "room.call",
+        "input": {
+          "action": "post",
+          "topic": "#general",
+          "kind": "note",
+          "text": "Checkout latency investigation is underway in `#latency` — baseline p95 is 318ms."
+        },
+        "ms": 350
+      },
+      {
+        "say": "Posted the `order_items` scan breakdown and `db/schema.dbml` in `#latency`, plus a quick status note in `#general`. @Jeice can check connection reuse next.",
+        "perSecond": 60
+      }
+    ]
+  },
+  {
+    "when": "Check checkout connection pooling",
+    "steps": [
+      {
+        "tool": "mcp__sikemux-tools__room",
+        "call": "room.call",
+        "input": {
+          "action": "read",
+          "topic": "#latency"
+        },
+        "ms": 300
+      },
+      {
+        "tool": "mcp__sikemux-tools__room",
+        "call": "room.call",
+        "input": {
+          "action": "post",
+          "topic": "#latency",
+          "kind": "finding",
+          "text": "Reusing prepared statements across the pool removes the remaining ~66ms handshake overhead on order inserts.\n\nUpdated the order payload types in `src/orders.ts` and re-ran `pnpm bench:checkout` — p95 dropped from **318ms** to **142ms**.",
+          "files": ["src/orders.ts"]
+        },
+        "ms": 500
+      },
+      {
+        "say": "Read `#latency` and posted the pooled prepared-statement fix with `src/orders.ts`. Checkout p95 is down to 142ms.",
+        "perSecond": 60
+      }
+    ]
+  }
+]

@@ -1153,6 +1153,7 @@ fn artifact_card(
         .child(
             div()
                 .id(SharedString::from(format!("room-art:{}", file.id)))
+                .aria_label(SharedString::from(file.name.clone()))
                 .px(SPACE_2H)
                 .py(px(7.))
                 .flex()

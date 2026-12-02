@@ -1606,8 +1606,10 @@ fn room_tree_row(
     } else {
         t.text_tertiary.opacity(0.75)
     };
+    let label = SharedString::from(topic.to_owned());
     div()
         .id(id)
+        .aria_label(label)
         .relative()
         .h(px(23.))
         .pl(px(25.))
