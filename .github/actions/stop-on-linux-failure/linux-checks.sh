@@ -7,7 +7,8 @@ failed="${RUNNER_TEMP:?}/failed-linux-checks"
 
 state() {
   gh api "$jobs" --jq "[.jobs[] | select(.name | test(\"$checks\"))]
-    | if any(.conclusion == \"failure\") then (\"failed\", (.[] | select(.conclusion == \"failure\") | .name))
+    | map(. + {check_failed: (.conclusion == \"failure\" and any(.steps[]?; .conclusion == \"failure\" and (.name | test(\"^(Check |Run |Build )\"))))})
+    | if any(.check_failed) then (\"failed\", (.[] | select(.check_failed) | .name))
       elif all(.status == \"completed\") then \"passed\" else \"waiting\" end" ||
     echo waiting
 }
