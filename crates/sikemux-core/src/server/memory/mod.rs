@@ -52,6 +52,7 @@ mod record;
 mod removed;
 mod seed;
 pub(crate) mod space;
+pub(crate) mod spec;
 mod waiting;
 
 pub(crate) use anchor::check_stale;
@@ -163,6 +164,12 @@ struct Held {
     /// Retired personal entries kept as tombstones for cross-host sync (`sync_id -> retired_at`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     tombstones: BTreeMap<String, u64>,
+    /// Project decisions unified alongside Person Rules in this Kernel Spec store.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    decisions: Vec<sikemux_view::slice::Decision>,
+    /// Signed hash-chained Kernel Spec ledger covering both rules and decisions.
+    #[serde(default, skip_serializing_if = "spec::SpecLedger::is_empty")]
+    spec: spec::SpecLedger,
 }
 
 impl Held {
@@ -191,6 +198,8 @@ impl Held {
             was: BTreeSet::new(),
             renumbered: BTreeMap::new(),
             tombstones: BTreeMap::new(),
+            decisions: Vec::new(),
+            spec: spec::SpecLedger::default(),
         }
     }
 
@@ -235,6 +244,11 @@ impl Held {
                 .and_modify(|prev| *prev = (*prev).max(at))
                 .or_insert(at);
         }
+        if self.decisions.is_empty() && !from.decisions.is_empty() {
+            self.decisions = from.decisions;
+        }
+        self.spec.merge_from(from.spec);
+        self.spec.refresh_prefix_hash(&self.rules, &self.decisions);
     }
 }
 
@@ -614,14 +628,6 @@ pub(crate) fn revision(core: &Core) -> u64 {
     core.memory().revision()
 }
 
-/// Records a decision change from the board so cache-safe mid-session deltas and FTS5 indexes
-/// advance automatically.
-pub(crate) fn decision_changed(core: &Core, project: &str, line: String) {
-    let key = core.memory().state.locked().key_of(project);
-    core.memory().record_change(Some(key), line);
-    core.changed(What::Read(Topic::Playbook));
-}
-
 /// Returns `(current_rev, delta)` for `project` since `since_rev`, emitting only the lines that
 /// changed mid-session so the pinned system prompt stays byte-identical for prompt-cache hits.
 pub(crate) fn delta_since(core: &Core, project: &str, since_rev: u64) -> (u64, Option<String>) {
@@ -724,7 +730,7 @@ fn collect_index_docs(core: &Core, project: &str) -> Vec<index::IndexedDoc> {
             }
         }
     }
-    for decision in goal::standing(core, project) {
+    for decision in spec::standing_decisions(core, project) {
         docs.push(index::IndexedDoc {
             kind: index::EntryKind::Decision,
             id: decision.id,
@@ -919,6 +925,7 @@ fn add(core: &Core, project: &str, new: NewMemory, learned: Learned) -> Result<u
             } else {
                 (Vec::new(), None)
             };
+            let signer = spec::SpecSigner::from_learned(&learned, store);
             held.rules.push(MemoryRule {
                 id,
                 text,
@@ -935,6 +942,7 @@ fn add(core: &Core, project: &str, new: NewMemory, learned: Learned) -> Result<u
                 anchored_sha,
                 stale: None,
             });
+            spec::sign_rule(held, id, spec::SpecAction::Added, signer, &line_text);
             ("Rule", line_text, pinned)
         }
         NewMemory::Knowledge {
@@ -1060,6 +1068,7 @@ fn change(
     update: MemoryUpdateParams,
     by: Learned,
 ) -> Result<(), String> {
+    let by_is_agent = by.agent.is_some();
     let saying = usize::from(update.text.is_some())
         + usize::from(update.wrong.is_some())
         + usize::from(update.retire);
@@ -1454,6 +1463,23 @@ fn change(
         state.wanted.remove(&id);
     }
     if let Some(held) = state.held.get_mut(&key) {
+        if let Some(delta) = &delta_line {
+            if delta.starts_with("Rule #") {
+                let action = if update.retire {
+                    spec::SpecAction::Retired
+                } else {
+                    spec::SpecAction::Updated
+                };
+                let signer = if by_is_agent {
+                    spec::SpecSigner::Agent
+                } else if store == Store::Org {
+                    spec::SpecSigner::OrgAdmin
+                } else {
+                    spec::SpecSigner::LocalPerson
+                };
+                spec::sign_rule(held, id, action, signer, delta);
+            }
+        }
         waiting::recheck(held);
     }
     core.memory().save(&mut state, &key);

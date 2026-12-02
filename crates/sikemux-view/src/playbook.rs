@@ -19,6 +19,9 @@ pub struct Playbook {
     /// Project decisions (standing and overruled), newest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub decisions: Vec<crate::slice::Decision>,
+    /// Signed Kernel Spec ledger digest (`spec:<head>:<prefix>`) covering rules and decisions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec_digest: Option<String>,
 }
 
 /// A rule or knowledge Sikemux keeps, as the Playbook lists it.

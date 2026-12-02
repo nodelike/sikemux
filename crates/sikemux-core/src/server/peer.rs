@@ -295,7 +295,7 @@ fn shared_board(core: &Core, org: &str, project: &str) -> Option<SharedBoard> {
     let tasks = (board::task_rows(core, &folder).into_iter())
         .filter_map(|row| crossing(core, row))
         .collect();
-    let decisions = (board::goal::standing(core, &folder).into_iter())
+    let decisions = (super::memory::spec::standing_decisions(core, &folder).into_iter())
         .filter(|decision| !may_hold_secret(&decision.says()))
         .map(|decision| SharedDecision {
             id: decision.id,
