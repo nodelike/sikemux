@@ -209,7 +209,12 @@ async fn write_post(
         blocking(move || {
             let mut store = core_clone.rooms().store.locked();
             let ingested = store
-                .ingest_files(&project_clone, &base_dir, &files)
+                .ingest_files(
+                    &project_clone,
+                    &base_dir,
+                    &files,
+                    core_clone.space().blobs(),
+                )
                 .map_err(CoreError::from)?;
             let draft = RoomPost {
                 id: String::new(),
@@ -338,7 +343,12 @@ pub(crate) async fn call_artifact(
     blocking(move || {
         let mut store = core.rooms().store.locked();
         store
-            .read_artifact(&project, &params.artifact_id, params.include_bytes)
+            .read_artifact(
+                &project,
+                &params.artifact_id,
+                params.include_bytes,
+                core.space().blobs(),
+            )
             .map_err(CoreError::from)
     })
     .await
@@ -569,7 +579,7 @@ pub(crate) async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
             let data = blocking(move || {
                 let mut store = core.rooms().store.locked();
                 store
-                    .read_artifact(&project, &artifact_id, false)
+                    .read_artifact(&project, &artifact_id, false, core.space().blobs())
                     .map_err(CoreError::from)
             })
             .await

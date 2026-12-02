@@ -199,11 +199,11 @@ impl Store {
         project: &str,
         base_dir: &Path,
         paths: &[String],
+        blobs: &crate::server::space::blobs::BlobPool,
     ) -> Result<Vec<RoomArtifact>, String> {
         if paths.is_empty() {
             return Ok(Vec::new());
         }
-        let root = self.root.clone();
         let mut prepared = Vec::with_capacity(paths.len());
         for raw in paths {
             let trimmed = raw.trim();
@@ -229,62 +229,22 @@ impl Store {
                     MAX_ARTIFACT_BYTES
                 ));
             }
-            let bytes = fs::read(&resolved)
-                .map_err(|error| format!("could not read {}: {error}", resolved.display()))?;
-            if bytes.len() as u64 > MAX_ARTIFACT_BYTES {
-                return Err(format!(
-                    "{} exceeds {} bytes",
-                    resolved.display(),
-                    MAX_ARTIFACT_BYTES
-                ));
-            }
-            let sha256 = sha256_hex(&bytes);
-            let name = resolved
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("artifact")
-                .to_owned();
-            let mime = guess_mime(&name);
-            let stored_path = match &root {
-                Some(root) => {
-                    let artifacts_dir = project_dir(root, project).join("artifacts");
-                    fs::create_dir_all(&artifacts_dir)
-                        .map_err(|error| format!("could not create artifact store: {error}"))?;
-                    let target = artifacts_dir.join(&sha256);
-                    if !target.exists() {
-                        let tmp =
-                            artifacts_dir.join(format!(".{sha256}.{}.tmp", uuid::Uuid::new_v4()));
-                        fs::write(&tmp, &bytes)
-                            .map_err(|error| format!("could not store artifact: {error}"))?;
-                        if let Err(error) = fs::rename(&tmp, &target) {
-                            let _ = fs::remove_file(&tmp);
-                            if !target.exists() {
-                                return Err(format!("could not store artifact: {error}"));
-                            }
-                        }
-                    }
-                    target.to_string_lossy().into_owned()
-                }
-                None => format!("memory://rooms/{}/{sha256}", project_hash(project)),
-            };
+            let stored = blobs.put_file(&resolved)?;
             let artifact = RoomArtifact {
-                id: sha256.clone(),
-                name,
-                path: stored_path,
-                bytes: bytes.len() as u64,
-                mime,
-                sha256,
-                created_at: epoch_ms(),
+                id: stored.id,
+                name: stored.name,
+                path: stored.path,
+                bytes: stored.bytes,
+                mime: stored.mime,
+                sha256: stored.sha256,
+                created_at: stored.created_at,
             };
-            prepared.push((artifact, bytes));
+            prepared.push(artifact);
         }
 
         let state = self.project_mut(project);
         let mut out = Vec::with_capacity(prepared.len());
-        for (artifact, bytes) in prepared {
-            if root.is_none() {
-                state.memory_blobs.insert(artifact.id.clone(), bytes);
-            }
+        for artifact in prepared {
             state
                 .meta
                 .artifacts
@@ -424,6 +384,7 @@ impl Store {
         project: &str,
         artifact_id: &str,
         include_bytes: bool,
+        blobs: &crate::server::space::blobs::BlobPool,
     ) -> Result<RoomArtifactData, String> {
         let id = artifact_id.trim().to_ascii_lowercase();
         if !is_sha256_hex(&id) {
@@ -437,12 +398,12 @@ impl Store {
             .get(&id)
             .cloned()
             .ok_or_else(|| format!("no artifact {id} in this project"))?;
-        let raw = match &root {
-            Some(root) => {
-                let path = project_dir(root, project).join("artifacts").join(&id);
-                fs::read(&path).map_err(|error| format!("could not read artifact {id}: {error}"))?
-            }
-            None => state
+        let legacy_path = root
+            .as_ref()
+            .map(|root| project_dir(root, project).join("artifacts").join(&id));
+        let raw = match blobs.get_bytes(&id, legacy_path.as_deref()) {
+            Ok(bytes) => bytes,
+            Err(_) => state
                 .memory_blobs
                 .get(&id)
                 .cloned()
@@ -638,41 +599,11 @@ fn save_meta(dir: &Path, meta: &ProjectMeta) -> Result<(), String> {
     })
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    hex::encode(hasher.finalize())
-}
-
 fn is_sha256_hex(value: &str) -> bool {
     value.len() == 64
         && value
             .bytes()
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-fn guess_mime(name: &str) -> Option<String> {
-    let ext = Path::new(name)
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .map(str::to_ascii_lowercase)?;
-    let mime = match ext.as_str() {
-        "txt" | "log" => "text/plain",
-        "md" | "markdown" => "text/markdown",
-        "json" | "jsonl" => "application/json",
-        "yaml" | "yml" => "application/yaml",
-        "toml" => "application/toml",
-        "csv" => "text/csv",
-        "html" | "htm" => "text/html",
-        "svg" => "image/svg+xml",
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "webp" => "image/webp",
-        "pdf" => "application/pdf",
-        "rs" | "ts" | "tsx" | "js" | "mjs" | "py" | "sh" | "diff" | "patch" => "text/plain",
-        _ => return None,
-    };
-    Some(mime.to_owned())
 }
 
 pub(super) fn post_kind_label(kind: RoomPostKind) -> &'static str {

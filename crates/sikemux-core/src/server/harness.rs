@@ -764,6 +764,7 @@ async fn dispatch(
         "vault.request" => super::agent_vault::tool_request(core, &request).await,
         "vault.fill" => super::agent_vault::tool_fill(core, request).await,
         "room.call" => super::rooms::tool(core, &request).await,
+        "space.call" => super::space::tool(core, &request).await,
         _ => forward(core, request).await,
     }
 }
