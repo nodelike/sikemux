@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -35,6 +36,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.nodelike.sikemux.core.LimitSignal
 import com.nodelike.sikemux.core.LimitWindowDisplay
@@ -184,6 +186,8 @@ private fun LimitsFilterChip(
 @Composable
 internal fun LimitWindowRow(
     window: LimitWindowDisplay,
+    labelWidth: Dp,
+    reserveCountdown: Boolean,
     stale: Boolean,
     readAtMs: Long?,
     nowMs: Long,
@@ -204,17 +208,17 @@ internal fun LimitWindowRow(
         }
 
     Row(
-        horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s2h),
+        horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s2),
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp),
     ) {
         Text(
             text = window.label,
-            style = typography.ui(12.5f, FontWeight.Medium),
+            style = typography.ui(12f, FontWeight.Medium),
             color = palette.secondary,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.widthIn(min = 52.dp, max = 96.dp),
+            modifier = Modifier.width(labelWidth),
         )
         LimitTickRuler(
             fraction = window.fraction,
@@ -229,7 +233,7 @@ internal fun LimitWindowRow(
             maxLines = 1,
             modifier = Modifier.widthIn(min = 34.dp),
         )
-        if (countdown.isNotEmpty()) {
+        if (countdown.isNotEmpty() || reserveCountdown) {
             Text(
                 text = countdown,
                 style = typography.ui(11.5f).copy(fontFeatureSettings = "tnum"),

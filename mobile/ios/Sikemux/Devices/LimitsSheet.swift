@@ -207,6 +207,17 @@ struct LimitsSheet: View {
             return nil
         }()
 
+        let windowsByAccount = group.accounts.map { LimitsFormat.orderedWindows($0.account, now: now) }
+        let labelWidth: CGFloat = {
+            let maxLen = windowsByAccount.lazy.flatMap { $0 }.map(\.label.count).max() ?? 0
+            if maxLen > 11 { return 116 }
+            if maxLen > 6 { return 72 }
+            return 52
+        }()
+        let reserveCountdown = windowsByAccount.contains { windows in
+            windows.contains { $0.pastReset || !LimitsFormat.countdown(until: $0.resetsAt, now: now).isEmpty }
+        }
+
         HStack(spacing: 8) {
             AgentMark(provider: group.provider, size: 15)
                 .foregroundStyle(palette.secondary)
@@ -241,6 +252,9 @@ struct LimitsSheet: View {
                     index: index,
                     total: group.accounts.count,
                     showHeader: !single,
+                    windows: windowsByAccount[index],
+                    labelWidth: labelWidth,
+                    reserveCountdown: reserveCountdown,
                     now: now
                 )
             }
@@ -253,10 +267,12 @@ struct LimitsSheet: View {
         index: Int,
         total: Int,
         showHeader: Bool,
+        windows: [LimitWindowDisplay],
+        labelWidth: CGFloat,
+        reserveCountdown: Bool,
         now: Date
     ) -> some View {
         let account = item.account
-        let windows = LimitsFormat.orderedWindows(account, now: now)
         let stale = LimitsFormat.isStale(account, now: now)
         let rawTier = account.usage?.tier?.isEmpty == false ? account.usage?.tier : nil
         let rawPlan = account.usage?.plan?.isEmpty == false ? account.usage?.plan : nil
@@ -271,6 +287,8 @@ struct LimitsSheet: View {
         return VStack(alignment: .leading, spacing: 4) {
             if showHeader {
                 accountHeader(
+                    seed: LimitsFormat.marbleSeed(account),
+                    place: index,
                     displayName: displayName,
                     tier: tier,
                     isNext: account.next == true
@@ -285,7 +303,14 @@ struct LimitsSheet: View {
             } else if !windows.isEmpty {
                 VStack(spacing: 4) {
                     ForEach(windows) { window in
-                        windowRow(window: window, stale: stale, readAt: account.readAt, now: now)
+                        windowRow(
+                            window: window,
+                            labelWidth: labelWidth,
+                            reserveCountdown: reserveCountdown,
+                            stale: stale,
+                            readAt: account.readAt,
+                            now: now
+                        )
                     }
                 }
                 if stale, let readAt = account.readAt {
@@ -317,15 +342,15 @@ struct LimitsSheet: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func accountHeader(displayName: String, tier: String?, isNext: Bool) -> some View {
-        let initial = displayName.first.map { String($0).uppercased() } ?? "A"
-        return HStack(spacing: 8) {
-            Text(initial)
-                .font(Theme.ui(10, .semibold))
-                .foregroundStyle(palette.secondary)
-                .frame(width: 20, height: 20)
-                .background(Circle().fill(palette.active))
-                .overlay(Circle().strokeBorder(palette.border, lineWidth: 1))
+    private func accountHeader(
+        seed: String,
+        place: Int,
+        displayName: String,
+        tier: String?,
+        isNext: Bool
+    ) -> some View {
+        HStack(spacing: 8) {
+            MarbleAvatar(seed: seed, place: place, size: 20)
 
             Text(displayName)
                 .font(Theme.ui(13.5, .semibold))
@@ -362,7 +387,14 @@ struct LimitsSheet: View {
             .overlay(shape.strokeBorder(palette.border, lineWidth: 1))
     }
 
-    private func windowRow(window: LimitWindowDisplay, stale: Bool, readAt: Int?, now: Date) -> some View {
+    private func windowRow(
+        window: LimitWindowDisplay,
+        labelWidth: CGFloat,
+        reserveCountdown: Bool,
+        stale: Bool,
+        readAt: Int?,
+        now: Date
+    ) -> some View {
         let percentColor: Color =
             switch window.signal {
             case .danger: palette.danger
@@ -378,12 +410,12 @@ struct LimitsSheet: View {
                 LimitsFormat.countdown(until: window.resetsAt, now: now)
             }
 
-        return HStack(spacing: 10) {
+        return HStack(spacing: 8) {
             Text(window.label)
-                .font(Theme.ui(12.5, .medium))
+                .font(Theme.ui(12, .medium))
                 .foregroundStyle(palette.secondary)
                 .lineLimit(1)
-                .frame(minWidth: 52, maxWidth: 96, alignment: .leading)
+                .frame(width: labelWidth, alignment: .leading)
 
             LimitTickRuler(fraction: window.fraction, signal: window.signal)
                 .frame(maxWidth: .infinity)
@@ -395,7 +427,7 @@ struct LimitsSheet: View {
                 .lineLimit(1)
                 .frame(minWidth: 34, alignment: .trailing)
 
-            if !countdown.isEmpty {
+            if !countdown.isEmpty || reserveCountdown {
                 Text(countdown)
                     .font(Theme.ui(11.5))
                     .monospacedDigit()

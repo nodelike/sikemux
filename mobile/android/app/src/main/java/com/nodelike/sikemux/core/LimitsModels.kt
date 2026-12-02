@@ -190,7 +190,7 @@ fun orderedWindows(
 }
 
 private fun windowDisplayLabel(window: UsageWindow): String {
-    val scope = window.scope?.trim()?.takeIf(String::isNotEmpty)
+    val scope = window.scope?.trim()?.takeIf(String::isNotEmpty)?.replace(" and ", " & ")
     val unit =
         when (window.windowMinutes) {
             FIVE_HOUR_MINUTES -> "5h"
@@ -202,7 +202,7 @@ private fun windowDisplayLabel(window: UsageWindow): String {
         scope != null && unit != null -> "$scope · $unit"
         scope != null -> scope
         unit != null -> unit
-        window.label.isNotBlank() -> window.label.trim()
+        window.label.isNotBlank() -> window.label.trim().replace(" and ", " & ")
         else -> "Limit"
     }
 }
@@ -245,10 +245,48 @@ fun safeAccountName(
     index: Int,
     total: Int,
 ): String {
-    val trimmed = label.trim()
-    val looksLikeEmail = trimmed.contains("@") && trimmed.substringAfter("@").contains(".")
-    if (trimmed.isEmpty() || looksLikeEmail) {
+    val stripped = stripHarnessPrefix(label, provider)
+    val looksLikeEmail = stripped.contains("@") && stripped.substringAfter("@").contains(".")
+    if (stripped.isEmpty() || looksLikeEmail) {
         return if (total <= 1) harnessDisplayName(provider) else "Account ${index + 1}"
+    }
+    return stripped
+}
+
+fun accountMarbleSeed(account: AccountUsage): String {
+    val launcher = account.launcher.trim()
+    val colon = launcher.indexOf(':')
+    if (colon >= 0 && colon + 1 < launcher.length) {
+        val profileId = launcher.substring(colon + 1).trim()
+        if (profileId.isNotEmpty()) return profileId
+    }
+    return account.provider.trim().lowercase(Locale.US).ifEmpty { launcher }
+}
+
+private fun stripHarnessPrefix(
+    label: String,
+    provider: String,
+): String {
+    val trimmed = label.trim()
+    if (trimmed.isEmpty()) return ""
+    val prefixes =
+        listOf(harnessDisplayName(provider), provider.trim())
+            .filter(String::isNotEmpty)
+            .distinctBy { it.lowercase(Locale.US) }
+    for (prefix in prefixes) {
+        if (!trimmed.startsWith(prefix, ignoreCase = true)) continue
+        val rest = trimmed.substring(prefix.length)
+        if (rest.isEmpty()) return trimmed
+        val afterSpace = rest.trimStart()
+        val stripped =
+            when {
+                afterSpace.startsWith("·") || afterSpace.startsWith("•") || afterSpace.startsWith(":") ->
+                    afterSpace.drop(1).trimStart()
+                rest.startsWith(" - ") || rest.startsWith(" — ") || rest.startsWith(" – ") ->
+                    rest.drop(3).trimStart()
+                else -> null
+            }
+        if (stripped != null) return stripped
     }
     return trimmed
 }
@@ -330,7 +368,7 @@ fun groupLimitsForDisplay(
                     items.sortedWith(
                         compareByDescending<HostAccountUsage> { it.account.signedIn }
                             .thenByDescending { it.account.next == true }
-                            .thenBy { it.account.label.lowercase(Locale.US) },
+                            .thenBy { stripHarnessPrefix(it.account.label, provider).lowercase(Locale.US) },
                     ),
             )
         }

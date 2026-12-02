@@ -9,8 +9,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -21,19 +19,24 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.nodelike.sikemux.core.HarnessUsageGroup
 import com.nodelike.sikemux.core.HostAccountUsage
+import com.nodelike.sikemux.core.LimitWindowDisplay
 import com.nodelike.sikemux.core.LimitsState
 import com.nodelike.sikemux.core.ResetKind
+import com.nodelike.sikemux.core.accountMarbleSeed
 import com.nodelike.sikemux.core.formatAgeShort
+import com.nodelike.sikemux.core.formatResetCountdown
 import com.nodelike.sikemux.core.isUsageStale
 import com.nodelike.sikemux.core.orderedWindows
 import com.nodelike.sikemux.core.safeAccountName
 import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.InsetCard
 import com.nodelike.sikemux.design.InsetDivider
+import com.nodelike.sikemux.design.MarbleAvatar
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxRadius
 import com.nodelike.sikemux.design.SikemuxSpace
@@ -67,6 +70,26 @@ internal fun HarnessUsageBlock(
             null
         }
 
+    val windowsByAccount =
+        remember(group.accounts, nowMs) {
+            group.accounts.map { orderedWindows(it.account, nowMs) }
+        }
+    val labelWidth =
+        remember(windowsByAccount) {
+            val maxLen = windowsByAccount.asSequence().flatten().maxOfOrNull { it.label.length } ?: 0
+            when {
+                maxLen > 11 -> 116.dp
+                maxLen > 6 -> 72.dp
+                else -> 52.dp
+            }
+        }
+    val reserveCountdown =
+        remember(windowsByAccount, nowMs) {
+            windowsByAccount.any { windows ->
+                windows.any { it.pastReset || formatResetCountdown(it.resetsAtMs, nowMs).isNotEmpty() }
+            }
+        }
+
     HarnessSectionHeader(
         provider = group.provider,
         displayName = group.displayName,
@@ -86,6 +109,9 @@ internal fun HarnessUsageBlock(
                 index = index,
                 total = group.accounts.size,
                 showHeader = !singleAccount,
+                windows = windowsByAccount[index],
+                labelWidth = labelWidth,
+                reserveCountdown = reserveCountdown,
                 state = state,
                 nowMs = nowMs,
                 armedResetKey = armedResetKey,
@@ -169,6 +195,9 @@ private fun AccountUsageSection(
     index: Int,
     total: Int,
     showHeader: Boolean,
+    windows: List<LimitWindowDisplay>,
+    labelWidth: Dp,
+    reserveCountdown: Boolean,
     state: LimitsState,
     nowMs: Long,
     armedResetKey: String?,
@@ -178,7 +207,6 @@ private fun AccountUsageSection(
     val palette = SikemuxTheme.palette
     val typography = SikemuxTheme.typography
     val account = item.account
-    val windows = remember(account, nowMs) { orderedWindows(account, nowMs) }
     val stale = remember(account, nowMs) { isUsageStale(account, nowMs) }
     val tier =
         account.usage?.tier?.takeIf(String::isNotBlank)
@@ -192,6 +220,8 @@ private fun AccountUsageSection(
     ) {
         if (showHeader) {
             AccountHeaderRow(
+                seed = accountMarbleSeed(account),
+                place = index,
                 displayName = safeAccountName(account.label, provider, index, total),
                 tier = tier,
                 isNext = account.next == true,
@@ -210,6 +240,8 @@ private fun AccountUsageSection(
                     windows.forEach { window ->
                         LimitWindowRow(
                             window = window,
+                            labelWidth = labelWidth,
+                            reserveCountdown = reserveCountdown,
                             stale = stale,
                             readAtMs = account.readAt,
                             nowMs = nowMs,
@@ -264,35 +296,21 @@ private fun AccountUsageSection(
 
 @Composable
 private fun AccountHeaderRow(
+    seed: String,
+    place: Int,
     displayName: String,
     tier: String?,
     isNext: Boolean,
 ) {
     val palette = SikemuxTheme.palette
     val typography = SikemuxTheme.typography
-    val initial = displayName.firstOrNull()?.uppercaseChar()?.toString() ?: "A"
 
     Row(
         horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s2),
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier.fillMaxWidth().padding(bottom = SikemuxSpace.s2),
     ) {
-        Box(
-            contentAlignment = Alignment.Center,
-            modifier =
-                Modifier
-                    .size(20.dp)
-                    .clip(CircleShape)
-                    .background(palette.active)
-                    .border(1.dp, palette.border, CircleShape),
-        ) {
-            Text(
-                text = initial,
-                style = typography.ui(10f, FontWeight.SemiBold),
-                color = palette.secondary,
-                maxLines = 1,
-            )
-        }
+        MarbleAvatar(seed = seed, place = place, size = 20.dp)
         Text(
             text = displayName,
             style = typography.ui(13.5f, FontWeight.SemiBold),

@@ -101,7 +101,10 @@ enum LimitsFormat {
 
     private static func windowLabel(_ window: UsageWindow) -> String {
         let scope = window.scope?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanScope = (scope?.isEmpty == false) ? scope : nil
+        let cleanScope =
+            (scope?.isEmpty == false)
+            ? scope?.replacingOccurrences(of: " and ", with: " & ")
+            : nil
         let unit: String? =
             switch window.windowMinutes {
             case 300: "5h"
@@ -112,7 +115,9 @@ enum LimitsFormat {
         if let cleanScope, let unit { return "\(cleanScope) · \(unit)" }
         if let cleanScope { return cleanScope }
         if let unit { return unit }
-        let trimmed = window.label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = window.label
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: " and ", with: " & ")
         return trimmed.isEmpty ? "Limit" : trimmed
     }
 
@@ -139,13 +144,46 @@ enum LimitsFormat {
     }
 
     static func safeAccountName(_ label: String, provider: String, index: Int, total: Int) -> String {
-        let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let stripped = stripHarnessPrefix(label, provider: provider)
         let looksLikeEmail: Bool = {
-            guard let at = trimmed.firstIndex(of: "@") else { return false }
-            return trimmed[at...].contains(".")
+            guard let at = stripped.firstIndex(of: "@") else { return false }
+            return stripped[at...].contains(".")
         }()
-        if trimmed.isEmpty || looksLikeEmail {
+        if stripped.isEmpty || looksLikeEmail {
             return total <= 1 ? harnessDisplayName(provider) : "Account \(index + 1)"
+        }
+        return stripped
+    }
+
+    static func marbleSeed(_ account: AccountUsage) -> String {
+        let launcher = account.launcher.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let colon = launcher.firstIndex(of: ":") {
+            let profileId = launcher[launcher.index(after: colon)...]
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !profileId.isEmpty { return profileId }
+        }
+        let provider = account.provider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return provider.isEmpty ? launcher : provider
+    }
+
+    private static func stripHarnessPrefix(_ label: String, provider: String) -> String {
+        let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let candidates = [harnessDisplayName(provider), provider.trimmingCharacters(in: .whitespacesAndNewlines)]
+        var seen: Set<String> = []
+        for prefix in candidates where !prefix.isEmpty && seen.insert(prefix.lowercased()).inserted {
+            guard trimmed.count >= prefix.count else { continue }
+            let splitIndex = trimmed.index(trimmed.startIndex, offsetBy: prefix.count)
+            guard trimmed[..<splitIndex].caseInsensitiveCompare(prefix) == .orderedSame else { continue }
+            let rest = trimmed[splitIndex...]
+            if rest.isEmpty { return trimmed }
+            let afterSpace = rest.drop { $0.isWhitespace }
+            if let first = afterSpace.first, first == "·" || first == "•" || first == ":" {
+                return String(afterSpace.dropFirst().drop { $0.isWhitespace })
+            }
+            for sep in [" - ", " — ", " – "] where rest.hasPrefix(sep) {
+                return String(rest.dropFirst(sep.count).drop { $0.isWhitespace })
+            }
         }
         return trimmed
     }
@@ -234,7 +272,8 @@ enum LimitsFormat {
                     let aNext = a.account.next == true
                     let bNext = b.account.next == true
                     if aNext != bNext { return aNext }
-                    return a.account.label.lowercased() < b.account.label.lowercased()
+                    return stripHarnessPrefix(a.account.label, provider: provider).lowercased()
+                        < stripHarnessPrefix(b.account.label, provider: provider).lowercased()
                 }
                 return HarnessUsageGroup(
                     provider: provider,
