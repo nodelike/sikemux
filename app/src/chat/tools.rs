@@ -9,6 +9,7 @@ use std::time::Instant;
 
 use gpui::{Context, Render};
 use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
     div, px, relative, AnyElement, App, ClipboardItem, Div, ElementId, FontWeight, HighlightStyle,
     Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement, ScrollHandle, SharedString,
@@ -372,6 +373,7 @@ pub fn run(
         1 => t!("1 tool call").to_owned(),
         count => t!("{count} tool calls", count = count),
     };
+    let aria = SharedString::from(calls_said.clone());
     let label = match (&said, current.is_some()) {
         (Some(said), _) => div()
             .min_w_0()
@@ -398,6 +400,9 @@ pub fn run(
     let (reader, hover, ink) = (looks.reader.clone(), looks.hover, looks.ink);
     let sum = div()
         .id(SharedString::from(format!("run:{key}")))
+        .role(gpui::Role::Button)
+        .aria_label(aria)
+        .test_support()
         .h(px(22.))
         .ml(px(-6.))
         .px(SPACE_1H)

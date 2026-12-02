@@ -48,6 +48,16 @@
         "tool": "mcp__sikemux-tools__room",
         "call": "room.call",
         "input": {
+          "action": "subscribe",
+          "topic": "#latency",
+          "wake": false
+        },
+        "ms": 250
+      },
+      {
+        "tool": "mcp__sikemux-tools__room",
+        "call": "room.call",
+        "input": {
           "action": "read",
           "topic": "#latency"
         },
