@@ -17,7 +17,7 @@ use gpui_kit::{
 use sikemux_calls::hosts::Found as HostFound;
 use sikemux_calls::hosts::HostRow;
 use sikemux_calls::hosts::Reach as HostReach;
-use sikemux_view::device::AccountInfo;
+use sikemux_view::device::{AccountInfo, AccountOrg};
 use sikemux_view::host_stats::AlertLevel;
 use sikemux_view::layout::PaneKind;
 use sikemux_view::prefs::{Preferences, ProjectSort, TabRailPage, TabRailScope};
@@ -30,8 +30,8 @@ use crate::hosts::install_pane::{SetUp, Words};
 use crate::hosts::HostChoice;
 use crate::icons::Icon;
 use crate::theme::{
-    radius_1, radius_2, Tokens, SPACE_0, SPACE_1, SPACE_1H, SPACE_2, SPACE_2H, SPACE_4, TEXT_2XS,
-    TEXT_3XS, TEXT_SM, TEXT_XS, TEXT_XS_H,
+    radius_1, radius_2, radius_3, Tokens, SPACE_0, SPACE_1, SPACE_1H, SPACE_2, SPACE_2H, SPACE_4,
+    TEXT_2XS, TEXT_3XS, TEXT_SM, TEXT_XS, TEXT_XS_H,
 };
 use crate::ui::{Button, Group, IconButton, Row, Tone, Variant};
 use crate::workbench::{Strip, Workbench};
@@ -300,6 +300,7 @@ pub fn side_rail(bench: &Workbench, cx: &mut Context<Workbench>) -> impl IntoEle
                 ),
         )
         .children(crate::updates::rail_chip(bench, cx))
+        .children(add_account_bar(bench, cx))
         .child(account(bench, cx))
 }
 
@@ -1803,6 +1804,10 @@ fn account(bench: &Workbench, cx: &mut Context<Workbench>) -> impl IntoElement {
         ),
     ];
     let sign_out = act(|bench, _, _| bench.sign_out());
+    let add_account = act(|bench, _, cx| bench.start_add_account(cx));
+    let orgs: Vec<AccountOrg> = sikemux_corekit::accounts::shown_orgs(Some(account))
+        .cloned()
+        .collect();
     let menu_width = px(bench.rail_width(Rail::Side)) - SPACE_2H * 2. - px(2.);
     let menu = ui::menu_button(
         "account-menu",
@@ -1810,6 +1815,19 @@ fn account(bench: &Workbench, cx: &mut Context<Workbench>) -> impl IntoElement {
         row,
         move |mut popup, _, _| {
             popup = popup.min_w(menu_width).max_w(menu_width);
+            if !orgs.is_empty() {
+                let orgs = orgs.clone();
+                popup = popup.item(
+                    PopupMenuItem::element(move |_, cx| orgs_menu_block(&orgs, cx)).disabled(true),
+                );
+            }
+            let add_account = add_account.clone();
+            popup = popup
+                .item(
+                    add_account_item()
+                        .on_click(move |event, window, cx| add_account(event, window, cx)),
+                )
+                .separator();
             for (label, icon, trailing, act) in items.iter().cloned() {
                 popup = popup.item(
                     account_item(label, icon, trailing)
@@ -1826,6 +1844,196 @@ fn account(bench: &Workbench, cx: &mut Context<Workbench>) -> impl IntoElement {
     foot(&t)
         .child(div().flex_1().min_w_0().child(menu))
         .into_any_element()
+}
+
+fn orgs_menu_block(orgs: &[AccountOrg], cx: &App) -> Div {
+    let t = Tokens::get(cx);
+    let active = orgs.iter().filter(|org| org.active).count();
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(SPACE_1)
+        .pt(px(2.))
+        .pb(px(4.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .pb(px(2.))
+                .child(
+                    div()
+                        .text_size(crate::theme::ui_text(TEXT_3XS))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.text_tertiary)
+                        .child(t!("Orgs").to_uppercase()),
+                )
+                .when(active > 0, |header| {
+                    header.child(
+                        div()
+                            .text_size(crate::theme::ui_text(TEXT_3XS))
+                            .text_color(t.text_tertiary)
+                            .child(t!("{count} active", count = active)),
+                    )
+                }),
+        )
+        .children(orgs.iter().map(|org| {
+            let status = if org.active {
+                ui::dot(Tone::Ok, cx).into_any_element()
+            } else {
+                ui::plan_lapsed_mark(10., cx).into_any_element()
+            };
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(SPACE_2)
+                .py(px(3.))
+                .child(ui::org_mark(&org.name, &org.id, 18.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(crate::theme::ui_text(TEXT_SM))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.text_primary)
+                        .child(org.name.clone()),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(SPACE_1H)
+                        .child(status)
+                        .child(
+                            div()
+                                .text_size(crate::theme::ui_text(TEXT_2XS))
+                                .text_color(t.text_tertiary)
+                                .child(ui::org_role_name(org.role)),
+                        ),
+                )
+        }))
+}
+
+fn add_account_item() -> PopupMenuItem {
+    PopupMenuItem::element(|_, cx| {
+        let t = Tokens::get(cx);
+        div()
+            .id("add-account")
+            .aria_label(t!("Add an account"))
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(SPACE_2H)
+            .py(SPACE_1H)
+            .text_size(crate::theme::ui_text(TEXT_SM))
+            .text_color(t.text_primary)
+            .child(ui::icon(Icon::Plus, 15.).text_color(t.accent))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(t!("Add an account")),
+            )
+    })
+}
+
+fn add_account_bar(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement> {
+    let state = bench.adding_account.as_ref()?;
+    let t = Tokens::get(cx).clone();
+    let label = if state.busy {
+        t!("Starting sign-in…")
+    } else {
+        t!("Waiting for sign-in…")
+    };
+    let has_link = state.link.is_some();
+    let copied = state.copied;
+    let bar = div()
+        .id("rail-add-account-waiting")
+        .flex_none()
+        .mx(SPACE_2H)
+        .mb(SPACE_2)
+        .px(SPACE_2H)
+        .py(SPACE_2)
+        .rounded(radius_3())
+        .bg(t.surface_overlay)
+        .border(crate::theme::border())
+        .border_color(t.border_strong)
+        .shadow(t.shadow_float())
+        .flex()
+        .flex_col()
+        .gap(SPACE_1H)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(SPACE_2)
+                .child(ui::working(13., t.accent))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(crate::theme::ui_text(TEXT_XS))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.text_primary)
+                        .child(label),
+                ),
+        )
+        .child(
+            div()
+                .pl(px(21.))
+                .flex()
+                .items_center()
+                .gap(SPACE_2)
+                .when(has_link, |actions| {
+                    actions
+                        .child(
+                            div()
+                                .id("rail-add-account-copy")
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .text_size(crate::theme::ui_text(TEXT_2XS))
+                                .text_color(if copied { t.live } else { t.text_secondary })
+                                .hover(|style| {
+                                    style.text_color(if copied { t.live } else { t.text_primary })
+                                })
+                                .when(copied, |el| {
+                                    el.child(ui::icon(Icon::Check, 11.).text_color(t.live))
+                                })
+                                .child(if copied {
+                                    t!("Copied")
+                                } else {
+                                    t!("Copy link")
+                                })
+                                .clicks(
+                                    cx.listener(|bench, _, _, cx| bench.copy_add_account_link(cx)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(crate::theme::ui_text(TEXT_2XS))
+                                .text_color(t.text_tertiary)
+                                .child("·"),
+                        )
+                })
+                .child(
+                    div()
+                        .id("rail-add-account-cancel")
+                        .text_size(crate::theme::ui_text(TEXT_2XS))
+                        .text_color(t.text_tertiary)
+                        .hover(|style| style.text_color(t.text_primary))
+                        .child(t!("Cancel"))
+                        .clicks(cx.listener(|bench, _, _, cx| bench.cancel_add_account(cx))),
+                ),
+        );
+    Some(bar.into_any_element())
 }
 
 /// The rail's last band, under a line, that holds the account row.

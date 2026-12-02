@@ -30,7 +30,7 @@
   "app/src/memory.rs": 1,
   "app/src/mod_pane.rs": 2,
   "app/src/opening.rs": 1,
-  "app/src/pairing.rs": 1,
+  "app/src/pairing.rs": 3,
   "app/src/pickers/recent.rs": 1,
   "app/src/rail.rs": 2,
   "app/src/retry.rs": 1,

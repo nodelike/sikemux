@@ -8,12 +8,11 @@ use gpui_kit::{
     div, px, Anchor, AnyElement, App, ClipboardItem, Context, Entity, IntoElement, ParentElement,
     SharedString, Styled, Window,
 };
-use sikemux_calls::account::SeatFoldLink;
 use sikemux_calls::call;
 use sikemux_calls::hosts::{HostRow, Reach as HostReach};
 use sikemux_calls::params::NoParams;
 use sikemux_corekit::accounts;
-use sikemux_view::device::{AccountOrg, OrgRole};
+use sikemux_view::device::AccountOrg;
 use sikemux_view::host_stats::HostAbout;
 use sikemux_view::prefs::PreferenceChange;
 use sikemux_wire::accounts::protocol::RevokeReason;
@@ -73,8 +72,8 @@ pub(in crate::settings) const ENTRIES: &[Entry] = &[
     row(
         Account,
         "Orgs",
-        "Bring org from another account",
-        "bring org seat another account work fold move",
+        "Add an account",
+        "add account org seat another work fold link merge",
     ),
     section(Account, "Delete account", "delete account… remove web"),
 ];
@@ -86,18 +85,10 @@ const DOWNLOAD_URL: &str = "https://sikemux.com/download";
 #[derive(Default)]
 pub struct Fields {
     transfer: Transfer,
-    bring_org: BringOrg,
     sending_open: bool,
     adding_host: bool,
     /// When each linked host, by its key, was last reached, once the core answered.
     pub(super) seen: Option<HashMap<String, u64>>,
-}
-
-#[derive(Default)]
-struct BringOrg {
-    busy: bool,
-    link: Option<SeatFoldLink>,
-    said: Option<SharedString>,
 }
 
 /// Asks the core when each linked host was last reached.
@@ -623,14 +614,6 @@ fn between_hosts(
     rows::section(n!("Between hosts"), None, None, lit, body, cx)
 }
 
-fn role_name(role: OrgRole) -> &'static str {
-    match role {
-        OrgRole::Owner => t!("Owner"),
-        OrgRole::Admin => t!("Admin"),
-        OrgRole::User => t!("Member"),
-    }
-}
-
 fn plan_state(org: &AccountOrg, cx: &App) -> AnyElement {
     let t = Tokens::get(cx);
     let (mark, label, color) = match org.active {
@@ -676,197 +659,78 @@ fn open_web(
         })
 }
 
-fn desk_agent(bench: &Workbench, cx: &App) -> Option<String> {
-    bench.desks.read(cx).engine.as_ref()?;
-    bench
-        .agent()
-        .map(|agent| agent.id)
-        .or_else(|| bench.front_agent().map(|(_, _, agent)| agent))
-}
-
-fn open_fold_link(
-    bench: &mut Workbench,
-    url: &str,
-    profile_id: Option<&str>,
-    window: &mut Window,
-    cx: &mut Context<Workbench>,
-) {
-    if let Some(agent) = desk_agent(bench, cx) {
-        if bench.open_on_desk_in_profile(&agent, url, profile_id, cx) {
-            crate::settings::close(bench, window, cx);
-            bench.notify(
-                crate::toast::info(t!("Confirm link opened — valid for 10 minutes")),
-                cx,
-            );
-            return;
-        }
-    }
-    cx.open_url(url);
-    bench.notify(
-        crate::toast::info(t!(
-            "Confirm link opened in your browser — valid for 10 minutes"
-        )),
-        cx,
-    );
-}
-
-fn start_bring_org(this: &Entity<Workbench>, window: &mut Window, cx: &mut App) {
-    let asked = this.update(cx, |bench, cx| {
-        super::change_pages(bench, cx, |pages, _| {
-            pages.account.bring_org.busy = true;
-            pages.account.bring_org.said = None;
-        });
-        Target::here(&bench.asks).request_typed::<call::AccountBringSeat>(NoParams {})
-    });
-    let this = this.clone();
-    window
-        .spawn(cx, async move |cx| {
-            let result = asked.await;
-            let _ = cx.update(|window, cx| {
-                this.update(cx, |bench, cx| match result {
-                    Ok(link) => {
-                        let url = link.url.clone();
-                        let pick_space =
-                            desk_agent(bench, cx).is_some() && bench.browser_profiles().len() > 1;
-                        super::change_pages(bench, cx, |pages, _| {
-                            pages.account.bring_org.busy = false;
-                            pages.account.bring_org.link = Some(link);
-                            pages.account.bring_org.said = None;
-                        });
-                        if pick_space {
-                            bench.notify(
-                                crate::toast::info(t!(
-                                    "Confirm link ready — pick a browser space or copy it"
-                                )),
-                                cx,
-                            );
-                        } else {
-                            open_fold_link(bench, &url, None, window, cx);
-                        }
-                    }
-                    Err(error) => {
-                        super::change_pages(bench, cx, |pages, _| {
-                            pages.account.bring_org.busy = false;
-                            pages.account.bring_org.said = Some(error.clone().into());
-                        });
-                        bench.notify(crate::toast::error(error), cx);
-                    }
-                });
-            });
-        })
-        .detach();
-}
-
-fn bring_org_panel(
-    bench: &Workbench,
-    link: &SeatFoldLink,
-    this: &Entity<Workbench>,
-    cx: &App,
-) -> AnyElement {
-    let has_desk = desk_agent(bench, cx).is_some();
-    let profiles = if has_desk {
-        bench.browser_profiles()
-    } else {
-        Vec::new()
-    };
-    let copy_url = link.url.clone();
-    let copy_this = this.clone();
-    let ext_url = link.url.clone();
-    let ext_this = this.clone();
-    let buttons = div()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .gap(SPACE_2)
-        .children(profiles.into_iter().enumerate().map(|(idx, profile)| {
-            let url = link.url.clone();
-            let id = profile.id.clone();
-            let this = this.clone();
-            ui::Button::new(
-                ("account-bring-org-profile", idx),
-                t!("Open in {name}", name = profile.name),
-                ui::Variant::Outline,
-            )
-            .icon(Icon::Globe)
-            .on_click(move |_, window, cx| {
-                this.update(cx, |bench, cx| {
-                    open_fold_link(bench, &url, Some(&id), window, cx)
-                })
-            })
-        }))
-        .child(
-            ui::Button::new(
-                "account-bring-org-copy",
-                t!("Copy link"),
-                ui::Variant::Outline,
-            )
-            .icon(Icon::Copy)
-            .on_click(move |_, _, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(copy_url.clone()));
-                copy_this.update(cx, |bench, cx| {
-                    bench.notify(crate::toast::success(t!("Confirm link copied")), cx)
-                });
-            }),
-        )
-        .child(
-            ui::Button::new(
-                "account-bring-org-browser",
-                t!("External browser"),
-                ui::Variant::Ghost,
-            )
-            .trail(ui::icon(Icon::ExternalLink, 11.))
-            .on_click(move |_, _, cx| {
-                cx.open_url(&ext_url);
-                ext_this.update(cx, |bench, cx| {
-                    bench.notify(
-                        crate::toast::info(t!("Confirm link opened in your browser")),
-                        cx,
-                    )
-                });
-            }),
-        );
-    div()
-        .flex()
-        .flex_col()
-        .gap(SPACE_2)
-        .px(SPACE_4)
-        .pb(SPACE_4)
-        .child(buttons)
-        .child(
-            div()
-                .text_size(theme::ui_text(TEXT_XS))
-                .text_color(Tokens::get(cx).text_tertiary)
-                .child(t!(
-                    "Open this link in the browser space signed into your other account. Expires in 10 minutes."
-                )),
-        )
-        .into_any_element()
-}
-
 /// The orgs the account is in, each with its role and whether its plan runs.
 fn orgs_section(
     bench: &Workbench,
     orgs: &[AccountOrg],
-    fields: Option<&Fields>,
     lit: bool,
     this: &Entity<Workbench>,
     cx: &App,
 ) -> AnyElement {
-    let bring = fields.map(|fields| &fields.bring_org);
-    let busy = bring.is_some_and(|bring| bring.busy);
-    let has_link = bring.is_some_and(|bring| bring.link.is_some());
-    let start_this = this.clone();
-    let bring_button = ui::Button::new(
-        "account-bring-org",
-        match (busy, has_link) {
-            (true, _) => t!("Creating link…"),
-            (false, true) => t!("New link"),
-            (false, false) => t!("Bring org"),
-        },
-        ui::Variant::Outline,
-    )
-    .disabled(busy)
-    .on_click(move |_, window, cx| start_bring_org(&start_this, window, cx));
+    let t = Tokens::get(cx);
+    let add_control: AnyElement = match bench.adding_account.as_ref() {
+        Some(state) => {
+            let copy_this = this.clone();
+            let cancel_this = this.clone();
+            let status = if state.busy {
+                t!("Starting sign-in…")
+            } else {
+                t!("Waiting for sign-in…")
+            };
+            div()
+                .flex()
+                .items_center()
+                .gap(SPACE_2)
+                .child(ui::working(12., t.accent))
+                .child(
+                    div()
+                        .text_size(theme::ui_text(TEXT_2XS_H))
+                        .text_color(t.text_secondary)
+                        .child(status),
+                )
+                .when(state.link.is_some(), |row| {
+                    row.child(
+                        ui::Button::new(
+                            "account-add-copy",
+                            if state.copied {
+                                t!("Copied")
+                            } else {
+                                t!("Copy link")
+                            },
+                            ui::Variant::Outline,
+                        )
+                        .icon(if state.copied {
+                            Icon::Check
+                        } else {
+                            Icon::Copy
+                        })
+                        .on_click(move |_, _, cx| {
+                            copy_this.update(cx, |bench, cx| bench.copy_add_account_link(cx))
+                        }),
+                    )
+                })
+                .child(
+                    ui::Button::new("account-add-cancel", t!("Cancel"), ui::Variant::Ghost)
+                        .on_click(move |_, _, cx| {
+                            cancel_this.update(cx, |bench, cx| bench.cancel_add_account(cx))
+                        }),
+                )
+                .into_any_element()
+        }
+        None => {
+            let start_this = this.clone();
+            ui::Button::new(
+                "account-add-account",
+                t!("Add an account"),
+                ui::Variant::Outline,
+            )
+            .icon(Icon::Plus)
+            .on_click(move |_, _, cx| {
+                start_this.update(cx, |bench, cx| bench.start_add_account(cx))
+            })
+            .into_any_element()
+        }
+    };
     let body = div()
         .flex()
         .flex_col()
@@ -874,25 +738,19 @@ fn orgs_section(
             rows::row_with(
                 Some(ui::org_mark(&org.name, &org.id, 24.).into_any_element()),
                 org.name.clone(),
-                Some(role_name(org.role).into()),
+                Some(ui::org_role_name(org.role).into()),
                 plan_state(org, cx),
                 cx,
             )
         }))
         .child(rows::row(
-            t!("Bring org from another account"),
+            t!("Add an account"),
             Some(t!(
-                "Move an org seat held by another account into this one."
+                "Bring an org seat from another account into this session."
             )),
-            bring_button,
+            add_control,
             cx,
         ))
-        .when_some(bring.and_then(|bring| bring.link.as_ref()), |body, link| {
-            body.child(bring_org_panel(bench, link, this, cx))
-        })
-        .when_some(bring.and_then(|bring| bring.said.clone()), |body, said| {
-            body.child(rows::note(said, cx))
-        })
         .child(rows::row_keeping_control(
             None,
             t!("People, groups, billing and each org's policy are on app.sikemux.com"),
@@ -995,7 +853,7 @@ pub fn render(
     ];
     if signed_in {
         sections.push(between_hosts(bench, fields, lit("Between hosts"), this, cx));
-        sections.push(orgs_section(bench, &orgs, fields, lit("Orgs"), this, cx));
+        sections.push(orgs_section(bench, &orgs, lit("Orgs"), this, cx));
         sections.push(delete_section(lit("Delete account"), this, cx));
     }
     sections

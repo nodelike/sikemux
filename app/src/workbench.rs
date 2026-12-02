@@ -100,6 +100,7 @@ pub struct Workbench {
     pub(crate) picture: crate::picture::AccountPicture,
     /// From asking the core to sign in until the browser is done or gives up.
     pub signing_in: bool,
+    pub(crate) adding_account: Option<crate::pairing::AddAccount>,
     /// Where remote access stands, once the core has said.
     pub remote: Option<RemoteStatus>,
     pub accounts: crate::accounts::Accounts,
@@ -410,6 +411,7 @@ impl Workbench {
             shown: Default::default(),
             picture: crate::picture::AccountPicture::default(),
             signing_in: false,
+            adding_account: None,
             remote: None,
             accounts: Default::default(),
             badge: 0,

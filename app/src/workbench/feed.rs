@@ -415,6 +415,7 @@ impl Workbench {
             crate::notifications::kept_running(self, cx);
             self.note_place();
             self.watch_picture();
+            self.settle_add_account(cx);
         }
         // This host's view says which host is in front, so it can move what the front shows.
         if here || self.place() == place {

@@ -2843,21 +2843,11 @@ impl Workbench {
     /// Opens `url` in a new page on `agent`'s desk, bringing the agent and its desk to the
     /// front. Answers false when this window has no browser, so the caller can open it elsewhere.
     pub fn open_on_desk(&mut self, agent: &str, url: &str, cx: &mut Context<Self>) -> bool {
-        self.open_on_desk_in_profile(agent, url, None, cx)
-    }
-
-    pub fn open_on_desk_in_profile(
-        &mut self,
-        agent: &str,
-        url: &str,
-        profile_id: Option<&str>,
-        cx: &mut Context<Self>,
-    ) -> bool {
         if self.desks.read(cx).engine.is_none() {
             return false;
         }
         self.bring_pages_forward(agent, cx);
-        self.show_on_desk_in_profile(agent, url, profile_id, cx)
+        self.show_on_desk(agent, url, cx)
     }
 
     /// Brings the agent and its desk's pages to the front, with the page wanted in the keys.
@@ -3058,16 +3048,6 @@ impl Workbench {
 
     /// Opens `url` in a new page on `agent`'s desk, leaving the tab in front where it is.
     pub fn show_on_desk(&mut self, agent: &str, url: &str, cx: &mut Context<Self>) -> bool {
-        self.show_on_desk_in_profile(agent, url, None, cx)
-    }
-
-    pub fn show_on_desk_in_profile(
-        &mut self,
-        agent: &str,
-        url: &str,
-        profile_id: Option<&str>,
-        cx: &mut Context<Self>,
-    ) -> bool {
         let Some(engine) = self.desks.read(cx).engine.clone() else {
             return false;
         };
@@ -3076,17 +3056,7 @@ impl Workbench {
             desks.turn_to_pages(agent, cx);
         });
         self.ensure_desk_open(agent, cx);
-        let profile = profile_id
-            .and_then(|id| self.browser_profile_by_id(id))
-            .map(|profile| {
-                let inherited = self.inherited_profile_for_agent(agent);
-                crate::browser_profiles::tab_profile_for(
-                    &profile,
-                    profile.id != inherited.profile.id,
-                    None,
-                )
-            })
-            .unwrap_or_else(|| self.default_tab_profile_for_agent(agent));
+        let profile = self.default_tab_profile_for_agent(agent);
         let (agent, url) = (agent.to_owned(), url.to_owned());
         runtime().spawn(async move {
             if let Err(error) = engine

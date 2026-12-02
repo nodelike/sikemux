@@ -310,6 +310,14 @@ pub fn org_mark(name: &str, id: &str, size: f32) -> Div {
         .child(letter)
 }
 
+pub fn org_role_name(role: sikemux_view::device::OrgRole) -> &'static str {
+    match role {
+        sikemux_view::device::OrgRole::Owner => t!("Owner"),
+        sikemux_view::device::OrgRole::Admin => t!("Admin"),
+        sikemux_view::device::OrgRole::User => t!("Member"),
+    }
+}
+
 /// The mark of an org whose Team plan has lapsed.
 pub fn plan_lapsed_mark(size: f32, cx: &App) -> Svg {
     icon(Icon::Pause, size).text_color(Tokens::get(cx).warn)
