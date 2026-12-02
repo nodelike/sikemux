@@ -26,7 +26,7 @@ pub use allowance::refresh as refresh_allowance;
 pub use code::sign_in_by_code;
 pub use orgs::{policy as org_policy, refresh as refresh_orgs, OrgPolicy};
 pub use sikemux_calls::account::AccountPictureParams;
-pub use sikemux_calls::account::{SignInCode, SignInPage};
+pub use sikemux_calls::account::{SeatFoldLink, SignInCode, SignInPage};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -42,7 +42,8 @@ use sikemux_process::sync::Locked;
 use tokio::sync::{oneshot, watch};
 
 use crate::accounts::protocol::{
-    AccountProfile, Device, MacSignIn, MacSignInFinish, MacSignInState,
+    AccountProfile, Device, FoldIntent, FoldStart, FoldWhy, MacSignIn, MacSignInFinish,
+    MacSignInState,
 };
 use sikemux_view::device::{AccountInfo, AccountOrg};
 use sikemux_wire::protocol::HostRegistration;
@@ -431,6 +432,25 @@ pub async fn sign_out(core: &Arc<Core>, peer: &Peer) -> CoreResult<()> {
     forget(core).await?;
     show(core).await;
     Ok(())
+}
+
+pub async fn start_seat_fold(core: &Core) -> CoreResult<SeatFoldLink> {
+    let body = serde_json::to_value(FoldStart {
+        why: FoldWhy::Seat,
+        invite_token: None,
+    })?;
+    let intent: FoldIntent = as_host(core, Method::POST, "/v1/account/folds", Some(body)).await?;
+    let base = crate::accounts::app_base();
+    let url = format!(
+        "{}/folds/{}#{}",
+        base.trim_end_matches('/'),
+        intent.id,
+        intent.secret
+    );
+    Ok(SeatFoldLink {
+        url,
+        expires_at: intent.expires_at,
+    })
 }
 
 async fn finish(

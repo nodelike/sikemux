@@ -18,13 +18,21 @@ import { useCheer } from "./Field.tsx";
 import { Gate, GateActions, Loading } from "./Frame.tsx";
 import { brandMark, iconMark } from "./marks.ts";
 import { maskEmail } from "./maskEmail.ts";
-import { JOIN, RETURN_KEY, SIGNED_UP_FOR_KEY } from "./navigation.ts";
+import {
+  foldRoute,
+  JOIN,
+  RETURN_KEY,
+  SIGNED_UP_FOR_KEY,
+} from "./navigation.ts";
 import { RestoreAccount } from "./RestoreAccount.tsx";
 import { useReverified } from "./Reverify.tsx";
-import { Btn, Problem, Txt } from "./ui.tsx";
+import { Btn, Problem, Txt, useToast } from "./ui.tsx";
 
 const WAITING_KEY = "sikemux.fold";
 const SIGNED_IN_HERE_KEY = "sikemux.signedInHere";
+const LINK_MINUTES = 10;
+const LINK_WAITING_WORDS =
+  "Sign in with the account that holds the seat, to bring it to your own.";
 const settledKey = (userId: string) => `sikemux.oneAccount:${userId}`;
 
 /** A fold this tab started, waiting for the person's other account to confirm it. */
@@ -51,6 +59,39 @@ export function waitingFold(): Waiting | null {
 
 function dropWaiting() {
   sessionStorage.removeItem(WAITING_KEY);
+}
+
+export function captureFoldLink(): "captured" | "missing_secret" | null {
+  const id = foldRoute(location.pathname);
+  if (!id) return null;
+  const secret = location.hash.slice(1);
+  history.replaceState(null, "", "/");
+  if (!secret) return "missing_secret";
+  const waiting: Waiting = {
+    id,
+    secret,
+    expiresAt: new Date(Date.now() + LINK_MINUTES * 60_000).toISOString(),
+    why: "seat",
+    waitingWords: LINK_WAITING_WORDS,
+  };
+  sessionStorage.setItem(WAITING_KEY, JSON.stringify(waiting));
+  return "captured";
+}
+
+export function BrokenFoldLink({ onContinue }: { onContinue: () => void }) {
+  return (
+    <Gate
+      title="Nothing was brought over"
+      lede="This link is missing its security code. Start again from Sikemux Settings."
+      mark={iconMark("link")}
+      scene="sign"
+      tone="failed"
+    >
+      <GateActions>
+        <Btn onClick={onContinue}>Continue</Btn>
+      </GateActions>
+    </Gate>
+  );
 }
 
 function hintNow(): { hint?: FoldHint; inviteToken?: string } {
@@ -350,8 +391,10 @@ function ConfirmFold({
   const { user } = useUser();
   const { signOut } = useClerk();
   const cheer = useCheer();
+  const say = useToast();
   const [read, setRead] = useState<Read>({ state: "loading" });
   const [busy, setBusy] = useState(false);
+  const [copied, setCopied] = useState(false);
   const [problem, setProblem] = useState<string>();
   const { run, confirm } = useReverified(async () => {
     const token = await signedInToken(
@@ -393,11 +436,27 @@ function ConfirmFold({
 
   if (read.state === "loading") return <Loading />;
 
-  if (read.state === "failed")
+  const seatComing = waiting.why === "seat";
+
+  if (read.state === "failed") {
+    const copyLink = () => {
+      const url = `${location.origin}/folds/${encodeURIComponent(waiting.id)}#${waiting.secret}`;
+      void navigator.clipboard.writeText(url).then(
+        () => {
+          setCopied(true);
+          say("Link copied");
+        },
+        () => say("Couldn't copy the link"),
+      );
+    };
     return (
       <Gate
         title="Nothing was brought over"
-        lede={read.problem}
+        lede={
+          read.sameAccount && seatComing
+            ? "You're signed into the destination account here — switch to your work browser space or sign in with the account holding the seat."
+            : read.problem
+        }
         mark={read.sameAccount ? iconMark("mail") : iconMark("link")}
         scene="sign"
         tone="failed"
@@ -410,7 +469,15 @@ function ConfirmFold({
         <GateActions>
           {read.sameAccount ? (
             <>
-              <Btn onClick={() => void signOut({ redirectUrl: "/" })}>
+              {seatComing ? (
+                <Btn onClick={copyLink}>
+                  {copied ? "Link copied" : "Copy link"}
+                </Btn>
+              ) : null}
+              <Btn
+                quiet={seatComing}
+                onClick={() => void signOut({ redirectUrl: "/" })}
+              >
                 Sign in with another account
               </Btn>
               <Btn quiet onClick={onCancel}>
@@ -423,8 +490,7 @@ function ConfirmFold({
         </GateActions>
       </Gate>
     );
-
-  const seatComing = waiting.why === "seat";
+  }
 
   if (read.state === "done")
     return (

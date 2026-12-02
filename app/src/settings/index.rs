@@ -2,7 +2,6 @@
 
 use crate::i18n::tr;
 use gpui_kit::App;
-use sikemux_corekit::accounts;
 
 use super::pages;
 use crate::icons::Icon;
@@ -280,11 +279,11 @@ fn entries() -> impl Iterator<Item = &'static Entry> {
 }
 
 /// Whether `entry` is on this system, and its page draws it for this account and host now.
-fn here(entry: &Entry, has_orgs: bool, bench: &Workbench, cx: &App) -> bool {
+fn here(entry: &Entry, signed_in: bool, bench: &Workbench, cx: &App) -> bool {
     let mac_only = entry.sub.is_some_and(|sub| !sub.here())
         || MAC_ONLY_SECTIONS.contains(&(entry.page, entry.section))
         || MAC_ONLY_ROWS.contains(&(entry.page, entry.label));
-    (has_orgs || (entry.page, entry.label) != (Account, "Orgs"))
+    (signed_in || (entry.page, entry.section) != (Account, "Orgs"))
         && (cfg!(target_os = "macos") || !mac_only)
         && drawn_now(entry, bench, cx)
 }
@@ -316,8 +315,10 @@ pub fn search(query: &str, bench: &Workbench, cx: &App) -> Vec<Entry> {
     if words.is_empty() {
         return Vec::new();
     }
-    let account = bench.this_view().and_then(|view| view.account.as_deref());
-    let has_orgs = accounts::shown_orgs(account).next().is_some();
+    let signed_in = bench
+        .this_view()
+        .and_then(|view| view.account.as_deref())
+        .is_some();
     let shortcuts = keymap::shortcuts().iter().map(|shortcut| {
         let keys = keymap::hint_named(shortcut.id, cx).unwrap_or_default();
         let entry = Entry {
@@ -331,7 +332,7 @@ pub fn search(query: &str, bench: &Workbench, cx: &App) -> Vec<Entry> {
         (entry, format!("shortcut {keys}"))
     });
     let mut found: Vec<(usize, usize, Entry)> = entries()
-        .filter(|entry| here(entry, has_orgs, bench, cx))
+        .filter(|entry| here(entry, signed_in, bench, cx))
         .map(|entry| (*entry, String::new()))
         .chain(shortcuts)
         .enumerate()

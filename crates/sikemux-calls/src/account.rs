@@ -25,3 +25,10 @@ pub struct SignInCode {
     pub url: String,
     pub code: String,
 }
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SeatFoldLink {
+    pub url: String,
+    pub expires_at: String,
+}

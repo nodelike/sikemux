@@ -1376,8 +1376,8 @@
       "post": {
         "operationId": "startFold",
         "summary": "Start folding one of your accounts into another",
-        "security": [{ "session": [] }],
-        "description": "Only the phone's and the web app's sign-ins.",
+        "security": [{ "session": [] }, { "host": [] }],
+        "description": "The phone's or the web app's sign-in, or a request signed by a host on the account.",
         "requestBody": {
           "required": true,
           "content": {
@@ -1388,7 +1388,7 @@
         },
         "responses": {
           "201": {
-            "description": "The fold waits for the other account to confirm it within ten minutes. Why seat: this account stays and the other is folded into it; otherwise this account is folded.",
+            "description": "The fold waits for the other account to confirm it within ten minutes. Why seat: this account stays and the other is folded into it (a host may start this too); otherwise this account is folded.",
             "content": {
               "application/json": {
                 "schema": { "$ref": "#/components/schemas/FoldIntent" }
@@ -1396,7 +1396,7 @@
             }
           },
           "403": {
-            "description": "The sign-in was not verified again within the error's reverifyWithinMinutes.",
+            "description": "The sign-in was not verified again within the error's reverifyWithinMinutes, or a host asked for a fold other than seat.",
             "content": {
               "application/json": {
                 "schema": { "$ref": "#/components/schemas/ApiError" }

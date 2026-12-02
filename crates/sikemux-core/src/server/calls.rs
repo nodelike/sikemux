@@ -376,6 +376,7 @@ calls! { core, client, method, params;
     "accountSignInFinish" = AccountSignInFinish: Owner, until(signed) => super::account::sign_in_finished(&core).await?,
     "accountSignInCancel" = AccountSignInCancel: Owner => super::account::cancel_sign_in(&core),
     "accountSignOut" = AccountSignOut: Owner => super::account::sign_out(&core, &client.peer).await?,
+    "accountBringSeat" = AccountBringSeat: Owner => super::account::start_seat_fold(&core).await?,
     "sshHosts" = SshHosts: Watch, any_program => {
         let reading = core.clone();
         blocking(move || Ok(super::ssh::hosts(&reading))).await?

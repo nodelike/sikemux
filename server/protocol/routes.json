@@ -633,15 +633,15 @@
       "path": "/v1/account/folds",
       "operationId": "startFold",
       "summary": "Start folding one of your accounts into another",
-      "auth": "session",
+      "auth": "sessionOrHost",
       "request": "FoldStart",
       "responses": {
         "201": {
-          "description": "The fold waits for the other account to confirm it within ten minutes. Why seat: this account stays and the other is folded into it; otherwise this account is folded.",
+          "description": "The fold waits for the other account to confirm it within ten minutes. Why seat: this account stays and the other is folded into it (a host may start this too); otherwise this account is folded.",
           "body": "FoldIntent"
         },
         "403": {
-          "description": "The sign-in was not verified again within the error's reverifyWithinMinutes.",
+          "description": "The sign-in was not verified again within the error's reverifyWithinMinutes, or a host asked for a fold other than seat.",
           "body": "ApiError"
         },
         "409": {

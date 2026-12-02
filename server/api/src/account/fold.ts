@@ -37,8 +37,7 @@ const NEW_MINUTES = 30;
 
 const ROLE_RANK: Record<OrgRole, number> = { user: 0, admin: 1, owner: 2 };
 
-const NO_FOLD =
-  "That link no longer works in this browser: it expired, was used, or was started in another one.";
+const NO_FOLD = "That link no longer works: it expired or was already used.";
 
 const secretHash = (secret: string) =>
   createHash("sha256").update(secret).digest();
@@ -500,18 +499,16 @@ export function foldRoutes({
       );
   };
 
+  const recentSignIn = requireRecentSignIn();
+
   return new Hono<AuthEnv>()
     .use(
       "/fold/catch",
       requireIdentity(signInVerifier, db, { allowDeleted: true }),
     )
     .use("/fold/keep-new", requireIdentity(signInVerifier, db))
-    .use("/folds", requireIdentity(signInVerifier, db))
-    .use("/folds/*", requireIdentity(signInVerifier, db))
     .use("/fold/catch", perUser(limiter, "fold", 60))
     .use("/fold/keep-new", perUser(limiter, "fold", 60))
-    .use("/folds", perUser(limiter, "fold", 60))
-    .use("/folds/*", perUser(limiter, "fold", 60))
     .post("/fold/catch", async (c) => {
       const { userId } = c.get("identity");
       const { hint, inviteToken } = await readBody(c, "FoldCatchRequest");
@@ -590,126 +587,150 @@ export function foldRoutes({
       );
       return c.body(null, 204);
     })
-    .post("/folds", requireRecentSignIn(), async (c) => {
-      const key = requireProofKey();
-      const { userId, sessionId } = c.get("identity");
-      const { why, inviteToken } = await readBody(c, "FoldStart");
-      const secret = randomBytes(32).toString("base64url");
-      const base = {
-        secret_hash: secretHash(secret),
-        started_session: sessionId ?? null,
-        why,
-        expires_at: new Date(Date.now() + INTENT_MINUTES * 60_000),
-      };
-      let row;
-      if (why === "seat") {
-        await requireAdmitted(userId);
-        row = await db
-          .insertInto("account_folds")
-          .values({ ...base, into_user: userId, org_id: null })
-          .returning(["id", "expires_at"])
-          .executeTakeFirstOrThrow();
-      } else {
-        const held = await holdings(db, userId);
-        if (held.length) throw holdsTooMuch(held);
-        const signUp = await signUpOf(clerk, userId);
-        const found = await refusal(userId, signUp);
-        if ((why === "domain" || why === "address") && found?.why !== why)
-          throw conflict("This account's address is not verified for an org.");
-        const address = found
-          ? provableAddress(found)
-          : verifiedAddress(signUp);
-        const org = found
-          ? await refusalOrg(found)
-          : why === "invite"
-            ? await inviteOrg(db, inviteToken)
-            : null;
-        await sql`insert into users (id) values (${userId}) on conflict do nothing`.execute(
+    .post(
+      "/folds",
+      requireIdentity(signInVerifier, db, { accept: ["session", "host"] }),
+      perUser(limiter, "fold", 60),
+      async (c, next) => {
+        if (c.get("identity").via === "session") return recentSignIn(c, next);
+        await next();
+      },
+      async (c) => {
+        const key = requireProofKey();
+        const { userId, sessionId, via } = c.get("identity");
+        const { why, inviteToken } = await readBody(c, "FoldStart");
+        if (via === "host" && why !== "seat")
+          throw forbidden("A host can only start bringing an org seat.");
+        const secret = randomBytes(32).toString("base64url");
+        const base = {
+          secret_hash: secretHash(secret),
+          started_session: sessionId ?? null,
+          why,
+          expires_at: new Date(Date.now() + INTENT_MINUTES * 60_000),
+        };
+        let row;
+        if (why === "seat") {
+          await requireAdmitted(userId);
+          row = await db
+            .insertInto("account_folds")
+            .values({ ...base, into_user: userId, org_id: null })
+            .returning(["id", "expires_at"])
+            .executeTakeFirstOrThrow();
+        } else {
+          const held = await holdings(db, userId);
+          if (held.length) throw holdsTooMuch(held);
+          const signUp = await signUpOf(clerk, userId);
+          const found = await refusal(userId, signUp);
+          if ((why === "domain" || why === "address") && found?.why !== why)
+            throw conflict(
+              "This account's address is not verified for an org.",
+            );
+          const address = found
+            ? provableAddress(found)
+            : verifiedAddress(signUp);
+          const org = found
+            ? await refusalOrg(found)
+            : why === "invite"
+              ? await inviteOrg(db, inviteToken)
+              : null;
+          await sql`insert into users (id) values (${userId}) on conflict do nothing`.execute(
+            db,
+          );
+          row = await db
+            .insertInto("account_folds")
+            .values({
+              ...base,
+              from_user: userId,
+              org_id: org?.id ?? null,
+              address_hash: addressHash(key, address),
+              domain: domainOf(address) ?? "",
+            })
+            .returning(["id", "expires_at"])
+            .executeTakeFirstOrThrow();
+        }
+        c.get("log").info({ foldId: row.id, why }, "started a fold");
+        const body: FoldIntent = {
+          id: row.id,
+          secret,
+          expiresAt: row.expires_at.toISOString(),
+          waitingWords: waitingWords(why),
+        };
+        return c.json(body, 201);
+      },
+    )
+    .post(
+      "/folds/:foldId/preview",
+      requireIdentity(signInVerifier, db),
+      perUser(limiter, "fold", 60),
+      async (c) => {
+        const { userId } = c.get("identity");
+        const { secret } = await readBody(c, "FoldSecret");
+        const intent = await openIntent(
           db,
+          c.req.param("foldId"),
+          secret,
+          userId,
         );
-        row = await db
-          .insertInto("account_folds")
-          .values({
-            ...base,
-            from_user: userId,
-            org_id: org?.id ?? null,
-            address_hash: addressHash(key, address),
-            domain: domainOf(address) ?? "",
-          })
-          .returning(["id", "expires_at"])
-          .executeTakeFirstOrThrow();
-      }
-      c.get("log").info({ foldId: row.id, why }, "started a fold");
-      const body: FoldIntent = {
-        id: row.id,
-        secret,
-        expiresAt: row.expires_at.toISOString(),
-        waitingWords: waitingWords(why),
-      };
-      return c.json(body, 201);
-    })
-    .post("/folds/:foldId/preview", async (c) => {
-      const { userId } = c.get("identity");
-      const { secret } = await readBody(c, "FoldSecret");
-      const intent = await openIntent(
-        db,
-        c.req.param("foldId"),
-        secret,
-        userId,
-      );
-      const side = sideOf(intent, userId);
-      if (side.into !== intent.into_user || intent.from_user !== null)
-        await requireAdmitted(side.into);
-      const held = await holdings(db, side.from);
-      if (held.length) throw holdsTooMuch(held);
-      const address = await foldAddress(
-        side.from,
-        await signUpOf(clerk, side.from),
-      );
-      const kept = clerk ? await clerk.profile(side.into) : null;
-      const seats = await db
-        .selectFrom("org_users")
-        .innerJoin("orgs", "orgs.id", "org_users.org_id")
-        .select("orgs.name")
-        .where("org_users.user_id", "=", side.from)
-        .orderBy("orgs.name")
-        .execute();
-      const named = await orgName(db, intent.org_id);
-      const seatNames = seats.map((seat) => seat.name);
-      const body: FoldPreview = {
-        why: intent.why,
-        address,
-        keptName: kept?.name ?? null,
-        ...(kept?.email ? { keptAddress: kept.email } : {}),
-        orgName: named,
-        seats: seatNames,
-        ...previewWords({
+        const side = sideOf(intent, userId);
+        if (side.into !== intent.into_user || intent.from_user !== null)
+          await requireAdmitted(side.into);
+        const held = await holdings(db, side.from);
+        if (held.length) throw holdsTooMuch(held);
+        const address = await foldAddress(
+          side.from,
+          await signUpOf(clerk, side.from),
+        );
+        const kept = clerk ? await clerk.profile(side.into) : null;
+        const seats = await db
+          .selectFrom("org_users")
+          .innerJoin("orgs", "orgs.id", "org_users.org_id")
+          .select("orgs.name")
+          .where("org_users.user_id", "=", side.from)
+          .orderBy("orgs.name")
+          .execute();
+        const named = await orgName(db, intent.org_id);
+        const seatNames = seats.map((seat) => seat.name);
+        const body: FoldPreview = {
           why: intent.why,
-          kept: kept?.email ?? kept?.name ?? null,
+          address,
+          keptName: kept?.name ?? null,
+          ...(kept?.email ? { keptAddress: kept.email } : {}),
           orgName: named,
           seats: seatNames,
-        }),
-      };
-      return c.json(body);
-    })
-    .post("/folds/:foldId/confirm", requireRecentSignIn(), async (c) => {
-      const key = requireProofKey();
-      const { userId } = c.get("identity");
-      const { secret } = await readBody(c, "FoldSecret");
-      const side = await fold(db, {
-        foldId: c.req.param("foldId"),
-        secret,
-        caller: userId,
-        proofKey: key,
-        address: async (sides) => {
-          if (sides.into === userId) await requireAdmitted(userId);
-          return foldAddress(sides.from, await signUpOf(clerk, sides.from));
-        },
-      });
-      const log = c.get("log");
-      if (provider) await makeDueCalls(db, provider, log);
-      log.info({ folded: side.from }, "folded an account");
-      if (side.from) await deleteInClerk(db, clerk, log, side.from);
-      return c.body(null, 204);
-    });
+          ...previewWords({
+            why: intent.why,
+            kept: kept?.email ?? kept?.name ?? null,
+            orgName: named,
+            seats: seatNames,
+          }),
+        };
+        return c.json(body);
+      },
+    )
+    .post(
+      "/folds/:foldId/confirm",
+      requireIdentity(signInVerifier, db),
+      perUser(limiter, "fold", 60),
+      recentSignIn,
+      async (c) => {
+        const key = requireProofKey();
+        const { userId } = c.get("identity");
+        const { secret } = await readBody(c, "FoldSecret");
+        const side = await fold(db, {
+          foldId: c.req.param("foldId"),
+          secret,
+          caller: userId,
+          proofKey: key,
+          address: async (sides) => {
+            if (sides.into === userId) await requireAdmitted(userId);
+            return foldAddress(sides.from, await signUpOf(clerk, sides.from));
+          },
+        });
+        const log = c.get("log");
+        if (provider) await makeDueCalls(db, provider, log);
+        log.info({ folded: side.from }, "folded an account");
+        if (side.from) await deleteInClerk(db, clerk, log, side.from);
+        return c.body(null, 204);
+      },
+    );
 }

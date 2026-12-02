@@ -198,6 +198,7 @@ crate::calls! {
     "accountSignInFinish" AccountSignInFinish (crate::params::NoParams) -> sikemux_view::device::AccountInfo;
     "accountSignInCancel" AccountSignInCancel (crate::params::NoParams) -> ();
     "accountSignOut" AccountSignOut (crate::params::NoParams) -> ();
+    "accountBringSeat" AccountBringSeat (crate::params::NoParams) -> crate::account::SeatFoldLink;
     "sshHosts" SshHosts (crate::params::NoParams) -> Vec<crate::ssh::SshHost>;
     "cancelResume" CancelResume (crate::agent_accounts::ChatAccountsParams) -> ();
     "forgetAgentStatus" ForgetAgentStatus (crate::agent_accounts::Forget) -> ();

@@ -50,6 +50,11 @@ export function orgRoute(path: string): { id: string; page: OrgPage } | null {
   return id && page && page in ORG_PAGES ? { id, page: page as OrgPage } : null;
 }
 
+export function foldRoute(path: string): string | null {
+  const [, id] = /^\/folds\/([^/]+)\/?$/.exec(path) ?? [];
+  return id ?? null;
+}
+
 export const RETURN_KEY = "sikemux.returnTo";
 export const SIGNED_UP_FOR_KEY = "sikemux.signedUpFor";
 const SIGN_IN_PROBLEM_KEY = "sikemux.signInProblem";

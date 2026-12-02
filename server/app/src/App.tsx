@@ -11,7 +11,12 @@ import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { Account } from "./Account.tsx";
 import { Consent } from "./Consent.tsx";
 import { AccountDeleted, DELETE_INTRO } from "./DeleteAccount.tsx";
-import { FoldWaiting, useFoldGate } from "./Fold.tsx";
+import {
+  BrokenFoldLink,
+  captureFoldLink,
+  FoldWaiting,
+  useFoldGate,
+} from "./Fold.tsx";
 import { Field } from "./Field.tsx";
 import { Loading } from "./Frame.tsx";
 import { HostApproval } from "./HostApproval.tsx";
@@ -44,6 +49,8 @@ function deletesAtOf(search: string): string | undefined {
   return value && Number.isFinite(Date.parse(value)) ? value : undefined;
 }
 
+const INITIAL_FOLD_LINK = captureFoldLink();
+
 /** Clerk leaves a nonzero `__client_uat` cookie once signed in, so the first paint can guess the right screen. */
 const SIGNED_IN_BEFORE = /(?:^|;\s*)__client_uat(?:_\w+)?=[1-9]/.test(
   document.cookie,
@@ -53,6 +60,9 @@ export function App() {
   const { isLoaded, isSignedIn } = useAuth();
   const { signOut } = useClerk();
   const { path, go, follow } = usePath();
+  const [brokenFold, setBrokenFold] = useState(
+    INITIAL_FOLD_LINK === "missing_secret",
+  );
   const [deleted, setDeleted] = useState<{ deletesAt?: string } | null>(null);
   const signingOut = useRef(false);
   const signedIn = isLoaded ? isSignedIn : SIGNED_IN_BEFORE;
@@ -121,6 +131,8 @@ export function App() {
       <Toasts>
         {appReturning ? (
           <Loading />
+        ) : brokenFold ? (
+          <BrokenFoldLink onContinue={() => setBrokenFold(false)} />
         ) : showDeleted ? (
           <AccountDeleted
             deletesAt={deleted?.deletesAt ?? deletesAtOf(location.search)}
