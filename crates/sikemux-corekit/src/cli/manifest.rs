@@ -14,11 +14,11 @@ pub const GATEWAY_CALL: &str = "call";
 /// Top hot tools whose compact parameter signatures are inlined in gateway instructions so
 /// models avoid extra `guide` round-trips and schema-mismatch retries.
 pub const HOT_GATEWAY_TOOLS: &[&str] = &[
-    "agent_spawn",
-    "agent_send",
-    "agent_list",
     "git_commit",
-    "page_show",
+    "ask",
+    "decide",
+    "ui_open",
+    "workspace_inspect",
 ];
 
 static PARSED: LazyLock<Result<Value, String>> =
@@ -45,7 +45,7 @@ pub fn instructions_for(guide: &str, simulator: bool) -> String {
     );
     if simulator {
         instructions.push_str(
-            "\n- Mobile simulator: `sim` attaches a live device on your desk (never Simulator.app). Read with `sim state`, act with `sim tap`/`type`/`swipe`, and install with `sim install`/`launch` (never `expo run`, `react-native run-*`, or `flutter run`).",
+            "\n- Mobile simulator: `sim attach` attaches a device, live on your desk (never Simulator.app). Read with `sim state`, act with `sim tap`/`type`/`swipe`, and install with `sim install`/`launch` (never `expo run`, `react-native run-*`, or `flutter run`).",
         );
     }
     instructions

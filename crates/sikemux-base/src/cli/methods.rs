@@ -89,6 +89,7 @@ pub const HARNESS_METHODS: &[&str] = &[
     "git.commit",
     "skills.manage",
     "room.call",
+    "space.call",
     "app.console",
     "theme.read",
     "theme.set",

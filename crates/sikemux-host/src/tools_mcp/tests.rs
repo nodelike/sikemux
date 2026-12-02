@@ -107,7 +107,7 @@ fn every_served_tool_comes_from_the_manifest() {
     let manifest = Manifest::load();
     let served = manifest.declarations(&[], false);
     let names: Vec<&str> = served.iter().map(|tool| field(tool, "name")).collect();
-    for expected in ["browser_navigate", "workspace_inspect", "guide"] {
+    for expected in ["browser", "workspace_inspect", "space", "guide"] {
         assert!(names.contains(&expected), "{expected} is not served");
     }
     let mut unique = names.clone();
@@ -756,15 +756,9 @@ fn plugin_tools_are_listed_after_the_built_in_ones() {
         &|method: &str, params: &Value| app.relay(method, params.clone()),
     );
     let names: Vec<&str> = listed.iter().map(|tool| field(tool, "name")).collect();
-    assert_eq!(names.first(), Some(&"browser_navigate"));
+    assert_eq!(names.first(), Some(&"browser"));
     assert_eq!(names.last(), Some(&"signoz_trace"));
-    assert_eq!(
-        names
-            .iter()
-            .filter(|name| **name == "browser_click")
-            .count(),
-        1
-    );
+    assert_eq!(names.iter().filter(|name| **name == "browser").count(), 1);
     assert_eq!(app.received()["request"]["method"], json!("plugins.tools"));
 }
 
@@ -1770,8 +1764,8 @@ fn format_tool_schema_prints_nested_keys_length_caps_variants_and_family_actions
     assert!(decide.contains("max 1000 chars"), "{decide}");
 
     let memory = manifest
-        .tool_schema_text(&[], false, "memory_add")
-        .expect("memory_add schema");
+        .tool_schema_text(&[], false, "memory")
+        .expect("memory schema");
     assert!(
         memory.contains("about (string[], only with kind: \"knowledge\")"),
         "{memory}"
@@ -1786,8 +1780,8 @@ fn format_tool_schema_prints_nested_keys_length_caps_variants_and_family_actions
     );
 
     let vault_req = manifest
-        .tool_schema_text(&[], false, "vault_request")
-        .expect("vault_request schema");
+        .tool_schema_text(&[], false, "vault")
+        .expect("vault schema");
     assert!(vault_req.contains("fields (object[] {key*"), "{vault_req}");
     assert!(vault_req.contains("label (string"), "{vault_req}");
     assert!(vault_req.contains("sensitive (boolean)"), "{vault_req}");
@@ -1835,14 +1829,7 @@ fn format_tool_schema_prints_nested_keys_length_caps_variants_and_family_actions
         .filter(|decl| decl.pointer("/_meta/anthropic~1alwaysLoad") == Some(&json!(true)))
         .filter_map(|decl| decl.get("name").and_then(Value::as_str).map(str::to_owned))
         .collect();
-    for expected in [
-        "agent_send",
-        "git_commit",
-        "browser_drive",
-        "process_start",
-        "trigger_add",
-        "agent_read",
-    ] {
+    for expected in ["agent", "git_commit", "browser", "process", "trigger"] {
         assert!(
             always_loaded.iter().any(|name| name == expected),
             "{expected} should have alwaysLoad: true; got {always_loaded:?}"
@@ -1858,14 +1845,10 @@ fn gateway_instructions_inline_compact_signatures_for_top_5_hot_tools_within_bud
     assert_eq!(gw, corekit_gw);
 
     for (name, required) in [
-        (
-            "agent_spawn",
-            &["title*", "prompt*", "checkout?(own|shared)"][..],
-        ),
-        ("agent_send", &["to*", "text*"][..]),
-        ("agent_list", &["allProjects?", "full?", "models?"][..]),
         ("git_commit", &["message?", "land?", "push?"][..]),
-        ("page_show", &["path?", "title?", "id?"][..]),
+        ("ask", &["question?", "choices?"][..]),
+        ("decide", &["text?", "why?"][..]),
+        ("ui_open", &["kind*", "path?"][..]),
     ] {
         let line = gw
             .lines()
@@ -1882,7 +1865,7 @@ fn gateway_instructions_inline_compact_signatures_for_top_5_hot_tools_within_bud
     // Non-hot tools must stay compact without inline signatures.
     let cold_line = gw
         .lines()
-        .find(|line| line.starts_with("- browser_navigate:"))
+        .find(|line| line.starts_with("- who_wrote:"))
         .expect("non-hot tool line without inline signature");
     assert!(!cold_line.contains('{'), "{cold_line}");
 

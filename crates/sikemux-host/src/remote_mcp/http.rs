@@ -33,6 +33,15 @@ pub fn validate_endpoint_url(raw: &str) -> Result<Url, String> {
     if trimmed.is_empty() {
         return Err("MCP server URL is required".into());
     }
+    if trimmed.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                ';' | '|' | '`' | '$' | '<' | '>' | '"' | '\'' | '\\' | '\0'
+            )
+    }) {
+        return Err("URL contains forbidden control or shell characters".into());
+    }
     let url = Url::parse(trimmed).map_err(|error| format!("invalid URL `{trimmed}`: {error}"))?;
     if !url.username().is_empty() || url.password().is_some() {
         return Err("URL must not embed credentials".into());

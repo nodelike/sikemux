@@ -9,8 +9,48 @@
   },
   "families": [
     {
+      "name": "browser",
+      "description": "Browser."
+    },
+    {
       "name": "sim",
       "description": "The simulator or Android device you attach, live on your desk."
+    },
+    {
+      "name": "process",
+      "description": "Processes."
+    },
+    {
+      "name": "agent",
+      "description": "Agents."
+    },
+    {
+      "name": "page",
+      "description": "Pages."
+    },
+    {
+      "name": "task",
+      "description": "Tasks."
+    },
+    {
+      "name": "memory",
+      "description": "Memory."
+    },
+    {
+      "name": "trigger",
+      "description": "Triggers."
+    },
+    {
+      "name": "vault",
+      "description": "Vault."
+    },
+    {
+      "name": "mod",
+      "description": "Mods."
+    },
+    {
+      "name": "theme",
+      "description": "Themes."
     }
   ],
   "tools": [
@@ -139,7 +179,7 @@
       "name": "browser_find",
       "row": {"verb": "find", "kind": "search", "icon": "search", "target": ["“{query}”"], "detail": ["{role}"]},
       "method": "browser.find",
-      "description": "Find elements by visible text or accessible name.",
+      "description": "Find elements by text or name.",
       "properties": {
         "tabId": {
           "type": "string",
@@ -223,7 +263,7 @@
       "name": "browser_type",
       "row": {"verb": "type", "kind": "edit", "icon": "text", "target": ["into {field}", "into {selector}", "into element {index}", "into the focused field"]},
       "method": "browser.type",
-      "description": "Type into a field or pick a <select> option.",
+      "description": "Type into a field or pick an option.",
       "properties": {
         "tabId": {
           "type": "string",
@@ -724,7 +764,7 @@
       "name": "browser_wait",
       "row": {"verb": "wait", "kind": "think", "icon": "hourglass", "target": ["for “{text}”", "for “{textGone}” to go", "for {selector}", "for {selectorGone} to go", "for {url}", "for {urlGone} to go", "for {stable} to settle", "{ms}"]},
       "method": "browser.wait",
-      "description": "Wait for text, a selector, a URL or quiet network.",
+      "description": "Wait for text, selector, URL, or idle network.",
       "properties": {
         "tabId": {
           "type": "string",
@@ -1311,7 +1351,7 @@
       "name": "workspace_inspect",
       "row": {"verb": "inspect", "kind": "read", "icon": "server", "target": ["the workspace"]},
       "method": "workspace.inspect",
-      "description": "The open project: processes, runs and ports.",
+      "description": "Open project processes, runs, and ports.",
       "properties": {},
       "required": []
     },
@@ -1320,7 +1360,7 @@
       "offered": "setup",
       "row": {"verb": "check", "kind": "execute", "icon": "check", "target": ["the setup on fresh checkouts"]},
       "method": "setup.check",
-      "description": "Prove sikemux.json setup on two fresh checkouts.",
+      "description": "Verify sikemux.json on fresh checkouts.",
       "properties": {},
       "required": []
     },
@@ -1396,7 +1436,7 @@
       "name": "process_read",
       "row": {"verb": "tail", "kind": "read", "icon": "log-lines", "target": ["{processId}", "{executionId}"], "detail": ["“{search}”", "last {tail} lines"]},
       "method": "process.read",
-      "description": "Read process output by cursor, tail or search.",
+      "description": "Read output by cursor, tail, or search.",
       "properties": {
         "executionId": {
           "description": "A run; else processId's latest",
@@ -1511,7 +1551,7 @@
       "name": "mod_read",
       "row": {"verb": "read", "kind": "read", "icon": "dashboard", "target": ["{mod}/{collection}/{id}", "{mod}/{collection}", "{mod}"]},
       "method": "mod.read",
-      "description": "Read a mod's collections, or their documents.",
+      "description": "Read mod collections or documents.",
       "properties": {
         "mod": {
           "type": "string"
@@ -1677,7 +1717,7 @@
       "name": "events_wait",
       "row": {"verb": "wait", "kind": "think", "icon": "hourglass", "target": ["for {executionId}", "for {file}", "for pid {pid}", "for process or page events"], "detail": ["until {until}"]},
       "method": "events.wait",
-      "description": "Wait for process or UI events, a file or a pid.",
+      "description": "Wait for process, UI, file, or pid events.",
       "properties": {
         "cursor": {
           "description": "Event cursor from the last wait; else from now",
@@ -1893,7 +1933,7 @@
       "name": "who_wrote",
       "row": {"verb": "who wrote", "kind": "search", "icon": "user", "target": ["{target}"]},
       "method": "agent.wrote",
-      "description": "Who broke CI, a test or a commit; how to reach them.",
+      "description": "Who broke CI, a test, or a commit.",
       "properties": {
         "target": {
           "description": "Commit, path[:line], test, CI URL/id, or ci",
@@ -2128,7 +2168,7 @@
       "name": "sign_in",
       "row": {"verb": "sign in", "kind": "think", "icon": "user", "target": ["{connectors}", "{harnesses}"]},
       "method": "plugins.signin",
-      "description": "Show sign-in card for connectors or harnesses.",
+      "description": "Sign-in card for connectors or harnesses.",
       "properties": {
         "connectors": {
           "type": "array",
@@ -2818,6 +2858,84 @@
         },
         "artifact_id": {
           "type": "string"
+        }
+      },
+      "required": ["action"]
+    },
+    {
+      "name": "space",
+      "row": {"verb": "space", "kind": "edit", "icon": "board", "target": ["{action} {collection}", "{action} {resource}", "{action}"]},
+      "method": "space.call",
+      "description": "Shared Space.",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": ["read", "list", "write", "delete", "blob_put", "blob_get", "lease_acquire", "lease_renew", "lease_release", "lint"]
+        },
+        "scope": {
+          "type": "string",
+          "enum": ["personal", "project", "org"]
+        },
+        "orgId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "projectScoped": {
+          "type": "boolean"
+        },
+        "collection": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "value": {},
+        "patch": {
+          "type": "boolean"
+        },
+        "leaseToken": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "after": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 500
+        },
+        "path": {
+          "type": "string",
+          "maxLength": 1024
+        },
+        "content": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "inline": {
+          "type": "boolean"
+        },
+        "resource": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "ttlMs": {
+          "type": "integer",
+          "minimum": 1000
+        },
+        "fencingToken": {
+          "type": "integer",
+          "minimum": 1
         }
       },
       "required": ["action"]
