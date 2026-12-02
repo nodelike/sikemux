@@ -73,7 +73,7 @@ pub struct AsideRoom {
 }
 
 /// Where the chat runs, docked on its composer: the host, the project and its branch or
-/// worktree on the left, the account on the right.
+/// worktree on the left, active triggers and the account on the right.
 pub struct Strip {
     /// The account host the chat runs on, or none for this one.
     pub host: Option<SharedString>,
@@ -89,7 +89,7 @@ pub struct Strip {
     pub worktree: Option<AnyElement>,
     /// A worktree agent's pull request, beside the worktree.
     pub pull: Option<AnyElement>,
-    /// What the project listens for, last on the left.
+    /// Active triggers and project automations, right-aligned quiet telemetry.
     pub listening: Option<AnyElement>,
     pub account: Option<AnyElement>,
     /// Why smart accounts started this new chat on its account, said beside the account until
@@ -696,8 +696,8 @@ pub fn notice_line(notice: Notice, cx: &App) -> gpui_kit::Div {
     }
 }
 
-/// Where the chat runs, quietly under the box: its host, project and branch, then its
-/// account at the right.
+/// Where the chat runs, quietly under the box: its host, project and branch on the left,
+/// active triggers and its account at the right.
 fn context_line(strip: Strip, cx: &App) -> impl IntoElement {
     let mut t = Tokens::get(cx).clone();
     if strip.fresh {
@@ -707,6 +707,7 @@ fn context_line(strip: Strip, cx: &App) -> impl IntoElement {
     let name = |chevron: bool| {
         div()
             .h(px(24.))
+            .min_w_0()
             .px(SPACE_1H)
             .max_w(px(240.))
             .flex()
@@ -801,6 +802,8 @@ fn context_line(strip: Strip, cx: &App) -> impl IntoElement {
         .into_any_element(),
         None => host_name(false).into_any_element(),
     };
+    let has_listening = strip.listening.is_some();
+    let has_account = strip.account.is_some();
     let line = div()
         .w_full()
         .max_w(super::column::composer(cx))
@@ -818,6 +821,7 @@ fn context_line(strip: Strip, cx: &App) -> impl IntoElement {
             div()
                 .min_w_0()
                 .max_w(px(200.))
+                .flex_shrink(100.)
                 .px(SPACE_1H)
                 .flex()
                 .items_center()
@@ -825,6 +829,7 @@ fn context_line(strip: Strip, cx: &App) -> impl IntoElement {
                 .child(ui::icon(Icon::Git, 11.).text_color(t.text_tertiary))
                 .child(
                     ui::mono(branch, TEXT_3XS_H, cx)
+                        .min_w_0()
                         .text_color(t.text_tertiary)
                         .overflow_hidden()
                         .text_ellipsis()
@@ -833,23 +838,28 @@ fn context_line(strip: Strip, cx: &App) -> impl IntoElement {
         }))
         .children(strip.worktree)
         .children(strip.pull)
+        .child(div().flex_1().when(has_listening || has_account, |spacer| {
+            spacer.min_w(SPACE_1H)
+        }))
         .children(strip.listening)
-        .child(div().flex_1())
-        .children(
-            strip
-                .account
-                .is_some()
-                .then_some(strip.picked)
-                .flatten()
-                .map(|why| {
-                    div()
-                        .id("composer-smart-pick")
-                        .flex_none()
-                        .pr(SPACE_1H)
-                        .child(ui::caps(t!("Smart pick"), cx))
-                        .tooltip(ui::tooltip(why))
-                }),
-        )
+        .when(has_listening && has_account, |line| {
+            line.child(
+                div()
+                    .flex_none()
+                    .w(px(1.))
+                    .h(px(11.))
+                    .mx(SPACE_0)
+                    .bg(t.border_strong.opacity(0.75)),
+            )
+        })
+        .children(has_account.then_some(strip.picked).flatten().map(|why| {
+            div()
+                .id("composer-smart-pick")
+                .flex_none()
+                .pr(SPACE_1H)
+                .child(ui::caps(t!("Smart pick"), cx))
+                .tooltip(ui::tooltip(why))
+        }))
         .children(
             strip
                 .account
@@ -863,7 +873,9 @@ fn context_line(strip: Strip, cx: &App) -> impl IntoElement {
 
 /// The thin slash between the host, project and branch in the line under the box.
 fn slash(t: &Tokens) -> impl IntoElement {
-    ui::text("/", TEXT_SM, FontWeight::NORMAL).text_color(t.border_strong)
+    ui::text("/", TEXT_SM, FontWeight::NORMAL)
+        .flex_none()
+        .text_color(t.border_strong)
 }
 
 /// The widths the composer and what the context line under it holds were last drawn at, which

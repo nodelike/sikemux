@@ -1,4 +1,4 @@
-//! Unified composer footer pill and popover for active chat triggers and project automations.
+//! Right-aligned composer footer telemetry and popover for active chat triggers and project automations.
 
 use std::collections::HashSet;
 
@@ -19,7 +19,7 @@ use sikemux_view::playbook::RunsAlone;
 use crate::agents::rows::AgentRow;
 use crate::icons::Icon;
 use crate::theme::{
-    self, Tokens, SPACE_1, SPACE_1H, SPACE_2, SPACE_3, SPACE_4, TEXT_2XS, TEXT_3XS, TEXT_SM,
+    self, Tokens, SPACE_1, SPACE_1H, SPACE_2, SPACE_2H, SPACE_3, SPACE_4, TEXT_2XS, TEXT_3XS,
     TEXT_XS, TEXT_XS_H,
 };
 use crate::toast;
@@ -39,7 +39,7 @@ struct AutomationRow {
     detail: String,
 }
 
-/// The footer pill and popover showing active triggers on this chat and active project automations.
+/// Right-aligned footer telemetry and popover for active chat triggers and project automations.
 pub(super) fn item(
     bench: &Workbench,
     agent: &AgentRow,
@@ -70,7 +70,7 @@ pub(super) fn item(
     }
 
     let has_timer = project_has_timer || own.iter().any(|trigger| is_timed(&trigger.when));
-    let fallback_icon = if has_timer {
+    let scheduled_icon = if has_timer {
         Icon::Timer
     } else {
         first_project_mark.unwrap_or(Icon::Bolt)
@@ -81,91 +81,128 @@ pub(super) fn item(
     let agent_id = agent.id.clone();
     let agent_name = agent.name.clone();
     let project_owned = project.map(|(id, folder)| (id.to_owned(), folder.to_owned()));
-    let pill_id = SharedString::from(format!("composer-triggers-pill-{}", agent.id));
+    let trigger_id = SharedString::from(format!("composer-triggers-trigger-{}", agent.id));
     let popover_id = SharedString::from(format!("composer-triggers-{}", agent.id));
-    let pill_tip = pill_tooltip(waiting_count, scheduled_total);
+    let trigger_tip = trigger_tooltip(waiting_count, scheduled_total);
 
     let popover = Popover::new(popover_id)
-        .anchor(Anchor::BottomLeft)
+        .anchor(Anchor::BottomRight)
         .offset(SPACE_2)
         .trigger_with(move |open, _, _| {
-            let accent = t.accent;
-            let border = match open {
-                true => Hsla { a: 0.36, ..accent },
-                false => t.border_strong,
-            };
-            let bg = match open {
-                true => Hsla { a: 0.13, ..accent },
-                false => Hsla {
-                    a: 0.035,
-                    ..t.text_primary
-                },
-            };
-            let scheduled_color = match open {
-                true => t.text_primary,
-                false => t.text_secondary,
-            };
+            let group = trigger_id.clone();
             let hover_bg = t.surface_hover;
-            let pill = div()
-                .id(pill_id.clone())
+            let chosen_bg = t.surface_chosen;
+            let text_primary = t.text_primary;
+            let scheduled_active_icon = match scheduled_icon {
+                Icon::Timer => t.warn,
+                _ => t.text_primary,
+            };
+            let watching_color = if open {
+                t.text_primary
+            } else {
+                t.text_secondary
+            };
+            let scheduled_color = if open {
+                t.text_primary
+            } else {
+                t.text_tertiary
+            };
+            let scheduled_icon_color = if open {
+                scheduled_active_icon
+            } else {
+                t.text_tertiary
+            };
+
+            BaseButton::new(trigger_id.clone())
+                .accessibility_label(trigger_tip.clone())
+                .group(group.clone())
+                .flex_none()
                 .h(px(24.))
-                .px(px(9.))
+                .px(px(7.))
                 .flex()
                 .items_center()
-                .gap(SPACE_1H)
-                .rounded_full()
-                .border(theme::border())
-                .border_color(border)
-                .bg(bg)
+                .gap(SPACE_2H)
+                .rounded(theme::radius_2())
                 .cursor_pointer()
-                .when(!open, |pill| {
-                    pill.hover(move |style| style.bg(hover_bg))
-                        .tooltip(ui::tooltip(pill_tip.clone()))
-                });
-
-            if waiting_count > 0 {
-                pill.child(div().size(px(6.)).rounded_full().bg(t.live).flex_none())
-                    .child(
-                        ui::text(
-                            t!("{count} watching", count = waiting_count),
-                            TEXT_XS,
-                            FontWeight::MEDIUM,
-                        )
-                        .font_features(theme::tabular())
-                        .text_color(t.text_primary),
-                    )
-                    .when(scheduled_total > 0, |pill| {
-                        pill.child(
-                            ui::text("·", TEXT_XS, FontWeight::NORMAL).text_color(t.text_disabled),
-                        )
-                        .child(
-                            ui::text(
-                                t!("{count} scheduled", count = scheduled_total),
-                                TEXT_XS,
-                                FontWeight::NORMAL,
+                .when(open, |trigger| trigger.bg(chosen_bg))
+                .when(!open, |trigger| {
+                    let tip = trigger_tip.clone();
+                    trigger
+                        .hover(move |style| style.bg(hover_bg))
+                        .map(|trigger| {
+                            gpui_kit::StatefulInteractiveElement::tooltip(trigger, ui::tooltip(tip))
+                        })
+                })
+                .when(waiting_count > 0, |trigger| {
+                    let group = group.clone();
+                    trigger.child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(SPACE_1)
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .size(px(10.))
+                                    .rounded_full()
+                                    .bg(t.live.opacity(0.14))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(div().size(px(6.)).rounded_full().bg(t.live)),
                             )
-                            .font_features(theme::tabular())
-                            .text_color(scheduled_color),
-                        )
-                    })
-                    .into_any_element()
-            } else {
-                let icon_color = match fallback_icon {
-                    Icon::Timer => t.warn,
-                    _ => t.text_secondary,
-                };
-                pill.child(ui::icon(fallback_icon, 11.).text_color(icon_color))
-                    .child(
-                        ui::text(
-                            t!("{count} scheduled", count = scheduled_total),
-                            TEXT_XS,
-                            FontWeight::NORMAL,
-                        )
-                        .font_features(theme::tabular())
-                        .text_color(scheduled_color),
+                            .child(
+                                ui::text(
+                                    t!("{count} watching", count = waiting_count),
+                                    TEXT_XS,
+                                    FontWeight::MEDIUM,
+                                )
+                                .font_features(theme::tabular())
+                                .text_color(watching_color)
+                                .when(!open, |label| {
+                                    label.group_hover(group, move |style| {
+                                        style.text_color(text_primary)
+                                    })
+                                }),
+                            ),
                     )
-                    .into_any_element()
-            }
+                })
+                .when(scheduled_total > 0, |trigger| {
+                    let icon_group = group.clone();
+                    let label_group = group.clone();
+                    trigger.child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .child(
+                                ui::icon(scheduled_icon, 11.5)
+                                    .text_color(scheduled_icon_color)
+                                    .when(!open, |icon| {
+                                        icon.group_hover(icon_group, move |style| {
+                                            style.text_color(scheduled_active_icon)
+                                        })
+                                    }),
+                            )
+                            .child(
+                                ui::text(
+                                    t!("{count} scheduled", count = scheduled_total),
+                                    TEXT_XS,
+                                    FontWeight::NORMAL,
+                                )
+                                .font_features(theme::tabular())
+                                .text_color(scheduled_color)
+                                .when(!open, |label| {
+                                    label.group_hover(label_group, move |style| {
+                                        style.text_color(text_primary)
+                                    })
+                                }),
+                            ),
+                    )
+                })
+                .into_any_element()
         })
         .content(move |_, window, cx| {
             let popover = cx.entity();
@@ -221,16 +258,7 @@ pub(super) fn item(
             )
         });
 
-    Some(
-        div()
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap(SPACE_1)
-            .child(ui::text("·", TEXT_SM, FontWeight::NORMAL).text_color(t.border_strong))
-            .child(popover)
-            .into_any_element(),
-    )
+    Some(div().flex_none().child(popover).into_any_element())
 }
 
 struct PopoverData {
@@ -826,7 +854,7 @@ fn automation_of(line: &RunsAlone, own: &[ChatTrigger]) -> Option<AutomationRow>
     })
 }
 
-fn pill_tooltip(waiting: usize, scheduled: usize) -> String {
+fn trigger_tooltip(waiting: usize, scheduled: usize) -> String {
     match (waiting, scheduled) {
         (w, s) if w > 0 && s > 0 => {
             t!(
