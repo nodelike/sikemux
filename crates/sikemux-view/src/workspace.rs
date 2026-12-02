@@ -59,9 +59,6 @@ pub struct ProjectInfo {
     /// the project. The core fills it in from its preferences.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub worktree_default: bool,
-    /// Production places in this project run without asking. The core fills it in.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub trust_all: bool,
     /// Where its repository is on a code host, while its origin is on one.
     /// The core fills it in.
     #[serde(default, skip_serializing_if = "Option::is_none")]

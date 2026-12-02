@@ -18,7 +18,6 @@ pub mod owners;
 mod prior;
 pub mod push;
 pub mod queue;
-pub mod workflows;
 
 use crate::server::chat_state::ChatParts;
 use crate::server::repo_state::RepoParts;

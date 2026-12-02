@@ -376,11 +376,7 @@ fn main() {
             project: String::new(),
             agent_id: Some("agent-vault-auth".into()),
         };
-        let check = |_: String, _: String, _: String| {
-            Box::pin(async { Ok(()) })
-                as std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>>>>
-        };
-        let out = sikemux_browser::tools::execute(&manager_nav, &req, &check);
+        let out = sikemux_browser::tools::execute(&manager_nav, &req);
         *nav_sink.lock().expect("lock") = Some(out);
     });
 
@@ -435,10 +431,6 @@ fn main() {
             project: String::new(),
             agent_id: Some("agent-vault-auth".into()),
         };
-        let check = |_: String, _: String, _: String| {
-            Box::pin(async { Ok(()) })
-                as std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>>>>
-        };
         let vault = move |reference: String, domain: String, tool: String, for_upload: bool| {
             assert_eq!(reference, "vault:vlt_novnc");
             assert_eq!(tool, "browser.dialog");
@@ -457,8 +449,7 @@ fn main() {
                     Box<dyn std::future::Future<Output = Result<VaultResolved, String>>>,
                 >
         };
-        let out =
-            sikemux_browser::tools::execute_with_vault(&manager_dlg, &req, &check, Some(&vault));
+        let out = sikemux_browser::tools::execute_with_vault(&manager_dlg, &req, Some(&vault));
         *dlg_sink.lock().expect("lock") = Some(out);
     });
 

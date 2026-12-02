@@ -705,9 +705,6 @@ pub(crate) async fn launch(
             }
         }
     }
-    if let Some(agent_id) = &run.agent_id {
-        super::ship::check_process(core, agent_id, &task.command, &task.env, &task.cwd).await?;
-    }
     let here = {
         let (core, cwd) = (core.clone(), task.cwd.clone());
         blocking(move || Ok(ports::checkout::here(&core, &cwd)))

@@ -18,7 +18,6 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use sikemux_process::clock::epoch_ms;
-use sikemux_view::calls::CallResult;
 use sikemux_view::chat::FailureKind;
 use sikemux_view::turn::{
     ChecksStand, Landed, NextStep, Remedy, TurnCall, TurnDone, TurnFailed, TurnPhase, TurnState,
@@ -70,8 +69,6 @@ pub(crate) struct Ended {
     pub asked_at: Option<u64>,
     /// What its plan left open as it ended by itself.
     pub left: Option<String>,
-    /// The commit a deploy to a place before production passed at.
-    pub staged: Option<String>,
     pub problem: Option<Problem>,
     pub work: Option<Work>,
     /// The agent that stopped it, and that it waits for since.
@@ -562,18 +559,9 @@ fn failed(core: &Core, agent_id: &str, ended: &Ended) -> Option<TurnFailed> {
     })
 }
 
-/// Where the chat's work is, as git last said, and what can be done with it. Landed work that
-/// shipped or went to staging since its commit was made reads so.
-fn done(core: &Core, agent_id: &str, ended: &Ended, work: &Work) -> TurnDone {
-    let shipped = (core.person_calls().latest_outcome(agent_id))
-        .filter(|outcome| outcome.result == CallResult::Shipped)
-        .filter(|outcome| work.head_at.is_none_or(|made| outcome.at >= made));
-    let staged = ended.staged.is_some() && ended.staged == work.head;
-    let changes = match work.changes {
-        WorkAt::Landed if shipped.is_some() => WorkAt::Shipped,
-        WorkAt::Landed if staged => WorkAt::Staged,
-        changes => changes,
-    };
+/// Where the chat's work is, as git last said, and what can be done with it.
+fn done(core: &Core, _agent_id: &str, _ended: &Ended, work: &Work) -> TurnDone {
+    let changes = work.changes;
     let verdict = (work.changes != WorkAt::Uncommitted)
         .then_some(work.head.as_deref())
         .flatten()
@@ -583,10 +571,7 @@ fn done(core: &Core, agent_id: &str, ended: &Ended, work: &Work) -> TurnDone {
         Some(false) => ChecksStand::Failed,
         None => ChecksStand::NotChecked,
     };
-    let places = super::board::deploys_to(core, &work.project);
-    let can_roll_back = shipped.as_ref().is_some_and(|outcome| outcome.roll_back);
-    let mut next = next_steps(changes, places);
-    next.retain(|next| next.step != TurnStep::RollBack || can_roll_back);
+    let mut next = next_steps(changes);
     if work.can_try && changes != WorkAt::None {
         for step in &mut next {
             step.primary = false;
@@ -603,38 +588,22 @@ fn done(core: &Core, agent_id: &str, ended: &Ended, work: &Work) -> TurnDone {
         changes,
         checks,
         tests: None,
-        healthy: shipped.and_then(|outcome| outcome.healthy),
+        healthy: None,
         next,
     }
 }
 
-/// The steps that take the work on from `changes`, by where the project deploys: before
-/// production, and at all. The first that needs no call is the main one.
-fn next_steps(changes: WorkAt, (staging, production): (bool, bool)) -> Vec<NextStep> {
+/// The steps that take the work on from `changes`.
+fn next_steps(changes: WorkAt) -> Vec<NextStep> {
     let steps: Vec<TurnStep> = match changes {
-        WorkAt::None | WorkAt::Unknown => Vec::new(),
         WorkAt::Uncommitted => vec![TurnStep::Commit],
         WorkAt::Committed => vec![TurnStep::Push],
-        WorkAt::Landed => [
-            staging.then_some(TurnStep::DeployStaging),
-            production.then_some(TurnStep::ShipProduction),
-        ]
-        .into_iter()
-        .flatten()
-        .collect(),
-        WorkAt::Staged => [production.then_some(TurnStep::ShipProduction)]
-            .into_iter()
-            .flatten()
-            .collect(),
-        WorkAt::Shipped => vec![TurnStep::RollBack],
+        _ => Vec::new(),
     };
-    let primary = steps
-        .iter()
-        .position(|step| !matches!(step, TurnStep::ShipProduction | TurnStep::RollBack));
     (steps.into_iter().enumerate())
         .map(|(at, step)| NextStep {
             step,
-            primary: Some(at) == primary,
+            primary: at == 0,
         })
         .collect()
 }

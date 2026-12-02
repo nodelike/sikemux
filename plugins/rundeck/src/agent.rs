@@ -423,8 +423,6 @@ pub struct RunAsk {
     #[serde(default)]
     options: HashMap<String, String>,
     wait: Option<bool>,
-    #[serde(default)]
-    production: bool,
 }
 
 fn check_options(detail: &JobDetail, given: &HashMap<String, String>) -> RundeckResult<()> {
@@ -472,43 +470,9 @@ fn check_options(detail: &JobDetail, given: &HashMap<String, String>) -> Rundeck
     Ok(())
 }
 
-/// Where a job asked to run, change or be created lands, read as the call itself reads it.
-#[derive(Serialize)]
-pub struct Place {
-    pub path: String,
-    pub production: bool,
-}
-
-/// A job asked to run or change; `definition` is what would replace it.
-#[derive(Deserialize)]
-pub struct PlaceAsk {
-    job: String,
-    project: Option<String>,
-    definition: Option<serde_json::Value>,
-}
-
-pub async fn place(session: &Session, ask: PlaceAsk, prod_envs: &[String]) -> RundeckResult<Place> {
-    let detail = resolve(session, &ask.job, ask.project.as_deref()).await?;
-    let moved_to = (ask.definition.as_ref()).and_then(crate::definition::group_of);
-    let production =
-        |group: Option<&str>| crate::shape::is_production(&detail.project, group, prod_envs);
-    Ok(Place {
-        production: production(detail.group.as_deref()) || production(moved_to),
-        path: path_of(&detail),
-    })
-}
-
-pub async fn run(session: &Session, ask: RunAsk, prod_envs: &[String]) -> RundeckResult<Outcome> {
+pub async fn run(session: &Session, ask: RunAsk) -> RundeckResult<Outcome> {
     let deadline = Instant::now() + WAIT_LIMIT;
     let detail = resolve(session, &ask.job, ask.project.as_deref()).await?;
-    if crate::shape::is_production(&detail.project, detail.group.as_deref(), prod_envs)
-        && !ask.production
-    {
-        return Err(RundeckError::BadArg(format!(
-            "{} runs in production. Ask the person first, and call again with production: true once they agree.",
-            path_of(&detail)
-        )));
-    }
     check_options(&detail, &ask.options)?;
     let started = executions::run(
         session,

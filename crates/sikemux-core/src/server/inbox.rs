@@ -25,7 +25,7 @@ use crate::git::Git;
 use crate::text::{clipped, clipped_line};
 use sikemux_view::inbox::{
     AgentRollup, AgentShown, Inbox, InboxCard, InboxDigest, InboxHandoff, InboxItem, InboxKind,
-    InboxNeed, InboxRecording, InboxTier, RemoteAgent, ShipHold, ShipKind,
+    InboxNeed, InboxRecording, InboxTier, RemoteAgent,
 };
 use sikemux_view::workspace::WorkspaceAgent;
 use sikemux_wire::protocol::{
@@ -74,10 +74,6 @@ enum Case {
     Input,
     /// Its chat holds a card with the connectors the person signs in to.
     SignIn,
-    /// An agent's action that leaves this machine waits for the person to allow it.
-    Ship(ShipHold),
-    /// An agent proposed the project's environments, for the person to accept.
-    ProposedEnvironments,
     /// Something about a host needs the person.
     HostAlert,
     /// The account vault needs the person.
@@ -123,13 +119,11 @@ impl Case {
             Case::Question { secret: true } => (InboxKind::Question, Wants::Person(Unblock)),
             Case::Input => (InboxKind::Input, Wants::Person(Unblock)),
             Case::SignIn => (InboxKind::SignIn, Wants::Person(Unblock)),
-            Case::Ship(_) => (InboxKind::Ship, Wants::Person(Decide)),
             Case::Stopped | Case::NoProgress => (InboxKind::Held, Wants::Person(Unblock)),
             Case::Looping | Case::CheckFailing | Case::StaleMemory => {
                 (InboxKind::Held, Wants::Person(Fix))
             }
             Case::Colliding => (InboxKind::Held, Wants::Person(Decide)),
-            Case::ProposedEnvironments => (InboxKind::ProposedEnvironments, Wants::Person(Decide)),
             Case::HostAlert => (InboxKind::HostAlert, Wants::Person(Fix)),
             Case::Vault => (InboxKind::Vault, Wants::Person(Unblock)),
             Case::Failed(Some(Fault::Account)) => (InboxKind::Failed, Wants::Person(Unblock)),
@@ -314,9 +308,6 @@ struct Turn {
     committed: bool,
     /// What it left open, from the agent's plan as it ended.
     left: Option<String>,
-    /// The commit a deploy of the agent's to a place before production passed at, whichever
-    /// turn deployed it.
-    staged: Option<String>,
     /// Where git said the chat's work was, read when this turn ended and on each commit since.
     work: Option<turn_state::Work>,
     /// When the ask it works on began: its latest turn the person or its own lead started, which
@@ -387,7 +378,6 @@ impl Turns {
             let earlier = turns.remove(agent_id).unwrap_or_default();
             *turn(turns, agent_id) = Turn {
                 started_at: epoch_ms(),
-                staged: earlier.staged,
                 asked_at: earlier.asked_at,
                 ..Turn::default()
             };
@@ -535,7 +525,6 @@ impl Turns {
             started_at: turn.started_at,
             asked_at: turn.asked_at,
             left: turn.left.clone(),
-            staged: turn.staged.clone(),
             problem: (turn.problem.as_ref()).map(|problem| turn_state::Problem {
                 said: problem.said.clone(),
                 fault: problem.fault,
@@ -544,15 +533,6 @@ impl Turns {
             work: turn.work.clone(),
             stop_by: turn.stop_by.clone(),
         })
-    }
-
-    /// A deploy of the agent's work at `head` went to a place before production, and passed.
-    pub(crate) fn staged(&self, agent_id: &str, head: String) {
-        self.change(|turns| {
-            if let Some(turn) = turns.get_mut(agent_id) {
-                turn.staged = Some(head);
-            }
-        });
     }
 
     /// The agents whose latest turn changed a page of `project` and whose work is at one of
@@ -1073,15 +1053,9 @@ fn item(id: String, case: Case, what: String, at: u64) -> InboxItem {
         turn: None,
         card: None,
         gate: None,
-        environment: match &case {
-            Case::Ship(hold) => hold.environment.clone(),
-            _ => None,
-        },
+        environment: None,
         evidence: None,
-        hold: match case {
-            Case::Ship(hold) => Some(hold),
-            _ => None,
-        },
+        hold: None,
         request_id: None,
         choices: None,
         question_id: None,
@@ -1283,58 +1257,6 @@ fn needs(core: &Core, agents: &[Agent], sessions: &[SessionInfo]) -> Vec<InboxIt
     for (id, agent_id, what, detail, at) in core.agent_vault().all_waiting() {
         let mut item = item(id, Case::Vault, what, at).by(&agent_id, find(&agent_id));
         item.detail = detail.map(|text| clipped_line(&text, MAX_LINE_CHARS));
-        items.push(item);
-    }
-    for waiting in core.ship().waiting() {
-        if core
-            .person_calls()
-            .hold_snoozed_until(&waiting.hold.id)
-            .is_some()
-        {
-            continue;
-        }
-        let what = match waiting.hold.kind {
-            _ if waiting.writes_to.is_some() => "Wants to write",
-            ShipKind::Push => "Wants to push",
-            ShipKind::Merge => "Wants to merge",
-            ShipKind::Deploy => "Wants to deploy",
-            ShipKind::Publish => "Wants to publish",
-            ShipKind::ProductionWrite => "Wants to write to a production database",
-        };
-        let what = match (&waiting.writes_to, &waiting.hold.environment) {
-            (Some(place), _) | (None, Some(place)) => format!("{what} to {place}"),
-            (None, None) => what.to_owned(),
-        };
-        let detail = match &waiting.hold.why {
-            Some(why) => clipped_line(&format!("{why} `{}`", waiting.hold.what), MAX_LINE_CHARS),
-            None => clipped_line(&waiting.hold.what, MAX_LINE_CHARS),
-        };
-        let mut item = item(
-            format!("ship:{}", waiting.hold.id),
-            Case::Ship(waiting.hold),
-            what,
-            waiting.at,
-        )
-        .by(&waiting.agent_id, find(&waiting.agent_id));
-        item.project.get_or_insert(waiting.project);
-        item.detail = Some(detail);
-        items.push(item);
-    }
-    for (project, proposal) in board::proposals(core) {
-        let mut item = item(
-            format!("environments:{project}"),
-            Case::ProposedEnvironments,
-            format!("{} proposes places for this project", proposal.by),
-            proposal.at,
-        );
-        let steps: Vec<String> = (proposal.places.iter())
-            .map(super::places::proposed_words)
-            .collect();
-        item.project = Some(project);
-        item.detail = Some(clipped_line(
-            &format!("{} {}.", proposal.why, steps.join("; ")),
-            MAX_LINE_CHARS,
-        ));
         items.push(item);
     }
     for looped in core.harness().mailbox.loops() {

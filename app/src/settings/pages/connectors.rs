@@ -224,9 +224,8 @@ struct Aws {
 }
 
 struct Lists {
-    production: Entity<InputState>,
     branches: Entity<InputState>,
-    _typing: [Subscription; 2],
+    _typing: Subscription,
 }
 
 #[derive(Deserialize)]
@@ -235,7 +234,6 @@ struct Database {
     engine: String,
     address: String,
     writable: bool,
-    production: bool,
 }
 
 #[derive(Deserialize)]
@@ -247,7 +245,6 @@ struct Profile {
 #[serde(rename_all = "camelCase")]
 struct RundeckLists {
     branch_options: Vec<String>,
-    prod_envs: Vec<String>,
 }
 
 pub(super) fn make(bench: &mut Workbench, window: &mut Window, cx: &mut Context<Workbench>) {
@@ -389,14 +386,11 @@ fn rundeck_lists(lists: &RundeckLists, window: &mut Window, cx: &mut Context<Wor
         });
         (input, saving)
     };
-    let (production, saved_production) =
-        field("prodEnvs", &lists.prod_envs, "prod, production, live");
     let (branches, saved_branches) =
         field("branchOptions", &lists.branch_options, "branch, git_branch");
     Lists {
-        production,
         branches,
-        _typing: [saved_production, saved_branches],
+        _typing: saved_branches,
     }
 }
 
@@ -1297,20 +1291,12 @@ fn connector_settings(
         AWS => aws_settings(fields, this, cx),
         RUNDECK => fields.rundeck.as_ref().map_or_else(Vec::new, |lists| {
             let wide = |input: &Entity<InputState>| div().w_full().child(ui::Field::new(input));
-            vec![
-                setting(
-                    t!("Production words"),
-                    Some(t!("A job whose project or top folder holds one of these is production, and agents ask you before running it.").into()),
-                    wide(&lists.production),
-                    cx,
-                ),
-                setting(
-                    t!("Branch options"),
-                    Some(t!("The job options that name the branch a run deploys.").into()),
-                    wide(&lists.branches),
-                    cx,
-                ),
-            ]
+            vec![setting(
+                t!("Branch options"),
+                Some(t!("The job options that name the branch a run deploys.").into()),
+                wide(&lists.branches),
+                cx,
+            )]
         }),
         DATABASE => fields
             .databases

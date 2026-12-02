@@ -442,10 +442,8 @@ with framework-safe events. `tab.upload(target, files)` uploads files through
 through `browser_dialog`, and `tab.download(url, { filename? })` fetches an
 authenticated read-only `GET` asset using the tab's signed-in session into
 Sikemux's downloads folder and returns `{ path, mimeType, bytes }`.
-Every call routes through Sikemux's gated primitives (real OS input and
-production write gates). Pass `{ optional: true }` or use `try/catch` for
-optional steps; a held production write aborts immediately and returns
-`{ ok: false, heldAt, completedSteps, error }`.
+Every call routes through Sikemux's primitives (real OS input). Pass `{ optional: true }` or use `try/catch` for
+optional steps.
 
 `browser_press` holds modifiers with `+`, as in `Shift+Tab`; `Meta` is
 Command. `Meta+a`, `Meta+c`, `Meta+x`, `Meta+v`, `Meta+z` and `Shift+Meta+z`
@@ -1082,8 +1080,6 @@ agents it started, and only what follows reaches the person.
   ordinary message. A decision that is the person's goes through `ask`.
 - The person sees every decision in the log and can overrule it. If they do, the
   agent that goes by it gets a message: stop going by it and undo what rests on it.
-- A decision never passes a hold. A change to a production place still stops
-  for the person, whatever a lead answered.
 - Do not end a turn offering more work ("Want me to commit it?"). A yes-or-no offer
   is not put to the person. If a project rule is about it, Sikemux sends you back
   once and the rule decides: do the work if it says to, and if it says to wait for
@@ -1097,8 +1093,8 @@ or a taste/direction choice), NEVER end your turn with a prose blocker ("Blocked
 call `vault_request` for missing credentials/secrets/details, `sign_in` for connector
 sign-ins, or `ask` for everything else. Call `ask` with `question` and
 `choices` when the answer is one of a few, each a
-short `label`. `pick` names the one you recommend, and `kind` (`production`,
-`money`, `taste`, `access`, or `do`) says why it is the person's to decide. The person
+short `label`. `pick` names the one you recommend, and `kind` (`money`,
+`taste`, `access`, or `do`) says why it is the person's to decide. The person
 can always answer something else. Ask every question you have at once rather
 than one per turn: the answers come to you in one message. Put the question
 only in `ask`; do not write it out in your reply too.

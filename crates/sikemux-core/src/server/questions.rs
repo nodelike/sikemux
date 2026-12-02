@@ -423,7 +423,9 @@ pub(crate) async fn ask(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
         Some(Value::Bool(on)) => Ok(Some(*on)),
         Some(_) => Err(format!("{key} must be a boolean")),
     };
-    let kind = (params.get("kind")).and_then(|kind| CallKind::deserialize(kind).ok());
+    let kind = (params.get("kind"))
+        .and_then(|kind| CallKind::deserialize(kind).ok())
+        .filter(|kind| *kind != CallKind::Production);
     let secret = flag("secret")?.unwrap_or(false);
     let look = kind == Some(CallKind::Look);
     let blocked = secret || (!look && flag("blocked")?.unwrap_or(true));
@@ -541,17 +543,6 @@ async fn edit(
     let params = &request.params;
     let withdraw = matches!(params.get("withdraw"), Some(Value::Bool(true)));
     let text = text_param(params, "question", MAX_QUESTION_BYTES)?;
-    if withdraw {
-        if let Some(taken) = super::ship::take_back(core, agent_id, id) {
-            taken?;
-            return Ok(json!({ "withdrawn": id }));
-        }
-    }
-    if let Some(reason) = text.as_deref().filter(|_| !withdraw) {
-        if super::ship::explain_held(core, agent_id, id, reason) {
-            return Ok(json!({ "edited": id }));
-        }
-    }
     let header = (text_param(params, "title", MAX_QUESTION_BYTES)?)
         .map(|header| clipped_line(&header, MAX_HEADER_CHARS));
     let mut choices = match params.get("choices") {

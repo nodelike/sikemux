@@ -30,7 +30,6 @@ mod decisions;
 mod memory;
 mod new_trigger;
 mod overview;
-mod places;
 pub(crate) mod said;
 mod settings;
 
@@ -63,15 +62,13 @@ pub(super) enum Tab {
     Overview,
     Memory,
     Decisions,
-    Places,
     Settings,
 }
 
-const TABS: [(Tab, &str); 5] = [
+const TABS: [(Tab, &str); 4] = [
     (Tab::Overview, n!("Overview")),
     (Tab::Memory, n!("Memory")),
     (Tab::Decisions, n!("Decisions")),
-    (Tab::Places, n!("Places")),
     (Tab::Settings, n!("Settings")),
 ];
 
@@ -96,10 +93,6 @@ pub struct PlaybookTab {
     open_decision: Option<(Option<u64>, u64)>,
     overruling_decision: Option<(Option<u64>, u64)>,
     overrule_input: Entity<InputState>,
-    open_place: Option<String>,
-    adding: Option<usize>,
-    place_name: Entity<InputState>,
-    place_fact: Entity<InputState>,
     config: Option<ProjectConfigRead>,
     setup: Option<SetupState>,
     repos: Option<Vec<DiscoveredRepo>>,
@@ -519,9 +512,6 @@ impl Workbench {
         });
         let overrule_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(t!("What should happen instead?")));
-        let place_name = cx
-            .new(|cx| InputState::new(window, cx).placeholder(t!("Name, such as Production API")));
-        let place_fact = cx.new(|cx| InputState::new(window, cx).placeholder("https://…"));
         let check = cx.new(|cx| InputState::new(window, cx).placeholder("pnpm check"));
 
         let folder_check = folder.to_owned();
@@ -567,10 +557,6 @@ impl Workbench {
                 open_decision: None,
                 overruling_decision: None,
                 overrule_input,
-                open_place: None,
-                adding: None,
-                place_name,
-                place_fact,
                 config: None,
                 setup: None,
                 repos: None,
@@ -759,7 +745,6 @@ pub fn pane(
                     Tab::Overview => overview::filter_count(bench, folder, &query),
                     Tab::Memory => memory::filter_count(playbook, &query),
                     Tab::Decisions => decisions::filter_count(playbook, &query),
-                    Tab::Places => places::filter_count(playbook, &query),
                     Tab::Settings => {
                         settings::filter_count(bench, settings, playbook, folder, &query, cx)
                     }
@@ -817,7 +802,6 @@ pub fn pane(
         Tab::Overview => overview::page(bench, settings, playbook, folder, &query, &this, cx),
         Tab::Memory => memory::page(settings, playbook, folder, &query, &this, cx),
         Tab::Decisions => decisions::page(bench, settings, playbook, folder, &query, &this, cx),
-        Tab::Places => places::page(settings, playbook, folder, &query, &this, cx),
         Tab::Settings => settings::page(bench, settings, playbook, folder, &query, &this, cx),
     };
 

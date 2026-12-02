@@ -14,7 +14,6 @@ use tokio::time::{sleep, timeout, Instant};
 use crate::cli::protocol::HarnessRequest;
 use crate::server::chat_state::ChatParts;
 use crate::server::parts::Parts;
-use crate::server::repo_state::RepoParts;
 use crate::server::serving::ServeCore;
 use crate::server::workspace_state::WorkspaceParts;
 
@@ -194,7 +193,7 @@ async fn stop_terminal(
         return stop_idle(core, agent_id, name, by);
     }
     let began = core.seen().started_at(agent_id).unwrap_or_else(epoch_ms);
-    let typed = core.ship().spoke_at(agent_id).unwrap_or_default();
+    let typed = core.seen().person_at(agent_id).unwrap_or_default();
     if typed + TYPED_BEFORE_MS >= began {
         return Err(format!("the person is talking to @{name}"));
     }

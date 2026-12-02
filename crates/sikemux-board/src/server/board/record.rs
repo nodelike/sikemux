@@ -6,7 +6,6 @@ use sikemux_process::sync::Locked;
 
 use super::{archive, Board, Core, VERSION};
 use crate::server::board_state::BoardParts;
-use crate::server::repo_state::RepoParts;
 
 /// The board kept under `key`, as its home sends it.
 pub fn record(core: &Core, key: &str) -> Option<Value> {
@@ -50,16 +49,12 @@ pub fn mirror(core: &Core, key: &str, record: Value) -> Result<Option<Replaced>,
     let mut state = boards.state.locked();
     let own = state.boards.remove(key);
     let folder = state.folder_of(key);
-    let kept = core.places().of(&folder);
     sent.version = VERSION;
     sent.project = key.to_owned();
     sent.folder = folder;
     sent.shared = true;
     sent.mirrored = true;
-    sent.settings.places = kept.places;
-    sent.settings.places_confirmed = kept.confirmed;
     let unshared = own.and_then(|mut own| {
-        sent.places_proposal = own.places_proposal.take();
         sent.ci_failing = std::mem::take(&mut own.ci_failing);
         let saved = serde_json::to_value(own.saved()).ok()?;
         match (own.shared, own.mirrored) {

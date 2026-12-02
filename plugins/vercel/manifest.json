@@ -69,7 +69,7 @@
       "name": "vercel_redeploy",
       "row": {"verb": "redeploy", "kind": "execute", "icon": "refresh", "target": ["{id}"], "detail": ["{target}"]},
       "method": "redeploy",
-      "description": "Build a deployment's source again as a new deployment, to the same target unless `target` says otherwise. Only when the person asked for it.",
+      "description": "Build a deployment's source again as a new deployment, to the same target unless `target` says otherwise.",
       "properties": {
         "id": { "type": "string", "description": "The deployment to build again." },
         "target": { "type": "string", "enum": ["production", "preview"] },
@@ -81,7 +81,7 @@
       "name": "vercel_promote",
       "row": {"verb": "promote", "kind": "execute", "icon": "rocket", "target": ["{id}"]},
       "method": "promote",
-      "description": "Make a ready deployment production without building it again. Promoting an older deployment rolls production back. Only when the person asked for it.",
+      "description": "Make a ready deployment production without building it again. Promoting an older deployment rolls production back.",
       "properties": {
         "id": { "type": "string", "description": "The deployment to serve in production." },
         "team": { "type": "string", "description": "Team slug or id." }

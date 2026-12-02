@@ -48,13 +48,6 @@ crate::calls! {
     "liveActivity" LiveActivity (crate::notify::ActivityParams) -> ();
     "showFiles" ShowFiles (crate::open_files::ShowFiles) -> ();
     "turnPicture" TurnPicture (crate::pictures::TurnPictureParams) -> crate::pictures::TurnPictureData;
-    "places" PlacesRead (crate::places::PlacesParams) -> sikemux_view::places::Places;
-    "setPlaceLevel" SetPlaceLevel (crate::places::PlaceLevelParams) -> sikemux_view::places::Places;
-    "confirmPlaces" ConfirmPlaces (crate::places::PlacesParams) -> sikemux_view::places::Places;
-    "addPlace" AddPlace (crate::places::AddPlaceParams) -> sikemux_view::places::Places;
-    "countAsProduction" CountAsProduction (crate::places::SeenParams) -> sikemux_view::places::Places;
-    "setTrustAll" SetTrustAll (crate::places::TrustAllParams) -> sikemux_view::places::Places;
-    "revokeAllowedTarget" RevokeAllowedTarget (crate::places::RevokeTargetParams) -> sikemux_view::places::Places;
     "playbook" Playbook (crate::playbook::PlaybookParams) -> sikemux_view::playbook::Playbook;
     "pluginSetDisabled" PluginSetDisabled (crate::plugins::Disabled) -> ();
     "pluginStream" PluginStream (crate::plugins::StreamCall) -> serde_json::Value;
@@ -74,11 +67,7 @@ crate::calls! {
     "syncSignInHarness" SyncSignInHarness (crate::plugins::SyncSignInHarnessParams) -> ();
     "dismissGuestMessage" DismissGuestMessage (crate::share::GuestMessageParams) -> ();
     "stopShare" StopShare (crate::share::StopShareParams) -> ();
-    "allowShip" AllowShip (crate::ship::HoldParams) -> ();
-    "refuseShip" RefuseShip (crate::ship::HoldParams) -> ();
-    "letShipGo" LetShipGo (crate::ship::HoldParams) -> ();
-    "checkWebWrite" CheckWebWrite (crate::ship::WebWriteParams) -> Option<String>;
-    "checkDesktopAction" CheckDesktopAction (crate::ship::WebWriteParams) -> Option<String>;
+    "checkDesktopAction" CheckDesktopAction (crate::desktop::DesktopActionParams) -> Option<String>;
     "streamCancel" StreamCancel (crate::streams::StreamParams) -> ();
     "theme" Theme (Option<crate::themes::ThemeParams>) -> sikemux_view::theme::Palette;
     "themePalette" ThemePalette (crate::themes::ThemePaletteParams) -> sikemux_view::theme::Palette;
@@ -391,8 +380,6 @@ crate::calls! {
     "boardUpdate" BoardUpdate (crate::board::BoardUpdateParams) -> crate::board::ProjectBoard;
     "boardRemove" BoardRemove (crate::board::BoardCardParams) -> crate::board::ProjectBoard;
     "boardSettings" BoardSettings (crate::board::BoardSettingsParams) -> crate::board::ProjectBoard;
-    "boardAnswerProposal" BoardAnswerProposal (crate::board::BoardProposalParams) -> crate::board::ProjectBoard;
-    "boardForgetInherited" BoardForgetInherited (crate::board::ForgetInheritedParams) -> crate::board::ProjectBoard;
     "boardAuditEvery" BoardAuditEvery (crate::board::AuditEveryParams) -> crate::board::ProjectBoard;
     "boardAuditNow" BoardAuditNow (crate::board::AuditNowParams) -> crate::board::ProjectBoard;
     "boardReportEvery" BoardReportEvery (crate::board::ReportEveryParams) -> crate::board::ProjectBoard;

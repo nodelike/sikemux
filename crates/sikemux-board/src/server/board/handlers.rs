@@ -353,54 +353,6 @@ pub async fn share_follows_account(
     .map_err(|error| error.to_string())
 }
 
-pub async fn person_answer_proposal(
-    core: &Arc<Core>,
-    params: BoardProposalParams,
-) -> Result<ProjectBoard, String> {
-    let core = core.clone();
-    blocking(move || {
-        let project = project_at(&core, &params.project)?;
-        let accepted = {
-            let mut state = core.boards().state.locked();
-            let accepted = steps::answer_proposal(&mut state, &project, params.accept)?;
-            core.boards().save(&mut state, &project);
-            accepted
-        };
-        if !accepted.is_empty() {
-            crate::server::places::accepted(&core, &project, accepted)?;
-        }
-        Ok(project_view(&core, &project))
-    })
-    .await
-    .map_err(|error| error.to_string())
-}
-
-/// An agent proposes places for the project, given as environments, for the person to
-/// accept; it can't set them.
-pub fn propose_environments(
-    core: &Core,
-    project: &str,
-    agent: &str,
-    environments: Vec<Value>,
-    why: &str,
-) -> Result<Value, String> {
-    let project = project_at(core, project)?;
-    let by = name_of(core, agent);
-    let mut state = core.boards().state.locked();
-    let board = state.made(&project);
-    steps::propose(board, environments, why, by)?;
-    core.boards().save(&mut state, &project);
-    Ok(
-        json!({ "note": "The person sees this in Needs you. Nothing changes until they accept it." }),
-    )
-}
-
-pub fn proposals(core: &Core) -> Vec<(String, PlacesProposal)> {
-    (core.boards().state.locked().boards.values())
-        .filter_map(|board| Some((board.folder.clone(), board.places_proposal.clone()?)))
-        .collect()
-}
-
 /// Who passes what lands in `project`: Sikemux once it is on the branch, or the person.
 pub fn landing(core: &Core, project: &str) -> Landing {
     let state = core.boards().state.locked();

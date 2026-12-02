@@ -2539,9 +2539,6 @@ mod tests {
         fn approves(&self) -> bool {
             true
         }
-        fn ship_held(&self, _command: String, _cwd: PathBuf) -> super::super::session::ShipHeld {
-            Box::pin(async { None })
-        }
         fn hold(&self, _request: Value, _kept: Value, _respond: Respond) {}
         fn telling(&self) -> &Telling {
             self

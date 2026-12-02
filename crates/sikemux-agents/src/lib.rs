@@ -1,6 +1,5 @@
 //! The agents the core runs, apart from running them: their catalog, accounts and sign-in,
-//! how each is launched, the sessions they leave on disk, and what guards their git and
-//! their actions that leave this machine.
+//! how each is launched, the sessions they leave on disk, and what guards their git.
 
 pub mod acp;
 pub mod agent_accounts;
@@ -20,7 +19,6 @@ pub mod os;
 #[path = "os/windows.rs"]
 pub mod os;
 pub mod sessions;
-pub mod ship;
 pub mod skills;
 #[cfg(windows)]
 pub mod tcp_table;

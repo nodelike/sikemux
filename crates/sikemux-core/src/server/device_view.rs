@@ -229,15 +229,7 @@ impl DeviceViewCore for Core {
             .blocks_on_person_active(agent_id, |id| {
                 self.person_calls().question_snoozed_until(id).is_none()
             });
-        let active_hold = self.ship().waiting().into_iter().any(|waiting| {
-            waiting.agent_id == agent_id
-                && self
-                    .person_calls()
-                    .hold_snoozed_until(&waiting.hold.id)
-                    .is_none()
-        });
         active_question
-            || active_hold
             || super::sign_in_asks::waiting(self, agent_id).is_some()
             || self.agent_vault().has_open_for(agent_id)
             || self
@@ -322,7 +314,6 @@ impl DeviceViewCore for Core {
             let folder = project.path.to_string_lossy();
             project.worktree_default =
                 preferences.agent_worktree_defaults.get(&*folder) == Some(&true);
-            project.trust_all = self.places().of(&folder).trust_all;
             let fresh = !workspace
                 .agents
                 .iter()

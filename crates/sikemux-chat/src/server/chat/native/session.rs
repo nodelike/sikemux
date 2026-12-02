@@ -7,7 +7,6 @@ use crate::server::workspace_state::WorkspaceParts;
 use std::ops::ControlFlow;
 #[cfg(unix)]
 use std::os::fd::OwnedFd;
-use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
@@ -47,7 +46,7 @@ use super::process::Released;
 use super::process::{AgentRecord, Process};
 use crate::server::activity_log::{Compaction, ModelCall};
 pub use sikemux_drivers::server::chat::native::session::{
-    slim, Backend, Prompt, ShipHeld, Sink, SinkPort, Steered, Telling, Told, TurnEnd,
+    slim, Backend, Prompt, Sink, SinkPort, Steered, Telling, Told, TurnEnd,
 };
 
 impl From<&Replay> for Prompt {

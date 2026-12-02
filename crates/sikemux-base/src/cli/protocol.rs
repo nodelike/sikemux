@@ -297,9 +297,6 @@ pub const COMMIT_MADE_METHOD: &str = "git.made";
 /// What the git shim asks before a command that could take in or throw away
 /// other agents' work, not a tool.
 pub const GIT_GUARD_METHOD: &str = "git.guard";
-/// What the shim and the hook ask before an action that leaves this machine,
-/// such as a push or a deploy, not a tool.
-pub const SHIP_CHECK_METHOD: &str = "ship.check";
 /// What git and gh, on a remote with an identity of the agents' own, ask for a credential that
 /// lasts one command, not a tool.
 pub const GIT_CREDENTIAL_METHOD: &str = "git.credential";
@@ -312,8 +309,6 @@ pub const GH_MERGE_METHOD: &str = "gh.merge";
 /// What an agent's `gh run list`, `view` or `watch` hands the core, which answers from the CI it
 /// holds for everyone. Not a tool.
 pub const GH_RUN_METHOD: &str = "gh.run";
-/// How a deploy the core let go ended, from the shim that ran it.
-pub const SHIP_RAN_METHOD: &str = "ship.ran";
 /// `sikemux chat` outside every agent asks the person to let it in, and waits for the answer.
 pub const OUTSIDE_SIGN_IN_METHOD: &str = "outside.signIn";
 pub const OUTSIDE_SIGN_IN_WAIT_METHOD: &str = "outside.signInWait";
@@ -393,8 +388,6 @@ pub fn validate_harness(request: &HarnessRequest) -> Result<(), String> {
         && request.method != GIT_OUTBOX_METHOD
         && request.method != GH_MERGE_METHOD
         && request.method != GH_RUN_METHOD
-        && request.method != SHIP_CHECK_METHOD
-        && request.method != SHIP_RAN_METHOD
         && request.method != OUTSIDE_SIGN_IN_METHOD
         && request.method != OUTSIDE_SIGN_IN_WAIT_METHOD
         && request.method != OUTSIDE_CALL_METHOD

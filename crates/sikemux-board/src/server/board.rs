@@ -9,14 +9,13 @@ use crate::server::board_state::BoardParts;
 use crate::server::changed::ChangedCore;
 use crate::server::changed::What;
 use crate::server::chat_state::ChatParts;
-use crate::server::repo_state::RepoParts;
 use crate::server::workspace_state::WorkspaceCore;
 use crate::server::workspace_state::WorkspaceParts;
 pub use sikemux_calls::board::{
     BoardAddParams, BoardAddTicketParams, BoardCard, BoardCardParams, BoardColumn, BoardParams,
     BoardSettings, BoardSettingsParams, BoardTicketCard, BoardTicketParams, BoardUpdateParams,
-    CardCommit, CardDropped, CardPull, CardStatus, CardTicket, DroppedBy, ForgetInheritedParams,
-    Landing, ProjectBoard, PullState, Tracker,
+    CardCommit, CardDropped, CardPull, CardStatus, CardTicket, DroppedBy, Landing, ProjectBoard,
+    PullState, Tracker,
 };
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -76,7 +75,6 @@ mod mutations;
 pub mod own_writes;
 pub mod record;
 mod spend;
-pub mod steps;
 mod task_rows;
 pub mod tickets;
 mod tidy;
@@ -101,7 +99,6 @@ pub use failing::ci_ruled;
 pub use hand_off::hand_off;
 pub use hand_off::{BoardHandOffParams, HandedOff};
 pub use key::rekey;
-pub use steps::{BoardProposalParams, PlacesProposal};
 pub use task_rows::task_rows;
 
 const FOLDER: &str = "boards";
@@ -215,13 +212,6 @@ pub struct Board {
     pub cards: Vec<Card>,
     #[serde(default)]
     pub settings: BoardSettings,
-    /// Places an agent proposed, until the person answers.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub places_proposal: Option<steps::PlacesProposal>,
-    /// The places an earlier core's environments became, until they are kept as the
-    /// project's own.
-    #[serde(default, rename = "environmentsToPlaces", skip_serializing)]
-    carried_over: Option<Vec<crate::server::places::Place>>,
     #[serde(default, skip_serializing_if = "goal::Decided::is_none")]
     decided: goal::Decided,
     /// When its drift audits run and those that ran.
@@ -275,8 +265,6 @@ impl Board {
             next,
             cards,
             settings,
-            places_proposal,
-            carried_over: _,
             decided,
             audits,
             shared,
@@ -290,7 +278,6 @@ impl Board {
             next: *next,
             cards: cards.clone(),
             settings: settings.clone(),
-            places_proposal: places_proposal.clone(),
             decided: decided.clone(),
             audits: audits.clone(),
             shared: *shared,
@@ -551,26 +538,6 @@ pub struct Boards {
     spend_told: Mutex<HashMap<String, u32>>,
 }
 
-/// The file in the data folder an earlier core kept the environments set for folders in,
-/// which each board under such a folder takes as its own places.
-const FOLDERS_FILE: &str = "folder-environments.json";
-
-/// The version whose boards keep places where earlier ones kept environments.
-const PLACES_VERSION: u32 = 6;
-
-/// Keeps the board file of `project` as an earlier core wrote it beside the one this core
-/// writes, under a name no core reads as a board.
-fn keep_before_places(folder: &Path, project: &str) {
-    let file = folder.join(kept::file_for(project));
-    let kept = file.with_extension("json.v5");
-    if kept.exists() {
-        return;
-    }
-    if let Err(error) = std::fs::copy(&file, &kept) {
-        eprintln!("sikemux core: {} was not kept: {error}", file.display());
-    }
-}
-
 /// Writes boards out in the order they are handed over, at once, on a thread
 /// of its own, so nobody holding a board's lock waits on JSON or the disk.
 #[derive(Default)]
@@ -667,18 +634,9 @@ impl Boards {
         let folder = data_dir.map(|dir| dir.join(FOLDER));
         let mut state = State::default();
         let mut upgraded = Vec::new();
-        let folders = data_dir.map(|dir| dir.join(FOLDERS_FILE));
-        let inherited = folders.as_deref().map(migrate::folder_environments);
-        let carry_over = |board| migrate::carry_over(board, inherited.as_ref());
-        for mut board in kept::load_all_upgraded::<Board>(folder.as_deref(), carry_over) {
+        for mut board in kept::load_all_upgraded::<Board>(folder.as_deref(), migrate::carry_over) {
             board.folder = board.project.clone();
-            if let Some(places) = board.carried_over.take() {
-                crate::server::places::store::carried_over(data_dir, &board.project, places);
-            }
             if board.version < VERSION {
-                if let (Some(folder), true) = (&folder, board.version < PLACES_VERSION) {
-                    keep_before_places(folder, &board.project);
-                }
                 board.version = VERSION;
                 upgraded.push(board.project.clone());
             }

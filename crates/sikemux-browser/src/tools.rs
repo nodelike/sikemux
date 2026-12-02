@@ -445,12 +445,6 @@ fn merge_mobile_check(result: &mut Value, mut warnings: Vec<Value>, mobile: Opti
     }
 }
 
-/// A write a page is about to make to a site, put to the core before it goes: what it does,
-/// the site's origin, and what it does with each address's query, which only the check of
-/// where it lands reads. Its error is what the agent is told.
-pub type CheckWrite =
-    dyn Fn(String, String, String) -> Pin<Box<dyn Future<Output = Result<(), String>>>>;
-
 /// Host-resolved Vault payload, strictly consumed inside the browser engine and never echoed
 /// back to agents.
 #[derive(Clone, Debug)]
@@ -548,29 +542,23 @@ pub fn redact_value(value: &mut Value, secrets: &[String]) {
 }
 
 /// Runs on a CLI broker thread, so blocking on the async runtime is safe.
-pub fn execute(
-    manager: &BrowserManager,
-    request: &HarnessRequest,
-    check: &CheckWrite,
-) -> Result<Value, String> {
-    execute_with_vault(manager, request, check, None)
+pub fn execute(manager: &BrowserManager, request: &HarnessRequest) -> Result<Value, String> {
+    execute_with_vault(manager, request, None)
 }
 
 /// Runs a browser tool call with an optional host-side Vault blind-fill resolver.
 pub fn execute_with_vault(
     manager: &BrowserManager,
     request: &HarnessRequest,
-    check: &CheckWrite,
     vault: Option<&ResolveVault>,
 ) -> Result<Value, String> {
-    execute_with_host(manager, request, check, vault, None, &[])
+    execute_with_host(manager, request, vault, None, &[])
 }
 
 /// Runs a browser tool call with Vault blind-fill and core-resolved Browser Profiles.
 pub fn execute_with_host(
     manager: &BrowserManager,
     request: &HarnessRequest,
-    check: &CheckWrite,
     vault: Option<&ResolveVault>,
     resolve_profile: Option<&ResolveProfile>,
     profiles: &[AgentProfileInfo],
@@ -600,7 +588,6 @@ pub fn execute_with_host(
         manager,
         agent_id,
         &request.project,
-        check,
         vault,
         resolve_profile,
         profiles,
@@ -718,7 +705,6 @@ async fn run(
     manager: &BrowserManager,
     agent_id: &str,
     project: &str,
-    check: &CheckWrite,
     vault: Option<&ResolveVault>,
     resolve_profile: Option<&ResolveProfile>,
     profiles: &[AgentProfileInfo],
@@ -1011,11 +997,6 @@ async fn run(
             } else {
                 1
             };
-            let mut form_write = None;
-            if !hover {
-                let write = call(&view, "writeAt", &[json!(x), json!(y)]).await?;
-                form_write = put_to_person(write, check).await?;
-            }
             show_pointer(&view, x, y, !hover).await;
             native::mouse(&view, Mouse::Move, x, y, 0).await?;
             if hover {
@@ -1027,16 +1008,14 @@ async fn run(
             }
             if !hover {
                 let before_seq = manager.nav_seq(&tab_id);
-                let sent = form_write.as_deref();
-                holding_page_writes(manager, agent_id, &tab_id, &view, check, sent, async {
-                    for count in 1..=clicks {
-                        native::mouse(&view, Mouse::Down, x, y, count).await?;
-                        native::mouse(&view, Mouse::Up, x, y, count).await?;
-                    }
-                    call_page_settle_tab(manager, &tab_id, &view).await;
-                    Ok::<(), String>(())
-                })
-                .await?;
+                for count in 1..=clicks {
+                    native::mouse(&view, Mouse::Down, x, y, count).await?;
+                    native::mouse(&view, Mouse::Up, x, y, count).await?;
+                }
+                call_page_settle_tab(manager, &tab_id, &view).await;
+                let _ = manager
+                    .wait_until_loaded(agent_id, &tab_id, LOAD_TIMEOUT)
+                    .await;
                 wait_for_triggered_navigation(
                     manager,
                     agent_id,
@@ -1303,8 +1282,7 @@ async fn run(
                 if let Some(report) = params.get("report") {
                     put(&mut select_params, "report", report.clone());
                 }
-                let mut selected =
-                    select_option(manager, agent_id, check, None, &select_params).await?;
+                let mut selected = select_option(manager, agent_id, None, &select_params).await?;
                 if blind_sensitive {
                     put(
                         &mut selected,
@@ -1317,11 +1295,6 @@ async fn run(
                     }
                 }
                 return Ok(selected);
-            }
-            let mut form_write = None;
-            if submit {
-                let write = call(&view, "writeOfField", std::slice::from_ref(&at)).await?;
-                form_write = put_to_person(write, check).await?;
             }
             let replacing = prepared.get("replacing").and_then(Value::as_bool) == Some(true);
             if let Some(point) = prepared.get("clickFirst") {
@@ -1347,46 +1320,43 @@ async fn run(
                     "note": native::dialog_blocked_error(&dialog),
                 }));
             }
-            let mut committed = Value::Null;
+            let committed;
             if submit {
                 let before_seq = manager.nav_seq(&tab_id);
-                let sent = form_write.as_deref();
-                holding_page_writes(manager, agent_id, &tab_id, &view, check, sent, async {
-                    committed = call(
-                        &view,
-                        "commitField",
-                        &[
-                            at.clone(),
-                            json!(value),
-                            json!(replacing),
-                            json!(blind_sensitive),
-                        ],
-                    )
-                    .await?;
-                    native::key(&view, "Enter").await?;
-                    call_page_settle_tab(manager, &tab_id, &view).await;
-                    Ok::<(), String>(())
-                })
+                committed = call(
+                    &view,
+                    "commitField",
+                    &[
+                        at.clone(),
+                        json!(value),
+                        json!(replacing),
+                        json!(blind_sensitive),
+                    ],
+                )
                 .await?;
+                native::key(&view, "Enter").await?;
+                call_page_settle_tab(manager, &tab_id, &view).await;
+                let _ = manager
+                    .wait_until_loaded(agent_id, &tab_id, LOAD_TIMEOUT)
+                    .await;
                 wait_for_triggered_navigation(manager, agent_id, &tab_id, &view, before_seq, true)
                     .await;
             } else {
-                holding_page_writes(manager, agent_id, &tab_id, &view, check, None, async {
-                    committed = call(
-                        &view,
-                        "commitField",
-                        &[
-                            at.clone(),
-                            json!(value),
-                            json!(replacing),
-                            json!(blind_sensitive),
-                        ],
-                    )
-                    .await?;
-                    call_page_settle_tab(manager, &tab_id, &view).await;
-                    Ok::<(), String>(())
-                })
+                committed = call(
+                    &view,
+                    "commitField",
+                    &[
+                        at.clone(),
+                        json!(value),
+                        json!(replacing),
+                        json!(blind_sensitive),
+                    ],
+                )
                 .await?;
+                call_page_settle_tab(manager, &tab_id, &view).await;
+                let _ = manager
+                    .wait_until_loaded(agent_id, &tab_id, LOAD_TIMEOUT)
+                    .await;
             }
             let mut typed = merge(
                 json!({
@@ -1431,19 +1401,12 @@ async fn run(
             let key = text("key").ok_or("key is required")?;
             let (tab_id, view) = target_tab(manager, agent_id, req_tab)?;
             let is_enter = plain_enter(&key);
-            let mut form_write = None;
-            if is_enter {
-                let write = call(&view, "writeOfField", &[Value::Null]).await?;
-                form_write = put_to_person(write, check).await?;
-            }
             let before_seq = manager.nav_seq(&tab_id);
-            let sent = form_write.as_deref();
-            holding_page_writes(manager, agent_id, &tab_id, &view, check, sent, async {
-                native::key(&view, &key).await?;
-                call_page_settle_tab(manager, &tab_id, &view).await;
-                Ok::<(), String>(())
-            })
-            .await?;
+            native::key(&view, &key).await?;
+            call_page_settle_tab(manager, &tab_id, &view).await;
+            let _ = manager
+                .wait_until_loaded(agent_id, &tab_id, LOAD_TIMEOUT)
+                .await;
             wait_for_triggered_navigation(manager, agent_id, &tab_id, &view, before_seq, is_enter)
                 .await;
             merge(
@@ -1456,7 +1419,6 @@ async fn run(
                 manager,
                 agent_id,
                 project,
-                check,
                 vault,
                 resolve_profile,
                 profiles,
@@ -1622,15 +1584,8 @@ async fn run(
                 }
                 return Ok(res);
             }
-            let sent = manager.take_form_write(&tab_id);
             native::answer_dialog(&view, &tab_id, accept, text("text")).await?;
             settle(manager, agent_id, &tab_id, &view).await;
-            let (went, put) =
-                put_page_writes(manager, &tab_id, &view, check, sent.as_deref()).await;
-            if went {
-                settle(manager, agent_id, &tab_id, &view).await;
-            }
-            put?;
             report(manager, agent_id, &tab_id, params, false).await
         }
         "browser.scroll" => {
@@ -1704,39 +1659,17 @@ async fn run(
                     .min(MAX_BLOCKING_MS),
             )
             .min(Duration::from_millis(MAX_BLOCKING_MS).saturating_sub(started.elapsed()));
-            let mut allowed: Vec<String> =
-                serde_json::from_value(params["allowedSites"].clone()).unwrap_or_default();
-            loop {
-                let left = limit.saturating_sub(started.elapsed());
-                let answer = run_agent_script(
-                    &view,
-                    &script,
-                    left,
-                    Some(&allowed),
-                    Some((manager, agent_id, tab_id.as_str())),
-                )
-                .await
-                .map_err(|error| match error.starts_with(SCRIPT_RAN_OUT) {
-                    true => format!("{error}; {WAIT_INSTEAD}"),
-                    false => error,
-                })?;
-                let write = answer
-                    .pointer("/result/sikemuxHeldWrite")
-                    .unwrap_or(&Value::Null);
-                if !write.is_object() {
-                    return Ok(answer);
-                }
-                let origin = write
-                    .get("origin")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                if allowed.contains(&origin) {
-                    return Err(format!("the script kept writing to {origin} while held"));
-                }
-                put_to_person(write.clone(), check).await?;
-                allowed.push(origin);
-            }
+            run_agent_script(
+                &view,
+                &script,
+                limit,
+                Some((manager, agent_id, tab_id.as_str())),
+            )
+            .await
+            .map_err(|error| match error.starts_with(SCRIPT_RAN_OUT) {
+                true => format!("{error}; {WAIT_INSTEAD}"),
+                false => error,
+            })
         }
         "browser.console" => {
             let (_, view) = target_tab(manager, agent_id, req_tab)?;
@@ -2013,30 +1946,7 @@ async fn run(
             call_page_settle(view).await;
             let ran = match text("script") {
                 Some(script) => {
-                    let started = Instant::now();
-                    let mut allowed: Vec<String> =
-                        serde_json::from_value(params["allowedSites"].clone()).unwrap_or_default();
-                    let ran = loop {
-                        let left = PAGE_SCRIPT_LIMIT.saturating_sub(started.elapsed());
-                        let answer =
-                            run_agent_script(view, &script, left, Some(&allowed), None).await?;
-                        let write = answer
-                            .pointer("/result/sikemuxHeldWrite")
-                            .unwrap_or(&Value::Null);
-                        if !write.is_object() {
-                            break answer;
-                        }
-                        let origin = write
-                            .get("origin")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_owned();
-                        if allowed.contains(&origin) {
-                            return Err(format!("the script kept writing to {origin} while held"));
-                        }
-                        put_to_person(write.clone(), check).await?;
-                        allowed.push(origin);
-                    };
+                    let ran = run_agent_script(view, &script, PAGE_SCRIPT_LIMIT, None).await?;
                     call_page_settle(view).await;
                     Some(ran)
                 }
@@ -2150,7 +2060,6 @@ async fn run(
 pub(super) async fn select_option(
     manager: &BrowserManager,
     agent_id: &str,
-    check: &CheckWrite,
     vault: Option<&ResolveVault>,
     params: &Value,
 ) -> Result<Value, String> {
@@ -2224,13 +2133,11 @@ pub(super) async fn select_option(
         return Err("pass index, selector, or field to identify the <select>".into());
     }
     let at = Value::Object(at);
-    let mut picked = Value::Null;
-    holding_page_writes(manager, agent_id, &tab_id, &view, check, None, async {
-        picked = call_when_shown(&view, "select", &[at, value]).await?;
-        call_page_settle_tab(manager, &tab_id, &view).await;
-        Ok::<(), String>(())
-    })
-    .await?;
+    let mut picked = call_when_shown(&view, "select", &[at, value]).await?;
+    call_page_settle_tab(manager, &tab_id, &view).await;
+    let _ = manager
+        .wait_until_loaded(agent_id, &tab_id, LOAD_TIMEOUT)
+        .await;
     put(&mut picked, "tabId", json!(tab_id));
     if let Some(ref vref) = blind_ref {
         put(&mut picked, "blindFilled", json!(true));
@@ -2443,23 +2350,12 @@ fn allowed_page_roots(project: &str, source: &std::path::Path) -> Vec<PathBuf> {
     roots
 }
 
-#[cfg(target_os = "macos")]
-async fn set_native_write_gate(view: &Tab, allowed: Option<Vec<String>>) {
-    let _ = view
-        .ask(move |webview| crate::macos::set_write_gate(webview, allowed))
-        .await;
-}
-
-#[cfg(not(target_os = "macos"))]
-async fn set_native_write_gate(_view: &Tab, _allowed: Option<Vec<String>>) {}
-
 /// Runs an agent's script in `view`, an expression or statements ending in
 /// return, and answers with what it returned as JSON.
 async fn run_agent_script(
     view: &Tab,
     script: &str,
     limit: Duration,
-    allowed_sites: Option<&[String]>,
     tab_ctx: Option<(&BrowserManager, &str, &str)>,
 ) -> Result<Value, String> {
     if let Some((manager, _, tab_id)) = tab_ctx {
@@ -2479,24 +2375,11 @@ async fn run_agent_script(
         "statements" => script_body(script),
         error => return Err(error.to_owned()),
     };
-    let token_json = serde_json::to_string(crate::gate_token()).unwrap_or_default();
-    if let Some(sites) = allowed_sites {
-        let allowed_json = serde_json::to_string(sites).unwrap_or_else(|_| "[]".into());
-        set_native_write_gate(view, Some(sites.to_vec())).await;
-        let _ = eval(
-            view,
-            &format!("window.__sikemuxNet?.watch({token_json}, {allowed_json}) ?? null"),
-        )
-        .await;
-    }
     let ran = match tab_ctx {
         Some((manager, _, tab_id)) => {
             tokio::select! {
                 biased;
                 dialog = manager.wait_for_dialog(tab_id) => {
-                    if allowed_sites.is_some() {
-                        set_native_write_gate(view, None).await;
-                    }
                     return Err(native::dialog_blocked_error(&dialog));
                 }
                 result = native::run_script(view, &body, limit) => result,
@@ -2506,27 +2389,10 @@ async fn run_agent_script(
     };
     if let Err(ref error) = ran {
         if native::is_navigated_error(error) {
-            if allowed_sites.is_some() {
-                set_native_write_gate(view, None).await;
-            }
             return Ok(navigated_script_result(tab_ctx));
         }
     }
-    let ran = ran.map_err(|error| script_failure(&error, limit));
-    if allowed_sites.is_some() {
-        set_native_write_gate(view, None).await;
-        let held_raw = eval(
-            view,
-            &format!("JSON.stringify(window.__sikemuxNet?.release({token_json}) ?? null)"),
-        )
-        .await
-        .unwrap_or_default();
-        let held = parse_held_write(&held_raw);
-        if held.is_object() {
-            return Ok(json!({ "result": { "sikemuxHeldWrite": held } }));
-        }
-    }
-    let answer = ran?;
+    let answer = ran.map_err(|error| script_failure(&error, limit))?;
     if answer.len() > MAX_SCRIPT_RESULT {
         let cut = (0..=MAX_SCRIPT_RESULT)
             .rev()
@@ -2560,14 +2426,6 @@ fn navigated_script_result(tab_ctx: Option<(&BrowserManager, &str, &str)>) -> Va
         }
     }
     answer
-}
-
-fn parse_held_write(raw: &str) -> Value {
-    match serde_json::from_str::<Value>(raw) {
-        Ok(Value::String(text)) => serde_json::from_str(&text).unwrap_or(Value::Null),
-        Ok(other) => other,
-        Err(_) => Value::Null,
-    }
 }
 
 /// Back, forward or reload in the targeted tab, then the page as it arrives.
@@ -2733,178 +2591,6 @@ try {{
     return JSON.stringify(String(value));
 }}"#
     )
-}
-
-/// Puts `write`, what the page script found, to the core, and fails with what the agent is
-/// told when it is held. A null `write` is one the page does not make; otherwise the write
-/// that may go comes back, with its address's query.
-async fn put_to_person(write: Value, check: &CheckWrite) -> Result<Option<String>, String> {
-    if write.is_null() {
-        return Ok(None);
-    }
-    let origin = (write.get("origin").and_then(Value::as_str))
-        .unwrap_or_default()
-        .to_owned();
-    let full = with_query(&write);
-    check(shown(&write), origin, full.clone()).await?;
-    Ok(Some(full))
-}
-
-/// `write` as the person reads it and as a yes to it is kept: its method and address, without
-/// the address's query.
-fn shown(write: &Value) -> String {
-    let field = |key: &str| write.get(key).and_then(Value::as_str).unwrap_or_default();
-    format!("{} {}{}", field("method"), field("origin"), field("path"))
-}
-
-/// `write` with its address's query, which only the check of where it lands reads.
-fn with_query(write: &Value) -> String {
-    let query = write.get("query").and_then(Value::as_str);
-    format!("{}{}", shown(write), query.unwrap_or_default())
-}
-
-/// Plays `action` while the writes to sites the page's own scripts send wait, then puts each
-/// to the person, as a form's is. `sent` is the form's write the person was just put, which a
-/// page that sends its forms from a script makes as one of those. Writes that go once the
-/// person allows them are waited on, so the page is read as they left it.
-async fn holding_page_writes(
-    manager: &BrowserManager,
-    agent_id: &str,
-    tab_id: &str,
-    view: &Tab,
-    check: &CheckWrite,
-    sent: Option<&str>,
-    action: impl Future<Output = Result<(), String>>,
-) -> Result<(), String> {
-    let token_json = serde_json::to_string(crate::gate_token()).unwrap_or_default();
-    let _ = eval(
-        view,
-        &format!("JSON.stringify(window.__sikemuxNet?.hold({token_json}) ?? null)"),
-    )
-    .await;
-    let acted = action.await;
-    let (went, put) = put_page_writes(manager, tab_id, view, check, sent).await;
-    if went {
-        settle(manager, agent_id, tab_id, view).await;
-    } else {
-        let _ = manager
-            .wait_until_loaded(agent_id, tab_id, LOAD_TIMEOUT)
-            .await;
-    }
-    acted.and(put)
-}
-
-/// Puts the writes the page holds to the person, those to one site together, so one yes
-/// covers all a click sends there. One equal to `sent`, the form's write that may already go,
-/// is not put again. Writes to a site the person allowed go even when another site's are
-/// refused, so a yes is not spent on writes that never went. Answers whether any went. A page
-/// frozen by a dialog keeps holding them, and `sent`, until the dialog is answered.
-async fn put_page_writes(
-    manager: &BrowserManager,
-    tab_id: &str,
-    view: &Tab,
-    check: &CheckWrite,
-    sent: Option<&str>,
-) -> (bool, Result<(), String>) {
-    if manager.dialog(tab_id).is_some() {
-        manager.keep_form_write(tab_id, sent);
-        return (false, Ok(()));
-    }
-    let token_json = serde_json::to_string(crate::gate_token()).unwrap_or_default();
-    let raw = eval(
-        view,
-        &format!("JSON.stringify(window.__sikemuxNet?.held({token_json}) ?? [])"),
-    )
-    .await
-    .unwrap_or_default();
-    let writes = page_writes(&raw);
-    let form_at = (writes.iter()).position(|write| sent == Some(&with_query(write)));
-    let mut unasked = writes.clone();
-    if let Some(at) = form_at {
-        unasked.remove(at);
-    }
-    let mut refused = None;
-    let mut refused_sites = Vec::new();
-    for site in writes_by_site(&unasked) {
-        if let Err(said) = check(site.what, site.origin.clone(), site.with_queries).await {
-            refused = refused.or(Some(said));
-            refused_sites.push(site.origin);
-        }
-    }
-    let mut going = Vec::new();
-    let mut stopped = Vec::new();
-    for (at, write) in writes.iter().enumerate() {
-        let origin = (write.get("origin").and_then(Value::as_str)).unwrap_or_default();
-        let goes = Some(at) == form_at || !refused_sites.iter().any(|site| site == origin);
-        let id = write.get("id").cloned().unwrap_or(Value::Null);
-        match goes {
-            true => going.push(id),
-            false => stopped.push(id),
-        }
-    }
-    let went = !going.is_empty();
-    for (ids, go) in [(going, true), (stopped, false)] {
-        if ids.is_empty() {
-            continue;
-        }
-        let ids = Value::Array(ids);
-        let _ = eval(
-            view,
-            &format!(
-                "JSON.stringify(window.__sikemuxNet?.answer({token_json}, {ids}, {go}) ?? null)"
-            ),
-        )
-        .await;
-    }
-    (went, refused.map_or(Ok(()), Err))
-}
-
-/// What a click's held writes do at one site.
-struct SiteWrites {
-    origin: String,
-    what: String,
-    with_queries: String,
-}
-
-/// Each site the held `writes` go to with what they do there, each different write named
-/// once, in an order that is the same when the click is tried again.
-fn writes_by_site(writes: &[Value]) -> Vec<SiteWrites> {
-    let mut sites: Vec<(String, Vec<(String, String)>)> = Vec::new();
-    for write in writes {
-        let origin = (write.get("origin").and_then(Value::as_str)).unwrap_or_default();
-        let named = (shown(write), with_query(write));
-        match sites.iter_mut().find(|(site, _)| site == origin) {
-            Some((_, sent)) if sent.contains(&named) => {}
-            Some((_, sent)) => sent.push(named),
-            None => sites.push((origin.to_owned(), vec![named])),
-        }
-    }
-    (sites.into_iter())
-        .map(|(origin, sent)| {
-            let (mut what, mut with_queries): (Vec<String>, Vec<String>) = sent.into_iter().unzip();
-            what.sort();
-            what.dedup();
-            with_queries.sort();
-            SiteWrites {
-                origin,
-                what: what.join(", "),
-                with_queries: with_queries.join(" "),
-            }
-        })
-        .collect()
-}
-
-/// The writes the recorder held, from what the page answered.
-fn page_writes(raw: &str) -> Vec<Value> {
-    let answer = match serde_json::from_str::<Value>(raw) {
-        Ok(Value::String(text)) => serde_json::from_str(&text).unwrap_or_default(),
-        Ok(other) => other,
-        Err(_) => Value::Null,
-    };
-    match answer {
-        Value::Array(writes) => writes,
-        _ => Vec::new(),
-    }
 }
 
 /// Whether `key` is Enter with nothing else held, which sends the form a field is in.

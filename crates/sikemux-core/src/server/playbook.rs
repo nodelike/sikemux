@@ -40,7 +40,6 @@ pub(crate) fn playbook_view(core: &Core, project: &str, peer: &Peer) -> Playbook
             means: Some(super::landing::means_now(core, project)),
         },
         automation: super::triggers::for_playbook(core, project),
-        places: super::places::of(core, project),
         dreaming: Some(super::memory::dream_state(core, project)),
         decisions: super::board::goal::all_decisions(core, project),
     }

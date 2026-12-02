@@ -802,9 +802,6 @@ struct ToolDecide {
     /// The person chose it, in their answer to the agent's question that started this turn.
     #[serde(default)]
     person: bool,
-    /// Not a decision of a goal: where the project deploys, for the person to accept.
-    #[serde(default)]
-    environments: Option<Vec<Value>>,
     /// Keep this decision pinned in Tier 1 briefs regardless of recency.
     #[serde(default)]
     pinned: Option<bool>,
@@ -814,7 +811,7 @@ struct ToolDecide {
 }
 
 /// `decide`: records, corrects or retires a decision of the project, tagged with the goal
-/// the agent's live card sits under, or proposes the project's environments.
+/// the agent's live card sits under.
 pub async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, String> {
     let agent = crate::server::caller::agent_of(request, "decide")?;
     let given: ToolDecide =
@@ -822,16 +819,6 @@ pub async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, S
     let core = core.clone();
     let project = crate::server::caller::project_of(&core, request);
     blocking(move || {
-        if let Some(environments) = given.environments {
-            let why = given.why.as_deref().unwrap_or_default();
-            return Ok(super::propose_environments(
-                &core,
-                &project,
-                &agent,
-                environments,
-                why,
-            )?);
-        }
         let deciding = Change::of_with(
             List::Decisions,
             given.decision,

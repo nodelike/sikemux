@@ -315,11 +315,11 @@ pub async fn merge(data_dir: &Path, remote: &str, merge: Merge) -> GithubResult<
 fn permissions(reach: Reach) -> Vec<(&'static str, &'static str)> {
     let contents = match reach {
         Reach::Agent => "read",
-        Reach::Core | Reach::CoreWorkflows => "write",
+        Reach::Core => "write",
     };
     let mut permissions = vec![("contents", contents)];
     permissions.extend(OTHER_PERMISSIONS);
-    if reach == Reach::CoreWorkflows {
+    if reach == Reach::Core {
         permissions.push(("workflows", "write"));
     }
     permissions

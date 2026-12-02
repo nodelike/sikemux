@@ -1,8 +1,6 @@
-//! Calls: every decision put to the person, whatever raised it. A question an agent's `ask`
-//! takes to the person is one, and so is an action held at a production place. Each is asked
-//! once and waits until the person answers it; nothing times it out. Every client draws the same
-//! card from the device view and answers it with `answerCall`, and the answer reaches whatever
-//! raised the call. A production call passes only on a client that drew it, by its button.
+//! Calls: every decision put to the person, whatever raised it. Each is asked once and waits
+//! until the person answers it; nothing times it out. Every client draws the same card from the
+//! device view and answers it with `answerCall`, and the answer reaches whatever raised the call.
 
 mod delivery;
 mod legacy;
@@ -10,7 +8,7 @@ mod log;
 mod writer;
 
 pub use delivery::{answer, HOLD_ALLOW, HOLD_REFUSE};
-pub use legacy::{answer_hold, answer_questions, not_mine};
+pub use legacy::{answer_questions, not_mine};
 
 use delivery::{after_restart, call_of};
 use writer::LogWriter;
@@ -28,7 +26,7 @@ use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
 use sikemux_view::calls::{
     CallAnswer, CallAsker, CallBrief, CallClient, CallEvidence, CallKind, CallOption, CallOutcome,
-    CallParams, CallPlace, CallResult, CallState, CallWhy, PersonCall, SnoozeCallParams,
+    CallPlace, CallResult, CallState, CallWhy, PersonCall, SnoozeCallParams,
 };
 use sikemux_wire::protocol::ErrorKind;
 
@@ -36,7 +34,6 @@ use self::log::{CallLog, Entry};
 use super::access::Peer;
 use super::activity_log::ActivityLog;
 use super::changed::What;
-use super::ship::Attempt;
 use super::{Core, CoreError, CoreResult};
 
 /// How long an answered or closed call stays in the device view.
@@ -49,8 +46,6 @@ const MAX_SHOWN_CLOSED: usize = 16;
 pub enum Source {
     /// A question an agent put to the person, by the question's id.
     Question(String),
-    /// An action held for the person, by the hold's id.
-    Hold(String),
     /// Raised by [`raise`], which hears the answer through its `key`.
     Raised,
 }
@@ -72,25 +67,14 @@ pub(super) struct Kept {
     key: Option<String>,
     /// The option that lets what it holds run, on a call where one does.
     yes: Option<String>,
-    /// What the agent tried to run, on a call the gate raised.
-    attempt: Option<Box<Attempt>>,
     /// When what its yes lets run started, so a restart can't say nothing ran.
     started: Option<u64>,
-    /// The clients that drew it, and when each first did.
-    seen: Vec<(CallClient, u64)>,
 }
 
 impl Kept {
     /// What raised it, first and since.
     fn sources(&self) -> impl Iterator<Item = &Source> {
         std::iter::once(&self.source).chain(self.also.iter().map(|also| &also.source))
-    }
-
-    /// Whether a gate raised it. Its agent runs what a yes lets run, and that is marked started
-    /// only when the run is judged at the call's own place again, so a call never marked may
-    /// have run all the same.
-    fn gated(&self) -> bool {
-        matches!(self.source, Source::Raised) && self.call.place.is_some() && self.key.is_some()
     }
 }
 
@@ -100,19 +84,9 @@ pub(super) struct AfterStart {
     /// Calls whose yes was never used, where Sikemux runs what it lets run or counts its one
     /// use: their askers hear it lapsed.
     pub(super) lapsed: Vec<String>,
-    /// A gate's calls whose yes no run was matched to, though what it allowed may have run:
-    /// their askers hear it no longer stands.
-    pub(super) unused: Vec<String>,
-    /// A gate's calls whose yes was also to set how their place asks. Those whose place never
-    /// took that level are closed and told as the `unused` are; the rest are settled as heard.
-    pub(super) levelled: Vec<String>,
     /// Calls whose yes had started what it lets run, unseen to its end: their askers hear it may
     /// have run.
     pub(super) interrupted: Vec<String>,
-    /// Held actions, which a restart lets go of: their agents hear to run them again.
-    pub(super) dropped: Vec<String>,
-    /// The gate's open calls, which are taken back if a yes to them would no longer count.
-    pub(super) gated: Vec<String>,
     /// Other calls whose answer may not have reached their askers.
     pub(super) undelivered: Vec<String>,
 }
@@ -176,8 +150,6 @@ pub struct Raise {
     pub key: Option<String>,
     /// The option that lets what the call holds run, such as a deploy's yes.
     pub yes: Option<String>,
-    /// What the agent tried to run, on a call the gate raises.
-    pub attempt: Option<Box<Attempt>>,
 }
 
 impl Raise {
@@ -223,7 +195,6 @@ impl Raise {
             also: Vec::new(),
             key: self.key,
             yes: self.yes,
-            attempt: self.attempt,
         }
     }
 }
@@ -320,13 +291,8 @@ fn apply_with(book: &mut Book, entry: Entry, prune: bool) {
         also,
         key,
         yes,
-        attempt,
     } = entry
     {
-        let seen = book
-            .get(&id)
-            .map(|kept| kept.seen.clone())
-            .unwrap_or_default();
         if prune {
             let now = epoch_ms();
             book.entries.retain(|_, kept| {
@@ -342,9 +308,7 @@ fn apply_with(book: &mut Book, entry: Entry, prune: bool) {
                 also,
                 key,
                 yes,
-                attempt,
                 started: None,
-                seen,
             },
         );
         return;
@@ -387,12 +351,6 @@ fn apply_with(book: &mut Book, entry: Entry, prune: bool) {
                 call.joined.retain(|asker| asker.agent_id != agent);
             }
         }
-        Entry::Quit { agent, .. } => {
-            if call.asker.agent_id == agent && !call.joined.is_empty() {
-                call.asker = call.joined.remove(0);
-            }
-            call.joined.retain(|asker| asker.agent_id != agent);
-        }
         Entry::Started { at, .. } => kept.started = Some(at),
         Entry::Edited { call: edited, .. } => {
             call.title = edited.title;
@@ -407,11 +365,6 @@ fn apply_with(book: &mut Book, entry: Entry, prune: bool) {
         Entry::Snoozed { until, .. } => {
             if call.state == CallState::Open {
                 call.snoozed_until = until;
-            }
-        }
-        Entry::Shown { by, at, .. } => {
-            if !kept.seen.iter().any(|(seer, _)| *seer == by) {
-                kept.seen.push((by, at));
             }
         }
         Entry::Answered { answer, .. } => {
@@ -489,26 +442,16 @@ fn kind_name(kind: CallKind) -> &'static str {
 
 /// Entries that write each of the project's open calls down again whole.
 fn still_open(book: &Book, project: &str) -> Vec<Entry> {
-    let open = book
-        .iter()
-        .filter(|kept| kept.call.project == project && kept.call.state == CallState::Open);
-    open.flat_map(|kept| {
-        let raised = Entry::Raised {
+    book.iter()
+        .filter(|kept| kept.call.project == project && kept.call.state == CallState::Open)
+        .map(|kept| Entry::Raised {
             call: Box::new(kept.call.clone()),
             source: kept.source.clone(),
             also: kept.also.clone(),
             key: kept.key.clone(),
             yes: kept.yes.clone(),
-            attempt: kept.attempt.clone(),
-        };
-        let shown = kept.seen.iter().map(|(by, at)| Entry::Shown {
-            id: kept.call.id.clone(),
-            by: by.clone(),
-            at: *at,
-        });
-        std::iter::once(raised).chain(shown)
-    })
-    .collect()
+        })
+        .collect()
 }
 
 impl PersonCalls {
@@ -533,17 +476,8 @@ impl PersonCalls {
         {
             let id = kept.call.id.clone();
             let dead = match &kept.source {
-                Source::Hold(_) => {
-                    after_start.dropped.push(id.clone());
-                    true
-                }
                 Source::Question(question) => !question_open(question),
-                Source::Raised => {
-                    if kept.call.place.is_some() {
-                        after_start.gated.push(id.clone());
-                    }
-                    false
-                }
+                Source::Raised => false,
             };
             if dead {
                 let outcome = outcome(CallResult::Withdrawn);
@@ -571,20 +505,12 @@ impl PersonCalls {
                 continue;
             }
             let picked = (kept.call.answer.as_ref()).and_then(|answer| answer.option.as_deref());
-            let yes = kept.yes.is_some() && picked.is_some_and(|option| allows(kept, option));
+            let yes = kept.yes.is_some() && picked.is_some() && kept.yes.as_deref() == picked;
             if !yes {
                 after_start.undelivered.push(id);
                 continue;
             }
-            let told = match (kept.gated(), picked.is_some_and(sets_level)) {
-                (true, true) => {
-                    after_start.levelled.push(id);
-                    continue;
-                }
-                (true, false) => &mut after_start.unused,
-                (false, _) => &mut after_start.lapsed,
-            };
-            told.push(id.clone());
+            after_start.lapsed.push(id.clone());
             let outcome = ended_unused();
             closing.push(Entry::Came { id, outcome });
         }
@@ -725,22 +651,6 @@ impl PersonCalls {
         self.source_snoozed_until(&Source::Question(id.to_owned()))
     }
 
-    pub fn hold_snoozed_until(&self, id: &str) -> Option<u64> {
-        self.source_snoozed_until(&Source::Hold(id.to_owned()))
-    }
-
-    /// What came of the newest production call `agent_id` asked or joined that has an outcome.
-    /// A yes a restart ended unused is passed over: it says nothing of the agent's work.
-    pub fn latest_outcome(&self, agent_id: &str) -> Option<CallOutcome> {
-        let unused = (CallResult::NotShipped, Some(CallWhy::Restarted));
-        (self.book.locked().iter())
-            .map(|kept| &kept.call)
-            .filter(|call| call.kind == CallKind::Production && waits_on(call, agent_id))
-            .filter_map(|call| call.outcome.clone())
-            .filter(|outcome| (outcome.result, outcome.why) != unused)
-            .max_by_key(|outcome| outcome.at)
-    }
-
     pub fn known_ids(&self) -> HashSet<String> {
         self.book.locked().entries.keys().cloned().collect()
     }
@@ -794,7 +704,6 @@ impl PersonCalls {
                 kept.call.state == CallState::Open
                     && matches!(kept.source, Source::Question(_))
                     && matches!(source, Source::Question(_))
-                    && call.kind != CallKind::Production
                     && kept.call.secret == call.secret
                     && kept.call.multi == call.multi
                     && same_decision(&kept.call, &call)
@@ -824,43 +733,18 @@ impl PersonCalls {
                         also: Vec::new(),
                         key,
                         yes,
-                        attempt: None,
                     }),
                 },
             }
         }
-        let mut sure_entries = Vec::new();
         let moved = !entries.is_empty();
         for entry in entries {
-            let is_sure =
-                matches!(&entry, Entry::Raised { call, .. } if call.kind == CallKind::Production);
-            if is_sure {
-                if let Some(project) = Self::entry_project(&book, &entry) {
-                    let open_entries = still_open(&book, &project);
-                    sure_entries.push((project, entry, open_entries));
-                }
-            } else {
-                self.write(&mut book, entry);
-            }
+            self.write(&mut book, entry);
         }
         drop(book);
-        for (project, entry, open_entries) in sure_entries {
-            match self.append_sure_off_lock(project, entry.clone(), open_entries) {
-                Ok(()) => {
-                    let mut book = self.book.locked();
-                    self.apply_recorded(&mut book, entry);
-                }
-                Err(error) => eprintln!("sikemux core: a call was not raised: {error}"),
-            }
-        }
         if moved {
             self.changed(core);
         }
-    }
-
-    fn seen_by(&self, id: &str, client: &CallClient) -> bool {
-        kept(&self.book.locked(), id)
-            .is_some_and(|kept| kept.seen.iter().any(|(seer, _)| seer == client))
     }
 
     pub(super) fn id_of(&self, source: &Source) -> Option<String> {
@@ -878,7 +762,7 @@ impl PersonCalls {
         kept.sources()
             .filter_map(|source| match source {
                 Source::Question(id) => Some(id.clone()),
-                Source::Hold(_) | Source::Raised => None,
+                Source::Raised => None,
             })
             .collect()
     }
@@ -893,23 +777,9 @@ impl PersonCalls {
             id: id.to_owned(),
             answer,
         };
-        let sure_info = {
-            let mut book = self.book.locked();
-            let kept_open = open(&book, id)?;
-            let production = kept_open.call.kind == CallKind::Production;
-            if !production {
-                self.write(&mut book, answered);
-                let kept = kept(&book, id).ok_or(GONE)?;
-                return Ok((kept.call.clone(), kept.source.clone()));
-            }
-            let project = kept_open.call.project.clone();
-            let open_entries = still_open(&book, &project);
-            (project, open_entries)
-        };
-        self.append_sure_off_lock(sure_info.0, answered.clone(), sure_info.1)?;
         let mut book = self.book.locked();
         open(&book, id)?;
-        self.apply_recorded(&mut book, answered);
+        self.write(&mut book, answered);
         let kept = kept(&book, id).ok_or(GONE)?;
         Ok((kept.call.clone(), kept.source.clone()))
     }
@@ -936,19 +806,6 @@ impl PersonCalls {
             },
         );
     }
-}
-
-/// Whether answering `option` lets what the call holds run.
-fn allows(kept: &Kept, option: &str) -> bool {
-    kept.yes.as_deref() == Some(option) || (kept.yes.is_some() && sets_level(option))
-}
-
-/// Whether answering `option` also sets how its place asks from now on.
-fn sets_level(option: &str) -> bool {
-    matches!(
-        option,
-        super::ship::FROM_NOW_ON | super::ship::ALWAYS | super::ship::ALLOW_TARGET
-    )
 }
 
 /// Whether `source` raised the call, first or since.
@@ -987,7 +844,7 @@ fn settled_at(call: &PersonCall) -> u64 {
 /// same key. Answers the call's id, or why a production call could not be raised.
 pub fn raise(core: &Core, raise: Raise) -> Result<String, String> {
     let calls = core.person_calls();
-    let pending_sure = {
+    let id = {
         let mut book = calls.book.locked();
         let same = book.iter().find(|kept| {
             kept.call.state == CallState::Open
@@ -1005,38 +862,21 @@ pub fn raise(core: &Core, raise: Raise) -> Result<String, String> {
                     at: epoch_ms(),
                 };
                 calls.write(&mut book, joined);
-                Ok(id)
+                id
             }
             None => {
                 let id = uuid::Uuid::new_v4().simple().to_string();
-                let is_prod = raise.kind == CallKind::Production;
-                let project = raise.project.clone();
                 let raised = raise.into_entry(id.clone());
-                if is_prod {
-                    let open_entries = still_open(&book, &project);
-                    Err((id, project, raised, open_entries))
-                } else {
-                    calls.write(&mut book, raised);
-                    Ok(id)
-                }
+                calls.write(&mut book, raised);
+                id
             }
-        }
-    };
-    let id = match pending_sure {
-        Ok(id) => id,
-        Err((id, project, raised, open_entries)) => {
-            calls.append_sure_off_lock(project, raised.clone(), open_entries)?;
-            let mut book = calls.book.locked();
-            calls.apply_recorded(&mut book, raised);
-            id
         }
     };
     calls.changed(core);
     Ok(id)
 }
 
-/// Puts a call the person is only told of, already settled with `outcome`: a production change
-/// at a place they asked to hear of, which ran. It never waits on them.
+/// Puts a call the person is only told of, already settled with `outcome`. It never waits on them.
 pub fn told(core: &Core, raise: Raise, outcome: CallOutcome) -> String {
     let id = uuid::Uuid::new_v4().simple().to_string();
     let raised = raise.into_entry(id.clone());
@@ -1055,107 +895,7 @@ pub fn told(core: &Core, raise: Raise, outcome: CallOutcome) -> String {
     id
 }
 
-/// Puts `reason`, why `agent_id` needs what the gate's open call `id` holds, on that call. False
-/// when that agent raised no such call.
-pub fn explain(core: &Core, agent_id: &str, id: &str, reason: &str) -> bool {
-    let mut book = core.person_calls().book.locked();
-    let held = (book.iter())
-        .find(|kept| kept.call.id == id && kept.call.state == CallState::Open)
-        .filter(|kept| kept.source == Source::Raised && kept.call.place.is_some())
-        .filter(|kept| kept.call.asker.agent_id == agent_id);
-    let Some(mut call) = held.map(|kept| kept.call.clone()) else {
-        return false;
-    };
-    call.question = super::ship::with_reason(&call.question, reason);
-    let edited = Entry::Edited {
-        id: id.to_owned(),
-        call: Box::new(call),
-    };
-    core.person_calls().write(&mut book, edited);
-    drop(book);
-    core.person_calls().changed(core);
-    true
-}
-
-/// What came of an agent taking back a production call it waits on.
-pub enum TakenBack {
-    Done,
-    /// The person had answered it, or it had closed.
-    TooLate,
-    /// The agent waits on no such call.
-    NotTheirs,
-}
-
-/// Takes back `agent_id`'s wait on the call `id` of an action held for it: the call closes,
-/// unless an agent that isn't `gone` waits on it too.
-pub fn take_back(
-    core: &Core,
-    agent_id: &str,
-    id: &str,
-    why: Option<CallWhy>,
-    gone: impl Fn(&str) -> bool,
-) -> TakenBack {
-    let mut book = core.person_calls().book.locked();
-    let Some(kept) = kept(&book, id)
-        .filter(|kept| match kept.source {
-            Source::Hold(_) => true,
-            Source::Raised => kept.call.place.is_some(),
-            Source::Question(_) => false,
-        })
-        .filter(|kept| waits_on(&kept.call, agent_id))
-    else {
-        return TakenBack::NotTheirs;
-    };
-    if kept.call.state != CallState::Open {
-        return TakenBack::TooLate;
-    }
-    let others = std::iter::once(&kept.call.asker)
-        .chain(&kept.call.joined)
-        .any(|asker| asker.agent_id != agent_id && !gone(&asker.agent_id));
-    let id = id.to_owned();
-    let entry = match others {
-        true => Entry::Quit {
-            id,
-            agent: agent_id.to_owned(),
-            at: epoch_ms(),
-        },
-        false => Entry::Came {
-            id,
-            outcome: CallOutcome {
-                why,
-                ..outcome(CallResult::Withdrawn)
-            },
-        },
-    };
-    core.person_calls().write(&mut book, entry);
-    drop(book);
-    core.person_calls().changed(core);
-    TakenBack::Done
-}
-
-/// The newest call of `project` raised with `key`, open or not.
-pub fn find_key(core: &Core, project: &str, key: &str) -> Option<PersonCall> {
-    (core.person_calls().book.locked().iter())
-        .filter(|kept| kept.call.project == project && kept.key.as_deref() == Some(key))
-        .max_by_key(|kept| kept.call.raised_at)
-        .map(|kept| kept.call.clone())
-}
-
-/// Every call of `project` whose key `matches`, with that key.
-pub fn find_keys(
-    core: &Core,
-    project: &str,
-    matches: impl Fn(&str) -> bool,
-) -> Vec<(String, PersonCall)> {
-    (core.person_calls().book.locked().iter())
-        .filter(|kept| kept.call.project == project)
-        .filter_map(|kept| Some((kept.key.clone()?, kept)))
-        .filter(|(key, _)| matches(key))
-        .map(|(key, kept)| (key, kept.call.clone()))
-        .collect()
-}
-
-/// Says what came of an answered call, such as that it shipped and its place stayed healthy.
+/// Says what came of an answered call.
 pub fn set_outcome(core: &Core, id: &str, outcome: CallOutcome) {
     let mut book = core.person_calls().book.locked();
     if kept(&book, id).is_some() {
@@ -1175,7 +915,6 @@ pub fn set_outcome(core: &Core, id: &str, outcome: CallOutcome) {
 pub struct Wanted {
     pub source: Source,
     pub call: PersonCall,
-    /// What a gate finds the call's yes by.
     pub key: Option<String>,
     /// The option that lets what it holds run, on a call where one does.
     pub yes: Option<String>,
@@ -1186,55 +925,9 @@ pub fn sync_questions(core: &Core, wanted: Vec<Wanted>) {
     (core.person_calls()).sync(core, |source| matches!(source, Source::Question(_)), wanted);
 }
 
-/// The actions now held for the person, as calls.
-pub fn sync_holds(core: &Core, wanted: Vec<(String, PersonCall)>) {
-    let wanted = (wanted.into_iter())
-        .map(|(id, call)| Wanted {
-            source: Source::Hold(id),
-            call,
-            key: None,
-            yes: Some(HOLD_ALLOW.to_owned()),
-        })
-        .collect();
-    (core.person_calls()).sync(core, |source| matches!(source, Source::Hold(_)), wanted);
-}
-
-/// What the yes of the call `id` lets run is about to start, so a restart says it may have run
-/// rather than that nothing did: the first time, and again once what ran last has an outcome.
-/// When that can't be recorded for sure, nothing may run.
-pub fn started(core: &Core, id: &str) -> Result<(), String> {
-    let calls = core.person_calls();
-    let pending = {
-        let book = calls.book.locked();
-        let since = |kept: &Kept| match kept.started {
-            None => true,
-            Some(started) => (kept.call.outcome.as_ref()).is_some_and(|came| came.at > started),
-        };
-        match kept(&book, id) {
-            Some(kept) if since(kept) => {
-                let project = kept.call.project.clone();
-                let open_entries = still_open(&book, &project);
-                let started = Entry::Started {
-                    id: id.to_owned(),
-                    at: epoch_ms(),
-                };
-                Some((project, started, open_entries))
-            }
-            _ => None,
-        }
-    };
-    let Some((project, started, open_entries)) = pending else {
-        return Ok(());
-    };
-    calls.append_sure_off_lock(project, started.clone(), open_entries)?;
-    let mut book = calls.book.locked();
-    calls.apply_recorded(&mut book, started);
-    Ok(())
-}
-
 impl PersonCalls {
     /// Marks the call `id` started when its answer is the yes that runs what it holds now, as an
-    /// approval's plugin call runs with the answer. A held action runs later, and says so itself.
+    /// approval's plugin call runs with the answer.
     pub(super) fn starting_on_yes(&self, id: &str) -> Result<(), String> {
         let pending = {
             let book = self.book.locked();
@@ -1242,9 +935,7 @@ impl PersonCalls {
                 return Ok(());
             };
             let picked = (kept.call.answer.as_ref()).and_then(|answer| answer.option.as_deref());
-            let now = !matches!(kept.source, Source::Hold(_))
-                && !kept.gated()
-                && picked.is_some_and(|option| allows(kept, option));
+            let now = kept.yes.is_some() && picked.is_some() && kept.yes.as_deref() == picked;
             if !now || kept.started.is_some() {
                 return Ok(());
             }
@@ -1278,7 +969,7 @@ impl PersonCalls {
             .flat_map(Kept::sources)
             .filter_map(|source| match source {
                 Source::Question(id) => Some(id.clone()),
-                Source::Hold(_) | Source::Raised => None,
+                Source::Raised => None,
             })
             .collect()
     }
@@ -1305,22 +996,6 @@ pub fn close_left(core: &Core, gone: impl Fn(&str) -> bool) {
     }
     drop(book);
     core.person_calls().changed(core);
-}
-
-/// A client drew the call.
-pub fn seen(core: &Core, peer: &Peer, params: CallParams) -> CoreResult<()> {
-    let by = client_of(peer).ok_or(NOT_A_CLIENT)?;
-    let mut book = core.person_calls().book.locked();
-    let kept = kept(&book, &params.id).ok_or(GONE)?;
-    if !kept.seen.iter().any(|(seer, _)| *seer == by) {
-        let shown = Entry::Shown {
-            id: params.id,
-            by,
-            at: epoch_ms(),
-        };
-        core.person_calls().write(&mut book, shown);
-    }
-    Ok(())
 }
 
 fn snoozed_until_at(call: &PersonCall, now: u64) -> Option<u64> {
@@ -1432,13 +1107,8 @@ pub fn raised_open(core: &Core) -> Vec<PersonCall> {
 impl super::part::Part for PersonCalls {
     fn start(&self, core: &Arc<Core>) -> Vec<tokio::task::JoinHandle<()>> {
         let left = std::mem::take(&mut *self.after_start.locked());
-        let nothing = left.lapsed.is_empty()
-            && left.unused.is_empty()
-            && left.levelled.is_empty()
-            && left.interrupted.is_empty()
-            && left.dropped.is_empty()
-            && left.gated.is_empty()
-            && left.undelivered.is_empty();
+        let nothing =
+            left.lapsed.is_empty() && left.interrupted.is_empty() && left.undelivered.is_empty();
         if nothing {
             return Vec::new();
         }

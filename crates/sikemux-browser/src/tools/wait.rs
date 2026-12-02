@@ -389,30 +389,15 @@ async fn script_holds(
     script: &str,
     limit: Duration,
 ) -> Result<Option<String>, String> {
-    let answer = match run_agent_script(
-        view,
-        script,
-        limit,
-        Some(&[]),
-        Some((manager, agent_id, tab_id)),
-    )
-    .await
-    {
-        Ok(answer) => answer,
-        Err(error) if error.contains("SyntaxError") || manager.dialog(tab_id).is_some() => {
-            return Err(error);
-        }
-        Err(error) => return Ok(Some(format!("the script failed: {error}"))),
-    };
+    let answer =
+        match run_agent_script(view, script, limit, Some((manager, agent_id, tab_id))).await {
+            Ok(answer) => answer,
+            Err(error) if error.contains("SyntaxError") || manager.dialog(tab_id).is_some() => {
+                return Err(error);
+            }
+            Err(error) => return Ok(Some(format!("the script failed: {error}"))),
+        };
     let result = answer.get("result").unwrap_or(&Value::Null);
-    if let Some(origin) = result
-        .pointer("/sikemuxHeldWrite/origin")
-        .and_then(Value::as_str)
-    {
-        return Err(format!(
-            "a wait's script may only read the page, but it sent a request to {origin}"
-        ));
-    }
     let truthy = match result {
         Value::Null | Value::Bool(false) => false,
         Value::Number(number) => number.as_f64().is_some_and(|value| value != 0.0),

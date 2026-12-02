@@ -424,7 +424,6 @@ fn own_commits(
             mine: true,
             by: String::new(),
             subject: subject.to_owned(),
-            waits: false,
         })
         .collect())
 }
@@ -571,7 +570,6 @@ pub fn follow(signing: &Signing, tree: &Path, before: &str, after: &str) -> Foll
                     mine: true,
                     by: String::new(),
                     subject: subject.to_owned(),
-                    waits: false,
                 })
                 .collect();
             let mut onto = after.to_owned();

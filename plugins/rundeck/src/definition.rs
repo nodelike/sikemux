@@ -13,7 +13,7 @@ use crate::client::{
 };
 use crate::error::{RundeckError, RundeckResult};
 use crate::jobs::{self, JobDetail};
-use crate::shape::{group_segments, is_production};
+use crate::shape::group_segments;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -67,8 +67,6 @@ pub struct ImportAsk {
     job: String,
     project: Option<String>,
     definition: Value,
-    #[serde(default)]
-    production: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -89,15 +87,6 @@ fn single(definition: Value) -> RundeckResult<Value> {
             "definition is the object rundeck export answered with".into(),
         )),
     }
-}
-
-/// The group a definition puts its job in.
-pub fn group_of(definition: &Value) -> Option<&str> {
-    let job = match definition {
-        Value::Array(items) => items.first()?,
-        job => job,
-    };
-    job.get("group").and_then(Value::as_str)
 }
 
 fn texts<'a>(value: &'a Value, found: &mut Vec<&'a str>) {
@@ -131,37 +120,14 @@ fn check_whole(definition: &Value, live: &Value) -> RundeckResult<()> {
     Ok(())
 }
 
-fn check_agreed(path: &str, production: bool, agreed: bool) -> RundeckResult<()> {
-    if production && !agreed {
-        return Err(RundeckError::BadArg(format!(
-            "{path} is a production job. Ask the person first, and call again with production: true once they agree."
-        )));
-    }
-    Ok(())
-}
-
-fn check_production(
-    detail: &JobDetail,
-    definition: &Value,
-    agreed: bool,
-    prod_envs: &[String],
-) -> RundeckResult<()> {
-    let production = is_production(&detail.project, detail.group.as_deref(), prod_envs)
-        || is_production(&detail.project, group_of(definition), prod_envs);
-    check_agreed(&agent::path_of(detail), production, agreed)
-}
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateAsk {
     project: String,
     definition: Value,
-    #[serde(default)]
-    production: bool,
 }
 
-/// A job that does not exist yet, with its folder and name written as Rundeck will file them,
-/// so the production check reads the same path that is created.
+/// A job that does not exist yet, with its folder and name written as Rundeck will file them.
 struct NewJob {
     project: String,
     group: Option<String>,
@@ -215,10 +181,6 @@ impl NewJob {
         agent::path_in(self.group.as_deref(), &self.name)
     }
 
-    fn production(&self, prod_envs: &[String]) -> bool {
-        is_production(&self.project, self.group.as_deref(), prod_envs)
-    }
-
     fn taken(&self, by: Option<&str>) -> RundeckError {
         let id = by.map(|id| format!(" ({id})")).unwrap_or_default();
         RundeckError::BadArg(format!(
@@ -227,14 +189,6 @@ impl NewJob {
             self.path()
         ))
     }
-}
-
-pub fn new_job_place(ask: CreateAsk, prod_envs: &[String]) -> RundeckResult<agent::Place> {
-    let job = NewJob::read(&ask.project, ask.definition)?;
-    Ok(agent::Place {
-        production: job.production(prod_envs),
-        path: job.path(),
-    })
 }
 
 #[derive(Debug, Serialize)]
@@ -246,13 +200,8 @@ pub struct Created {
     permalink: Option<String>,
 }
 
-pub async fn create(
-    session: &Session,
-    ask: CreateAsk,
-    prod_envs: &[String],
-) -> RundeckResult<Created> {
+pub async fn create(session: &Session, ask: CreateAsk) -> RundeckResult<Created> {
     let job = NewJob::read(&ask.project, ask.definition)?;
-    check_agreed(&job.path(), job.production(prod_envs), ask.production)?;
     if cut_short(&job.definition) {
         return Err(RundeckError::BadArg(
             "nothing was created: this definition was cut short when it was read. Send the whole definition from the file export's omitted names."
@@ -293,11 +242,7 @@ pub async fn create(
     })
 }
 
-pub async fn import(
-    session: &Session,
-    ask: ImportAsk,
-    prod_envs: &[String],
-) -> RundeckResult<Imported> {
+pub async fn import(session: &Session, ask: ImportAsk) -> RundeckResult<Imported> {
     let detail = resolve(session, &ask.job, ask.project.as_deref()).await?;
     let definition = single(ask.definition)?;
     let named = ["uuid", "id"]
@@ -310,7 +255,6 @@ pub async fn import(
             detail.id
         )));
     }
-    check_production(&detail, &definition, ask.production, prod_envs)?;
     check_whole(&definition, &live(session, &detail).await?)?;
     put(session, detail, definition).await
 }
@@ -377,8 +321,6 @@ pub struct EditAsk {
     project: Option<String>,
     revision: String,
     changes: Vec<Change>,
-    #[serde(default)]
-    production: bool,
 }
 
 /// One change to a definition, made where a JSON pointer such as `/sequence/commands/2` says.
@@ -414,7 +356,7 @@ pub struct Edited {
 /// What tells a job from the others, which an edit leaves as it is.
 const IDENTITY: [&str; 5] = ["id", "uuid", "name", "group", "project"];
 
-pub async fn edit(session: &Session, ask: EditAsk, prod_envs: &[String]) -> RundeckResult<Edited> {
+pub async fn edit(session: &Session, ask: EditAsk) -> RundeckResult<Edited> {
     if ask.changes.is_empty() {
         return Err(RundeckError::BadArg("changes names no change".into()));
     }
@@ -437,7 +379,6 @@ pub async fn edit(session: &Session, ask: EditAsk, prod_envs: &[String]) -> Rund
             "nothing was changed: edit leaves a job's {key} as it is"
         )));
     }
-    check_production(&detail, &definition, ask.production, prod_envs)?;
     check_whole(&definition, &live_now)?;
     let job = put(session, detail.clone(), definition).await?;
     Ok(Edited {
@@ -624,7 +565,7 @@ mod tests {
 
         async fn import(&self, definition: Value) -> Result<(), String> {
             let ask = json!({ "job": JOB, "definition": definition });
-            import(&self.session, serde_json::from_value(ask).unwrap(), &[])
+            import(&self.session, serde_json::from_value(ask).unwrap())
                 .await
                 .map(drop)
                 .map_err(|error| error.to_string())
@@ -632,7 +573,7 @@ mod tests {
 
         async fn edit(&self, revision: &str, changes: Value) -> Result<Edited, String> {
             let ask = json!({ "job": JOB, "revision": revision, "changes": changes });
-            edit(&self.session, serde_json::from_value(ask).unwrap(), &[])
+            edit(&self.session, serde_json::from_value(ask).unwrap())
                 .await
                 .map_err(|error| error.to_string())
         }

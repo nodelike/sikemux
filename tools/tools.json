@@ -2177,7 +2177,7 @@
         },
         "blocked": {"description": "Default true: wait for answer", "type": "boolean"},
         "secret": {"description": "Password or token", "type": "boolean"},
-        "kind": {"description": "Why: do=task for person; look=work to see (leads)", "type": "string", "enum": ["production", "money", "taste", "access", "do", "look"]},
+        "kind": {"description": "Why: do=task for person; look=work to see (leads)", "type": "string", "enum": ["money", "taste", "access", "do", "look"]},
         "title": {"description": "2-4 words naming it", "type": "string", "minLength": 1, "maxLength": 30},
         "link": {"type": "object", "additionalProperties": false, "properties": {"label": {"type": "string", "maxLength": 80}, "url": {"type": "string", "minLength": 1, "maxLength": 2048}}, "required": ["url"]},
         "tabId": {"description": "Browser tab to hand over (do)", "type": "string", "minLength": 1, "maxLength": 128},
@@ -2327,7 +2327,6 @@
       "method": "decision.keep",
       "description": "Keep project decisions.",
       "properties": {
-        "environments": { "type": "array", "items": { "type": "object" }, "description": "Instead: propose the project's, in order, with why; see the guide" },
         "decision": {
           "description": "The one to correct or retire; omit to record one",
           "type": "integer",

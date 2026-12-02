@@ -5,15 +5,13 @@ use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
 use sikemux_view::calls::{CallAnswer, CallClient, CallKind, CallParams, CallResult, PersonCall};
 
-use super::delivery::{call_of, deliver, may_pass, yes_in_words, HOLD_ALLOW, HOLD_REFUSE};
-use super::{client_of, gone, kept, raised_by, Source, NOT_A_CLIENT};
+use super::delivery::call_of;
+use super::{client_of, gone, raised_by, Source, NOT_A_CLIENT};
 use crate::server::access::Peer;
 use crate::server::remote_state::RemoteParts;
 use crate::server::repo_state::RepoParts;
-use crate::server::{ship, Core, CoreResult};
+use crate::server::{Core, CoreResult};
 
-/// An answer from a released client that names the question, the hold or the action: it counts as
-/// the call's, and drawing the call is taken as given, since only a client that drew it has its id.
 fn answered_before(
     core: &Core,
     (peer, client): (&Peer, CallClient),
@@ -33,14 +31,6 @@ fn answered_before(
         core.remote().may_sign(peer)?;
     }
     let given = answer(&call, client);
-    if call.kind == CallKind::Production {
-        may_pass(
-            core,
-            &call,
-            peer,
-            given.option.is_some() || !given.options.is_empty(),
-        )?;
-    }
     core.person_calls().take_answer(&id, given)?;
     if let Err(error) = core.person_calls().starting_on_yes(&id) {
         return Err(core.person_calls().unanswer(core, &id, error));
@@ -48,8 +38,6 @@ fn answered_before(
     core.person_calls().changed(core);
     Ok(Some(id))
 }
-
-const PRODUCTION_ONLY_ON_ITS_CALL: &str = "This asks for a change to production, which is answered only by a tap on its ask. Open the ask to answer it; on a phone that shows no asks, answer it on the Mac or update the app";
 
 /// `answerQuestion` and `answerQuestions`, from clients released before calls: each answer is its
 /// call's.
@@ -67,11 +55,6 @@ async fn answer_questions_by(
     by: (&Peer, CallClient),
     given: AnswersParams,
 ) -> CoreResult<()> {
-    if (given.answers.iter())
-        .any(|params| (core.repo_above().questions_asks_production)(core, &params.id))
-    {
-        return Err(PRODUCTION_ONLY_ON_ITS_CALL.into());
-    }
     if !(given.answers.iter()).all(|params| (core.repo_above().questions_is_open)(core, &params.id))
     {
         return Err(gone());

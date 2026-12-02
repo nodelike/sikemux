@@ -645,15 +645,8 @@ pub(crate) fn git_args(args: &[String]) -> &[String] {
 
 pub(crate) enum Unwrapped<'a> {
     None,
-    Command {
-        words: Cow<'a, [String]>,
-        prefix_len: usize,
-        fed: bool,
-    },
-    UnknownWrapperFlag {
-        prefix_len: usize,
-        rest: Cow<'a, [String]>,
-    },
+    Command { words: Cow<'a, [String]> },
+    UnknownWrapperFlag { rest: Cow<'a, [String]> },
 }
 
 fn is_env_assignment(word: &str) -> bool {
@@ -755,56 +748,34 @@ fn cow_tail<'a>(owned: Option<Vec<String>>, words: &'a [String], at: usize) -> C
 /// `time -p`, `timeout 5` or `xargs -n1`, or the shell's own word in front of it, such as `then`,
 /// `do` or `!`.
 pub(crate) fn command_words(words: &[String]) -> Unwrapped<'_> {
-    unwrapped(words, true)
-}
-
-/// [`command_words`] with `timeout` and `xargs` left as the command: what `xargs` runs gets
-/// arguments that are not written in the line.
-pub(crate) fn command_words_as_written(words: &[String]) -> Unwrapped<'_> {
-    unwrapped(words, false)
-}
-
-fn unwrapped(words: &[String], through: bool) -> Unwrapped<'_> {
     let mut owned: Option<Vec<String>> = None;
     let mut at = 0;
-    let mut prefix_len = 0;
     let mut split_depth = 0;
-    let mut fed = false;
 
     loop {
         let current: &[String] = owned.as_deref().unwrap_or(words);
         let Some(word) = current.get(at) else {
             return Unwrapped::None;
         };
-        let sync_prefix = |at: usize, owned: &Option<Vec<String>>, prefix_len: &mut usize| {
-            if owned.is_none() {
-                *prefix_len = at;
-            }
-        };
         if is_env_assignment(word) {
             at += 1;
-            sync_prefix(at, &owned, &mut prefix_len);
             continue;
         }
         let runner = match word.as_str() {
             "command" | "exec" | "builtin" | "if" | "then" | "elif" | "else" | "do" | "while"
             | "until" | "!" => Some(word.as_str()),
             _ => match base_name(word) {
-                name @ ("env" | "sudo" | "time" | "nice" | "nohup") => Some(name),
-                "xargs" if through => Some("xargs"),
-                "timeout" | "gtimeout" if through => Some("timeout"),
+                name @ ("env" | "sudo" | "time" | "nice" | "nohup" | "xargs") => Some(name),
+                "timeout" | "gtimeout" => Some("timeout"),
                 _ => None,
             },
         };
         let Some(runner) = runner else {
             return Unwrapped::Command {
                 words: cow_tail(owned, words, at),
-                prefix_len,
-                fed,
             };
         };
         at += 1;
-        sync_prefix(at, &owned, &mut prefix_len);
 
         match runner {
             "env" => loop {
@@ -814,12 +785,10 @@ fn unwrapped(words: &[String], through: bool) -> Unwrapped<'_> {
                 };
                 if arg == "--" {
                     at += 1;
-                    sync_prefix(at, &owned, &mut prefix_len);
                     break;
                 }
                 if arg == "-" {
                     at += 1;
-                    sync_prefix(at, &owned, &mut prefix_len);
                     continue;
                 }
                 if let Some((split_raw, consumed)) = arg
@@ -847,19 +816,14 @@ fn unwrapped(words: &[String], through: bool) -> Unwrapped<'_> {
                 {
                     let split_raw = split_raw.to_owned();
                     let next_at = at + consumed;
-                    if owned.is_none() {
-                        prefix_len = next_at.min(words.len());
-                    }
                     if split_depth >= 4 {
                         return Unwrapped::UnknownWrapperFlag {
-                            prefix_len,
                             rest: cow_tail(owned, words, at),
                         };
                     }
                     split_depth += 1;
                     let Some(mut spliced) = split_env_string(&split_raw) else {
                         return Unwrapped::UnknownWrapperFlag {
-                            prefix_len,
                             rest: cow_tail(owned, words, at),
                         };
                     };
@@ -891,7 +855,6 @@ fn unwrapped(words: &[String], through: bool) -> Unwrapped<'_> {
                     || arg.starts_with("--argv0=")
                 {
                     at += 1;
-                    sync_prefix(at, &owned, &mut prefix_len);
                     continue;
                 }
                 if matches!(
@@ -899,16 +862,13 @@ fn unwrapped(words: &[String], through: bool) -> Unwrapped<'_> {
                     "-u" | "--unset" | "-C" | "--chdir" | "-a" | "--argv0" | "-P"
                 ) {
                     at = (at + 2).min(current.len());
-                    sync_prefix(at, &owned, &mut prefix_len);
                     continue;
                 }
                 if consume_short_cluster(arg, "i0v", "uCaP", &mut at, current.len()) {
-                    sync_prefix(at, &owned, &mut prefix_len);
                     continue;
                 }
                 if arg.starts_with('-') {
                     return Unwrapped::UnknownWrapperFlag {
-                        prefix_len,
                         rest: cow_tail(owned, words, at),
                     };
                 }
@@ -923,7 +883,6 @@ fn unwrapped(words: &[String], through: bool) -> Unwrapped<'_> {
                     };
                     if arg == "--" {
                         at += 1;
-                        sync_prefix(at, &owned, &mut prefix_len);
                         break;
                     }
                     if let Some(short) = arg
@@ -935,13 +894,11 @@ fn unwrapped(words: &[String], through: bool) -> Unwrapped<'_> {
                                 inspect_only = true;
                             }
                             at += 1;
-                            sync_prefix(at, &owned, &mut prefix_len);
                             continue;
                         }
                     }
                     if arg.starts_with('-') {
                         return Unwrapped::UnknownWrapperFlag {
-                            prefix_len,
                             rest: cow_tail(owned, words, at),
                         };
                     }
@@ -958,7 +915,6 @@ fn unwrapped(words: &[String], through: bool) -> Unwrapped<'_> {
                 };
                 if arg == "--" {
                     at += 1;
-                    sync_prefix(at, &owned, &mut prefix_len);
                     break;
                 }
                 const SUDO_VALUED_LONG: &[&str] = &[
@@ -992,7 +948,6 @@ fn unwrapped(words: &[String], through: bool) -> Unwrapped<'_> {
                 ];
                 if SUDO_VALUED_LONG.contains(&arg.as_str()) {
                     at = (at + 2).min(current.len());
-                    sync_prefix(at, &owned, &mut prefix_len);
                     continue;
                 }
                 if SUDO_BOOL_LONG.contains(&arg.as_str())
@@ -1003,7 +958,6 @@ fn unwrapped(words: &[String], through: bool) -> Unwrapped<'_> {
                     })
                 {
                     at += 1;
-                    sync_prefix(at, &owned, &mut prefix_len);
                     continue;
                 }
                 if consume_short_cluster(
@@ -1013,12 +967,10 @@ fn unwrapped(words: &[String], through: bool) -> Unwrapped<'_> {
                     &mut at,
                     current.len(),
                 ) {
-                    sync_prefix(at, &owned, &mut prefix_len);
                     continue;
                 }
                 if arg.starts_with('-') {
                     return Unwrapped::UnknownWrapperFlag {
-                        prefix_len,
                         rest: cow_tail(owned, words, at),
                     };
                 }
@@ -1031,12 +983,10 @@ fn unwrapped(words: &[String], through: bool) -> Unwrapped<'_> {
                 };
                 if arg == "--" {
                     at += 1;
-                    sync_prefix(at, &owned, &mut prefix_len);
                     break;
                 }
                 if matches!(arg.as_str(), "-n" | "--adjustment") {
                     at = (at + 2).min(current.len());
-                    sync_prefix(at, &owned, &mut prefix_len);
                     continue;
                 }
                 if arg.starts_with("--adjustment=")
@@ -1050,12 +1000,10 @@ fn unwrapped(words: &[String], through: bool) -> Unwrapped<'_> {
                         })
                 {
                     at += 1;
-                    sync_prefix(at, &owned, &mut prefix_len);
                     continue;
                 }
                 if arg.starts_with('-') {
                     return Unwrapped::UnknownWrapperFlag {
-                        prefix_len,
                         rest: cow_tail(owned, words, at),
                     };
                 }
@@ -1068,12 +1016,10 @@ fn unwrapped(words: &[String], through: bool) -> Unwrapped<'_> {
                 };
                 if arg == "--" {
                     at += 1;
-                    sync_prefix(at, &owned, &mut prefix_len);
                     break;
                 }
                 if matches!(arg.as_str(), "-f" | "--format" | "-o" | "--output") {
                     at = (at + 2).min(current.len());
-                    sync_prefix(at, &owned, &mut prefix_len);
                     continue;
                 }
                 if matches!(
@@ -1083,16 +1029,13 @@ fn unwrapped(words: &[String], through: bool) -> Unwrapped<'_> {
                     || arg.starts_with("--output=")
                 {
                     at += 1;
-                    sync_prefix(at, &owned, &mut prefix_len);
                     continue;
                 }
                 if consume_short_cluster(arg, "plhavq", "fo", &mut at, current.len()) {
-                    sync_prefix(at, &owned, &mut prefix_len);
                     continue;
                 }
                 if arg.starts_with('-') {
                     return Unwrapped::UnknownWrapperFlag {
-                        prefix_len,
                         rest: cow_tail(owned, words, at),
                     };
                 }
@@ -1105,21 +1048,17 @@ fn unwrapped(words: &[String], through: bool) -> Unwrapped<'_> {
                 };
                 if arg == "--" {
                     at += 1;
-                    sync_prefix(at, &owned, &mut prefix_len);
                     break;
                 }
                 if arg == "-a" {
                     at = (at + 2).min(current.len());
-                    sync_prefix(at, &owned, &mut prefix_len);
                     continue;
                 }
                 if consume_short_cluster(arg, "cl", "a", &mut at, current.len()) {
-                    sync_prefix(at, &owned, &mut prefix_len);
                     continue;
                 }
                 if arg.starts_with('-') {
                     return Unwrapped::UnknownWrapperFlag {
-                        prefix_len,
                         rest: cow_tail(owned, words, at),
                     };
                 }
@@ -1133,12 +1072,10 @@ fn unwrapped(words: &[String], through: bool) -> Unwrapped<'_> {
                     };
                     if arg == "--" {
                         at += 1;
-                        sync_prefix(at, &owned, &mut prefix_len);
                         break;
                     }
                     if matches!(arg.as_str(), "-s" | "--signal" | "-k" | "--kill-after") {
                         at = (at + 2).min(current.len());
-                        sync_prefix(at, &owned, &mut prefix_len);
                         continue;
                     }
                     if matches!(
@@ -1148,16 +1085,13 @@ fn unwrapped(words: &[String], through: bool) -> Unwrapped<'_> {
                         || arg.starts_with("--kill-after=")
                     {
                         at += 1;
-                        sync_prefix(at, &owned, &mut prefix_len);
                         continue;
                     }
                     if consume_short_cluster(arg, "fpv", "sk", &mut at, current.len()) {
-                        sync_prefix(at, &owned, &mut prefix_len);
                         continue;
                     }
                     if arg.starts_with('-') {
                         return Unwrapped::UnknownWrapperFlag {
-                            prefix_len,
                             rest: cow_tail(owned, words, at),
                         };
                     }
@@ -1165,80 +1099,63 @@ fn unwrapped(words: &[String], through: bool) -> Unwrapped<'_> {
                 }
                 // The word after its flags is how long it waits, not the command.
                 at = (at + 1).min(owned.as_deref().unwrap_or(words).len());
-                sync_prefix(at, &owned, &mut prefix_len);
             }
-            "xargs" => {
-                fed = true;
-                loop {
-                    let current: &[String] = owned.as_deref().unwrap_or(words);
-                    let Some(arg) = current.get(at) else {
-                        return Unwrapped::None;
-                    };
-                    if arg == "--" {
-                        at += 1;
-                        sync_prefix(at, &owned, &mut prefix_len);
-                        break;
-                    }
-                    const XARGS_VALUED_LONG: &[&str] = &[
-                        "--arg-file",
-                        "--delimiter",
-                        "--max-args",
-                        "--max-chars",
-                        "--max-procs",
-                        "--process-slot-var",
-                    ];
-                    const XARGS_BOOL_LONG: &[&str] = &[
-                        "--null",
-                        "--no-run-if-empty",
-                        "--verbose",
-                        "--interactive",
-                        "--exit",
-                        "--open-tty",
-                        "--show-limits",
-                        "--replace",
-                        "--max-lines",
-                        "--eof",
-                    ];
-                    if XARGS_VALUED_LONG.contains(&arg.as_str()) {
-                        at = (at + 2).min(current.len());
-                        sync_prefix(at, &owned, &mut prefix_len);
-                        continue;
-                    }
-                    if XARGS_BOOL_LONG.contains(&arg.as_str())
-                        || (arg.starts_with("--") && arg.contains('='))
-                    {
-                        at += 1;
-                        sync_prefix(at, &owned, &mut prefix_len);
-                        continue;
-                    }
-                    if consume_short_cluster(
-                        arg,
-                        "0eiloprtx",
-                        "EIJLRSPadns",
-                        &mut at,
-                        current.len(),
-                    ) {
-                        sync_prefix(at, &owned, &mut prefix_len);
-                        continue;
-                    }
-                    if arg.starts_with('-') {
-                        return Unwrapped::UnknownWrapperFlag {
-                            prefix_len,
-                            rest: cow_tail(owned, words, at),
-                        };
-                    }
+            "xargs" => loop {
+                let current: &[String] = owned.as_deref().unwrap_or(words);
+                let Some(arg) = current.get(at) else {
+                    return Unwrapped::None;
+                };
+                if arg == "--" {
+                    at += 1;
                     break;
                 }
-            }
+                const XARGS_VALUED_LONG: &[&str] = &[
+                    "--arg-file",
+                    "--delimiter",
+                    "--max-args",
+                    "--max-chars",
+                    "--max-procs",
+                    "--process-slot-var",
+                ];
+                const XARGS_BOOL_LONG: &[&str] = &[
+                    "--null",
+                    "--no-run-if-empty",
+                    "--verbose",
+                    "--interactive",
+                    "--exit",
+                    "--open-tty",
+                    "--show-limits",
+                    "--replace",
+                    "--max-lines",
+                    "--eof",
+                ];
+                if XARGS_VALUED_LONG.contains(&arg.as_str()) {
+                    at = (at + 2).min(current.len());
+                    continue;
+                }
+                if XARGS_BOOL_LONG.contains(&arg.as_str())
+                    || (arg.starts_with("--") && arg.contains('='))
+                {
+                    at += 1;
+                    continue;
+                }
+                if consume_short_cluster(arg, "0eiloprtx", "EIJLRSPadns", &mut at, current.len()) {
+                    continue;
+                }
+                if arg.starts_with('-') {
+                    return Unwrapped::UnknownWrapperFlag {
+                        rest: cow_tail(owned, words, at),
+                    };
+                }
+                break;
+            },
             "nohup" | "builtin" => {
                 let current: &[String] = owned.as_deref().unwrap_or(words);
                 if let Some(arg) = current.get(at) {
                     if arg == "--" {
                         at += 1;
-                        sync_prefix(at, &owned, &mut prefix_len);
                     } else if arg.starts_with('-') {
                         return Unwrapped::UnknownWrapperFlag {
-                            prefix_len,
                             rest: cow_tail(owned, words, at),
                         };
                     }

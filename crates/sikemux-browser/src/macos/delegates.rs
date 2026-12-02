@@ -26,12 +26,12 @@ define_class!(
         #[unsafe(method(webView:decidePolicyForNavigationAction:decisionHandler:))]
         unsafe fn decide(
             &self,
-            webview: &WKWebView,
+            _webview: &WKWebView,
             action: &WKNavigationAction,
             handler: &block2::DynBlock<dyn Fn(WKNavigationActionPolicy)>,
         ) {
             // SAFETY: main thread, and WebKit keeps `action` alive for the callback.
-            let (download, url, method) = unsafe {
+            let (download, url) = unsafe {
                 let request = action.request();
                 (
                     action.shouldPerformDownload(),
@@ -40,15 +40,9 @@ define_class!(
                         .and_then(|url| url.absoluteString())
                         .map(|url| url.to_string())
                         .unwrap_or_default(),
-                    request
-                        .HTTPMethod()
-                        .map(|m| m.to_string())
-                        .unwrap_or_default(),
                 )
             };
-            let policy = if navigation_write_blocked(webview, &method, &url) {
-                WKNavigationActionPolicy::Cancel
-            } else if download {
+            let policy = if download {
                 WKNavigationActionPolicy::Download
             } else if self.ivars().events.may_load(&url) {
                 WKNavigationActionPolicy::Allow

@@ -205,7 +205,6 @@ thread_local! {
     static HOLES: RefCell<HashMap<usize, Vec<NSRect>>> = RefCell::new(HashMap::new());
     static SHADES: RefCell<HashMap<usize, Retained<CALayer>>> = RefCell::new(HashMap::new());
     static MASKS: RefCell<HashMap<usize, PageMask>> = RefCell::new(HashMap::new());
-    static WRITE_GATES: RefCell<HashMap<usize, Vec<String>>> = RefCell::new(HashMap::new());
     static PAGE_HIT_TEST: std::cell::Cell<Option<Imp>> = const { std::cell::Cell::new(None) };
     static PAGE_UNUSED_GESTURE: std::cell::Cell<Option<Imp>> = const { std::cell::Cell::new(None) };
     /// Whether the swipe under way belongs to the stage, once its first sideways move says so.
@@ -385,10 +384,9 @@ fn tab_configuration(
     let yes = NSNumber::numberWithBool(true);
     // SAFETY: main thread, and every value set is one WebKit reads with that type.
     unsafe {
-        let recorder = crate::recorder_script();
         let script = WKUserScript::initWithSource_injectionTime_forMainFrameOnly(
             WKUserScript::alloc(mtm),
-            &NSString::from_str(&recorder),
+            &NSString::from_str(crate::RECORDER_SCRIPT),
             WKUserScriptInjectionTime::AtDocumentStart,
             false,
         );
@@ -491,7 +489,6 @@ pub fn forget(tab_id: &str) {
             HOLES.with(|holes| holes.borrow_mut().remove(&view_key(&tab.webview)));
             SHADES.with(|shades| shades.borrow_mut().remove(&view_key(&tab.webview)));
             MASKS.with(|masks| masks.borrow_mut().remove(&view_key(&tab.webview)));
-            WRITE_GATES.with(|gates| gates.borrow_mut().remove(&view_key(&tab.webview)));
         }
     });
 }

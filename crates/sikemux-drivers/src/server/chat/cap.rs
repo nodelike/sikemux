@@ -23,9 +23,6 @@ pub const AFTER_COMPACT_HOOK: &str = "sikemux-after-compact";
 /// The callback Claude calls before each tool, so a handoff note runs none, even one the
 /// person's settings allow without asking.
 pub const TOOL_HOOK: &str = "sikemux-tool";
-/// The callback Claude calls before each shell command, so what leaves this machine by a
-/// program run by its path, past the shim on PATH, is still held for the person.
-pub const SHIP_HOOK: &str = "sikemux-ship";
 
 /// What the core asks for when it compacts an idle chat itself.
 pub const IDLE_FOCUS: &str = "Keep what the person asked for and decided, and the work still open.";
@@ -46,17 +43,20 @@ pub fn compact_at(size: u64, window: u64) -> u64 {
 }
 
 /// The hooks a Claude chat registers as it starts. Every chat is told what to keep before a
-/// compaction, handed Sikemux's words back after it, and has its shell commands checked for
-/// what leaves this machine; only one that `rotates` has its tools refused while it writes a
-/// handoff note.
+/// compaction and handed Sikemux's words back after it; only one that `rotates` has its tools
+/// refused while it writes a handoff note.
 pub fn claude_hooks(rotates: bool) -> Value {
-    let mut before_tool = vec![json!({ "matcher": "Bash", "hookCallbackIds": [SHIP_HOOK] })];
-    if rotates {
-        before_tool.push(json!({ "hookCallbackIds": [TOOL_HOOK] }));
-    }
-    json!({
+    let mut hooks = json!({
         "PreCompact": [{ "hookCallbackIds": [KEEP_HOOK] }],
         "SessionStart": [{ "matcher": "compact", "hookCallbackIds": [AFTER_COMPACT_HOOK] }],
-        "PreToolUse": before_tool,
-    })
+    });
+    if rotates {
+        if let Some(map) = hooks.as_object_mut() {
+            map.insert(
+                "PreToolUse".into(),
+                json!([{ "hookCallbackIds": [TOOL_HOOK] }]),
+            );
+        }
+    }
+    hooks
 }

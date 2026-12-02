@@ -22,7 +22,7 @@ use super::workspace;
 use super::{
     agent_accounts, agent_sign_in, attachments, board, edits, goal_summary, goals, inbox, lsp,
     memory, messages, model_providers, names, person_calls, plugins, questions, remote, saved,
-    saved_sessions, share, ship, skill_library, who_wrote, Core, CoreError, CoreResult,
+    saved_sessions, share, skill_library, who_wrote, Core, CoreError, CoreResult,
 };
 
 /// The app is there to sign this host in, or an account already owns it.
@@ -576,9 +576,6 @@ calls! { core, client, method, params;
     },
     "answerQuestions" = AnswerQuestions: Full, counted => person_calls::answer_questions(&core, &client.peer, params).await?,
     "takeoverTabClosed" = TakeoverTabClosed: Owner => questions::takeover_tab_closed(&core, params.agent_id, params.tab_id).await,
-    "allowShip" = AllowShip: Full, counted => person_calls::answer_hold(&core, &client.peer, params, person_calls::HOLD_ALLOW).await?,
-    "refuseShip" = RefuseShip: Full, counted => person_calls::answer_hold(&core, &client.peer, params, person_calls::HOLD_REFUSE).await?,
-    "letShipGo" = LetShipGo: Full => Err("this action can't be always allowed; its place's level is set on the Playbook")?,
     "answerCall" = AnswerCall: Full, counted => person_calls::answer(&core, &client.peer, params).await?,
     "snoozeCall" = SnoozeCall: Full, counted => {
         person_calls::snooze(&core, &client.peer, params)?;
@@ -586,23 +583,16 @@ calls! { core, client, method, params;
         core.harness().questions.wake.now();
     },
     "liveActivity" = LiveActivity: Watch => super::notify::live_activity(&core, &client.peer, params)?,
-    "callSeen" = CallSeen: Watch => person_calls::seen(&core, &client.peer, params)?,
+    // phone-compat: 0.2.0
+    "callSeen" = CallSeen: Watch => { let _ = params; },
     "callNotMine" = CallNotMine: Full, counted => person_calls::not_mine(&core, &client.peer, params).await?,
-    "places" = PlacesRead: Watch, any_program => super::places::read(&core, params).await?,
-    "setPlaceLevel" = SetPlaceLevel: Full, counted => super::places::set_level(&core, &client.peer, params).await?,
-    "confirmPlaces" = ConfirmPlaces: Full, signs("Confirm the list of production places, so each one keeps the level you give it."), counted => super::places::confirm(&core, params).await?,
-    "addPlace" = AddPlace: Full, counted => super::places::add(&core, &client.peer, params).await?,
-    "countAsProduction" = CountAsProduction: Full, counted => super::places::count_as_production(&core, &client.peer, params).await?,
-    "setTrustAll" = SetTrustAll: Full, counted => super::places::set_trust_all(&core, &client.peer, params).await?,
-    "revokeAllowedTarget" = RevokeAllowedTarget: Full, counted => super::places::revoke_target(&core, params).await?,
     "placePin" = PlacePin: Full, counted => super::pins::place(&core, params).await?,
     "placePins" = PlacePins: Full, counted => super::pins::place_batch(&core, params).await?,
     "notePin" = NotePin: Full, counted => super::pins::note(&core, params).await?,
     "pinLooksRight" = PinLooksRight: Full, counted => super::pins::looks_right(&core, params).await?,
     "pinAfter" = PinAfter: Full => super::pins::after(&core, params).await?,
     "pinPicture" = PinPicture: Watch => super::pins::picture(&core, params).await?,
-    "checkWebWrite" = CheckWebWrite: Owner => ship::check_web_write(&core, params).await?,
-    "checkDesktopAction" = CheckDesktopAction: Owner => ship::check_desktop_action(&core, params).await?,
+    "checkDesktopAction" = CheckDesktopAction: Owner => super::desktop_holds::check(&core, params).await?,
     "agentMessages": Watch, any_program => answer(messages::agent_messages(&core, parse(params)?).await?),
     "agentMessageRows" = AgentMessageRows: Watch, any_program => {
         messages::agent_message_rows(&core, params).await?

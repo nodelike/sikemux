@@ -751,10 +751,6 @@ impl Reader {
                     Some(cap::TOOL_HOOK) if self.shared.locked().hushed => {
                         tool_refused(HANDOFF_NO_TOOLS)
                     }
-                    Some(cap::SHIP_HOOK) => {
-                        let input = request.get("input").unwrap_or(&Value::Null);
-                        return self.check_ships(request_id, input);
-                    }
                     _ => json!({ "continue": true }),
                 };
                 self.control.respond(&request_id, answer)
@@ -763,25 +759,6 @@ impl Reader {
                 .control
                 .refuse(&request_id, "Sikemux does not handle this request"),
         }
-    }
-
-    /// Answers the hook before the shell command of `event` once the chat has said whether
-    /// what it sends off this machine may go.
-    fn check_ships(&self, request_id: String, event: &Value) {
-        let Some((command, cwd)) = crate::git_guard::shim::hooked_command(event) else {
-            return self
-                .control
-                .respond(&request_id, json!({ "continue": true }));
-        };
-        let held = self.sink.ship_held(command.to_owned(), cwd);
-        let control = self.control.clone();
-        tokio::spawn(async move {
-            let answer = match held.await {
-                Some(said) => tool_refused(&said),
-                None => json!({ "continue": true }),
-            };
-            control.respond(&request_id, answer);
-        });
     }
 
     fn can_use_tool(&mut self, request_id: String, request: Value) {

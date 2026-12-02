@@ -21,7 +21,6 @@ pub mod notch;
 pub mod now;
 pub mod owners;
 pub mod pins;
-pub mod places;
 pub mod playbook;
 pub mod plugins;
 pub mod prefs;

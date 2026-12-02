@@ -319,11 +319,10 @@ pub(crate) async fn call_agent_tool(
     }
     let caller = caller_of(core, request);
     sikemux_plugin_api::vault::as_caller(caller.clone(), async move {
-        let deploy = super::ship::check_tool(core, request, name, &arguments).await?;
         if let Some(gated) = plugins.gated(name) {
             return super::approvals::propose(core, request, gated, arguments, caller).await;
         }
-        run_agent_tool(core, name, arguments, deploy).await
+        run_agent_tool(core, name, arguments).await
     })
     .await
 }
@@ -400,12 +399,11 @@ async fn with_project_repo(
     Ok(arguments)
 }
 
-/// Runs a tool call that may go, following it to its end when it deploys.
+/// Runs a tool call that may go.
 pub(crate) async fn run_agent_tool(
     core: &Arc<Core>,
     name: &str,
     arguments: Value,
-    deploy: Option<super::ship::Deploy>,
 ) -> Result<Value, String> {
     let Some(Provided(plugins)) = core.config().plugins else {
         return Err("plugins are not loaded".into());
@@ -413,12 +411,7 @@ pub(crate) async fn run_agent_tool(
     let answer = plugins
         .call_agent_tool(name, arguments)
         .await
-        .map_err(|failure| explain(&failure));
-    if let Some(deploy) = deploy {
-        let answered = answer.as_ref().map_err(String::as_str);
-        super::ship::tool_ran(core, deploy, name, answered);
-    }
-    let answer = answer?;
+        .map_err(|failure| explain(&failure))?;
     tool_ran(core, name);
     Ok(answer)
 }

@@ -102,7 +102,6 @@ pub(super) fn workspace_above() -> WorkspaceAbove {
             finished::moved(core);
             messages::recheck_calm_for_child(core, agent_id);
             core.line().agent_closed(core, agent_id);
-            core.ship().agent_closed(agent_id);
             launching::clear_temp(core, agent_id);
         },
         worktrees_closed: worktree::build_output::closed,
@@ -303,13 +302,6 @@ pub(super) fn chat_above() -> ChatAbove {
                 .map(|here| here.environment())
                 .unwrap_or_default()
         },
-        ship_held: |core, agent_id, command, env, cwd| {
-            Box::pin(async move {
-                super::ship::check_hooked(&core, &agent_id, &command, env, &cwd)
-                    .await
-                    .err()
-            })
-        },
         locate_saved: saved::locate,
         note_elsewhere: team_told::note_elsewhere,
         find_elsewhere: |core, agent_id| Box::pin(super::hosts::peers::find(core, agent_id)),
@@ -443,10 +435,8 @@ pub(super) fn remote_above() -> RemoteAbove {
 
 pub(super) fn repo_above() -> RepoAbove {
     RepoAbove {
-        board_health_of: board::health_of,
         board_project_at: board::project_at,
         chief_all: chief::all,
-        questions_asks_production: questions::asks_production,
         questions_cli_of: questions::cli_of,
         roster_listed: roster::listed,
         messages_from_sikemux: |core, to, text| Box::pin(messages::from_sikemux(core, to, text)),
@@ -478,10 +468,6 @@ pub(super) fn repo_above() -> RepoAbove {
             for (agent, turn) in core.inbox().showing(project, covered) {
                 super::pictures::take(core, &agent, project, turn);
             }
-        },
-        inbox_staged: |core, agent, head| {
-            core.inbox().staged(agent, head);
-            core.changed(What::View);
         },
         questions_waits_on_answer: |core, agent| {
             core.harness().questions.waits_on_answer(agent)
@@ -527,7 +513,6 @@ pub(super) fn repo_above() -> RepoAbove {
         git_ci_moved: git::ci_moved,
         board_landed_set: board::landed_set,
         board_person_settings: |core, params| Box::pin(board::person_settings(core, params)),
-        board_mirror_places: board::mirror_places,
         board_landing: board::landing,
         board_ci_ruled: board::ci_ruled,
         board_ci_card: board::ci_card,
@@ -540,9 +525,6 @@ pub(super) fn repo_above() -> RepoAbove {
         questions_answer: |core, params| Box::pin(questions::answer(core, params)),
         questions_answer_all: |core, params| Box::pin(questions::answer_all(core, params)),
         plugins_caller_of: plugins::caller_of,
-        plugins_run_agent_tool: |core, name, arguments, deploy| {
-            Box::pin(plugins::run_agent_tool(core, name, arguments, deploy))
-        },
         accounts_call_answered: |core, call, key| {
             Box::pin(account_calls::answered(core, call, key))
         },

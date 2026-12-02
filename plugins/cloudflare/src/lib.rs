@@ -45,7 +45,6 @@ impl Plugin for Cloudflare {
                 "workers" => answer(edge::workers(data_dir, params(input)?)).await,
                 "pages" => answer(edge::pages(data_dir, params(input)?)).await,
                 "purge_cache" => answer(zones::purge_cache(data_dir, params(input)?)).await,
-                "resolveZone" => answer(zones::resolve_zone(data_dir, params(input)?)).await,
                 _ => Err(PluginError::unknown_method(method)),
             }
         })

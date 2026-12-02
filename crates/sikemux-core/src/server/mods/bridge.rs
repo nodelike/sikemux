@@ -33,7 +33,6 @@ enum Reach {
     Plugin {
         plugin: String,
         method: String,
-        tool: Option<String>,
     },
     /// One of a connector's agent tools, by the name agents know it by.
     Tool(String),
@@ -140,7 +139,6 @@ fn connector(manifests: &[&Manifest], name: &str) -> Option<Asked> {
     let reach = Reach::Plugin {
         plugin: manifest.id.clone(),
         method: method.to_owned(),
-        tool: tool.map(|found| found.name.clone()),
     };
     Some(match reads {
         true => Asked::read(wanted, reach),
@@ -180,7 +178,6 @@ pub(in super::super) async fn read(
     run(
         core,
         client,
-        &asked.id,
         manifest.allows_all_projects(),
         wanted.reach,
         asked.params,
@@ -231,7 +228,6 @@ pub(in super::super) async fn write(
     let done = run(
         core,
         client,
-        &asked.id,
         manifest.allows_all_projects(),
         wanted.reach,
         asked.params,
@@ -280,7 +276,6 @@ fn in_project(
 async fn run(
     core: &Arc<Core>,
     client: &ClientConn,
-    mod_id: &str,
     all_projects: bool,
     reach: Reach,
     params: Value,
@@ -364,23 +359,7 @@ async fn run(
             }
             git::call(core, &client.peer, &method, params).await
         }
-        Reach::Plugin {
-            plugin,
-            method,
-            tool,
-        } => {
-            if let Some(tool_name) = tool {
-                let request = sikemux_base::cli::protocol::HarnessRequest {
-                    id: String::new(),
-                    project: project.unwrap_or_default(),
-                    agent_id: Some(format!("mod:{mod_id}")),
-                    method: "plugins.call".into(),
-                    params: json!({ "tool": &tool_name, "arguments": &params }),
-                };
-                super::super::ship::check_tool(core, &request, &tool_name, &params)
-                    .await
-                    .map_err(CoreError::from)?;
-            }
+        Reach::Plugin { plugin, method } => {
             let done = plugins::call(core, &plugin, &method, params.clone())
                 .await
                 .map_err(|failure| plugins::explain(&failure))?;
@@ -391,16 +370,6 @@ async fn run(
             let Some(Provided(plugins)) = core.config().plugins else {
                 return Err("connectors are not loaded on this host".into());
             };
-            let request = sikemux_base::cli::protocol::HarnessRequest {
-                id: String::new(),
-                project: project.unwrap_or_default(),
-                agent_id: Some(format!("mod:{mod_id}")),
-                method: "plugins.call".into(),
-                params: json!({ "tool": &name, "arguments": &params }),
-            };
-            super::super::ship::check_tool(core, &request, &name, &params)
-                .await
-                .map_err(CoreError::from)?;
             plugins
                 .call_agent_tool(&name, params)
                 .await

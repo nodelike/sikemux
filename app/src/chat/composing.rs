@@ -814,18 +814,10 @@ pub(super) fn composer(
                 .then_some(PermissionMode::Auto),
             Some(PermissionMode::Bypass),
         ];
-        let trust_all = saved.is_some_and(|saved| {
-            bench
-                .projects()
-                .iter()
-                .find(|project| project.id == saved.project)
-                .is_some_and(|project| project.trust_all)
-        });
         composer = composer.modes(super::composer::Modes {
             current: mode,
             offered: offered.into_iter().flatten().collect(),
             held,
-            trust_all,
             pick: Rc::new(move |chosen, _, cx| {
                 this.update(cx, |bench, _| bench.switch_mode(&agent, chosen))
                     .ok();
@@ -1617,8 +1609,6 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         match About::of(agent) {
-            // A production call is never sent by a key; only a click sends it.
-            Some(About::Call(call)) if self.ships_to_production(call) => return,
             Some(About::Call(call)) => return self.reply(call, cx),
             Some(About::Page { .. }) => return self.write_about_page(agent, primary, window, cx),
             None => {}

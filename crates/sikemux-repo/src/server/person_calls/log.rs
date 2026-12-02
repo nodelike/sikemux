@@ -7,9 +7,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sikemux_view::calls::{CallAnswer, CallAsker, CallClient, CallOutcome, PersonCall};
+use sikemux_view::calls::{CallAnswer, CallAsker, CallOutcome, PersonCall};
 
-use super::super::ship::Attempt;
 use super::{Also, Source};
 
 const FOLDER: &str = "person-calls";
@@ -31,9 +30,6 @@ pub enum Entry {
         yes: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         key: Option<String>,
-        /// What the agent tried to run, on a call the gate raised.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        attempt: Option<Box<Attempt>>,
     },
     /// Another agent waits on it, raising it again from `source`.
     #[serde(rename_all = "camelCase")]
@@ -44,9 +40,6 @@ pub enum Entry {
         source: Option<Source>,
         at: u64,
     },
-    /// A client drew it.
-    #[serde(rename_all = "camelCase")]
-    Shown { id: String, by: CallClient, at: u64 },
     #[serde(rename_all = "camelCase")]
     Answered { id: String, answer: CallAnswer },
     /// It waits on the person again, as when an answer could not reach its asker.
@@ -58,9 +51,6 @@ pub enum Entry {
     /// An agent that waited on it no longer does, while others still do.
     #[serde(rename_all = "camelCase")]
     Left { id: String, source: Source, at: u64 },
-    /// An agent took back its own wait on a call the core raised, which others still wait on.
-    #[serde(rename_all = "camelCase")]
-    Quit { id: String, agent: String, at: u64 },
     /// Its asker changed what it asks while it was open.
     #[serde(rename_all = "camelCase")]
     Edited { id: String, call: Box<PersonCall> },
@@ -82,11 +72,9 @@ impl Entry {
         match self {
             Entry::Raised { call, .. } | Entry::Edited { call, .. } => &call.id,
             Entry::Joined { id, .. }
-            | Entry::Shown { id, .. }
             | Entry::Answered { id, .. }
             | Entry::Reopened { id, .. }
             | Entry::Left { id, .. }
-            | Entry::Quit { id, .. }
             | Entry::Started { id, .. }
             | Entry::Snoozed { id, .. }
             | Entry::Came { id, .. } => id,

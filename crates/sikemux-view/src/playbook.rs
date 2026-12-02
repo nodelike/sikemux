@@ -16,9 +16,6 @@ pub struct Playbook {
     pub notes: Vec<Entry>,
     pub landing: Landing,
     pub automation: Vec<RunsAlone>,
-    /// Where agents' actions land outside this machine, and which of them wait for the person.
-    #[serde(default)]
-    pub places: crate::places::Places,
     /// Background memory consolidation state and reversible dream log.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dreaming: Option<DreamState>,

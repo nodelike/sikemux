@@ -59,7 +59,6 @@ impl ActivityCore for Core {
                 }
                 super::board::chat_goal::turn_started(self, agent_id);
                 super::why::turn_started(agent_id);
-                self.ship().turn_started(agent_id);
                 self.seen().started(agent_id);
                 super::settling::turn_started(self, agent_id);
                 let stopped_by = self.inbox().stopped_by(agent_id);
@@ -147,7 +146,6 @@ impl ActivityCore for Core {
 
     fn came_to_rest(&self, agent_id: &str) {
         self.seen().turn_ended(agent_id);
-        self.ship().turn_ended(agent_id);
         self.line().turn_ended(self, agent_id);
         if let Some(place) = super::activity_log::place(self, agent_id) {
             self.activity_log().turn_ended(agent_id, place);

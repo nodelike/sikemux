@@ -17,7 +17,6 @@ use sikemux_process::vars;
 
 use crate::cli::protocol::HarnessRequest;
 use crate::git_guard::identity;
-use crate::server::edits::workflows;
 use crate::server::workspace_state::WorkspaceParts;
 use crate::server::{plugged, Core};
 
@@ -292,34 +291,19 @@ async fn forward(
 /// own git did: a ref git moved off its old commit goes with a lease on that commit, any other
 /// as a plain push the remote refuses when it moved on.
 async fn send(core: &Arc<Core>, outbox: &Path, remote: &str, updates: &[Update]) -> (bool, String) {
-    let moves: Vec<(String, String, String)> = (updates.iter())
-        .map(|update| (update.name.clone(), update.old.clone(), update.new.clone()))
-        .collect();
-    let mut grant = None;
-    let name = match workflows::forward(core, outbox, remote, &moves) {
-        Err(said) => return (false, said),
-        Ok(Some(passed)) => {
-            let (_, name) = passed.env();
-            grant = Some(passed);
-            name
-        }
-        Ok(None) => {
-            let name = uuid::Uuid::new_v4().simple().to_string();
-            FORWARDS.locked().push(Forward {
-                name: name.clone(),
-                remote: remote.to_owned(),
-                minted: None,
-            });
-            if minted(core, &name, remote).await.is_none() {
-                FORWARDS.locked().retain(|forward| forward.name != name);
-                return (
-                    false,
-                    format!("Sikemux could not get a key that pushes to {remote}. Check in Settings that its connector is signed in and reaches this repository, then push again."),
-                );
-            }
-            name
-        }
-    };
+    let name = uuid::Uuid::new_v4().simple().to_string();
+    FORWARDS.locked().push(Forward {
+        name: name.clone(),
+        remote: remote.to_owned(),
+        minted: None,
+    });
+    if minted(core, &name, remote).await.is_none() {
+        FORWARDS.locked().retain(|forward| forward.name != name);
+        return (
+            false,
+            format!("Sikemux could not get a key that pushes to {remote}. Check in Settings that its connector is signed in and reaches this repository, then push again."),
+        );
+    }
     let mut push = clean(outbox);
     push.env(vars::PUSH_GRANT, &name)
         .args(["push", "--atomic", "--no-verify", remote]);
@@ -335,7 +319,6 @@ async fn send(core: &Arc<Core>, outbox: &Path, remote: &str, updates: &[Update])
         }
     }
     let output = push.output();
-    drop(grant);
     let forward = {
         let mut forwards = FORWARDS.locked();
         let at = forwards.iter().position(|forward| forward.name == name);

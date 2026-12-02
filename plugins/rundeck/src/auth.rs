@@ -360,7 +360,6 @@ pub async fn logout(data_dir: &Path) -> RundeckResult<()> {
 #[serde(rename_all = "camelCase")]
 pub struct Lists {
     pub branch_options: Vec<String>,
-    pub prod_envs: Vec<String>,
 }
 
 /// The lists to change; one left out stays as it is, and an empty one goes back to the defaults.
@@ -368,14 +367,12 @@ pub struct Lists {
 #[serde(rename_all = "camelCase")]
 pub struct ListChanges {
     pub branch_options: Option<Vec<String>>,
-    pub prod_envs: Option<Vec<String>>,
 }
 
 pub async fn lists(data_dir: &Path) -> RundeckResult<Lists> {
     let settings = config::load(data_dir).await?.settings;
     Ok(Lists {
         branch_options: settings.branch_options,
-        prod_envs: settings.prod_envs,
     })
 }
 

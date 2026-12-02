@@ -210,7 +210,6 @@ mod tests {
                 place: None,
                 key: None,
                 yes: None,
-                attempt: None,
             };
             person_calls::raise(&self.core, raise).expect("raised")
         }

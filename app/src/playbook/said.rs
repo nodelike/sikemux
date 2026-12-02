@@ -1,17 +1,10 @@
 //! The line under each of the Playbook's rows: who said it and where, with Open, which jumps to
 //! that moment in the chat, and Undo.
 
-use crate::ui::Clicks;
-use std::rc::Rc;
-
-use gpui_kit::{
-    div, AnyElement, App, Context, Entity, InteractiveElement, IntoElement, ParentElement,
-    SharedString, Styled, Window,
-};
+use gpui_kit::Context;
 use sikemux_view::memory::Learned;
 
 use crate::core::ChatAsk;
-use crate::theme::{self, Tokens, SPACE_1, TEXT_2XS_H, TEXT_LG};
 use crate::workbench::Workbench;
 
 #[derive(Clone)]

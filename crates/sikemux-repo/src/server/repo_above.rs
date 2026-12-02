@@ -21,8 +21,6 @@ use super::checks::CiCard;
 use super::codehost::ci::Shown;
 use super::codehost::repo::FailedJob;
 use super::listed::Listed;
-use super::places::Place;
-use super::ship::Deploy;
 use super::trust_ask::TrustAsk;
 use super::{Core, CoreResult};
 use crate::cli::protocol::HarnessRequest;
@@ -44,17 +42,12 @@ type Done<'a> = Doing<'a, Result<(), String>>;
 type Settings =
     for<'a> fn(&'a Arc<Core>, BoardSettingsParams) -> Doing<'a, Result<ProjectBoard, String>>;
 type Committed = fn(&Core, &str, &str, &[(String, String)], bool);
-type AgentTool = for<'a> fn(&'a Arc<Core>, &'a str, Value, Option<Deploy>) -> Told<'a>;
 
 pub struct RepoAbove {
-    /// The address a deploy to the place called `name` in `project` is read healthy at.
-    pub board_health_of: fn(&Core, &str, &str) -> Option<String>,
     /// The project that holds the absolute path, or why the path will not do.
     pub board_project_at: fn(&Core, &str) -> Result<String, String>,
     /// Every project's chief, by agent id.
     pub chief_all: fn(&Core) -> HashSet<String>,
-    /// Whether question `id` asks for a change to production, which only its call answers.
-    pub questions_asks_production: fn(&Core, &str) -> bool,
     /// The CLI the agent runs, or "agent" when it is not known.
     pub questions_cli_of: fn(&Core, &str) -> String,
     /// Every agent the core runs or the app holds, in the order the device view puts them.
@@ -93,9 +86,6 @@ pub struct RepoAbove {
     /// The project's check passed on the `covered` commits, so the pages of the turns whose
     /// work is at one of them are taken.
     pub pictures_checked: fn(&Core, &str, &[String]),
-    /// A deploy of the agent's work at the commit went to a place before production, and
-    /// passed.
-    pub inbox_staged: fn(&Core, &str, String),
     /// Whether the agent waits on the answer to a question it asked.
     pub questions_waits_on_answer: fn(&Core, &str) -> bool,
     /// Whether a message is on its way to the agent.
@@ -137,8 +127,6 @@ pub struct RepoAbove {
     pub board_landed_set: fn(&Core, &str) -> Option<Landed>,
     /// Changes the project's board settings as the person asked.
     pub board_person_settings: Settings,
-    /// The project's places changed: its board keeps them for clients.
-    pub board_mirror_places: fn(&Core, &str, Vec<Place>, Option<u64>),
     /// Who lands the project's work.
     pub board_landing: fn(&Core, &str) -> Landing,
     /// CI ruled on a commit of the project: the jobs that failed, none when it passed.
@@ -160,8 +148,6 @@ pub struct RepoAbove {
     pub questions_answer_all: for<'a> fn(&'a Arc<Core>, AnswersParams) -> Done<'a>,
     /// Who a plugin's vault sees calling it for this request.
     pub plugins_caller_of: fn(&Core, &HarnessRequest) -> Caller,
-    /// Runs the agent tool, for the deploy it is when it is one.
-    pub plugins_run_agent_tool: AgentTool,
     /// The person answered a call about chats an account's provider refused, keyed `key`.
     pub accounts_call_answered: for<'a> fn(&'a Arc<Core>, &'a PersonCall, &'a str) -> Doing<'a, ()>,
     /// The person kept or dropped an entry waiting on an org's list, keyed `key`.

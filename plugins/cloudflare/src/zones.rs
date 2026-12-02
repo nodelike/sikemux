@@ -4,7 +4,7 @@ use reqwest::Method;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::client::{self, at, cache_zone, normalize_domain, text, Session};
+use crate::client::{at, cache_zone, normalize_domain, text, Session};
 use crate::error::{CloudflareError, CloudflareResult};
 
 const MAX_ZONE_PAGES: u64 = 5;
@@ -225,26 +225,4 @@ pub async fn purge_cache(data_dir: &Path, input: PurgeCacheInput) -> CloudflareR
         "zoneId": zone_id,
         "purged": true,
     }))
-}
-
-#[derive(Deserialize)]
-pub struct ResolveZoneInput {
-    pub zone: String,
-    #[serde(default)]
-    pub account: Option<String>,
-}
-
-/// Resolves a domain name or 32-char zone ID to its canonical domain name for production gating.
-pub async fn resolve_zone(data_dir: &Path, input: ResolveZoneInput) -> CloudflareResult<Value> {
-    let raw = input.zone.trim();
-    if raw.is_empty() {
-        return Err(CloudflareError::BadArg("zone is required".into()));
-    }
-    if !client::is_cf_id(raw) {
-        let name = normalize_domain(raw);
-        return Ok(json!({ "name": name }));
-    }
-    let session = Session::of(data_dir).await?;
-    let (id, name) = session.resolve_zone(raw, input.account.as_deref()).await?;
-    Ok(json!({ "id": id, "name": name }))
 }

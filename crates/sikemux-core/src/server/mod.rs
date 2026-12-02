@@ -108,7 +108,6 @@ mod parts;
 pub(crate) use sikemux_repo::server::person_calls;
 pub mod pictures;
 mod pins;
-pub use sikemux_repo::server::places;
 pub mod playbook;
 pub(crate) use sikemux_repo::server::plugged;
 pub mod plugins;
@@ -146,7 +145,7 @@ pub mod setup_check;
 pub(crate) mod shares;
 mod sign_in_asks;
 pub use sikemux_remote::server::share;
-pub use sikemux_repo::server::ship;
+pub use sikemux_repo::server::desktop_holds;
 pub use sikemux_repo::server::skill_library;
 mod socket;
 pub mod spare;
@@ -527,9 +526,8 @@ impl ServerCore for Core {
                 Box::new(repo_state::RepoFields {
                     plugins: config.plugins,
                     repo_above: base::repo_above(),
-                    ship: ship::Ships::default(),
+                    desktop_holds: desktop_holds::DesktopHolds::new(),
                     person_calls,
-                    places: places::store::Store::new(data_dir),
                     landing: landing::Histories::default(),
                     land_queue: Default::default(),
                     code_host_lists: Default::default(),

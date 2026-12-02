@@ -20,6 +20,7 @@ use std::sync::Arc;
 use gpui_kit::{App, AppContext, Context, Task};
 use serde_json::{json, Value};
 use sikemux_calls::call;
+use sikemux_calls::desktop::DesktopActionParams;
 use sikemux_calls::params::AgentParams;
 use sikemux_calls::ship::WebWriteParams;
 use sikemux_corekit::cli::protocol::is_browser_method;
@@ -470,14 +471,14 @@ impl Workbench {
                 let check_core = core.clone();
                 let check_agent = agent.clone();
                 let check_project = project.clone();
-                let check = move |what: String, origin: String, with_queries: String| {
+                let check = move |what: String, origin: String, title: String| {
                     let asked =
-                        check_core.request_typed::<call::CheckDesktopAction>(WebWriteParams {
+                        check_core.request_typed::<call::CheckDesktopAction>(DesktopActionParams {
                             agent: check_agent.clone(),
                             project: check_project.clone(),
                             what,
                             origin,
-                            with_queries,
+                            title,
                         });
                     Box::pin(async move { asked.await?.map_or(Ok(()), Err) })
                         as Pin<Box<dyn Future<Output = Result<(), String>>>>
@@ -599,20 +600,6 @@ impl Workbench {
             Box::new(move || {
                 let agent = request.agent_id.clone().unwrap_or_default();
                 let project = request.project.clone();
-                let check_core = core.clone();
-                let check_agent = agent.clone();
-                let check_project = project.clone();
-                let check = move |what: String, origin: String, with_queries: String| {
-                    let asked = check_core.request_typed::<call::CheckWebWrite>(WebWriteParams {
-                        agent: check_agent.clone(),
-                        project: check_project.clone(),
-                        what,
-                        origin,
-                        with_queries,
-                    });
-                    Box::pin(async move { asked.await?.map_or(Ok(()), Err) })
-                        as Pin<Box<dyn Future<Output = Result<(), String>>>>
-                };
                 let profile_core = core.clone();
                 let profile_agent = agent.clone();
                 let profile_project = project.clone();
@@ -772,7 +759,6 @@ impl Workbench {
                 sikemux_browser::tools::execute_with_host(
                     &engine,
                     &request,
-                    &check,
                     Some(&vault),
                     Some(&resolve_profile),
                     &initial_profiles,

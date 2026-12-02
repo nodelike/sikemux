@@ -20,7 +20,6 @@ use super::footer::{read_commit, verified};
 use super::land;
 use super::note;
 use super::owners::{git, run};
-use super::workflows;
 use crate::server::Core;
 use crate::trailers::{self, Agent, Commit, COMMITTERS_REF, NOTES_REF};
 
@@ -41,17 +40,11 @@ pub struct Pushed {
     /// Other agents' commits still waiting to be pushed, with who made them.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     kept: Vec<String>,
-    /// The caller's commits that wait for the person: changes to CI workflows, and those that
-    /// build on them.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub waiting: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     /// The end of what the push printed: the repository's pre-push hook, and the remote.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output: Option<String>,
-    #[serde(skip)]
-    pub held: Vec<String>,
     /// Commits taken off the branch, as they do not apply onto the remote's newest commits.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     sent_back: Vec<String>,
@@ -74,7 +67,6 @@ impl Pushed {
         };
         let said: Vec<String> = [
             self.note.clone(),
-            listed("Waiting for the person", &self.waiting),
             listed("Not yours", &self.kept),
             listed(
                 "Taken off the branch, as it does not apply onto the remote's newest commits",
@@ -111,8 +103,6 @@ pub struct Unpushed {
     pub mine: bool,
     pub by: String,
     pub subject: String,
-    /// It changes CI workflows in a way that waits for the person, who has not passed it.
-    pub waits: bool,
 }
 
 /// The host's key, which signs footers and notes again for commits made
@@ -231,11 +221,6 @@ pub fn force_push(
         .lines()
         .filter_map(|entry| entry.split_once('\0'))
         .collect();
-    if workflows::guarded(core, dir, remote).is_some()
-        && commits.iter().any(|(id, _)| workflows::waits(dir, id))
-    {
-        return Err("Some of these commits change CI workflows, which wait for the person; push without force so Sikemux asks them".to_owned());
-    }
     let lease = format!("--force-with-lease=refs/heads/{branch}:{was}");
     let output = match send(&top, remote, &format!("{head}:refs/heads/{branch}"), &[&lease]) {
         Ok(output) => output,
@@ -257,13 +242,11 @@ pub fn force_push(
             .map(|(id, subject)| format!("{} {subject}", short(id)))
             .collect(),
         kept: Vec::new(),
-        waiting: Vec::new(),
         note: Some(format!(
             "Replaced {remote}'s copy, which stood at {}.",
             short(&was)
         )),
         output,
-        held: Vec::new(),
         sent_back: Vec::new(),
         blocked: Vec::new(),
         tip: Some(head),
@@ -316,15 +299,12 @@ fn push_from(
             .collect();
         Ok((mine, names.join(", ")))
     };
-    let guarded = workflows::guarded(core, dir, remote).is_some();
-    let judge = |commit: &str| guarded && workflows::waits(dir, commit);
     let signing = Signing::of(core);
     let drop_clashing = main_checkout || release;
     let mut pushed = push_holding(
         dir,
         remote,
         whose,
-        judge,
         drop_clashing,
         all_or_none,
         &signing,
@@ -346,9 +326,6 @@ fn push_from(
     (core.repo_above().pushed)(core);
     if let Some(tip) = &pushed.tip {
         (core.repo_above().triggers_pushed)(core, dir, agents, tip);
-    }
-    if !pushed.held.is_empty() {
-        workflows::ask(core, dir, remote, agents, &pushed.held);
     }
     Ok(pushed)
 }
@@ -399,26 +376,15 @@ fn push_as(
     signing: &Signing,
 ) -> Result<Pushed, String> {
     Ok(push_holding(
-        dir,
-        remote,
-        whose,
-        |_| false,
-        false,
-        false,
-        signing,
-        None,
+        dir, remote, whose, false, false, signing, None,
     )?)
 }
 
-/// [`push_as`], leaving out the caller's commits `judge` says wait for the person, with those
-/// that can't go without them. With `all_or_none`, it pushes nothing while any commit is not
-/// the caller's.
-#[allow(clippy::too_many_arguments)]
+/// With `all_or_none`, it pushes nothing while any commit is not the caller's.
 fn push_holding(
     dir: &Path,
     remote: &str,
     whose: impl Fn(&str) -> Result<(bool, String), String>,
-    judge: impl Fn(&str) -> bool,
     drop_clashing: bool,
     all_or_none: bool,
     signing: &Signing,
@@ -450,7 +416,6 @@ fn push_holding(
             remote,
             &landing,
             &whose,
-            &judge,
             drop_clashing,
             all_or_none,
             signing,
@@ -508,13 +473,11 @@ impl From<String> for Attempt {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn push_once(
     top: &Path,
     remote: &str,
     landing: &Landing,
     whose: &impl Fn(&str) -> Result<(bool, String), String>,
-    judge: &impl Fn(&str) -> bool,
     drop_clashing: bool,
     all_or_none: bool,
     signing: &Signing,
@@ -560,7 +523,7 @@ fn push_once(
     if merges && protected(top, remote, branch) {
         return Err(Attempt::Failed(MERGES_STAY_OFF.into()));
     }
-    let unpushed = unpushed(top, fork.as_deref(), base.as_deref(), &head, whose, judge)?;
+    let unpushed = unpushed(top, fork.as_deref(), base.as_deref(), &head, whose)?;
     if all_or_none && unpushed.iter().any(|commit| !commit.mine) {
         return Err(Attempt::Stuck {
             why: format!(
@@ -581,13 +544,11 @@ fn push_once(
             branch: branch.to_owned(),
             pushed: Vec::new(),
             kept: kept(&unpushed),
-            waiting: Vec::new(),
             note: Some(match (rebased, unpushed.is_empty()) {
                 (false, _) => not_landed_here(remote, branch),
                 (true, true) => "Every commit here is on the remote already.".to_owned(),
                 (true, false) => "Nothing of yours waits to be pushed here. The rest go out with their makers' pushes, or with the push of an agent that leads their makers.".to_owned(),
             }),
-            held: Vec::new(),
             sent_back: Vec::new(),
             blocked: Vec::new(),
             output: None,
@@ -602,14 +563,9 @@ fn push_once(
             })
             .collect()
     };
-    let held_ids: Vec<String> = (unpushed.iter())
-        .filter(|commit| commit.mine && commit.waits)
-        .map(|commit| commit.id.clone())
-        .collect();
-    let waits = |waiting: &[&Unpushed]| (!waiting.is_empty()).then(|| WAITS_FOR_PERSON.to_owned());
     let (ours, theirs): (Vec<&Unpushed>, Vec<&Unpushed>) =
         unpushed.iter().partition(|commit| commit.mine);
-    let as_is = held_ids.is_empty() && theirs.is_empty() && !moved;
+    let as_is = theirs.is_empty() && !moved;
     if merges && !as_is {
         return Err(Attempt::Failed(MERGES_STAY_OFF.into()));
     }
@@ -623,8 +579,6 @@ fn push_once(
             branch: branch.to_owned(),
             pushed: shown(&ours),
             kept: Vec::new(),
-            waiting: Vec::new(),
-            held: Vec::new(),
             sent_back: Vec::new(),
             blocked: Vec::new(),
             note: (!rebased).then(|| not_landed_here(remote, branch)),
@@ -655,33 +609,15 @@ fn push_once(
     let base = base.ok_or_else(|| cannot_go_alone(last_mine))?;
     let mut tip = base.clone();
     let mut going: Vec<&Unpushed> = Vec::new();
-    let mut waiting: Vec<&Unpushed> = Vec::new();
     let mut blocked: Vec<Blocked> = Vec::new();
     for (at, commit) in unpushed.iter().enumerate() {
         if !commit.mine {
-            continue;
-        }
-        if commit.waits {
-            waiting.push(commit);
             continue;
         }
         match replay(signing, top, &tip, &[commit], clash) {
             Ok(next) => {
                 tip = next;
                 going.push(commit);
-            }
-            Err(_) if unpushed.iter().take(at).any(|before| before.mine && before.waits) => {
-                waiting.push(commit)
-            }
-            Err(_) if unpushed.iter().take(at).any(|before| before.waits) => {
-                return Err(Attempt::Failed(format!(
-                    "Your commits build on a change to CI that waits for the person, so they go once it is passed and pushed: {}. Go on with other work, and push again after.",
-                    unpushed.iter().take(at)
-                        .filter(|before| before.waits)
-                        .map(|before| format!("{} {} by {}", short(&before.id), before.subject, before.by))
-                        .collect::<Vec<_>>()
-                        .join("; ")
-                )))
             }
             Err(_) if moved && drop_clashing => blocked.push(Blocked {
                 id: commit.id.clone(),
@@ -709,9 +645,7 @@ fn push_once(
         branch: branch.to_owned(),
         pushed: shown(&going),
         kept: kept(&unpushed),
-        waiting: shown(&waiting),
-        note: waits(&waiting),
-        held: held_ids,
+        note: None,
         sent_back: (blocked.iter())
             .map(|off| {
                 format!(
@@ -823,9 +757,6 @@ pub fn tell_sent_back(core: &Arc<Core>, runtime: &tokio::runtime::Handle, pushed
         }
     }
 }
-
-/// What a push says of the caller's commits it left for the person.
-const WAITS_FOR_PERSON: &str = "The commits under waiting change CI workflows, or build on such a change, so they wait for the person: Sikemux asked them, and pushes those commits itself once they pass. Do not push them another way, and go on with other work.";
 
 /// Pushes `refspec`, for as long as the repository's pre-push hook runs, with the project's
 /// `hookEnv`; the end of what it printed, when it printed anything. A remote that moved on
@@ -959,7 +890,6 @@ fn rebase_branch(
                 mine: false,
                 by: String::new(),
                 subject: String::new(),
-                waits: false,
             })
             .collect();
         let later: Vec<&Unpushed> = later.iter().collect();
@@ -1012,7 +942,6 @@ fn unpushed(
     tip: Option<&str>,
     head: &str,
     whose: impl Fn(&str) -> Result<(bool, String), String>,
-    judge: impl Fn(&str) -> bool,
 ) -> Result<Vec<Unpushed>, String> {
     let range = fork.map_or_else(|| head.to_owned(), |fork| format!("{fork}..{head}"));
     let mut args = vec!["log", "--reverse", "--first-parent", "--format=%H%x00%s"];
@@ -1036,7 +965,6 @@ fn unpushed(
                     by
                 },
                 subject: subject.to_owned(),
-                waits: judge(id),
             })
         })
         .collect()
@@ -1424,7 +1352,6 @@ mod tests {
             &work,
             "origin",
             unknown,
-            |_| false,
             true,
             false,
             &signing,
@@ -1450,7 +1377,6 @@ mod tests {
             &work,
             "origin",
             known,
-            |_| false,
             true,
             false,
             &signing,
@@ -1464,7 +1390,6 @@ mod tests {
             &work,
             "origin",
             known,
-            |_| false,
             true,
             false,
             &signing,
@@ -1544,17 +1469,7 @@ mod tests {
             hosts: Vec::new(),
         };
         let whose = |_: &str| Ok((true, "someone".to_owned()));
-        let pushed = push_holding(
-            &work,
-            "origin",
-            whose,
-            |_| false,
-            true,
-            false,
-            &signing,
-            None,
-        )
-        .unwrap();
+        let pushed = push_holding(&work, "origin", whose, true, false, &signing, None).unwrap();
         let subjects = |dir: &Path, rev: &str| git_in(dir, &["log", "--format=%s", rev]);
         assert_eq!(subjects(&remote, "main"), "fine\nfmt\nbase");
         assert_eq!(subjects(&work, "main"), "fine\nfmt\nbase");

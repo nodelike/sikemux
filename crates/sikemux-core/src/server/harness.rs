@@ -24,7 +24,7 @@ use crate::cli::protocol::{
     validate_harness, HarnessRequest, COMMIT_FOOTER_METHOD, COMMIT_MADE_METHOD, CORE_REPLY_TIMEOUT,
     GH_MERGE_METHOD, GH_RUN_METHOD, GIT_CREDENTIAL_METHOD, GIT_GUARD_METHOD, GIT_OUTBOX_METHOD,
     OUTSIDE_CALL_METHOD, OUTSIDE_SIGN_IN_METHOD, OUTSIDE_SIGN_IN_WAIT_METHOD,
-    PLUGINS_CHANGED_METHOD, SHIP_CHECK_METHOD, SHIP_RAN_METHOD, TOOLS_MANIFEST_METHOD,
+    PLUGINS_CHANGED_METHOD, TOOLS_MANIFEST_METHOD,
 };
 use crate::harness::command::{command_cwd, command_label, command_task_id, COMMAND_TASK_PREFIX};
 #[cfg(unix)]
@@ -693,36 +693,19 @@ async fn dispatch(
         COMMIT_FOOTER_METHOD => super::edits::footer::call(core, &request, grant).await,
         COMMIT_MADE_METHOD => super::edits::footer::made(core, &request).await,
         GIT_GUARD_METHOD => super::edits::guard::call(core, &request).await,
-        SHIP_CHECK_METHOD => super::ship::call(core, &request).await,
-        SHIP_RAN_METHOD => super::ship::ran_call(core, &request),
         OUTSIDE_SIGN_IN_METHOD => super::outside::cli::sign_in(core, &request).await,
         OUTSIDE_SIGN_IN_WAIT_METHOD => super::outside::cli::sign_in_wait(core, &request).await,
         OUTSIDE_CALL_METHOD => super::outside::cli::call(core, &request).await,
-        "browser.evaluate" | "browser.drive" => {
-            let project = request.project.clone();
-            let knowing = core.clone();
-            let sites = tokio::task::spawn_blocking(move || {
-                let project = knowing.workspaces().project_of(Path::new(&project));
-                super::places::allowed_sites(&knowing, &project)
-            })
-            .await
-            .map_err(|error| error.to_string())?;
-            let upload_from = (request.method == "browser.drive").then(|| {
-                let agent = (request.agent_id.as_deref())
-                    .and_then(|agent_id| core.workspaces().agent(agent_id));
-                match &agent {
-                    Some(agent) if agent.permission_mode == PermissionMode::Bypass => Value::Null,
-                    Some(agent) => {
-                        json!([agent.project, agent.cwd, core.config().attachment_dir])
-                    }
-                    None => json!([request.project]),
-                }
-            });
+        "browser.drive" => {
+            let agent = (request.agent_id.as_deref())
+                .and_then(|agent_id| core.workspaces().agent(agent_id));
+            let upload_from = match &agent {
+                Some(agent) if agent.permission_mode == PermissionMode::Bypass => Value::Null,
+                Some(agent) => json!([agent.project, agent.cwd, core.config().attachment_dir]),
+                None => json!([request.project]),
+            };
             if let Value::Object(params) = &mut request.params {
-                params.insert("allowedSites".to_owned(), json!(sites));
-                if let Some(from) = upload_from {
-                    params.insert("uploadFrom".to_owned(), from);
-                }
+                params.insert("uploadFrom".to_owned(), upload_from);
             }
             forward(core, request).await
         }

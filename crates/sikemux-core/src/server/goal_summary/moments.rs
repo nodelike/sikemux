@@ -6,7 +6,6 @@
 
 use crate::server::chat_state::ChatParts;
 use crate::server::remote_state::RemoteParts;
-use crate::server::repo_state::RepoParts;
 use crate::server::workspace_state::WorkspaceParts;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -577,42 +576,6 @@ fn goal_facts(goal: &BoardCard, moments: &mut Vec<Moment>) {
     }
 }
 
-/// What the person was asked about the goal's agents' actions that leave this machine.
-fn held(core: &Core, workers: &[Worker], moments: &mut Vec<Moment>) {
-    let name = |id: &str| {
-        (workers.iter())
-            .find(|worker| worker.id == id)
-            .map(|worker| worker.name.clone())
-    };
-    for waiting in core.ship().waiting() {
-        if let Some(who) = name(&waiting.agent_id) {
-            moments.push(fact(
-                SourceKind::Held,
-                waiting.at,
-                who,
-                &format!("Held for you, still waiting: {}", waiting.hold.what),
-                chat_link(&waiting.agent_id, None, None),
-            ));
-        }
-    }
-    for answered in core.ship().answered() {
-        if let Some(who) = name(&answered.agent_id) {
-            let verb = if answered.allowed {
-                "You allowed once"
-            } else {
-                "You refused"
-            };
-            moments.push(fact(
-                SourceKind::Held,
-                answered.at,
-                who,
-                &format!("{verb}: {}", answered.what),
-                chat_link(&answered.agent_id, None, None),
-            ));
-        }
-    }
-}
-
 /// The moments that fit, ahead of everything what the core recorded, then the person's words,
 /// then the agents' answers, newest first within each, all back in time order.
 fn bounded(moments: Vec<Moment>) -> Vec<Moment> {
@@ -716,7 +679,6 @@ pub(super) fn gather(core: &Core, project: &str, card: u64) -> Option<Gathered> 
     }
     card_facts(&cards, &mut moments);
     goal_facts(goal, &mut moments);
-    held(core, &workers, &mut moments);
     let moments = bounded(moments);
     Some(Gathered {
         card: goal.id,

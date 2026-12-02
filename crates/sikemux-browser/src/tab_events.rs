@@ -229,9 +229,6 @@ impl TabEvents for TabListener {
         {
             let mut tabs = manager.tabs.locked();
             let facts = tabs.entry(self.tab_id.clone()).or_default();
-            if dialog.is_none() {
-                facts.form_write = None;
-            }
             facts.dialog = dialog;
         }
         manager.dialog_changed.notify_waiters();

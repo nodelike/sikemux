@@ -12,16 +12,16 @@ use gpui_kit::base::{Button as BaseButton, Popover};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, img, px, relative, Anchor, AnyElement, App, AppContext, ClickEvent, Context, Entity,
-    EventEmitter, FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement, IntoElement,
-    ObjectFit, ParentElement, Render, ScrollHandle, SharedString, Styled, StyledImage,
-    Subscription, WeakEntity, Window,
+    div, img, px, relative, Anchor, AnyElement, App, AppContext, Context, Entity, EventEmitter,
+    FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement, IntoElement, ObjectFit,
+    ParentElement, Render, ScrollHandle, SharedString, Styled, StyledImage, Subscription,
+    WeakEntity, Window,
 };
 use gpui_transcript::DocSelect;
 use sikemux_calls::call;
 use sikemux_view::calls::{
-    AnswerCallParams, CallAnswer, CallClient, CallKind, CallParams, CallResult, CallState, CallTab,
-    CallWhy, PersonCall, SnoozeCallParams, DO_DONE, DO_NOT_DOING, LOOK_SEEN,
+    AnswerCallParams, CallAnswer, CallClient, CallKind, CallResult, CallState, CallTab, CallWhy,
+    PersonCall, SnoozeCallParams, DO_DONE, DO_NOT_DOING, LOOK_SEEN,
 };
 use sikemux_view::device::DeviceView;
 
@@ -104,8 +104,6 @@ pub struct Cards {
     /// The options chosen on each call the person touched; the rest show their asker's pick.
     chosen: HashMap<String, Vec<String>>,
     sending: HashSet<String>,
-    /// The calls this window told their core it drew.
-    seen: HashSet<String>,
     /// The call picked in the popover, shown open there and answered by its agent's chat; with
     /// none picked the popover shows the newest and a chat answers its agent's oldest.
     opened: Option<String>,
@@ -208,12 +206,9 @@ impl Cards {
         }
         let field = cx.new(|cx| InputState::new(window, cx).masked(call.secret));
         let id = call.id.clone();
-        // Only the button, or the card's own key, passes a step to production; Enter in its
-        // note sends nothing.
-        let production = call.kind == CallKind::Production;
         let typed = cx.subscribe(&field, move |_, _, event: &InputEvent, cx| match event {
             InputEvent::Change => cx.notify(),
-            InputEvent::PressEnter { .. } if !production => cx.emit(GoWith(id.clone())),
+            InputEvent::PressEnter { .. } => cx.emit(GoWith(id.clone())),
             _ => {}
         });
         self.held.insert(
@@ -229,10 +224,6 @@ impl Cards {
 
     fn held_field(&self, id: &str) -> Option<Entity<InputState>> {
         self.held.get(id).map(|held| held.field.clone())
-    }
-
-    fn has_seen(&self, id: &str) -> bool {
-        self.seen.contains(id)
     }
 
     fn ratio_cached(&self, path: &str) -> Option<f32> {
@@ -343,17 +334,6 @@ impl Cards {
         .detach();
     }
 
-    /// Tells the core once that this window drew the call, which a production call needs
-    /// before its answer counts.
-    fn saw(&mut self, call: &PersonCall, target: &Target) {
-        if self.seen.insert(call.id.clone()) {
-            // Unanswered on purpose: a call answered elsewhere meanwhile is no error here.
-            drop(target.request_typed::<call::CallSeen>(CallParams {
-                id: call.id.clone(),
-            }));
-        }
-    }
-
     /// What answers the call as the card stands: the option chosen with the note, or the
     /// person's own words alone.
     fn answer(&self, call: &PersonCall, cx: &App) -> Option<AnswerCallParams> {
@@ -413,7 +393,6 @@ impl Cards {
         self.held.retain(|id, _| open.contains(id.as_str()));
         self.chosen.retain(|id, _| open.contains(id.as_str()));
         self.sending.retain(|id| open.contains(id.as_str()));
-        self.seen.retain(|id| open.contains(id.as_str()));
         if self.opened.as_deref().is_some_and(|id| !open.contains(id)) {
             self.opened = None;
         }
@@ -690,24 +669,14 @@ impl Workbench {
         };
         let call = call.clone();
         let cards = self.calls.clone();
-        // A production call is never sent by a key, wherever the focus is: only its button sends
-        // it. Its numbers and arrows still move the choice.
         if press == Press::Pick {
-            if call.kind != CallKind::Production {
-                self.go_with(id, cx);
-            }
+            self.go_with(id, cx);
             return true;
         }
         if cards.read(cx).field_focused(id, window, cx) {
             return false;
         }
         cards.update(cx, |cards, cx| cards.press(&call, press, cx))
-    }
-
-    /// Whether call `id` ships to production, which no key ever sends.
-    pub(crate) fn ships_to_production(&self, id: &str) -> bool {
-        self.call_at(id)
-            .is_some_and(|(_, call)| call.kind == CallKind::Production)
     }
 
     /// Answers call `id` with what its card holds.
@@ -1164,20 +1133,18 @@ fn card(
         bench,
     } = through;
     let t = Tokens::get(cx).clone();
-    let (field, seen, chosen, sending) = {
+    let (field, chosen, sending) = {
         let cards = cards.read(cx);
         (
             cards.held_field(&call.id),
-            cards.has_seen(&call.id),
             cards.chosen(call),
             cards.sending(&call.id),
         )
     };
-    if !seen || field.is_none() {
-        let (cards, call, target) = (cards.clone(), call.clone(), target.clone());
+    if field.is_none() {
+        let (cards, call) = (cards.clone(), call.clone());
         window.defer(cx, move |window, cx| {
             cards.update(cx, |cards, cx| {
-                cards.saw(&call, &target);
                 if cards.held_field(&call.id).is_none() {
                     cards.field(&call, window, cx);
                     cx.notify();
@@ -1676,7 +1643,6 @@ fn go_button(
     go: fn(&mut Workbench, &str, &mut Context<Workbench>),
 ) -> Button {
     let (bench, id) = (bench.clone(), call.id.clone());
-    let production = call.kind == CallKind::Production;
     Button::new(
         SharedString::from(format!("call-go-{}", call.id)),
         words,
@@ -1684,14 +1650,8 @@ fn go_button(
     )
     .sized(26., 11., 12.)
     .disabled(!ready || sending)
-    // A step to production is never sent by a key: its button takes no focus, so Tab never
-    // reaches it, and a click that came from a key is refused.
-    .mouse_only(production)
-    .on_click(move |event, _, cx| {
+    .on_click(move |_, _, cx| {
         cx.stop_propagation();
-        if production && matches!(event, ClickEvent::Keyboard(_)) {
-            return;
-        }
         bench.update(cx, |bench, cx| go(bench, &id, cx)).ok();
     })
 }

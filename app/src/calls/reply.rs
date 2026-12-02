@@ -8,7 +8,7 @@ use std::rc::Rc;
 use gpui_kit::{AnyElement, App, Context, Entity, IntoElement, SharedString, Window};
 use sikemux_calls::call;
 use sikemux_calls::chat::PromptChatParams;
-use sikemux_view::calls::{AnswerCallParams, CallKind, PersonCall};
+use sikemux_view::calls::{AnswerCallParams, PersonCall};
 use sikemux_view::chat::{ARTIFACT_URI, CALL_URI};
 use sikemux_wire::protocol::ChatContext;
 
@@ -50,17 +50,13 @@ pub(crate) fn page_owner(id: &str, agent: &str) -> String {
     format!("{PAGE}{id}:{agent}")
 }
 
-/// The composer named `owner`, with the draft, the files and the menus alone. A step to
-/// production is sent by a click of its arrow, never by a key.
+/// The composer named `owner`, with the draft, the files and the menus alone.
 pub(crate) fn composer(
     bench: &Workbench,
     owner: &str,
     cx: &mut Context<Workbench>,
 ) -> Option<AnyElement> {
-    let by_mouse = match About::of(owner)? {
-        About::Call(id) => bench.call_at(id)?.1.kind == CallKind::Production,
-        About::Page { .. } => false,
-    };
+    let _ = About::of(owner)?;
     let on_send: Act = {
         let (this, owner) = (cx.weak_entity(), owner.to_owned());
         Rc::new(move |window: &mut Window, cx: &mut App| {
@@ -74,7 +70,7 @@ pub(crate) fn composer(
     let on_stop: Act = Rc::new(|_: &mut Window, _: &mut App| {});
     let (composer, offering) =
         crate::chat::drafting(bench, owner, "", String::new(), (on_send, on_stop), cx)?;
-    let composer = composer.slim().send_by_mouse(by_mouse);
+    let composer = composer.slim();
     Some(crate::chat::mounted(owner, composer, offering, cx).into_any_element())
 }
 

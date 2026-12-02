@@ -124,18 +124,13 @@ impl Question {
             )),
             answer: None,
             ticket: None,
-            production: self.production_call(),
+            production: false,
         }
     }
 
     /// Every page it names, the first one first.
     pub(super) fn pages(&self) -> impl Iterator<Item = &CallPage> {
         self.page.iter().chain(&self.more_pages)
-    }
-
-    /// Its call to the person is one for a change to production.
-    pub(super) fn production_call(&self) -> bool {
-        !self.secret && self.approval.is_some()
     }
 
     /// The option of its call that lets a plugin call it holds run.
@@ -147,8 +142,7 @@ impl Question {
     /// It as a call to the person.
     pub(super) fn call(&self) -> PersonCall {
         let kind = match () {
-            _ if self.secret => CallKind::Access,
-            _ if self.approval.is_some() => CallKind::Production,
+            _ if self.secret || self.approval.is_some() => CallKind::Access,
             _ => self.kind.unwrap_or(CallKind::Taste),
         };
         let (options, pick) = match kind {

@@ -202,30 +202,16 @@ pub async fn call(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, S
             },
             false => None,
         };
-        let ship = || crate::ship::Ship {
-            kind: sikemux_view::inbox::ShipKind::Push,
-            what: "git push origin HEAD".to_owned(),
-            target: None,
-        };
         let mut not_pushed = None;
         let queued = match land {
             true => {
-                let from = own.as_ref().map_or(&dir, |tree| &tree.repo);
-                let push_after = push
-                    && match super::super::ship::check(&core, &agent_id, ship(), from) {
-                        Ok(_) => true,
-                        Err(why) => {
-                            not_pushed = Some(why);
-                            false
-                        }
-                    };
                 let at_lead = match own {
                     Some(_) => None,
-                    None => (core.repo_above().hosts_land_at_lead)(&core, &agent_id, push_after),
+                    None => (core.repo_above().hosts_land_at_lead)(&core, &agent_id, push),
                 };
                 let queued = match at_lead {
                     Some(sent) => sent.map(Landing::AtLead),
-                    None => super::queue::enqueue(&core, &agent_id, push_after).map(Landing::Here),
+                    None => super::queue::enqueue(&core, &agent_id, push).map(Landing::Here),
                 };
                 match queued {
                     Ok(queued) => Some(queued),
@@ -256,17 +242,13 @@ pub async fn call(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, S
                     Some(tree) => tree.repo,
                     None => dir,
                 };
-                not_pushed = super::super::ship::check(&core, &agent_id, ship(), &from).err();
-                match not_pushed {
-                    None => match push_or_tell(&core, from, &agent_id, force) {
-                        Ok(pushed) => pushed,
-                        Err(why) if committed.is_some() || synced.is_some() => {
-                            not_pushed = Some(why);
-                            None
-                        }
-                        Err(why) => return Err(why.into()),
-                    },
-                    Some(_) => None,
+                match push_or_tell(&core, from, &agent_id, force) {
+                    Ok(pushed) => pushed,
+                    Err(why) if committed.is_some() || synced.is_some() => {
+                        not_pushed = Some(why);
+                        None
+                    }
+                    Err(why) => return Err(why.into()),
                 }
             }
             false => None,

@@ -636,17 +636,12 @@ impl Answering {
         window: &mut Window,
         cx: &mut App,
     ) -> Self {
-        let (field, seen) = {
-            let cards = through.cards.read(cx);
-            (cards.held_field(&open.id), cards.has_seen(&open.id))
-        };
-        if !seen || (open.secret && field.is_none()) {
-            let (cards, open, target) =
-                (through.cards.clone(), open.clone(), through.target.clone());
+        let field = through.cards.read(cx).held_field(&open.id);
+        if open.secret && field.is_none() {
+            let (cards, open) = (through.cards.clone(), open.clone());
             window.defer(cx, move |window, cx| {
                 cards.update(cx, |cards, cx| {
-                    cards.saw(&open, &target);
-                    if open.secret && cards.held_field(&open.id).is_none() {
+                    if cards.held_field(&open.id).is_none() {
                         cards.field(&open, window, cx);
                         cx.notify();
                     }
@@ -716,16 +711,14 @@ fn takes_files(
 
 /// What the empty composer of `call` says: what its words will be, and how files join them.
 fn reply_hint(call: &PersonCall, chosen: &[String]) -> &'static str {
-    let production = call.kind == CallKind::Production;
     let worded = call.options.is_empty() || call.kind == CallKind::Look;
     if not_doing(chosen) {
         return t!("Say why you're not doing it…");
     }
-    match (worded, chosen.is_empty(), production) {
-        (true, ..) => t!("Answer or drop a screenshot · ⏎ sends and closes · ⌘⏎ keeps it open"),
-        (false, true, _) => t!("Pick one above, or answer in your own words…"),
-        (false, false, true) => t!("Add a note, then click Go…"),
-        (false, false, false) => t!("Add a note · ⏎ sends and closes · ⌘⏎ keeps it open"),
+    match (worded, chosen.is_empty()) {
+        (true, _) => t!("Answer or drop a screenshot · ⏎ sends and closes · ⌘⏎ keeps it open"),
+        (false, true) => t!("Pick one above, or answer in your own words…"),
+        (false, false) => t!("Add a note · ⏎ sends and closes · ⌘⏎ keeps it open"),
     }
 }
 
@@ -1320,8 +1313,7 @@ fn secret_field(
     };
     let on_stop: Act = Rc::new(|_: &mut Window, _: &mut App| {});
     let ready = (typed || !chosen.is_empty()) && !sending;
-    let by_mouse = call.kind == CallKind::Production;
-    let send = composer::send(false, ready, None, (on_send, by_mouse), on_stop, 0., cx);
+    let send = composer::send(false, ready, None, (on_send, false), on_stop, 0., cx);
     div()
         .px(theme::SPACE_4)
         .pb(theme::SPACE_4)

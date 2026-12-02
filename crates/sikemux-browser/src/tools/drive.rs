@@ -2,7 +2,7 @@
 //!
 //! Runs an agent-supplied async script in an isolated QuickJS runtime with strict
 //! timeout and memory limits. Every browser action routes strictly through Sikemux's
-//! gated `tools::run` primitives so `CheckWebWrite`, `person::leave_be`, and trusted
+//! `tools::run` primitives so `person::leave_be` and trusted OS input still apply.
 //! OS input are enforced with zero duplicated security logic.
 
 use std::future::Future;
@@ -253,8 +253,6 @@ const DRIVE_SDK_JS: &str = r##"
         if (typeof arg === "string") return { text: arg, ...(opts || {}) };
         return { ...(arg || {}), ...(opts || {}) };
     };
-    const isGateError = (msg) => typeof msg === "string" && msg.startsWith("Waits for the person");
-
     const invoke = async (method, params) => {
         const optional = Boolean(params && params.optional === true);
         const clean = params ? { ...params } : {};
@@ -266,7 +264,7 @@ const DRIVE_SDK_JS: &str = r##"
             return env.ok;
         } catch (err) {
             const msg = String((err && err.message) || err);
-            if (optional && !isGateError(msg)) {
+            if (optional) {
                 return { skipped: true, error: msg };
             }
             throw err;
@@ -667,11 +665,9 @@ struct LiveBackend<'a> {
     manager: &'a BrowserManager,
     agent_id: &'a str,
     project: &'a str,
-    check: &'a CheckWrite,
     vault: Option<&'a ResolveVault>,
     resolve_profile: Option<&'a ResolveProfile>,
     profiles: &'a [AgentProfileInfo],
-    allowed_sites: Value,
     upload_from: Value,
     default_tab: Option<String>,
 }
@@ -682,9 +678,6 @@ impl<'a> DriveBackend for LiveBackend<'a> {
         method: String,
         mut params: Value,
     ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + 'b>> {
-        if method == "browser.evaluate" {
-            put(&mut params, "allowedSites", self.allowed_sites.clone());
-        }
         if method == "browser.upload" {
             put(&mut params, "uploadFrom", self.upload_from.clone());
         }
@@ -706,8 +699,7 @@ impl<'a> DriveBackend for LiveBackend<'a> {
             }
             let outcome = match method.as_str() {
                 "browser.select" => {
-                    select_option(self.manager, self.agent_id, self.check, self.vault, &params)
-                        .await
+                    select_option(self.manager, self.agent_id, self.vault, &params).await
                 }
                 "browser.download" => download_asset(self.manager, self.agent_id, &params).await,
                 _ => {
@@ -715,7 +707,6 @@ impl<'a> DriveBackend for LiveBackend<'a> {
                         self.manager,
                         self.agent_id,
                         self.project,
-                        self.check,
                         self.vault,
                         self.resolve_profile,
                         self.profiles,
@@ -799,7 +790,6 @@ pub(super) async fn run_tool(
     manager: &BrowserManager,
     agent_id: &str,
     project: &str,
-    check: &CheckWrite,
     vault: Option<&ResolveVault>,
     resolve_profile: Option<&ResolveProfile>,
     profiles: &[AgentProfileInfo],
@@ -819,14 +809,9 @@ pub(super) async fn run_tool(
         manager,
         agent_id,
         project,
-        check,
         vault,
         resolve_profile,
         profiles,
-        allowed_sites: params
-            .get("allowedSites")
-            .cloned()
-            .unwrap_or_else(|| json!([])),
         upload_from: params
             .get("uploadFrom")
             .cloned()
@@ -834,10 +819,6 @@ pub(super) async fn run_tool(
         default_tab: requested_tab(params).map(str::to_owned),
     };
     Ok(run_drive(&backend, script, Duration::from_millis(timeout_ms)).await)
-}
-
-fn is_held_write_error(error: &str) -> bool {
-    error.starts_with("Waits for the person")
 }
 
 fn step_summary(method: &str, params: &Value) -> String {
@@ -921,14 +902,6 @@ struct InvokeRequest {
     reply: oneshot::Sender<Result<Value, String>>,
 }
 
-struct HeldWrite {
-    step: usize,
-    method: String,
-    tab_id: Option<String>,
-    summary: String,
-    error: String,
-}
-
 struct InFlight<'a> {
     step: usize,
     method: String,
@@ -957,16 +930,11 @@ pub(crate) async fn run_drive(
     runtime.set_max_stack_size(DRIVE_STACK_LIMIT).await;
 
     let deadline = Instant::now() + timeout;
-    let gate_aborted = Arc::new(AtomicBool::new(false));
     let timed_out = Arc::new(AtomicBool::new(false));
     {
-        let gate_flag = Arc::clone(&gate_aborted);
         let timeout_flag = Arc::clone(&timed_out);
         runtime
             .set_interrupt_handler(Some(Box::new(move || {
-                if gate_flag.load(Ordering::Acquire) {
-                    return true;
-                }
                 if Instant::now() >= deadline {
                     timeout_flag.store(true, Ordering::Release);
                     return true;
@@ -995,7 +963,6 @@ pub(crate) async fn run_drive(
     let timers: Arc<Mutex<std::collections::HashMap<u64, oneshot::Sender<()>>>> =
         Arc::new(Mutex::new(std::collections::HashMap::new()));
     let timers_for_js = Arc::clone(&timers);
-    let gate_for_timers = Arc::clone(&gate_aborted);
     let script_owned = script.to_owned();
 
     let js_fut = async move {
@@ -1088,17 +1055,15 @@ pub(crate) async fn run_drive(
                     .map_err(|e| format!("could not set sleep: {e}"))?;
 
                 let timers_wait = Arc::clone(&timers_for_js);
-                let gate_wait = Arc::clone(&gate_for_timers);
                 let wait_timer_fn = Function::new(
                     ctx.clone(),
                     Async(move |id: f64, ms: f64| {
                         let timers = Arc::clone(&timers_wait);
-                        let gate = Arc::clone(&gate_wait);
                         async move {
                             let id = id as u64;
                             let dur = Duration::from_millis((ms.clamp(0.0, 60_000.0)) as u64);
                             let left = deadline.saturating_duration_since(Instant::now());
-                            if left.is_zero() || gate.load(Ordering::Acquire) {
+                            if left.is_zero() {
                                 return false;
                             }
                             let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
@@ -1107,7 +1072,7 @@ pub(crate) async fn run_drive(
                                 biased;
                                 _ = cancel_rx => false,
                                 () = tokio::time::sleep(dur.min(left)) => {
-                                    Instant::now() < deadline && !gate.load(Ordering::Acquire)
+                                    Instant::now() < deadline
                                 }
                             };
                             timers.locked().remove(&id);
@@ -1172,7 +1137,6 @@ pub(crate) async fn run_drive(
     let mut in_flight: Vec<InFlight<'_>> = Vec::new();
     let mut completed_steps: Vec<Value> = Vec::new();
     let mut next_step: usize = 0;
-    let mut held_write: Option<HeldWrite> = None;
 
     let js_outcome: Option<Result<String, String>> = std::future::poll_fn(|cx| {
         if sleep_deadline.as_mut().poll(cx).is_ready() {
@@ -1252,21 +1216,6 @@ pub(crate) async fn run_drive(
                             let _ = reply.send(Ok(value));
                         }
                     }
-                    Err(error) if is_held_write_error(&error) => {
-                        gate_aborted.store(true, Ordering::Release);
-                        for (_, cancel) in timers.locked().drain() {
-                            let _ = cancel.send(());
-                        }
-                        held_write = Some(HeldWrite {
-                            step: entry.step,
-                            method: entry.method,
-                            tab_id: entry.tab_id,
-                            summary: entry.summary,
-                            error,
-                        });
-                        in_flight.clear();
-                        return Poll::Ready(None);
-                    }
                     Err(error) => {
                         if let Some(reply) = entry.reply.take() {
                             let _ = reply.send(Err(error));
@@ -1291,20 +1240,6 @@ pub(crate) async fn run_drive(
 
     // Sort completedSteps by invocation order so parallel Promise.all steps read cleanly.
     completed_steps.sort_by_key(|entry| entry.get("step").and_then(Value::as_u64).unwrap_or(0));
-
-    if let Some(held) = held_write {
-        return json!({
-            "ok": false,
-            "heldAt": {
-                "step": held.step,
-                "method": held.method,
-                "tabId": held.tab_id,
-                "summary": held.summary,
-            },
-            "completedSteps": completed_steps,
-            "error": held.error,
-        });
-    }
 
     if timed_out.load(Ordering::Acquire) {
         return json!({
@@ -1418,7 +1353,6 @@ mod tests {
         in_flight_now: AtomicUsize,
         max_concurrent: AtomicUsize,
         call_delay: Duration,
-        hold_on_text: Option<String>,
         last_eval_timeout: Mutex<Option<u64>>,
     }
 
@@ -1432,7 +1366,6 @@ mod tests {
                 in_flight_now: AtomicUsize::new(0),
                 max_concurrent: AtomicUsize::new(0),
                 call_delay: Duration::from_millis(40),
-                hold_on_text: None,
                 last_eval_timeout: Mutex::new(None),
             }
         }
@@ -1452,14 +1385,6 @@ mod tests {
                 }
                 self.in_flight_now.fetch_sub(1, Ordering::AcqRel);
 
-                if let Some(needle) = &self.hold_on_text {
-                    if params.get("text").and_then(Value::as_str) == Some(needle.as_str()) {
-                        return Err(
-                            "Waits for the person's yes: `POST https://prod.test/deploy` changes prod.test, a production place."
-                                .to_owned(),
-                        );
-                    }
-                }
                 match method.as_str() {
                     "browser.navigate" => {
                         let url = params
@@ -1524,19 +1449,11 @@ mod tests {
                         "uploaded": params.get("paths").cloned().unwrap_or_else(|| json!([])),
                         "selector": params.get("selector").cloned().unwrap_or(Value::Null),
                     })),
-                    "browser.dialog" => {
-                        if self.hold_on_text.as_deref() == Some("dialog") {
-                            return Err(
-                                "Waits for the person's yes: `POST https://prod.test/confirm` changes prod.test, a production place."
-                                    .to_owned(),
-                            );
-                        }
-                        Ok(json!({
-                            "tabId": params.get("tabId").and_then(Value::as_str).unwrap_or("tab-1"),
-                            "accepted": params.get("accept").cloned().unwrap_or(Value::Null),
-                            "text": params.get("text").cloned().unwrap_or(Value::Null),
-                        }))
-                    }
+                    "browser.dialog" => Ok(json!({
+                        "tabId": params.get("tabId").and_then(Value::as_str).unwrap_or("tab-1"),
+                        "accepted": params.get("accept").cloned().unwrap_or(Value::Null),
+                        "text": params.get("text").cloned().unwrap_or(Value::Null),
+                    })),
                     "browser.download" => Ok(json!({
                         "tabId": params.get("tabId").and_then(Value::as_str).unwrap_or("tab-1"),
                         "path": "/tmp/desk-downloads/photo.jpg",

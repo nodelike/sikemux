@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -6,49 +5,22 @@ use sikemux_calls::questions::AnswerParams;
 use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
 use sikemux_view::calls::{
-    AnswerCallParams, CallAnswer, CallClient, CallKind, CallOutcome, CallResult, CallState,
-    PersonCall, DO_NOT_DOING,
+    AnswerCallParams, CallAnswer, CallClient, CallKind, CallResult, PersonCall, DO_NOT_DOING,
 };
 
-use super::log::Entry;
 use super::{
-    attached, client_of, ended_unused, kept, key_of, open, outcome, AfterStart, Source,
-    ACCOUNT_REFUSED, GONE, NOT_A_CLIENT, ORG_WAITING,
+    attached, client_of, kept, key_of, open, AfterStart, Source, ACCOUNT_REFUSED, GONE,
+    NOT_A_CLIENT, ORG_WAITING,
 };
 use crate::server::access::Peer;
-use crate::server::edits::workflows;
+use crate::server::desktop_holds::{self, DesktopHolds};
 use crate::server::remote_state::RemoteParts;
 use crate::server::repo_state::RepoParts;
-use crate::server::{places, ship, Core, CoreResult};
+use crate::server::{Core, CoreResult};
 
-/// Whether a production place may open on this answer. The gates by place decide it.
-pub(super) fn may_pass(
-    core: &Core,
-    call: &PersonCall,
-    peer: &Peer,
-    picked: bool,
-) -> Result<(), String> {
-    crate::server::places::may_pass(core, call, peer, picked)
-}
-
-/// A yes to a production call as the person reads it before it counts: who asks, for what,
-/// and what they picked. None for a no.
-pub(super) fn yes_in_words(call: &PersonCall, answer: &CallAnswer) -> Option<String> {
-    let picked: Vec<&str> = (answer.option.iter().chain(&answer.options))
-        .filter(|id| *id != HOLD_REFUSE)
-        .filter_map(|id| call.options.iter().find(|option| option.id == *id))
-        .map(|option| option.label.as_str())
-        .collect();
-    if picked.is_empty() {
-        return None;
-    }
-    let mut words = format!("@{} asks: {}", call.asker.name, call.question);
-    if let Some(action) = &call.action {
-        words.push_str(&format!("\n\n{action}"));
-    }
-    words.push_str(&format!("\n\nYour answer: {}", picked.join(", ")));
-    Some(words)
-}
+/// The option of a held action that lets it run once.
+pub const HOLD_ALLOW: &str = "allow";
+pub const HOLD_REFUSE: &str = "refuse";
 
 /// What the person's answer is, as the call keeps it, and what they typed with it. A secret is
 /// never kept.
@@ -79,15 +51,8 @@ fn answer_of(
         return Err("say why you're not doing it".into());
     }
     let typed = note.clone().or(words.clone());
-    let refused = call.kind == CallKind::Production
-        && !picked
-        && call.options.iter().any(|option| option.id == HOLD_REFUSE);
-    let (option, note, words) = match refused {
-        true => (Some(HOLD_REFUSE.to_owned()), words, None),
-        false => (params.option.clone(), note, words),
-    };
     let answer = CallAnswer {
-        option,
+        option: params.option.clone(),
         options: Vec::new(),
         note: note.filter(|_| !call.secret),
         words: words.filter(|_| !call.secret),
@@ -103,37 +68,17 @@ pub(super) fn call_of(core: &Core, id: &str) -> CoreResult<PersonCall> {
     Ok(open(&core.person_calls().book.locked(), id)?.call.clone())
 }
 
-/// The person answers a call from the app, the notch or a phone. A production call is answered
-/// only on a client that drew it, and only an option picked there can pass its place: words say
-/// no, or what to do instead. The reply comes once the answer is on disk and has reached the
-/// asker, or has gone on trying for a while; the call opens again if it cannot reach it.
+/// The person answers a call from the app, the notch or a phone.
 pub async fn answer(core: &Arc<Core>, peer: &Peer, params: AnswerCallParams) -> CoreResult<()> {
     let client = client_of(peer).ok_or(NOT_A_CLIENT)?;
     let call = call_of(core, &params.id)?;
-    let (answer, typed) = answer_of(&call, client.clone(), &params)?;
+    let (answer, typed) = answer_of(&call, client, &params)?;
     if call.secret && !params.paths.is_empty() {
         return Err("a secret is typed into the call, never attached".into());
     }
     crate::server::chat::prompt::check_attachments(&params.paths)?;
-    if matches!(call.kind, CallKind::Production | CallKind::Money) {
+    if call.kind == CallKind::Money {
         core.remote().may_sign(peer)?;
-    }
-    if call.kind == CallKind::Production {
-        if !core.person_calls().seen_by(&call.id, &client) {
-            return Err(
-                "open the call to answer it: a production call is answered where it was seen"
-                    .into(),
-            );
-        }
-        may_pass(
-            core,
-            &call,
-            peer,
-            answer.option.is_some() || !answer.options.is_empty(),
-        )?;
-        if let Some(words) = yes_in_words(&call, &answer) {
-            core.remote().sign(peer, &words).await?;
-        }
     }
     let (call, source) = core.person_calls().take_answer(&call.id, answer)?;
     if let Err(error) = core.person_calls().starting_on_yes(&call.id) {
@@ -207,26 +152,6 @@ pub(super) async fn deliver(
             }
             core.person_calls().settle(&call.id, CallResult::Heard);
         }
-        Source::Hold(hold) => {
-            let params = ship::HoldParams { hold: hold.clone() };
-            match answer.option.as_deref() {
-                Some(HOLD_ALLOW) => ship::allow(core, params).await?,
-                _ => {
-                    ship::refuse(core, params).await?;
-                    core.person_calls().settle(&call.id, CallResult::NotShipped);
-                }
-            }
-            if let Some(typed) = listed() {
-                let text = format!("The person added: {typed}");
-                let _ = (core.repo_above().messages_for_person)(
-                    core,
-                    call.asker.agent_id.clone(),
-                    text,
-                )
-                .await;
-            }
-        }
-        Source::Raised if call.place.is_some() => call_answered(core, call, listed()).await,
         Source::Raised
             if key_of(core, &call.id).is_some_and(|key| key.starts_with(ACCOUNT_REFUSED)) =>
         {
@@ -239,9 +164,9 @@ pub(super) async fn deliver(
             let key = key_of(core, &call.id).unwrap_or_default();
             (core.repo_above().memory_call_answered)(core, call, &key);
         }
-        Source::Raised if key_of(core, &call.id).is_some_and(|key| workflows::is_key(&key)) => {
+        Source::Raised if key_of(core, &call.id).is_some_and(|key| DesktopHolds::is_key(&key)) => {
             let key = key_of(core, &call.id).unwrap_or_default();
-            Box::pin(workflows::answered(core, call, &key, listed())).await;
+            desktop_holds::answered(core, call, &key, listed()).await;
         }
         Source::Raised => {
             tell_askers(core, call, listed()).await;
@@ -249,12 +174,6 @@ pub(super) async fn deliver(
         }
     }
     Ok(())
-}
-
-/// A production call the gates by place raised was answered.
-async fn call_answered(core: &Arc<Core>, call: &PersonCall, typed: Option<String>) {
-    crate::server::places::call_answered(core, call);
-    ship::gate_answered(core, call, typed).await;
 }
 
 /// Tells every agent waiting on the call what the person answered.
@@ -276,32 +195,7 @@ fn said(call: &PersonCall, typed: Option<String>) -> Option<String> {
     (!said.is_empty()).then(|| said.join("\n\n"))
 }
 
-/// The option of a held action that lets it run once.
-pub const HOLD_ALLOW: &str = "allow";
-pub const HOLD_REFUSE: &str = "refuse";
-
-/// Finishes what a restart cut short. The agents waiting on a yes hear whether it was never
-/// used, no longer stands with nothing seen of what it let them run, or started what may have
-/// run; an agent whose action was held hears to run it again; a gate's call whose yes would no
-/// longer count is taken back; and each other answer reaches its askers if it had not. A stopped
-/// agent hears when it starts again.
 pub(super) async fn after_restart(core: &Arc<Core>, left: AfterStart) {
-    let (lost, unstored) = {
-        let core = core.clone();
-        let (gated, levelled) = (left.gated, left.levelled);
-        let closed = move || {
-            let lost: Vec<String> = (gated.into_iter())
-                .filter(|id| {
-                    !crate::server::ship::yes_counts(&core, id) && take_back_lost(&core, id)
-                })
-                .collect();
-            (lost, settle_levelled(&core, levelled))
-        };
-        tokio::task::spawn_blocking(closed)
-            .await
-            .unwrap_or_default()
-    };
-    let unused: Vec<String> = left.unused.into_iter().chain(unstored).collect();
     let said = [
         (
             left.lapsed,
@@ -314,14 +208,6 @@ pub(super) async fn after_restart(core: &Arc<Core>, left: AfterStart) {
         (
             left.interrupted,
             "Sikemux restarted while your action ran after the person's yes to \"{}\", so it may have run. Check what happened before you try it again.",
-        ),
-        (
-            left.dropped,
-            "Sikemux restarted, so your action held for the person's answer to \"{}\" no longer waits. Run it again when you need it; that asks them again.",
-        ),
-        (
-            lost,
-            "Sikemux restarted, and a yes to \"{}\" would no longer count, so it took that call back. Run it again when you need it; that asks them again.",
         ),
     ];
     for (ids, words) in said {
@@ -338,80 +224,6 @@ pub(super) async fn after_restart(core: &Arc<Core>, left: AfterStart) {
     core.person_calls().changed(core);
 }
 
-/// Settles the gate's calls whose yes was also to set how their place asks, and gives back
-/// those whose place never took that level, for their askers to hear the yes is gone. The rest
-/// count as heard when the person answered, so no later restart looks again. Reads each
-/// project's files, so it blocks.
-fn settle_levelled(core: &Core, ids: Vec<String>) -> Vec<String> {
-    let mut read = HashMap::new();
-    let unset = |id: &String| {
-        let Some(call) = call_any(core, id) else {
-            return false;
-        };
-        let (kept, confirmed) = &*read
-            .entry(call.project.clone())
-            .or_insert_with(|| places::current(core, &call.project));
-        let answered = call.answer.as_ref().map_or(0, |answer| answer.at);
-        let not_taken = call.place.as_ref().is_none_or(|place| {
-            if call
-                .answer
-                .as_ref()
-                .and_then(|answer| answer.option.as_deref())
-                == Some(ship::ALLOW_TARGET)
-            {
-                return place.target.as_deref().is_none_or(|key| {
-                    !core
-                        .places()
-                        .of(&call.project)
-                        .allowed_targets
-                        .iter()
-                        .any(|allowed| allowed.key == key)
-                });
-            }
-            let repository = place.repository.as_deref();
-            places::level_not_taken(kept, *confirmed, &place.id, repository, answered)
-        });
-        let came = match not_taken {
-            true => ended_unused(),
-            false => CallOutcome {
-                at: answered,
-                ..outcome(CallResult::Heard)
-            },
-        };
-        settle_answered(core, id, came) && not_taken
-    };
-    ids.into_iter().filter(unset).collect()
-}
-
-/// Says what came of the answered call `id`, unless something has come of it meanwhile.
-fn settle_answered(core: &Core, id: &str, outcome: CallOutcome) -> bool {
-    let mut book = core.person_calls().book.locked();
-    let waits = kept(&book, id)
-        .is_some_and(|kept| kept.call.state == CallState::Answered && kept.call.outcome.is_none());
-    if waits {
-        let came = Entry::Came {
-            id: id.to_owned(),
-            outcome,
-        };
-        core.person_calls().write(&mut book, came);
-    }
-    waits
-}
-
-/// Closes the gate's call `id`, unless the person answered it meanwhile.
-fn take_back_lost(core: &Core, id: &str) -> bool {
-    let mut book = core.person_calls().book.locked();
-    let waits = open(&book, id).is_ok();
-    if waits {
-        let came = Entry::Came {
-            id: id.to_owned(),
-            outcome: outcome(CallResult::Withdrawn),
-        };
-        core.person_calls().write(&mut book, came);
-    }
-    waits
-}
-
 fn call_any(core: &Core, id: &str) -> Option<PersonCall> {
     kept(&core.person_calls().book.locked(), id).map(|kept| kept.call.clone())
 }
@@ -424,9 +236,6 @@ async fn tell(core: &Arc<Core>, call: &PersonCall, text: &str) {
     }
 }
 
-/// Gives an answer a restart may have kept from its askers. An answer whose question is no longer
-/// open may have been lost between being taken and being sent, so it is sent as a plain message;
-/// one whose words were never kept, as an access call's, waits on the person again.
 async fn redeliver(core: &Arc<Core>, id: &str) {
     let Some((call, source)) = kept(&core.person_calls().book.locked(), id)
         .map(|kept| (kept.call.clone(), kept.source.clone()))
@@ -438,17 +247,6 @@ async fn redeliver(core: &Arc<Core>, id: &str) {
     };
     let typed = answer.note.clone().or(answer.words.clone());
     let picked = answer.option.is_some() || !answer.options.is_empty();
-    if let Source::Hold(_) = source {
-        if let Some(said) = said(&call, typed) {
-            let text = format!(
-                "Sikemux restarted as the person answered \"{}\", so the action it held no longer waits. They said:\n{said}",
-                call.question
-            );
-            tell(core, &call, &text).await;
-        }
-        core.person_calls().settle(id, CallResult::NotShipped);
-        return;
-    }
     if let Source::Question(_) = source {
         let questions = core.person_calls().questions_of(id);
         let open = (questions.iter())

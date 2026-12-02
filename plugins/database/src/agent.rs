@@ -29,9 +29,6 @@ pub struct AgentDatabase {
     pub address: String,
     /// Whether the agent may run statements that change data here.
     pub writable: bool,
-    /// Whether it is production, where each statement an agent may change data with waits
-    /// for the person to allow it.
-    pub production: bool,
 }
 
 #[derive(Deserialize, Debug)]
@@ -46,7 +43,7 @@ pub struct DatabaseRef {
     pub database: String,
 }
 
-/// A switch on a saved database: whether agents may change its data, or whether it is production.
+/// A switch on a saved database: whether agents may change its data.
 #[derive(Deserialize, Debug)]
 pub struct WritesRequest {
     pub database: String,
@@ -121,7 +118,6 @@ fn describe_profile(profile: &Profile) -> AgentDatabase {
         engine,
         address: address(&profile.target),
         writable: profile.agent_writes && !profile.read_only,
-        production: profile.production,
     }
 }
 

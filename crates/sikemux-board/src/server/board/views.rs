@@ -616,7 +616,6 @@ pub(super) fn board_view(core: &Core, board: &Board) -> ProjectBoard {
             .map(|card| card_view(core, board, card))
             .collect(),
         settings: board.settings.clone(),
-        places_proposal: board.places_proposal.clone(),
         problems: Vec::new(),
         triggers: (core.board_above().triggers_on_board)(core, &board.folder),
         audit: audit::view(core, board),
