@@ -48,22 +48,33 @@ pub fn learned(core: &Core, agent: Option<&str>) -> Learned {
     }
 }
 
-/// The rules a goal card keeps, with the last id it gave them.
+/// The rules and verifier ledger a goal card keeps, with the last id it gave rules.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Goal {
     last: u64,
     #[serde(default)]
     rules: Vec<GoalRule>,
+    #[serde(default, skip_serializing_if = "super::verifier::GoalLedger::is_empty")]
+    ledger: super::verifier::GoalLedger,
 }
 
 impl Goal {
     pub fn is_none(&self) -> bool {
-        self.last == 0
+        self.last == 0 && self.ledger.is_empty()
     }
 
-    /// Takes in `other`'s rules as [`Decided::merge`] takes in decisions.
+    pub fn ledger(&self) -> &super::verifier::GoalLedger {
+        &self.ledger
+    }
+
+    pub fn ledger_mut(&mut self) -> &mut super::verifier::GoalLedger {
+        &mut self.ledger
+    }
+
+    /// Takes in `other`'s rules and verifier ledger as [`Decided::merge`] takes in decisions.
     pub(super) fn merge(&mut self, other: Goal) {
+        self.ledger.merge(other.ledger);
         for mut rule in other.rules {
             let said = Said::rule(&rule);
             match (self.rules.iter_mut()).find(|own| said.same(&Said::rule(own))) {

@@ -1,71 +1,39 @@
-//! What happened on a goal and what was decided, written by a model from what the goal's agents
-//! really did. The core numbers a bounded list of moments and the model answers with sentences
-//! naming the moments behind them; a sentence naming none, or one that does not exist, is
-//! dropped. A summary is written only when a goal's page opens and its moments changed, never on
-//! a timer, and the page shows the last one until a newer one is ready. Each is kept in a file
-//! of its own, so saving the board stays the same size.
+//! Deterministic goal summary built directly from verified board facts: cards, commits,
+//! pull requests, core-executed verifier receipts, stepping-stone attempts, and Kernel Spec
+//! decisions. No LLM runs inside the kernel to summarize or name goals.
 
-mod answer;
-mod moments;
-mod naming;
-mod pulls;
-
-pub(crate) use naming::{chat_titled, name_new, name_unnamed};
-
-use crate::server::changed::ChangedCore;
-use crate::server::changed::What;
-use crate::server::parts::Parts;
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use serde::Serialize;
+use sikemux_calls::board::CardStatus;
+use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
-use sikemux_view::slice::{GoalSummary, GoalSummaryParams, GoalSummaryView};
-use tokio::sync::Semaphore;
+use sikemux_view::slice::{
+    GoalSummary, GoalSummaryParams, GoalSummaryView, SourceKind, SourceLink, SummaryLine,
+    SummarySource,
+};
 
-use self::moments::Gathered;
 use super::board;
-use super::changed::Topic;
+use super::board::verifier::GoalFacts;
+use super::changed::{ChangedCore, Topic, What};
 use super::connection::blocking;
+use super::memory::spec;
+use super::parts::Parts;
+use super::workspace_state::WorkspaceParts;
 use super::Core;
-use crate::agent_catalog::AgentKind;
+use crate::text::{clipped, one_line};
 
 const FOLDER: &str = "goal-summaries";
-/// The short names goals were given, read by every view of a board.
 const TITLES: &str = "titles.json";
-/// Summaries kept across every project; past this the longest unwritten goes.
 const MAX_FILES: usize = 128;
-/// Goals read and written at once.
-const MAX_AT_ONCE: usize = 2;
+const MAX_TITLE_CHARS: usize = 72;
 
 type Goal = (String, u64);
 
 pub(crate) struct Summaries {
     folder: Option<PathBuf>,
-    /// The goals being looked at now, and whether a model is writing for each.
-    busy: Mutex<HashMap<Goal, bool>>,
-    turns: Arc<Semaphore>,
-    /// The short name each goal was first given, the oldest first.
     titles: Mutex<Vec<(Goal, String)>>,
-}
-
-#[derive(Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Written {
-    /// What the moments behind `summary` came to.
-    stamp: Option<String>,
-    summary: Option<GoalSummary>,
-    failed: Option<Failed>,
-}
-
-/// An attempt that wrote nothing, not tried again until its moments change or the person asks.
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Failed {
-    stamp: String,
-    why: String,
 }
 
 impl Summaries {
@@ -77,8 +45,6 @@ impl Summaries {
             .unwrap_or_default();
         Self {
             folder,
-            busy: Mutex::default(),
-            turns: Arc::new(Semaphore::new(MAX_AT_ONCE)),
             titles: Mutex::new(titles),
         }
     }
@@ -89,7 +55,6 @@ impl Summaries {
             .map(|(_, title)| title.clone())
     }
 
-    /// Keeps `title` as `goal`'s short name, unless it has one; whether it took it.
     fn name(&self, goal: &Goal, title: String) -> bool {
         let mut titles = self.titles.locked();
         if titles.iter().any(|(named, _)| named == goal) {
@@ -104,31 +69,8 @@ impl Summaries {
         }
         true
     }
-
-    fn file(&self, (project, card): &Goal) -> Option<PathBuf> {
-        let project = hex(project.as_bytes());
-        Some(self.folder.as_ref()?.join(format!("{project}-{card}.json")))
-    }
-
-    fn written(&self, goal: &Goal) -> Written {
-        (self.file(goal))
-            .and_then(|file| std::fs::read(file).ok())
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default()
-    }
-
-    /// Keeps what was written for `goal`, in a file that appears whole, and lets go of the
-    /// oldest once there are too many.
-    fn keep(&self, goal: &Goal, written: &Written) {
-        let (Some(folder), Some(file)) = (self.folder.as_ref(), self.file(goal)) else {
-            return;
-        };
-        write_whole(&file, written);
-        forget_oldest(folder);
-    }
 }
 
-/// Writes `value` to the file at `path`, which appears whole.
 fn write_whole(path: &Path, value: &impl Serialize) {
     let saved = path
         .parent()
@@ -141,176 +83,300 @@ fn write_whole(path: &Path, value: &impl Serialize) {
             std::fs::rename(writing, path).map_err(|error| error.to_string())
         });
     if let Err(error) = saved {
-        eprintln!("sikemux core: a goal's summary was not kept: {error}");
+        eprintln!("sikemux core: a goal's title was not kept: {error}");
     }
 }
 
-fn forget_oldest(folder: &Path) {
-    let Ok(files) = std::fs::read_dir(folder) else {
+fn keep(core: &Core, goal: &Goal, name: String) {
+    if core.goal_summaries().name(goal, name) {
+        core.changed(What::ReadIn(Topic::Boards, Some(&goal.0), None));
+    }
+}
+
+/// Deterministic short title from the agent's chat title or first clause of the prompt.
+pub(crate) fn name_new(core: &Arc<Core>, project: &str, card: u64, agent: &str) {
+    if let Some(title) = core.workspaces().own_title(agent) {
+        chat_titled(core, agent, &title);
         return;
-    };
-    let mut files: Vec<_> = files
-        .flatten()
-        .filter(|file| file.file_name() != TITLES)
-        .filter_map(|file| Some((file.metadata().ok()?.modified().ok()?, file.path())))
-        .collect();
-    if files.len() <= MAX_FILES {
-        return;
     }
-    files.sort();
-    for (_, file) in files.iter().take(files.len() - MAX_FILES) {
-        let _ = std::fs::remove_file(file);
+    if let Some(asked) = board::asked_for_name(core, project, card) {
+        let clause = first_clause(&asked);
+        if !clause.is_empty() {
+            keep(core, &(project.to_owned(), card), clause);
+        }
     }
 }
 
-fn hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    digest.iter().take(12).map(|b| format!("{b:02x}")).collect()
+pub(crate) fn name_unnamed(core: &Arc<Core>) {
+    for (project, card, agent) in board::unnamed_goals(core) {
+        name_new(core, &project, card, &agent);
+    }
 }
 
-fn tell_clients(core: &Core, (project, _): &Goal) {
-    core.changed(What::ReadIn(Topic::GoalSummary, Some(project), None));
+pub(crate) fn chat_titled(core: &Core, agent: &str, title: &str) {
+    let title = one_line(title);
+    for goal in board::goals_to_name(core, agent, &title) {
+        keep(core, &goal, clipped(&title, MAX_TITLE_CHARS));
+    }
 }
 
-/// `goalSummary`: what is kept for the goal, at once. When asked to refresh it, the goal is read
-/// and written about afterwards, and clients hear when that changes what this answers.
+fn first_clause(text: &str) -> String {
+    let line = one_line(text);
+    let end = line.find(['.', '!', '?', '\n']).unwrap_or(line.len());
+    clipped(line.get(..end).unwrap_or(&line).trim(), MAX_TITLE_CHARS)
+}
+
+/// `goalSummary`: returns a deterministic summary built directly from verified board facts.
 pub(crate) async fn read(
     core: &Arc<Core>,
     params: GoalSummaryParams,
 ) -> Result<GoalSummaryView, String> {
-    let goal = (board::project_at(core, &params.project)?, params.card);
-    if params.refresh {
-        start(core, goal.clone(), params.again);
-    }
+    let project = board::project_at(core, &params.project)?;
+    let card = params.card;
     let core = core.clone();
     blocking(move || {
-        let summaries = core.goal_summaries();
-        let Written {
-            summary, failed, ..
-        } = summaries.written(&goal);
+        let summary = build_summary(&core, &project, card);
         Ok(GoalSummaryView {
             summary,
-            writing: summaries.busy.locked().get(&goal).copied().unwrap_or(false),
-            failed: failed.map(|failed| failed.why),
+            writing: false,
+            failed: None,
         })
     })
     .await
     .map_err(|error| error.to_string())
 }
 
-/// Refreshes `goal` off to the side, unless it is being refreshed already.
-fn start(core: &Arc<Core>, goal: Goal, again: bool) {
-    if core.goal_summaries().busy.locked().contains_key(&goal) {
+fn build_summary(core: &Core, project: &str, card: u64) -> Option<GoalSummary> {
+    let facts = board::verifier::facts(core, project, card)?;
+    let decisions: Vec<_> = spec::standing_decisions(core, project)
+        .into_iter()
+        .filter(|decision| decision.goal == Some(card))
+        .collect();
+    let now = epoch_ms();
+    let mut happened = Vec::new();
+    let mut through = facts.updated_at;
+
+    push_slice_progress(&facts, &mut happened);
+    push_commits(&facts, &mut happened, &mut through);
+    push_pulls(&facts, &mut happened);
+    push_receipts(&facts, &mut happened, &mut through);
+    push_stepping_stones(&facts, &mut happened, &mut through);
+    push_budget_status(&facts, now, &mut happened);
+
+    let extracted = decisions
+        .into_iter()
+        .map(|decision| {
+            through = through.max(decision.learned.at);
+            let text = decision.says();
+            SummaryLine {
+                text: text.clone(),
+                sources: vec![SummarySource {
+                    kind: SourceKind::Decision,
+                    at: decision.learned.at,
+                    who: decision.learned.name.clone(),
+                    text,
+                    open: Some(SourceLink::Card { card }),
+                }],
+            }
+        })
+        .collect();
+
+    let has_verified_check = facts
+        .ledger
+        .receipts
+        .iter()
+        .any(|receipt| receipt.passed && receipt.verify_signature())
+        || facts.slices.iter().any(|slice| slice.checked.is_some());
+
+    Some(GoalSummary {
+        at: now,
+        through,
+        happened,
+        extracted,
+        unchecked: !has_verified_check,
+        left_out: Vec::new(),
+    })
+}
+
+fn push_slice_progress(facts: &GoalFacts, out: &mut Vec<SummaryLine>) {
+    if facts.slices.is_empty() {
+        out.push(SummaryLine {
+            text: format!(
+                "Goal #{}: {} ({:?})",
+                facts.card_id, facts.title, facts.status
+            ),
+            sources: vec![SummarySource {
+                kind: SourceKind::Assertion,
+                at: facts.updated_at,
+                who: None,
+                text: facts.title.clone(),
+                open: Some(SourceLink::Card {
+                    card: facts.card_id,
+                }),
+            }],
+        });
         return;
     }
-    core.goal_summaries()
-        .busy
-        .locked()
-        .insert(goal.clone(), false);
-    let core = core.clone();
-    tokio::spawn(async move {
-        let turn = core.goal_summaries().turns.clone().acquire_owned().await;
-        let (reading, asked) = (core.clone(), goal.clone());
-        let gathered = blocking(move || Ok(moments::gather(&reading, &asked.0, asked.1))).await;
-        let done = match gathered {
-            Ok(Some(mut gathered)) => {
-                pulls::add(&core, &goal.0, &mut gathered).await;
-                let (working, reading) = (core.clone(), goal.clone());
-                blocking(move || {
-                    refresh(&working, &reading, &gathered, again);
-                    Ok(())
-                })
-                .await
+    let done = facts
+        .slices
+        .iter()
+        .filter(|slice| slice.status == CardStatus::Done)
+        .count();
+    let total = facts.slices.len();
+    let sources = facts
+        .slices
+        .iter()
+        .take(8)
+        .map(|slice| SummarySource {
+            kind: SourceKind::Assertion,
+            at: slice.updated_at,
+            who: slice.owner.clone(),
+            text: format!("#{} {} ({:?})", slice.id, slice.title, slice.status),
+            open: Some(SourceLink::Card { card: slice.id }),
+        })
+        .collect();
+    out.push(SummaryLine {
+        text: format!("{done} of {total} slices done."),
+        sources,
+    });
+    for slice in facts.slices.iter().filter(|s| s.result.is_some()).take(6) {
+        if let Some(result) = &slice.result {
+            out.push(SummaryLine {
+                text: format!("#{}: {}", slice.id, clipped(&one_line(result), 160)),
+                sources: vec![SummarySource {
+                    kind: SourceKind::Answer,
+                    at: slice.updated_at,
+                    who: slice.owner.clone(),
+                    text: clipped(&one_line(result), 160),
+                    open: Some(SourceLink::Card { card: slice.id }),
+                }],
+            });
+        }
+    }
+}
+
+fn push_commits(facts: &GoalFacts, out: &mut Vec<SummaryLine>, through: &mut u64) {
+    if facts.commits.is_empty() {
+        return;
+    }
+    let count = facts.commits.len();
+    let landed = facts.commits.iter().filter(|c| c.landed).count();
+    let sources: Vec<SummarySource> = facts
+        .commits
+        .iter()
+        .rev()
+        .take(8)
+        .map(|commit| {
+            *through = (*through).max(commit.at);
+            let short = commit.sha.get(..8).unwrap_or(&commit.sha);
+            SummarySource {
+                kind: SourceKind::Commit,
+                at: commit.at,
+                who: None,
+                text: format!("{short} {}", one_line(&commit.subject)),
+                open: Some(SourceLink::Commit {
+                    sha: commit.sha.clone(),
+                }),
             }
-            Ok(None) => Ok(()),
-            Err(error) => Err(error),
-        };
-        drop(turn);
-        if let Err(error) = done {
-            eprintln!("sikemux core: a goal's summary stopped: {error}");
-        }
-        let wrote = core.goal_summaries().busy.locked().remove(&goal) == Some(true);
-        if wrote {
-            tell_clients(&core, &goal);
-        }
+        })
+        .collect();
+    out.push(SummaryLine {
+        text: format!("{count} commits recorded ({landed} landed)."),
+        sources,
     });
 }
 
-/// When the goal's moments changed, or `again`, has a model write about them.
-fn refresh(core: &Core, goal: &Goal, gathered: &Gathered, again: bool) {
-    if gathered.moments.is_empty() && gathered.left_out.is_empty() {
-        return;
+fn push_pulls(facts: &GoalFacts, out: &mut Vec<SummaryLine>) {
+    for pull in facts.pulls.iter().take(6) {
+        out.push(SummaryLine {
+            text: format!("PR #{} ({:?}): {}", pull.number, pull.state, pull.title),
+            sources: vec![SummarySource {
+                kind: SourceKind::PullRequest,
+                at: facts.updated_at,
+                who: None,
+                text: format!("PR #{} {}", pull.number, pull.title),
+                open: Some(SourceLink::Url {
+                    url: pull.url.clone(),
+                }),
+            }],
+        });
     }
-    let stamp = hex(answer::fingerprint(gathered).as_bytes());
-    let mut written = core.goal_summaries().written(goal);
-    let tried = written.stamp.as_deref() == Some(stamp.as_str())
-        || written
-            .failed
-            .as_ref()
-            .is_some_and(|failed| failed.stamp == stamp);
-    if tried && !again {
-        return;
-    }
-    core.goal_summaries()
-        .busy
-        .locked()
-        .insert(goal.clone(), true);
-    tell_clients(core, goal);
-    match write(core, gathered) {
-        Ok((summary, title)) => {
-            if title.is_some_and(|title| core.goal_summaries().name(goal, title)) {
-                core.changed(What::ReadIn(Topic::Boards, Some(&goal.0), None));
-            }
-            written.summary = Some(summary);
-            written.stamp = Some(stamp);
-            written.failed = None;
-        }
-        Err(why) => {
-            eprintln!("sikemux core: a goal's summary was not written: {why}");
-            written.failed = Some(Failed { stamp, why });
-        }
-    }
-    core.goal_summaries().keep(goal, &written);
 }
 
-/// What a model wrote about `gathered` and the short name it gave the goal, or why there is
-/// nothing to show.
-fn write(core: &Core, gathered: &Gathered) -> Result<(GoalSummary, Option<String>), String> {
-    if gathered.moments.is_empty() {
-        return Err("Sikemux couldn't read this goal's agents' sessions".into());
+fn push_receipts(facts: &GoalFacts, out: &mut Vec<SummaryLine>, through: &mut u64) {
+    for receipt in facts.ledger.receipts.iter().rev().take(6) {
+        *through = (*through).max(receipt.ran_at);
+        let status = if receipt.passed { "passed" } else { "failed" };
+        let short_tree = receipt.tree_hash.get(..8).unwrap_or(&receipt.tree_hash);
+        let text = format!(
+            "Verifier `{}` {status} (exit {}, tree {short_tree}).",
+            one_line(&receipt.command),
+            receipt.exit_code
+        );
+        out.push(SummaryLine {
+            text: text.clone(),
+            sources: vec![SummarySource {
+                kind: SourceKind::Evidence,
+                at: receipt.ran_at,
+                who: receipt.host_key.clone(),
+                text,
+                open: Some(SourceLink::Commit {
+                    sha: receipt.tree_hash.clone(),
+                }),
+            }],
+        });
     }
-    let (agent, account) = gathered.asked.as_ref().ok_or_else(|| {
-        format!(
-            "{} can't be asked for a summary, and its chats are not sent to another vendor",
-            gathered.lead_label,
-        )
-    })?;
-    let entry = agent.entry();
-    let model = entry.careful_model.or(entry.commit_models.first().copied());
-    let said = ask(
-        core,
-        *agent,
-        model,
-        account.as_deref(),
-        &answer::prompt(gathered),
-    )?;
-    answer::read(&said, gathered)
 }
 
-/// What `agent`'s CLI on `account` answers `prompt` with, asked once of `model`.
-fn ask(
-    core: &Core,
-    agent: AgentKind,
-    model: Option<&str>,
-    account: Option<&str>,
-    prompt: &str,
-) -> Result<String, String> {
-    let ask = agent
-        .ops()
-        .ask_once()
-        .ok_or("This agent can't be asked once")?;
-    let model = model.ok_or("This agent names no model to ask")?;
-    let asked_in = (core.goal_summaries().folder.clone()).unwrap_or_else(std::env::temp_dir);
-    std::fs::create_dir_all(&asked_in).map_err(|error| error.to_string())?;
-    ask(&asked_in.to_string_lossy(), model, prompt, account)
+fn push_stepping_stones(facts: &GoalFacts, out: &mut Vec<SummaryLine>, through: &mut u64) {
+    for stone in facts.ledger.stepping_stones.iter().rev().take(6) {
+        *through = (*through).max(stone.at);
+        let delta = stone
+            .metric_delta
+            .as_deref()
+            .map(|d| format!(" [{d}]"))
+            .unwrap_or_default();
+        let text = format!(
+            "Attempt #{}: {} -> {}{delta}",
+            stone.id,
+            clipped(&one_line(&stone.hypothesis), 80),
+            clipped(&one_line(&stone.outcome), 80),
+        );
+        out.push(SummaryLine {
+            text: text.clone(),
+            sources: vec![SummarySource {
+                kind: SourceKind::Ran,
+                at: stone.at,
+                who: stone.agent.clone(),
+                text,
+                open: stone
+                    .commit
+                    .as_ref()
+                    .map(|sha| SourceLink::Commit { sha: sha.clone() })
+                    .or(Some(SourceLink::Card {
+                        card: facts.card_id,
+                    })),
+            }],
+        });
+    }
+}
+
+fn push_budget_status(facts: &GoalFacts, now: u64, out: &mut Vec<SummaryLine>) {
+    let Some(budget) = &facts.ledger.budget else {
+        return;
+    };
+    if let Some(reason) = budget.is_exceeded(now, facts.created_at) {
+        out.push(SummaryLine {
+            text: reason.clone(),
+            sources: vec![SummarySource {
+                kind: SourceKind::Gate,
+                at: now,
+                who: None,
+                text: reason,
+                open: Some(SourceLink::Card {
+                    card: facts.card_id,
+                }),
+            }],
+        });
+    }
 }

@@ -277,8 +277,29 @@ pub fn check_passed(core: &Arc<Core>, project: &str, agents: &[String], sha: &st
     if working.is_empty() {
         return;
     }
+    let mut goal_roots: Vec<u64> = Vec::new();
+    for card in &board.cards {
+        if working.contains(&card.id) {
+            let root = board.goal_above(card).id;
+            if !goal_roots.contains(&root) {
+                goal_roots.push(root);
+            }
+        }
+    }
     for card in (board.cards.iter_mut()).filter(|card| working.contains(&card.id)) {
         card.checked = Some(sha.to_owned());
+    }
+    for root in goal_roots {
+        if let Ok(goal_card) = board.card_mut(root) {
+            goal_card.goal.ledger_mut().push_receipt(
+                "project check".to_owned(),
+                0,
+                sha.to_owned(),
+                None,
+                0,
+                None,
+            );
+        }
     }
     core.boards().save(&mut state, project);
     drop(state);
