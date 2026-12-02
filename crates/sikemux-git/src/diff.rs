@@ -184,6 +184,17 @@ fn numbered_rows<'a>(
 /// The rows of a unified diff from `old` to `new`, with long unchanged runs
 /// between changes hidden unless `full` asks for every line.
 pub fn unified_rows(old: &str, new: &str, full: bool) -> Vec<DiffRow> {
+    if old == new {
+        return Vec::new();
+    }
+    if old.is_empty() {
+        let new_lines = split_lines(new);
+        return numbered_rows(ROW_ADDED, &new_lines, 0, new_lines.len()).collect();
+    }
+    if new.is_empty() {
+        let old_lines = split_lines(old);
+        return numbered_rows(ROW_DELETED, &old_lines, 0, old_lines.len()).collect();
+    }
     let old_lines = split_lines(old);
     let new_lines = split_lines(new);
     let changes = changes(old, new);

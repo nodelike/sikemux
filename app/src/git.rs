@@ -94,6 +94,10 @@ pub(crate) fn pane(
 
 /// A diff side longer than this is drawn without colours.
 const COLOURED_MAX_LINES: usize = 10_000;
+/// A diff side larger than this in bytes is drawn without colours.
+const COLOURED_MAX_BYTES: usize = 256 * 1024;
+/// Display cap per diff line so ultra-long minified lines never stall text shaping.
+const MAX_DISPLAY_LINE_CHARS: usize = 4_000;
 const ROW_HEIGHT: Pixels = px(20.);
 const HIDDEN_HEIGHT: Pixels = px(24.);
 const CODE_SIZE: Pixels = px(12.);
@@ -167,44 +171,96 @@ pub struct Diff {
     dels: usize,
     digits: usize,
     widest: usize,
+    colourable: bool,
 }
 
 impl Diff {
     pub fn new(mut rows: Vec<DiffRow>) -> Self {
-        let mut sides: [Vec<&str>; 2] = [Vec::new(), Vec::new()];
         let mut adds = 0;
         let mut dels = 0;
+        let mut widest = 0;
+        let mut largest = 0u32;
+        let mut old_lines = 0usize;
+        let mut new_lines = 0usize;
+        let mut old_bytes = 0usize;
+        let mut new_bytes = 0usize;
         for row in &mut rows {
-            if row.2.contains('\t') {
-                row.2 = expand_tabs(&row.2);
-            }
+            let width = prepare_line(&mut row.2);
+            widest = widest.max(width);
+            largest = largest.max(row.1);
             match row.0 {
-                ROW_ADDED => adds += 1,
-                ROW_DELETED => dels += 1,
-                _ => {}
+                ROW_HIDDEN => {}
+                ROW_ADDED => {
+                    adds += 1;
+                    new_lines += 1;
+                    new_bytes += row.2.len() + 1;
+                }
+                ROW_DELETED => {
+                    dels += 1;
+                    old_lines += 1;
+                    old_bytes += row.2.len() + 1;
+                }
+                _ => {
+                    old_lines += 1;
+                    new_lines += 1;
+                    old_bytes += row.2.len() + 1;
+                    new_bytes += row.2.len() + 1;
+                }
             }
         }
-        let [old, new] = &mut sides;
-        let at = rows
-            .iter()
-            .map(|row| {
-                let side = if row.0 == ROW_DELETED {
-                    &mut *old
-                } else {
-                    &mut *new
-                };
-                let line = side.len() as u32;
-                match row.0 {
-                    ROW_HIDDEN => {}
-                    ROW_ADDED | ROW_DELETED => side.push(&row.2),
-                    _ => {
-                        old.push(&row.2);
-                        new.push(&row.2);
+        let colourable = old_lines <= COLOURED_MAX_LINES
+            && new_lines <= COLOURED_MAX_LINES
+            && old_bytes <= COLOURED_MAX_BYTES
+            && new_bytes <= COLOURED_MAX_BYTES;
+        let (sides, at) = if colourable {
+            let mut old = String::with_capacity(old_bytes);
+            let mut new = String::with_capacity(new_bytes);
+            let (mut old_at, mut new_at) = (0u32, 0u32);
+            let at = rows
+                .iter()
+                .map(|row| match row.0 {
+                    ROW_HIDDEN => new_at,
+                    ROW_DELETED => {
+                        let line = old_at;
+                        if old_at > 0 {
+                            old.push('\n');
+                        }
+                        old.push_str(&row.2);
+                        old_at += 1;
+                        line
                     }
-                }
-                line
-            })
-            .collect();
+                    ROW_ADDED => {
+                        let line = new_at;
+                        if new_at > 0 {
+                            new.push('\n');
+                        }
+                        new.push_str(&row.2);
+                        new_at += 1;
+                        line
+                    }
+                    _ => {
+                        let line = new_at;
+                        if old_at > 0 {
+                            old.push('\n');
+                        }
+                        old.push_str(&row.2);
+                        old_at += 1;
+                        if new_at > 0 {
+                            new.push('\n');
+                        }
+                        new.push_str(&row.2);
+                        new_at += 1;
+                        line
+                    }
+                })
+                .collect();
+            ([old.into(), new.into()], at)
+        } else {
+            (
+                [SharedString::default(), SharedString::default()],
+                Vec::new(),
+            )
+        };
         let mut next = rows
             .iter()
             .rev()
@@ -222,21 +278,17 @@ impl Diff {
             .collect();
         targets.reverse();
         let split = pair_split_rows(&rows);
-        let largest = rows.iter().map(|row| row.1).max().unwrap_or(0);
         Self {
-            sides: sides.map(|lines| lines.join("\n").into()),
+            sides,
             digits: largest.to_string().len().max(3),
-            widest: rows
-                .iter()
-                .map(|row| row.2.chars().count())
-                .max()
-                .unwrap_or(0),
+            widest,
             at,
             targets,
             adds,
             dels,
             split,
             rows,
+            colourable,
         }
     }
 
@@ -314,9 +366,7 @@ impl Diff {
     }
 
     fn colourable(&self) -> bool {
-        self.sides
-            .iter()
-            .all(|side| side.lines().count() <= COLOURED_MAX_LINES)
+        self.colourable
     }
 }
 
@@ -357,17 +407,47 @@ fn pair_split_rows(rows: &[DiffRow]) -> Vec<SplitRow> {
     paired
 }
 
-fn expand_tabs(line: &str) -> String {
-    let mut expanded = String::with_capacity(line.len() + TAB_SIZE);
+fn prepare_line(line: &mut String) -> usize {
+    if line.is_ascii() && !line.as_bytes().contains(&b'\t') && line.len() <= MAX_DISPLAY_LINE_CHARS
+    {
+        return line.len();
+    }
+    let has_tab = line.as_bytes().contains(&b'\t');
+    if !has_tab {
+        let mut count = 0;
+        for (byte_ix, _) in line.char_indices() {
+            if count == MAX_DISPLAY_LINE_CHARS {
+                line.truncate(byte_ix);
+                line.push_str(" … (truncated)");
+                return MAX_DISPLAY_LINE_CHARS + 14;
+            }
+            count += 1;
+        }
+        return count;
+    }
+    let mut expanded = String::with_capacity(line.len().min(MAX_DISPLAY_LINE_CHARS) + 16);
+    let mut column = 0;
+    let mut truncated = false;
     for character in line.chars() {
+        if column >= MAX_DISPLAY_LINE_CHARS {
+            truncated = true;
+            break;
+        }
         if character == '\t' {
-            let column = expanded.chars().count();
-            expanded.extend(std::iter::repeat_n(' ', TAB_SIZE - column % TAB_SIZE));
+            let spaces = (TAB_SIZE - column % TAB_SIZE).min(MAX_DISPLAY_LINE_CHARS - column);
+            expanded.extend(std::iter::repeat_n(' ', spaces));
+            column += spaces;
         } else {
             expanded.push(character);
+            column += 1;
         }
     }
-    expanded
+    if truncated {
+        expanded.push_str(" … (truncated)");
+        column += 14;
+    }
+    *line = expanded;
+    column
 }
 
 /// Each side's colours, in the theme they were worked out in.

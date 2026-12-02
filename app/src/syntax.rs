@@ -243,7 +243,13 @@ pub fn colour_lines(language: &str, text: SharedString, cx: &App) -> Task<Option
         let (language, text) = (language.clone(), text.clone());
         async move {
             let shared = shared();
-            textmate_highlight::highlight(&shared.library, &shared.styles, &language, &text)
+            textmate_highlight::highlight(
+                &shared.library,
+                &shared.styles,
+                &language,
+                &text,
+                Some(MAX_LINE_LENGTH),
+            )
         }
     });
     cx.spawn(async move |cx| {

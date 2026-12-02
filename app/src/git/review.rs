@@ -27,7 +27,9 @@ use std::time::Duration;
 use super::pane::{decoration, DiffMode, GitPane};
 
 /// Cards past the first one showing whose diffs are read ahead of being scrolled to.
-const READ_AHEAD: usize = 6;
+const READ_AHEAD: usize = 12;
+/// Diffs longer than this stay collapsed behind one click so huge files do not flood the stream.
+const LARGE_DIFF_ROWS: usize = 1_500;
 const FLASH_DURATION: Duration = Duration::from_millis(1100);
 
 /// Summary of one file in the current stream, for the file-jump popover and totals.
@@ -43,11 +45,28 @@ struct Card {
     status: GitChange,
     compared: Compared,
     whole: bool,
+    show_large: bool,
     diff: Option<Result<Diff, String>>,
     asked: bool,
     colours: Colours,
     notes: Vec<Option<SharedString>>,
     scrolled: Pixels,
+}
+
+impl Card {
+    fn collapsed_large_rows(&self, mode: DiffMode) -> Option<usize> {
+        if self.show_large {
+            return None;
+        }
+        let Some(Ok(diff)) = &self.diff else {
+            return None;
+        };
+        let count = match mode {
+            DiffMode::Unified => diff.len(),
+            DiffMode::Split => diff.split_len(),
+        };
+        (count > LARGE_DIFF_ROWS).then_some(count)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -57,6 +76,7 @@ enum Item {
     AskBox(usize, Option<u32>),
     Asked(usize, usize),
     Row(usize, usize),
+    LargeDiff(usize),
     Note(usize),
     End(usize),
 }
@@ -69,6 +89,7 @@ impl Item {
             | Item::AskBox(card, _)
             | Item::Asked(card, _)
             | Item::Row(card, _)
+            | Item::LargeDiff(card)
             | Item::Note(card)
             | Item::End(card) => Some(card),
         }
@@ -95,6 +116,10 @@ pub struct Review {
     commit: Option<String>,
     commits: Vec<SharedString>,
     cards: Vec<Card>,
+    card_index: HashMap<String, usize>,
+    card_header: Vec<usize>,
+    loaded_cards: Vec<usize>,
+    totals: (usize, usize),
     folded: HashSet<String>,
     mode: DiffMode,
     ask: Option<AskAnchor>,
@@ -144,20 +169,11 @@ impl Review {
     }
 
     pub fn totals(&self) -> (usize, usize) {
-        self.cards
-            .iter()
-            .fold((0, 0), |(adds, dels), card| match &card.diff {
-                Some(Ok(diff)) => (adds + diff.adds(), dels + diff.dels()),
-                _ => (adds, dels),
-            })
+        self.totals
     }
 
     pub fn all_folded(&self) -> bool {
-        !self.cards.is_empty()
-            && self
-                .cards
-                .iter()
-                .all(|card| self.folded.contains(&card.path))
+        !self.cards.is_empty() && self.folded.len() == self.cards.len()
     }
 
     #[cfg(feature = "drive")]
@@ -177,6 +193,20 @@ impl Review {
 
     /// Lists working-tree changes (HEAD → working tree) in one clean card per file.
     pub fn show_changes(&mut self, repo: &str, files: &[GitFile]) {
+        if self.repo == repo
+            && self.scope_key == "work"
+            && self.cards.len() == files.len()
+            && self.cards.iter().zip(files).all(|(card, file)| {
+                let status = primary_change(file);
+                let head = (file.is_staged() && !file.has_unstaged()).then_some(":index");
+                card.path == file.path
+                    && card.status == status
+                    && card.compared.base == "HEAD"
+                    && card.compared.head.as_deref() == head
+            })
+        {
+            return;
+        }
         let wanted = files
             .iter()
             .map(|file| {
@@ -284,6 +314,7 @@ impl Review {
                     status: wanted.status,
                     compared: wanted.compared,
                     whole: false,
+                    show_large: false,
                     diff: None,
                     asked: false,
                     colours: Colours::default(),
@@ -292,8 +323,24 @@ impl Review {
                 })
             })
             .collect();
-        let listed: HashSet<&str> = self.cards.iter().map(|card| card.path.as_str()).collect();
-        self.folded.retain(|path| listed.contains(path.as_str()));
+        self.card_index = self
+            .cards
+            .iter()
+            .enumerate()
+            .map(|(index, card)| (card.path.clone(), index))
+            .collect();
+        self.loaded_cards.clear();
+        let (mut adds, mut dels) = (0usize, 0usize);
+        for (index, card) in self.cards.iter().enumerate() {
+            if let Some(Ok(diff)) = &card.diff {
+                adds += diff.adds();
+                dels += diff.dels();
+                self.loaded_cards.push(index);
+            }
+        }
+        self.totals = (adds, dels);
+        self.folded
+            .retain(|path| self.card_index.contains_key(path.as_str()));
         self.lay_out();
     }
 
@@ -307,9 +354,13 @@ impl Review {
     /// Reads again the diffs of the cards whose files are among `moved`, by full path.
     pub fn reread_files(&mut self, moved: &[PathBuf]) {
         let repo = Path::new(&self.repo);
-        for card in &mut self.cards {
-            if moved.contains(&repo.join(&card.path)) {
-                card.asked = false;
+        for path in moved {
+            if let Ok(rel) = path.strip_prefix(repo) {
+                if let Some(&index) = rel.to_str().and_then(|key| self.card_index.get(key)) {
+                    if let Some(card) = self.cards.get_mut(index) {
+                        card.asked = false;
+                    }
+                }
             }
         }
     }
@@ -320,11 +371,7 @@ impl Review {
         if self.folded.remove(&path) {
             self.lay_out();
         }
-        if let Some(at) = self
-            .items
-            .iter()
-            .position(|item| *item == Item::Header(card))
-        {
+        if let Some(&at) = self.card_header.get(card) {
             self.list().scroll_to(ListOffset {
                 item_ix: at,
                 offset_in_item: px(0.),
@@ -359,11 +406,13 @@ impl Review {
     }
 
     fn lay_out(&mut self) {
-        let mut items = Vec::new();
+        let mut items = Vec::with_capacity(self.commits.len() + self.cards.len() * 3);
+        let mut card_header = Vec::with_capacity(self.cards.len());
         for commit_ix in 0..self.commits.len() {
             items.push(Item::Commit(commit_ix));
         }
         for (index, card) in self.cards.iter().enumerate() {
+            card_header.push(items.len());
             items.push(Item::Header(index));
             if self.folded.contains(&card.path) {
                 continue;
@@ -379,6 +428,11 @@ impl Review {
                 .is_some_and(|ask| ask.path == card.path && ask.line.is_none())
             {
                 items.push(Item::AskBox(index, None));
+            }
+            if card.collapsed_large_rows(self.mode).is_some() {
+                items.push(Item::LargeDiff(index));
+                items.push(Item::End(index));
+                continue;
             }
             match &card.diff {
                 Some(Ok(diff)) if !diff.is_empty() => match self.mode {
@@ -413,6 +467,7 @@ impl Review {
         }
         crate::ui::relist(&self.list(), &self.items, &items);
         self.items = items;
+        self.card_header = card_header;
     }
 
     fn read(&mut self, core: &Target, cx: &mut Context<GitPane>) {
@@ -441,12 +496,16 @@ impl Review {
                 full: card.whole,
             });
             let (path, scope_key) = (path.clone(), self.scope_key.clone());
+            let bg = cx.background_executor().clone();
             cx.spawn(async move |pane, cx| {
-                let diff = answer.await;
+                let diff = match answer.await {
+                    Ok(rows) => Ok(bg.spawn(async move { Diff::new(rows) }).await),
+                    Err(error) => Err(error),
+                };
                 pane.update(cx, |pane, cx| {
                     if pane.review.scope_key == scope_key {
                         let notes = Notes::of(&pane.owners_of(), &path);
-                        pane.review.read_as(&path, diff.map(Diff::new), &notes);
+                        pane.review.read_as(&path, diff, &notes);
                         cx.notify();
                     }
                 })
@@ -457,9 +516,33 @@ impl Review {
     }
 
     fn read_as(&mut self, path: &str, diff: Result<Diff, String>, notes: &Notes) {
-        let Some(card) = self.cards.iter_mut().find(|card| card.path == path) else {
+        let Some(&index) = self.card_index.get(path) else {
             return;
         };
+        let Some(card) = self.cards.get_mut(index) else {
+            return;
+        };
+        let was_ok = match &card.diff {
+            Some(Ok(prev)) => {
+                self.totals.0 = self.totals.0.saturating_sub(prev.adds());
+                self.totals.1 = self.totals.1.saturating_sub(prev.dels());
+                true
+            }
+            _ => false,
+        };
+        match &diff {
+            Ok(next) => {
+                self.totals.0 += next.adds();
+                self.totals.1 += next.dels();
+                if !was_ok {
+                    self.loaded_cards.push(index);
+                }
+            }
+            Err(_) if was_ok => {
+                self.loaded_cards.retain(|&ix| ix != index);
+            }
+            Err(_) => {}
+        }
         card.notes = diff
             .as_ref()
             .map_or_else(|_| Vec::new(), |diff| diff.notes(notes));
@@ -469,9 +552,20 @@ impl Review {
     }
 
     pub fn annotate(&mut self, owners: &WhoWrote<'_>) {
-        for card in &mut self.cards {
-            if let Some(Ok(diff)) = &card.diff {
-                card.notes = diff.notes(&Notes::of(owners, &card.path));
+        for &index in &self.loaded_cards {
+            if let Some(card) = self.cards.get_mut(index) {
+                if let Some(Ok(diff)) = &card.diff {
+                    card.notes = diff.notes(&Notes::of(owners, &card.path));
+                }
+            }
+        }
+    }
+
+    fn show_large(&mut self, card: usize) {
+        if let Some(card) = self.cards.get_mut(card) {
+            if !card.show_large {
+                card.show_large = true;
+                self.lay_out();
             }
         }
     }
@@ -521,7 +615,15 @@ pub fn review(pane: &mut GitPane, window: &mut Window, cx: &mut Context<GitPane>
     let language = |path: &str, cx: &App| {
         crate::file_icons::language(path, cx).filter(|language| crate::syntax::knows(language))
     };
-    for (card_ix, card) in pane.review.cards.iter_mut().enumerate() {
+    let mode = pane.review.mode;
+    let loaded: Vec<usize> = pane.review.loaded_cards.clone();
+    for card_ix in loaded {
+        let Some(card) = pane.review.cards.get_mut(card_ix) else {
+            continue;
+        };
+        if pane.review.folded.contains(&card.path) || card.collapsed_large_rows(mode).is_some() {
+            continue;
+        }
         let Some(Ok(diff)) = &card.diff else {
             continue;
         };
@@ -535,17 +637,19 @@ pub fn review(pane: &mut GitPane, window: &mut Window, cx: &mut Context<GitPane>
             });
     }
     let advance = super::advance(window);
+    let agent_name = pane.ask_agent_label(cx);
     let view = cx.entity();
+    let row_agent = agent_name.clone();
     let rows = list(pane.review.list(), move |index, _, cx| {
         let cx = &*cx;
         let pane = view.read(cx);
         match pane.review.items.get(index).copied() {
-            Some(item) => draw(&view, pane, item, advance, cx),
+            Some(item) => draw(&view, pane, item, advance, &row_agent, cx),
             None => div().into_any_element(),
         }
     })
     .size_full();
-    let pinned = pinned_header(pane, &cx.entity(), cx);
+    let pinned = pinned_header(pane, &cx.entity(), &agent_name, cx);
     div()
         .size_full()
         .relative()
@@ -588,7 +692,12 @@ fn empty_state(pane: &GitPane, t: &Tokens) -> AnyElement {
 }
 
 /// The soft-pill header of the card whose top has scrolled out of sight, held sticky at the top.
-fn pinned_header(pane: &GitPane, view: &Entity<GitPane>, cx: &App) -> Option<AnyElement> {
+fn pinned_header(
+    pane: &GitPane,
+    view: &Entity<GitPane>,
+    agent_name: &SharedString,
+    cx: &App,
+) -> Option<AnyElement> {
     let review = &pane.review;
     let top = review.list.as_ref()?.logical_scroll_top();
     let item = *review.items.get(top.item_ix)?;
@@ -607,7 +716,7 @@ fn pinned_header(pane: &GitPane, view: &Entity<GitPane>, cx: &App) -> Option<Any
             .left_0()
             .right_0()
             .bg(crate::see_through::overlay(t.surface, t))
-            .child(header(view, pane, card, true, cx))
+            .child(header(view, pane, card, true, agent_name, cx))
             .into_any_element(),
     )
 }
@@ -617,6 +726,7 @@ fn draw(
     pane: &GitPane,
     item: Item,
     advance: Pixels,
+    agent_name: &SharedString,
     cx: &App,
 ) -> AnyElement {
     let review = &pane.review;
@@ -645,8 +755,47 @@ fn draw(
                 )
                 .into_any_element()
         }
-        Item::Header(card) => header(view, pane, card, false, cx),
+        Item::Header(card) => header(view, pane, card, false, agent_name, cx),
         Item::End(_) => div().h(px(8.)).into_any_element(),
+        Item::LargeDiff(card) => {
+            let Some(shown) = review.cards.get(card) else {
+                return div().into_any_element();
+            };
+            let count = shown.collapsed_large_rows(review.mode).unwrap_or(0);
+            let showing = view.clone();
+            let hover = t.surface_hover;
+            let ink = t.text_primary;
+            div()
+                .px(SPACE_2)
+                .py(SPACE_1)
+                .child(
+                    div()
+                        .id(SharedString::from(format!("large-diff-{card}")))
+                        .h(px(28.))
+                        .w_full()
+                        .px(SPACE_3)
+                        .rounded(px(6.))
+                        .flex()
+                        .items_center()
+                        .gap(SPACE_2)
+                        .cursor_pointer()
+                        .font_family(crate::theme::ui_font())
+                        .text_size(crate::theme::ui_text(TEXT_2XS))
+                        .text_color(t.text_tertiary)
+                        .hover(move |bar| bar.bg(hover).text_color(ink))
+                        .clicks(move |_, _, cx| {
+                            showing.update(cx, |pane, cx| {
+                                pane.review.show_large(card);
+                                cx.notify();
+                            })
+                        })
+                        .child(t!(
+                            "Large diff ({count} lines) · Click to show",
+                            count = count
+                        )),
+                )
+                .into_any_element()
+        }
         Item::Note(card) => {
             let Some(shown) = review.cards.get(card) else {
                 return div().into_any_element();
@@ -854,6 +1003,7 @@ fn header(
     pane: &GitPane,
     card: usize,
     sticky: bool,
+    agent_name: &SharedString,
     cx: &App,
 ) -> AnyElement {
     let review = &pane.review;
@@ -882,7 +1032,6 @@ fn header(
     let author = (!pane.narrow_900())
         .then(|| pane.file_author(path))
         .flatten();
-    let agent_name = pane.ask_agent_label(cx);
     let flashing = pane
         .flash_card
         .as_ref()
@@ -997,4 +1146,52 @@ fn header(
         .when(!open && !sticky, |wrap| wrap.pb(px(0.)))
         .child(head)
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sikemux_agents::git::diff::{DiffRow, ROW_ADDED};
+
+    #[test]
+    fn large_diff_collapses_behind_one_row_while_keeping_totals_and_fast_jump() {
+        let mut review = Review::default();
+        let files: Vec<GitFile> = (0..3_000)
+            .map(|i| GitFile {
+                path: format!("file_{i:04}.json"),
+                index: GitChange::Untracked,
+                worktree: GitChange::Untracked,
+            })
+            .collect();
+        review.show_changes("/repo", &files);
+        assert_eq!(review.file_count(), 3_000);
+        let initial_items = review.items.len();
+
+        // Identical status refresh takes the no-op fast path.
+        review.show_changes("/repo", &files);
+        assert_eq!(review.items.len(), initial_items);
+
+        let rows: Vec<DiffRow> = (1..=11_404)
+            .map(|n| DiffRow(ROW_ADDED, n, format!("\t\"k{n}\": {n},")))
+            .collect();
+        review.read_as("file_0001.json", Ok(Diff::new(rows)), &Notes::default());
+
+        assert_eq!(review.totals(), (11_404, 0));
+        // Collapsed large diff replaces Note with LargeDiff (1 item), not 11,404 Row items.
+        assert_eq!(review.items.len(), initial_items);
+        assert!(review.items.contains(&Item::LargeDiff(1)));
+
+        review.show_large(1);
+        assert_eq!(review.items.len(), initial_items + 11_404 - 1);
+    }
+
+    #[test]
+    fn diff_handles_huge_tabbed_single_line_without_quadratic_stall() {
+        let huge = "\tabcdefgh".repeat(12_500); // 100 KB line with 12,500 tabs
+        let diff = Diff::new(vec![DiffRow(ROW_ADDED, 1, huge)]);
+        assert_eq!(diff.adds(), 1);
+        let text = diff.row_at(0).map(|r| r.2.as_str()).unwrap_or_default();
+        assert!(text.ends_with(" … (truncated)"));
+        assert!(text.chars().count() <= 4_020);
+    }
 }

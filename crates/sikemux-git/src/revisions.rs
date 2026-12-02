@@ -88,6 +88,26 @@ fn is_immutable_rev(rev: &str) -> bool {
 }
 
 const GIT_FILE_AT_MAX_BYTES: usize = 1024 * 1024;
+const GIT_DIFF_MAX_ROWS: usize = 50_000;
+const GIT_DIFF_MAX_LINE_BYTES: usize = 16 * 1024;
+
+fn truncate_diff_line(text: &mut String) {
+    if text.len() <= GIT_DIFF_MAX_LINE_BYTES {
+        return;
+    }
+    let mut end = GIT_DIFF_MAX_LINE_BYTES;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    text.push_str(" … (line truncated)");
+}
+
+fn too_many_diff_lines(path: &str, lines: usize) -> String {
+    format!(
+        "{path} has too many diff lines ({lines}) for inline diff. Open the file directly or use git diff in the terminal."
+    )
+}
 
 fn human_bytes(bytes: usize) -> String {
     const KB: f64 = 1024.0;
@@ -237,7 +257,22 @@ pub async fn git_file_diff(
             Some(rev) => file_text_at(&repo, &rev, &path)?,
             None => worktree_text(&repo, &path)?,
         };
-        Ok(super::diff::unified_rows(&base, &head, full))
+        if base.is_empty() || head.is_empty() {
+            let text = if base.is_empty() { &head } else { &base };
+            let lines = text.as_bytes().iter().filter(|&&b| b == b'\n').count()
+                + usize::from(!text.is_empty() && !text.ends_with('\n'));
+            if lines > GIT_DIFF_MAX_ROWS {
+                return Err(too_many_diff_lines(&path, lines));
+            }
+        }
+        let mut rows = super::diff::unified_rows(&base, &head, full);
+        if rows.len() > GIT_DIFF_MAX_ROWS {
+            return Err(too_many_diff_lines(&path, rows.len()));
+        }
+        for row in &mut rows {
+            truncate_diff_line(&mut row.2);
+        }
+        Ok(rows)
     })
     .await
 }
@@ -421,5 +456,13 @@ mod tests {
         cache.insert(key(3), "y".repeat(FILE_AT_CACHE_BYTES + 1));
         assert!(cache.get(&key(3)).is_none());
         assert_eq!(cache.get(&key(2)).as_deref(), Some(half.as_str()));
+    }
+
+    #[test]
+    fn diff_line_truncates_huge_single_lines_at_utf8_boundary() {
+        let mut line = "é".repeat(GIT_DIFF_MAX_LINE_BYTES);
+        truncate_diff_line(&mut line);
+        assert!(line.ends_with(" … (line truncated)"));
+        assert!(line.len() <= GIT_DIFF_MAX_LINE_BYTES + 32);
     }
 }

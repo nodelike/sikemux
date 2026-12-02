@@ -21,12 +21,13 @@ pub fn highlight(
     styles: &Styles,
     language: &str,
     text: &str,
+    max_line_length: Option<usize>,
 ) -> Option<Vec<Vec<Span>>> {
     let lines: Vec<&str> = text
         .split('\n')
         .map(|line| line.strip_suffix('\r').unwrap_or(line))
         .collect();
-    let mut document = Document::new(library.session(language)?, None);
+    let mut document = Document::new(library.session(language)?, max_line_length);
     document.reset(lines.len());
     document.tokenize(
         styles,
