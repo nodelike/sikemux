@@ -1787,7 +1787,7 @@ pub fn around(
             let popover = cx.entity();
             let close = list_picker::dismiss(popover);
             let shown = picked.clone();
-            let menu = window.use_keyed_state(key, cx, |window, cx| {
+            let menu = list_picker::view(key, window, cx, |window, cx| {
                 Menu::new(&this, picked, close, window, cx)
             });
             menu.update(cx, |menu, cx| {

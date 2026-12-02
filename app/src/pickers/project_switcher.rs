@@ -309,7 +309,7 @@ pub fn around(
             let popover = cx.entity();
             let close = list_picker::dismiss(popover);
             let (on_pick, folder, place) = (on_pick.clone(), folder.clone(), place.clone());
-            window.use_keyed_state(key.clone(), cx, |window, cx| {
+            list_picker::view(key.clone(), window, cx, |window, cx| {
                 ProjectSwitcher::new(&this, place, on_pick, folder, close, window, cx)
             })
         })

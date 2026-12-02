@@ -1109,9 +1109,15 @@ impl Render for GitPane {
                     cx.stop_propagation();
                 }
             }))
-            .child(bar)
-            .children(away)
-            .child(div().flex_1().min_h_0().child(stream))
+            .child(
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .child(bar)
+                    .children(away)
+                    .child(div().flex_1().min_h_0().child(stream)),
+            )
     }
 }
 

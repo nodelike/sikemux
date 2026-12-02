@@ -40,7 +40,7 @@ pub(super) fn file_jump_popover(
         .content(move |_, window, cx| {
             let close = list_picker::dismiss(cx.entity());
             let pane = pane.clone();
-            window.use_keyed_state(key.clone(), cx, |window, cx| {
+            list_picker::view(key.clone(), window, cx, |window, cx| {
                 FileJumpPicker::new(pane, close, window, cx)
             })
         })
@@ -60,7 +60,7 @@ pub(super) fn checkout_popover(
         .content(move |_, window, cx| {
             let close = list_picker::dismiss(cx.entity());
             let (pane, bench) = (pane.clone(), bench.clone());
-            window.use_keyed_state(key.clone(), cx, |window, cx| {
+            list_picker::view(key.clone(), window, cx, |window, cx| {
                 CheckoutPicker::new(pane, bench, multi_repos, close, window, cx)
             })
         })
