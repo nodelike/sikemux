@@ -13,9 +13,9 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use sikemux_calls::call;
 use sikemux_calls::plugins::{Disabled, PluginCall, StreamCall};
-use sikemux_view::plugins::Listed;
+use sikemux_view::plugins::{Listed, RemoteConnectorInfo, RemoteTrustLevel};
 
-use crate::connector_sign_in::{ask, mark, on, stand, Stand, AWS};
+use crate::connector_sign_in::{ask, connector_picture, mark, on, stand, Stand, AWS};
 use crate::core::Target;
 use crate::icons::Icon;
 use crate::settings::index::Page::Connectors;
@@ -38,13 +38,14 @@ pub(in crate::settings) const ENTRIES: &[Entry] = &[
     section(
         Connectors,
         "Connectors",
-        "aws bitbucket cloudflare dns zones workers pages database postgres postgresql mysql sqlite sql github gitlab forgejo gitea codeberg google play jira linear rundeck signoz slack vercel sign in sign out connect configure integrations plugins connectors",
+        "aws bitbucket cloudflare dns zones workers pages database postgres postgresql mysql sqlite sql github gitlab forgejo gitea codeberg google play jira linear rundeck signoz slack vercel notion sentry atlassian stripe supabase posthog datadog intercom neon netlify railway prisma workos todoist huggingface context7 figma asana hubspot paypal webflow canva mcp remote oauth sign in sign out connect configure integrations plugins connectors",
     ),
 ];
 
 const RUNDECK: &str = "sikemux.rundeck";
 const DATABASE: &str = "sikemux.database";
 const GITHUB: &str = "sikemux.github";
+const REMOTE_MCP_MGMT: &str = "sikemux.remote_mcp";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Category {
@@ -55,16 +56,18 @@ enum Category {
     Issues,
     Observability,
     Data,
+    Custom,
 }
 
 impl Category {
-    const ALL: [Category; 6] = [
+    const ALL: [Category; 7] = [
         Category::All,
         Category::Code,
         Category::Cloud,
         Category::Issues,
         Category::Observability,
         Category::Data,
+        Category::Custom,
     ];
 
     fn label(self) -> &'static str {
@@ -75,6 +78,7 @@ impl Category {
             Category::Issues => t!("Issues & Chat"),
             Category::Observability => t!("Observability"),
             Category::Data => t!("Data"),
+            Category::Custom => t!("Custom MCP"),
         }
     }
 
@@ -86,6 +90,18 @@ impl Category {
             Category::Issues => "issues",
             Category::Observability => "obs",
             Category::Data => "data",
+            Category::Custom => "custom",
+        }
+    }
+
+    fn from_key(key: &str) -> Self {
+        match key {
+            "code" => Category::Code,
+            "cloud" => Category::Cloud,
+            "issues" => Category::Issues,
+            "obs" => Category::Observability,
+            "data" => Category::Data,
+            _ => Category::Custom,
         }
     }
 }
@@ -164,6 +180,7 @@ pub struct Fields {
     category: Category,
     /// The connector currently expanded inline for configuration.
     configuring: Option<String>,
+    adding_remote: Option<AddRemoteForm>,
     aws: Option<Aws>,
     rundeck: Option<Lists>,
     databases: Vec<Database>,
@@ -171,6 +188,15 @@ pub struct Fields {
     organization: Option<Entity<InputState>>,
     making_app: Option<Task<()>>,
     pub(super) vault: super::account_vault::Fields,
+}
+
+struct AddRemoteForm {
+    name: Entity<InputState>,
+    url: Entity<InputState>,
+    client_id: Entity<InputState>,
+    _typing: [Subscription; 3],
+    busy: bool,
+    error: Option<SharedString>,
 }
 
 #[derive(Deserialize)]
@@ -234,6 +260,7 @@ pub(super) fn make(bench: &mut Workbench, window: &mut Window, cx: &mut Context<
             _typing: typing,
             category: Category::All,
             configuring: None,
+            adding_remote: None,
             aws: None,
             rundeck: None,
             databases: Vec::new(),
@@ -468,18 +495,36 @@ fn scope(plugin: &Listed, fields: &Fields) -> Option<SharedString> {
         .map(SharedString::from)
 }
 
+fn plugin_category(plugin: &Listed) -> Option<Category> {
+    if let Some(remote) = &plugin.remote_mcp {
+        return Some(Category::from_key(&remote.category));
+    }
+    meta(&plugin.id).map(|m| m.category)
+}
+
+fn plugin_summary(plugin: &Listed) -> Option<&str> {
+    if let Some(remote) = &plugin.remote_mcp {
+        return (!remote.summary.is_empty()).then_some(remote.summary.as_str());
+    }
+    meta(&plugin.id).map(|m| m.summary)
+}
+
 fn matches_category(plugin: &Listed, category: Category) -> bool {
-    category == Category::All || meta(&plugin.id).is_some_and(|m| m.category == category)
+    category == Category::All || plugin_category(plugin) == Some(category)
 }
 
 fn matches_query(plugin: &Listed, query: &str) -> bool {
     if query.is_empty() {
         return true;
     }
-    let meta = meta(&plugin.id);
-    let summary = meta.as_ref().map_or("", |m| m.summary);
-    let category = meta.as_ref().map_or("", |m| m.category.label());
-    let haystack = format!("{} {} {} {}", plugin.name, plugin.id, summary, category).to_lowercase();
+    let summary = plugin_summary(plugin).unwrap_or("");
+    let category = plugin_category(plugin).map_or("", Category::label);
+    let url = plugin.remote_mcp.as_ref().map_or("", |r| r.url.as_str());
+    let haystack = format!(
+        "{} {} {} {} {}",
+        plugin.name, plugin.id, summary, category, url
+    )
+    .to_lowercase();
     query.split_whitespace().all(|word| haystack.contains(word))
 }
 
@@ -496,7 +541,7 @@ fn tile(plugin: &Listed, cx: &App) -> AnyElement {
         .border(crate::theme::border())
         .border_color(t.border)
         .when(!plugin.enabled, |tile| tile.opacity(0.55))
-        .child(ui::picture(mark(&plugin.id), 16., t.text_primary))
+        .child(connector_picture(plugin, 16., t.text_primary))
         .into_any_element()
 }
 
@@ -544,52 +589,95 @@ fn local_pill(plugin_id: &str, cx: &App) -> AnyElement {
 
 fn toolbar(plugins: &[&Listed], fields: &Fields, this: &Entity<Workbench>, cx: &App) -> AnyElement {
     let t = Tokens::get(cx);
-    let pills = Category::ALL.into_iter().map(|cat| {
-        let count = plugins
-            .iter()
-            .filter(|plugin| matches_category(plugin, cat))
-            .count();
-        let active = fields.category == cat;
-        let picking = this.clone();
-        div()
-            .id(SharedString::from(format!("connector-cat-{}", cat.id())))
-            .flex()
-            .items_center()
-            .gap(SPACE_1)
-            .h(px(26.))
-            .px(SPACE_2H)
-            .rounded(theme::radius_2())
-            .cursor_pointer()
-            .text_size(theme::ui_text(TEXT_XS))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(if active {
-                t.text_primary
-            } else {
-                t.text_secondary
-            })
-            .when(active, |pill| pill.bg(t.surface_chosen))
-            .when(!active, |pill| {
-                pill.hover(|style| style.bg(t.surface_hover).text_color(t.text_primary))
-            })
-            .clicks(move |_, _, cx| {
-                picking.update(cx, |bench, cx| {
-                    change_fields(bench, cx, |fields, _| fields.category = cat);
+    let has_custom = plugins
+        .iter()
+        .any(|p| p.remote_mcp.as_ref().is_some_and(|r| r.custom));
+    let pills = Category::ALL
+        .into_iter()
+        .filter(|cat| *cat != Category::Custom || has_custom || fields.category == Category::Custom)
+        .map(|cat| {
+            let count = plugins
+                .iter()
+                .filter(|plugin| matches_category(plugin, cat))
+                .count();
+            let active = fields.category == cat;
+            let picking = this.clone();
+            div()
+                .id(SharedString::from(format!("connector-cat-{}", cat.id())))
+                .flex()
+                .items_center()
+                .gap(SPACE_1)
+                .h(px(26.))
+                .px(SPACE_2H)
+                .rounded(theme::radius_2())
+                .cursor_pointer()
+                .text_size(theme::ui_text(TEXT_XS))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if active {
+                    t.text_primary
+                } else {
+                    t.text_secondary
                 })
-            })
-            .child(cat.label())
-            .child(
-                div()
-                    .text_size(theme::ui_text(TEXT_2XS))
-                    .font_weight(FontWeight::NORMAL)
-                    .text_color(t.text_tertiary)
-                    .child(count.to_string()),
-            )
-    });
+                .when(active, |pill| pill.bg(t.surface_chosen))
+                .when(!active, |pill| {
+                    pill.hover(|style| style.bg(t.surface_hover).text_color(t.text_primary))
+                })
+                .clicks(move |_, _, cx| {
+                    picking.update(cx, |bench, cx| {
+                        change_fields(bench, cx, |fields, _| fields.category = cat);
+                    })
+                })
+                .child(cat.label())
+                .child(
+                    div()
+                        .text_size(theme::ui_text(TEXT_2XS))
+                        .font_weight(FontWeight::NORMAL)
+                        .text_color(t.text_tertiary)
+                        .child(count.to_string()),
+                )
+        });
+    let adding = fields.adding_remote.is_some();
+    let toggle_add = {
+        let this = this.clone();
+        ui::Button::new(
+            "connector-add-remote-mcp",
+            if adding {
+                t!("Cancel")
+            } else {
+                t!("Add Remote MCP")
+            },
+            if adding {
+                ui::Variant::Ghost
+            } else {
+                ui::Variant::Outline
+            },
+        )
+        .icon(if adding { Icon::Close } else { Icon::Plus })
+        .on_click(move |_, window, cx| {
+            this.update(cx, |bench, cx| toggle_add_remote(bench, window, cx))
+        })
+    };
+    let search_row = div()
+        .flex()
+        .items_center()
+        .gap(SPACE_2)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(ui::Field::new(&fields.search).icon(Icon::Search)),
+        )
+        .child(toggle_add);
+    let add_panel = fields
+        .adding_remote
+        .as_ref()
+        .map(|form| add_remote_panel(form, this, cx));
     div()
         .flex()
         .flex_col()
         .gap(SPACE_2H)
-        .child(ui::Field::new(&fields.search).icon(Icon::Search))
+        .child(search_row)
+        .children(add_panel)
         .child(div().flex().flex_wrap().gap(SPACE_1).children(pills))
         .into_any_element()
 }
@@ -725,7 +813,8 @@ fn connected_row(
     let open = fields.configuring.as_deref() == Some(id.as_str());
     let locked = super::account_vault::is_locked(&id, &fields.vault);
     let kept_local = super::account_vault::is_kept_local(&id, &fields.vault);
-    let dot_tone = if locked || (plugin.enabled && plugin.problem.is_some()) {
+    let drift_count = plugin.remote_mcp.as_ref().map_or(0, |r| r.drift_count);
+    let dot_tone = if locked || drift_count > 0 || (plugin.enabled && plugin.problem.is_some()) {
         Tone::Pending
     } else if !plugin.enabled {
         Tone::Idle
@@ -758,6 +847,16 @@ fn connected_row(
 
     let scope_chip = if locked {
         Some(chip(t!("Locked on this host").into(), false, true, cx).into_any_element())
+    } else if drift_count > 0 {
+        Some(
+            chip(
+                t!("{count} schema changed", count = drift_count).into(),
+                false,
+                true,
+                cx,
+            )
+            .into_any_element(),
+        )
     } else if !plugin.enabled {
         Some(chip(t!("Off for agents").into(), false, false, cx).into_any_element())
     } else {
@@ -785,6 +884,7 @@ fn connected_row(
         let plugin_name = plugin.name.clone();
         let can_sign_out = plugin.sign_out;
         let can_sign_in = has_sign_in(plugin);
+        let is_custom_remote = plugin.remote_mcp.as_ref().is_some_and(|r| r.custom);
         let enabled = plugin.enabled;
         let local_state = super::account_vault::local_toggle_state(&id, &fields.vault);
         let trigger = ui::IconButton::new(
@@ -876,6 +976,23 @@ fn connected_row(
                             }),
                     );
                 }
+                if is_custom_remote {
+                    let (rm_this, rm_id, rm_name) =
+                        (this.clone(), plugin_id.clone(), plugin_name.clone());
+                    popup = popup.item(
+                        MenuRow::new(t!("Remove server"))
+                            .icon(Icon::Trash)
+                            .danger(true)
+                            .item(cx)
+                            .on_click(move |_, _, cx| {
+                                let id = rm_id.clone();
+                                let name = rm_name.clone();
+                                rm_this.update(cx, |bench, cx| {
+                                    remove_remote_server(bench, &id, &name, cx)
+                                });
+                            }),
+                    );
+                }
                 popup
             },
         )
@@ -923,9 +1040,8 @@ fn available_row(
         Some(problem) if plugin.signed_in == Some(false) => {
             Some(rows::about_line(problem.clone().into(), t.danger))
         }
-        _ => meta(&id)
-            .map(|m| m.summary)
-            .map(|summary| rows::about_line(summary.into(), t.text_tertiary)),
+        _ => plugin_summary(plugin)
+            .map(|summary| rows::about_line(summary.to_owned().into(), t.text_tertiary)),
     };
 
     let busy = matches!(stand(bench, &id), Some(Stand::Busy));
@@ -1202,8 +1318,366 @@ fn connector_settings(
             .map(|database| database_row(database, this, cx))
             .collect(),
         GITHUB => github_settings(fields, this, cx),
-        _ => Vec::new(),
+        _ => plugin
+            .remote_mcp
+            .as_ref()
+            .map(|info| remote_mcp_settings(plugin, info, this, cx))
+            .unwrap_or_default(),
     }
+}
+
+fn remote_mcp_settings(
+    plugin: &Listed,
+    info: &RemoteConnectorInfo,
+    this: &Entity<Workbench>,
+    cx: &App,
+) -> Vec<AnyElement> {
+    let t = Tokens::get(cx);
+    let mut rows_out: Vec<AnyElement> = Vec::new();
+    let id = plugin.id.clone();
+    let name = plugin.name.clone();
+
+    let refresh_btn = {
+        let (this, id, name) = (this.clone(), id.clone(), name.clone());
+        ui::Button::new(
+            SharedString::from(format!("remote-mcp-refresh-{id}")),
+            t!("Refresh tools"),
+            ui::Variant::Outline,
+        )
+        .icon(Icon::Refresh)
+        .on_click(move |_, _, cx| {
+            let (id, name) = (id.clone(), name.clone());
+            this.update(cx, |bench, cx| refresh_remote_tools(bench, &id, &name, cx))
+        })
+    };
+    let tool_summary = match info.tool_count {
+        0 => format!("{} · no cached tools yet", info.url),
+        1 => format!("{} · 1 cached tool", info.url),
+        n => format!("{} · {n} cached tools", info.url),
+    };
+    rows_out.push(inline_row(
+        t!("Remote MCP endpoint"),
+        Some(tool_summary.into()),
+        refresh_btn,
+        cx,
+    ));
+
+    let trust_pills = [
+        (RemoteTrustLevel::ReadOnly, "read_only", t!("Read-Only")),
+        (
+            RemoteTrustLevel::ConfirmWrites,
+            "confirm_writes",
+            t!("Confirm Writes"),
+        ),
+        (RemoteTrustLevel::Trusted, "trusted", t!("Trusted")),
+    ]
+    .into_iter()
+    .map(|(level, key, label)| {
+        let active = info.trust == level;
+        let (this, id, name) = (this.clone(), id.clone(), name.clone());
+        div()
+            .id(SharedString::from(format!("remote-mcp-trust-{id}-{key}")))
+            .h(px(24.))
+            .px(SPACE_2)
+            .flex()
+            .items_center()
+            .rounded(theme::radius_1())
+            .cursor_pointer()
+            .text_size(theme::ui_text(TEXT_XS))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(if active {
+                t.text_primary
+            } else {
+                t.text_secondary
+            })
+            .when(active, |pill| pill.bg(t.surface_chosen))
+            .when(!active, |pill| {
+                pill.hover(|s| s.bg(t.surface_hover).text_color(t.text_primary))
+            })
+            .clicks(move |_, _, cx| {
+                let (id, name) = (id.clone(), name.clone());
+                this.update(cx, |bench, cx| {
+                    set_remote_trust(bench, &id, &name, level, cx)
+                })
+            })
+            .child(label)
+    });
+    let trust_about = match info.trust {
+        RemoteTrustLevel::ReadOnly => t!("Blocks non-read-only calls from agents."),
+        RemoteTrustLevel::ConfirmWrites => {
+            t!("Reads run directly on curated presets; writes and destructive tools ask you first.")
+        }
+        RemoteTrustLevel::Trusted => {
+            t!("Reads and writes run without asking; destructive tools still ask you first.")
+        }
+    };
+    rows_out.push(inline_row(
+        t!("Agent trust level"),
+        Some(trust_about.into()),
+        div()
+            .flex()
+            .items_center()
+            .gap(SPACE_1)
+            .p(px(2.))
+            .rounded(theme::radius_2())
+            .border(crate::theme::border())
+            .border_color(t.border)
+            .bg(t.surface_raised)
+            .children(trust_pills),
+        cx,
+    ));
+
+    if info.drift_count > 0 {
+        let (this, id, name) = (this.clone(), id.clone(), name.clone());
+        let list = info.drifted_tools.join(", ");
+        let approve_btn = ui::Button::new(
+            SharedString::from(format!("remote-mcp-approve-drift-{id}")),
+            t!("Approve changes"),
+            ui::Variant::Primary,
+        )
+        .on_click(move |_, _, cx| {
+            let (id, name) = (id.clone(), name.clone());
+            this.update(cx, |bench, cx| approve_remote_drift(bench, &id, &name, cx))
+        });
+        rows_out.push(inline_row(
+            t!("Tool definitions changed"),
+            Some(
+                t!(
+                    "Pinned schema hash drifted for: {tools}. Calls stay gated until approved.",
+                    tools = list
+                )
+                .into(),
+            ),
+            approve_btn,
+            cx,
+        ));
+    }
+
+    rows_out
+}
+
+fn toggle_add_remote(bench: &mut Workbench, window: &mut Window, cx: &mut Context<Workbench>) {
+    let currently_open = change_fields(bench, cx, |fields, _| fields.adding_remote.is_some());
+    if currently_open == Some(true) {
+        change_fields(bench, cx, |fields, _| fields.adding_remote = None);
+        return;
+    }
+    let name = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Name (e.g. Acme MCP)")));
+    let url =
+        cx.new(|cx| InputState::new(window, cx).placeholder(t!("https://mcp.example.com/mcp")));
+    let client_id =
+        cx.new(|cx| InputState::new(window, cx).placeholder(t!("Optional OAuth Client ID")));
+    let typing = [
+        super::follow_typing(bench, &name, cx),
+        super::follow_typing(bench, &url, cx),
+        super::follow_typing(bench, &client_id, cx),
+    ];
+    name.update(cx, |input, cx| input.focus(window, cx));
+    change_fields(bench, cx, |fields, _| {
+        fields.adding_remote = Some(AddRemoteForm {
+            name,
+            url,
+            client_id,
+            _typing: typing,
+            busy: false,
+            error: None,
+        });
+    });
+}
+
+fn add_remote_panel(form: &AddRemoteForm, this: &Entity<Workbench>, cx: &App) -> AnyElement {
+    let t = Tokens::get(cx);
+    let submit = {
+        let this = this.clone();
+        ui::Button::new(
+            "connector-submit-remote-mcp",
+            if form.busy {
+                t!("Adding…")
+            } else {
+                t!("Add & Connect")
+            },
+            ui::Variant::Primary,
+        )
+        .disabled(form.busy)
+        .on_click(move |_, window, cx| {
+            this.update(cx, |bench, cx| submit_add_remote(bench, window, cx))
+        })
+    };
+    div()
+        .p(SPACE_3)
+        .rounded(theme::radius_2())
+        .border(crate::theme::border())
+        .border_color(t.border)
+        .bg(t.surface_raised)
+        .flex()
+        .flex_col()
+        .gap(SPACE_2)
+        .child(heading(
+            t!("Add custom Remote MCP server").into(),
+            Some(
+                t!(
+                    "Streamable HTTP endpoint (HTTPS, or http://127.0.0.1 for local dev). Tools stay gated by default."
+                )
+                .into(),
+            ),
+            t,
+        ))
+        .child(
+            div()
+                .flex()
+                .gap(SPACE_2)
+                .child(div().flex_1().min_w_0().child(ui::Field::new(&form.name)))
+                .child(div().flex_1().min_w_0().child(ui::Field::new(&form.url))),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(SPACE_2)
+                .child(div().flex_1().min_w_0().child(ui::Field::new(&form.client_id)))
+                .child(submit),
+        )
+        .children(form.error.clone().map(|err| rows::about_line(err, t.danger)))
+        .into_any_element()
+}
+
+fn submit_add_remote(bench: &mut Workbench, window: &mut Window, cx: &mut Context<Workbench>) {
+    let Some((name, url, client_id)) = change_fields(bench, cx, |fields, cx| {
+        let form = fields.adding_remote.as_mut()?;
+        let name = form.name.read(cx).value().trim().to_owned();
+        let url = form.url.read(cx).value().trim().to_owned();
+        let client_id = form.client_id.read(cx).value().trim().to_owned();
+        form.busy = true;
+        form.error = None;
+        Some((name, url, client_id))
+    })
+    .flatten() else {
+        return;
+    };
+    let params = json!({
+        "name": name,
+        "url": url,
+        "clientId": (!client_id.is_empty()).then_some(client_id),
+    });
+    let added = ask::<Value>(bench, REMOTE_MCP_MGMT, "addServer", params);
+    cx.spawn_in(window, async move |bench, cx| {
+        let outcome = added.await;
+        let _ = bench.update_in(cx, |bench, window, cx| match outcome {
+            Ok(value) => {
+                let id = value.get("id").and_then(Value::as_str).map(str::to_owned);
+                change_fields(bench, cx, |fields, _| {
+                    fields.adding_remote = None;
+                    fields.category = Category::All;
+                });
+                bench.notify(
+                    toast::success(t!("Added {name} · connect to enable tools", name = name)),
+                    cx,
+                );
+                if let Some(id) = id {
+                    crate::connector_sign_in::open(bench, &id, window, cx);
+                }
+            }
+            Err(error) => {
+                change_fields(bench, cx, |fields, _| {
+                    if let Some(form) = &mut fields.adding_remote {
+                        form.busy = false;
+                        form.error = Some(error);
+                    }
+                });
+            }
+        });
+    })
+    .detach();
+}
+
+fn set_remote_trust(
+    bench: &mut Workbench,
+    id: &str,
+    name: &str,
+    trust: RemoteTrustLevel,
+    cx: &mut Context<Workbench>,
+) {
+    let saved = ask::<Value>(bench, id, "setTrust", json!({ "trust": trust }));
+    let name = name.to_owned();
+    cx.spawn(async move |bench, cx| {
+        let outcome = saved.await;
+        let _ = bench.update(cx, |bench, cx| match outcome {
+            Ok(_) => bench.notify(
+                toast::success(t!("Updated {name} trust level", name = name)),
+                cx,
+            ),
+            Err(error) => bench.notify(toast::error(format!("{name}: {error}")), cx),
+        });
+    })
+    .detach();
+}
+
+fn refresh_remote_tools(bench: &mut Workbench, id: &str, name: &str, cx: &mut Context<Workbench>) {
+    let refreshed = ask::<Value>(bench, id, "refreshTools", json!({}));
+    let name = name.to_owned();
+    cx.spawn(async move |bench, cx| {
+        let outcome = refreshed.await;
+        let _ = bench.update(cx, |bench, cx| match outcome {
+            Ok(val) => {
+                let tools = val.get("tools").and_then(Value::as_u64).unwrap_or(0);
+                let drifted = val.get("drifted").and_then(Value::as_u64).unwrap_or(0);
+                let note = if drifted > 0 {
+                    toast::error(t!(
+                        "{name}: {tools} tools refreshed · {drifted} schema changed",
+                        name = name,
+                        tools = tools,
+                        drifted = drifted
+                    ))
+                } else {
+                    toast::success(t!(
+                        "{name}: {tools} tools refreshed",
+                        name = name,
+                        tools = tools
+                    ))
+                };
+                bench.notify(note, cx);
+            }
+            Err(error) => bench.notify(toast::error(format!("{name}: {error}")), cx),
+        });
+    })
+    .detach();
+}
+
+fn approve_remote_drift(bench: &mut Workbench, id: &str, name: &str, cx: &mut Context<Workbench>) {
+    let approved = ask::<Value>(bench, id, "approveDrift", json!({}));
+    let name = name.to_owned();
+    cx.spawn(async move |bench, cx| {
+        let outcome = approved.await;
+        let _ = bench.update(cx, |bench, cx| match outcome {
+            Ok(_) => bench.notify(
+                toast::success(t!("Approved updated {name} tool definitions", name = name)),
+                cx,
+            ),
+            Err(error) => bench.notify(toast::error(format!("{name}: {error}")), cx),
+        });
+    })
+    .detach();
+}
+
+fn remove_remote_server(bench: &mut Workbench, id: &str, name: &str, cx: &mut Context<Workbench>) {
+    let removed = ask::<Value>(bench, REMOTE_MCP_MGMT, "removeServer", json!({ "id": id }));
+    let id_owned = id.to_owned();
+    let name = name.to_owned();
+    cx.spawn(async move |bench, cx| {
+        let outcome = removed.await;
+        let _ = bench.update(cx, |bench, cx| {
+            change_fields(bench, cx, |fields, _| {
+                if fields.configuring.as_deref() == Some(id_owned.as_str()) {
+                    fields.configuring = None;
+                }
+            });
+            match outcome {
+                Ok(_) => bench.notify(toast::success(t!("Removed {name}", name = name)), cx),
+                Err(error) => bench.notify(toast::error(format!("{name}: {error}")), cx),
+            }
+        });
+    })
+    .detach();
 }
 
 fn github_settings(fields: &Fields, this: &Entity<Workbench>, cx: &App) -> Vec<AnyElement> {

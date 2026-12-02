@@ -5,13 +5,14 @@ use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, AnyElement, App, AppContext, ClickEvent, Context, Entity, IntoElement, ParentElement,
-    SharedString, Styled, Subscription, Task, Window,
+    div, img, px, rgb, AnyElement, App, AppContext, ClickEvent, Context, Entity, Hsla, IntoElement,
+    ParentElement, SharedString, Styled, Subscription, Task, Window,
 };
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use sikemux_calls::call;
 use sikemux_calls::plugins::{PluginCall, StreamCall};
+use sikemux_view::plugins::Listed;
 
 use crate::core::Target;
 use crate::icons::Icon;
@@ -69,8 +70,38 @@ pub(crate) fn ask<T: serde::de::DeserializeOwned + 'static>(
 /// The connector's mark, as the rest of the app draws it.
 pub(crate) fn mark(id: &str) -> Icon {
     id.strip_prefix("sikemux.")
+        .or_else(|| id.strip_prefix("mcp."))
         .and_then(Icon::named)
         .unwrap_or(Icon::Plug)
+}
+
+/// Draws a connector's brand mark: a disk-cached Remote MCP icon (with a dark-mode contrast plate
+/// when needed) or the bundled brand icon.
+pub(crate) fn connector_picture(plugin: &Listed, size: f32, tint: Hsla) -> AnyElement {
+    if let Some(remote) = &plugin.remote_mcp {
+        if let Some(path) = remote
+            .icon_path
+            .as_ref()
+            .filter(|p| !p.is_empty() && std::path::Path::new(p).exists())
+        {
+            let graphic = img(crate::icons::dynamic_connector_picture(path.clone(), size))
+                .size(px(size))
+                .flex_none();
+            if remote.icon_needs_plate {
+                return div()
+                    .size(px(size + 4.))
+                    .rounded(px(4.))
+                    .bg(rgb(0xe6e6eb))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(graphic)
+                    .into_any_element();
+            }
+            return graphic.into_any_element();
+        }
+    }
+    ui::picture(mark(&plugin.id), size, tint)
 }
 
 /// Opens the sign-in for the connector `plugin` over the window.
@@ -336,7 +367,7 @@ pub fn dialog(bench: &Workbench, this: &Entity<Workbench>, cx: &mut App) -> Opti
     let browsing = signing.browser.is_some();
     let mut screen = sign_in::Screen::new(
         "connector-sign-in",
-        ui::picture(mark(&plugin.id), 26., t.text_primary),
+        connector_picture(plugin, 26., t.text_primary),
         t!("Sign in to {name}", name = name),
     )
     .lede(form.map_or_else(

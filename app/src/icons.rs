@@ -279,6 +279,28 @@ icons!(
     WindowMaximize => "window-maximize",
     WindowRestore => "window-restore",
     WindowClose => "window-close",
+    Notion => "notion",
+    Sentry => "sentry",
+    Atlassian => "atlassian",
+    Stripe => "stripe",
+    Supabase => "supabase",
+    Posthog => "posthog",
+    Datadog => "datadog",
+    Intercom => "intercom",
+    Neon => "neon",
+    Netlify => "netlify",
+    Railway => "railway",
+    Prisma => "prisma",
+    Workos => "workos",
+    Todoist => "todoist",
+    Huggingface => "huggingface",
+    Context7 => "context7",
+    Figma => "figma",
+    Asana => "asana",
+    Hubspot => "hubspot",
+    Paypal => "paypal",
+    Webflow => "webflow",
+    Canva => "canva",
 );
 
 /// Whether an SVG draws in `currentColor`.
@@ -388,6 +410,38 @@ pub fn sharp_picture(icon: Icon, points: f32) -> ImageSource {
                 window.use_asset::<ImgResourceLoader>(&while_it_renders, cx)
             })
     }))
+}
+
+enum DynamicConnectorIcon {}
+
+impl Asset for DynamicConnectorIcon {
+    type Source = (String, i32);
+    type Output = Result<Arc<RenderImage>, ImageCacheError>;
+
+    fn load(
+        (path, side): Self::Source,
+        cx: &mut App,
+    ) -> impl Future<Output = Self::Output> + Send + 'static {
+        let renderer = cx.svg_renderer();
+        async move {
+            let bytes = std::fs::read(&path).unwrap_or_default();
+            let svg = renderer.parse_svg(&bytes)?;
+            let side = DevicePixels(side);
+            Ok(renderer.render_parsed(&svg, SvgSize::ExactSize(size(side, side)))?)
+        }
+    }
+}
+
+/// Renders a sanitized disk-cached Remote MCP connector icon (SVG or PNG) at crisp HiDPI pixels.
+pub fn dynamic_connector_picture(path: String, points: f32) -> ImageSource {
+    if path.to_ascii_lowercase().ends_with(".svg") {
+        ImageSource::Custom(Arc::new(move |window, cx| {
+            let side = (points * window.scale_factor()).ceil() as i32;
+            window.use_asset::<DynamicConnectorIcon>(&(path.clone(), side), cx)
+        }))
+    } else {
+        ImageSource::Resource(Resource::Path(Arc::from(std::path::Path::new(&path))))
+    }
 }
 
 pub fn agent(provider: &str) -> Icon {
