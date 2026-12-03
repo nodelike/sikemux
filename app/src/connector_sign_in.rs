@@ -100,6 +100,9 @@ pub(crate) fn connector_picture(plugin: &Listed, size: f32, tint: Hsla) -> AnyEl
             }
             return graphic.into_any_element();
         }
+        if remote.url.contains(".svc.cloud.microsoft") {
+            return ui::picture(Icon::Microsoft365, size, tint);
+        }
     }
     ui::picture(mark(&plugin.id), size, tint)
 }

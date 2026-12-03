@@ -67,6 +67,8 @@ struct StoredServer {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     byo_client_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    oauth_broker: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     last_error: Option<String>,
     #[serde(default)]
     tools: Vec<CachedTool>,
@@ -360,7 +362,7 @@ impl RemoteMcpManager {
                     tool.description.clone()
                 };
                 if tool.drifted {
-                    description = format!("[Schema changed — requires approval] {description}");
+                    description = format!("[Schema changed: requires approval] {description}");
                 }
                 let kind = if tool.annotations.read_only_hint == Some(true) {
                     "read"
@@ -551,6 +553,12 @@ impl RemoteMcpManager {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
+        let oauth_broker = params
+            .get("oauthBroker")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase());
         let base_slug = sanitize_slug(name);
         if base_slug.is_empty() {
             return Err(PluginFailure::new(
@@ -584,6 +592,7 @@ impl RemoteMcpManager {
             icon_path: None,
             icon_needs_plate: false,
             byo_client_id,
+            oauth_broker,
             last_error: None,
             tools: Vec::new(),
             pinned_manifest_hash: None,
@@ -630,7 +639,11 @@ impl RemoteMcpManager {
     }
 
     fn ensure_server_record(&self, plugin_id: &str) -> Result<StoredServer, PluginFailure> {
-        if let Some(existing) = self.state.read_locked().servers.get(plugin_id).cloned() {
+        if let Some(mut existing) = self.state.read_locked().servers.get(plugin_id).cloned() {
+            if let Some(preset) = presets::by_id(plugin_id) {
+                existing.url = preset.url.to_owned();
+                existing.oauth_broker = preset.oauth_broker.map(str::to_owned);
+            }
             return Ok(existing);
         }
         if let Some(preset) = presets::by_id(plugin_id) {
@@ -650,6 +663,7 @@ impl RemoteMcpManager {
                 icon_path: None,
                 icon_needs_plate: false,
                 byo_client_id: None,
+                oauth_broker: preset.oauth_broker.map(str::to_owned),
                 last_error: None,
                 tools: Vec::new(),
                 pinned_manifest_hash: None,
@@ -707,50 +721,73 @@ impl RemoteMcpManager {
             .map(str::to_owned);
 
         let http = self.client(plugin_id)?;
-
-        // Probe unauthenticated first: handles open MCP servers (e.g. Context7)
-        // and collects RFC 9728 WWW-Authenticate resource_metadata for OAuth servers.
-        let challenge = match client::initialize(http, &url, None).await {
-            Ok(init) => {
-                let tools = client::list_tools(http, &url, None, init.session_id.as_deref())
-                    .await
-                    .map_err(|err| mcp_failure(plugin_id, err))?;
-                let cached_icon = self.maybe_fetch_icon(http, &server, &init.icons).await;
-                self.commit_connected(
-                    server,
-                    TokenBundle::open_unauthenticated(),
-                    init,
-                    tools,
-                    cached_icon,
-                )?;
-                return Ok(());
-            }
-            Err(McpCallError::AuthRequired { challenge, .. }) => Some(challenge),
-            Err(other) => {
-                return Err(mcp_failure(plugin_id, other));
-            }
-        };
-
-        let discovery = oauth::discover(http, &url, challenge.as_ref())
-            .await
-            .map_err(|msg| PluginFailure::new(plugin_id, FailureCategory::Auth, msg))?;
-
         let byo = server.byo_client_id.as_ref().map(|cid| ByoClient {
             client_id: cid.clone(),
             client_secret: None,
         });
+        let broker_provider = if byo.is_some() {
+            None
+        } else {
+            preset
+                .and_then(|p| p.oauth_broker)
+                .map(str::to_owned)
+                .or_else(|| server.oauth_broker.clone())
+                .or_else(|| presets::inferred_broker_for_url(&url).map(str::to_owned))
+        };
 
-        let (bundle, landed) = oauth::run_browser_oauth(
-            http,
-            &server.name,
-            &discovery,
-            byo.as_ref(),
-            request_offline,
-            extra_scopes.as_deref(),
-            &sink,
-        )
-        .await
-        .map_err(|msg| PluginFailure::new(plugin_id, FailureCategory::Auth, msg))?;
+        let (bundle, landed) = if let Some(provider) = broker_provider.as_deref() {
+            let preset_scopes = preset.map_or(&[][..], |p| p.default_scopes);
+            oauth::run_brokered_oauth(
+                http,
+                &server.name,
+                provider,
+                &url,
+                preset_scopes,
+                extra_scopes.as_deref(),
+                &sink,
+            )
+            .await
+            .map_err(|msg| PluginFailure::new(plugin_id, FailureCategory::Auth, msg))?
+        } else {
+            // Probe unauthenticated first: handles open MCP servers (e.g. Context7)
+            // and collects RFC 9728 WWW-Authenticate resource_metadata for OAuth servers.
+            let challenge = match client::initialize(http, &url, None).await {
+                Ok(init) => {
+                    let tools = client::list_tools(http, &url, None, init.session_id.as_deref())
+                        .await
+                        .map_err(|err| mcp_failure(plugin_id, err))?;
+                    let cached_icon = self.maybe_fetch_icon(http, &server, &init.icons).await;
+                    self.commit_connected(
+                        server,
+                        TokenBundle::open_unauthenticated(),
+                        init,
+                        tools,
+                        cached_icon,
+                    )?;
+                    return Ok(());
+                }
+                Err(McpCallError::AuthRequired { challenge, .. }) => Some(challenge),
+                Err(other) => {
+                    return Err(mcp_failure(plugin_id, other));
+                }
+            };
+
+            let discovery = oauth::discover(http, &url, challenge.as_ref())
+                .await
+                .map_err(|msg| PluginFailure::new(plugin_id, FailureCategory::Auth, msg))?;
+
+            oauth::run_browser_oauth(
+                http,
+                &server.name,
+                &discovery,
+                byo.as_ref(),
+                request_offline,
+                extra_scopes.as_deref(),
+                &sink,
+            )
+            .await
+            .map_err(|msg| PluginFailure::new(plugin_id, FailureCategory::Auth, msg))?
+        };
 
         // Atomic probe-with-rollback: verify initialize + tools/list before saving credentials.
         let probe = async {
