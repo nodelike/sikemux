@@ -364,6 +364,8 @@ pub(super) async fn run(
                 Some(given) => Some(confine_output_path(project, given)?),
                 None => None,
             };
+            let full_resolution =
+                params.get("fullResolution").and_then(Value::as_bool) == Some(true);
             let (format, mime_type) = match save_to.as_deref() {
                 Some(dest) if is_jpeg_path(dest) => ("jpeg", "image/jpeg"),
                 Some(_) => ("png", "image/png"),
@@ -372,7 +374,7 @@ pub(super) async fn run(
             let shot = manager
                 .request(
                     "screenshot",
-                    json!({ "udid": device.udid, "format": format, "pointSize": true }),
+                    json!({ "udid": device.udid, "format": format, "pointSize": !full_resolution }),
                 )
                 .await?;
             let encoded = shot
@@ -1501,6 +1503,12 @@ pub(super) fn confine_output_path(project: &str, path: &str) -> Result<PathBuf, 
         if let Ok(temp_root) = sikemux_process::files::real_path(std::env::temp_dir()) {
             if !roots.contains(&temp_root) {
                 roots.push(temp_root);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        if let Ok(tmp_root) = sikemux_process::files::real_path("/tmp") {
+            if !roots.contains(&tmp_root) {
+                roots.push(tmp_root);
             }
         }
         (expanded, roots)

@@ -679,9 +679,10 @@ Calls run one at a time, about 50 seconds each.
 - A `sim swipe` starting within 10 points of an edge is a system gesture (home,
   back, Notification Center); start inside the content to scroll.
 - `sim touch2_path` points name both fingers (`x1`, `y1`, `x2`, `y2`).
-- `sim screenshot` accepts an optional `path` inside the project or temp folder
-  to save the image directly (PNG by default, JPEG for `.jpg`/`.jpeg`) as well
-  as showing it.
+- `sim screenshot` captures at 1x points/dp by default; pass `fullResolution: true`
+  for native pixels and an optional `path` inside the project or temp folder
+  (including `/tmp` on macOS) to save the image directly (PNG by default, JPEG
+  for `.jpg`/`.jpeg`) as well as showing it.
 
 To try an iOS app: build it as a process with `xcodebuild -sdk iphonesimulator`
 and a `-derivedDataPath` inside the project, `sim install` the `.app`, and `sim

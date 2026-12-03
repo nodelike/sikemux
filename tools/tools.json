@@ -1010,12 +1010,15 @@
       "method": "sim.screenshot",
       "answer": "screenshot",
       "offered": "simulator",
-      "description": "Capture the attached simulator's screen at its size in points, optionally saving to path.",
+      "description": "Capture the attached simulator's screen at 1x points (or native pixels with fullResolution), optionally saving to path.",
       "properties": {
         "path": {
           "type": "string",
           "minLength": 1,
           "maxLength": 4096
+        },
+        "fullResolution": {
+          "type": "boolean"
         }
       },
       "required": []
