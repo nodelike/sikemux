@@ -1,8 +1,8 @@
 //! Drawing a chat's rows: a message and its parts, the work folded under a turn, letters and
 //! fired triggers, and subagents. Runs of messages between agents are in `team`.
 
-use gpui_kit::Pixels;
 use gpui_kit::TestSupportExt as _;
+use gpui_kit::{ClickEvent, ElementId, Pixels};
 
 use super::*;
 use crate::ui::Clicks;
@@ -1277,39 +1277,44 @@ fn kept_rule(notice: &AgentNotice, looks: &Drawn) -> AnyElement {
     } else {
         Icon::Book
     };
-    let flip_bench = looks.bench.clone();
-    let flip_rule = rule.clone();
-    let undo_bench = looks.bench.clone();
+    let quote = (!rule.sensitive)
+        .then(|| notice_quote(&rule.words, looks))
+        .flatten();
+    let mut actions = Vec::new();
+    if can_flip {
+        let flip_bench = looks.bench.clone();
+        let flip_rule = rule.clone();
+        actions.push(notice_action(
+            SharedString::from(format!("kept-rule-scope-{}", rule.id)),
+            flip_label,
+            looks,
+            move |_, _, cx| {
+                let rule = flip_rule.clone();
+                let _ = flip_bench.update(cx, |bench, cx| {
+                    crate::playbook::flip_rule_scope(bench, &rule, cx)
+                });
+            },
+        ));
+    }
+    if !rule.undone {
+        let undo_bench = looks.bench.clone();
+        let undo_rule = rule.clone();
+        actions.push(notice_action(
+            SharedString::from(format!("kept-rule-{}", rule.id)),
+            t!("Undo"),
+            looks,
+            move |_, _, cx| {
+                let rule = undo_rule.clone();
+                let _ =
+                    undo_bench.update(cx, |bench, cx| crate::playbook::undo_rule(bench, &rule, cx));
+            },
+        ));
+    }
     notice_box(looks)
         .child(ui::icon(icon, 12.).text_color(looks.quiet))
-        .child(div().flex_none().child(head))
-        .when(can_flip, |line| {
-            line.child("·").child(
-                div()
-                    .id(SharedString::from(format!("kept-rule-scope-{}", rule.id)))
-                    .text_color(looks.ink)
-                    .child(flip_label)
-                    .clicks(move |_, _, cx| {
-                        let rule = flip_rule.clone();
-                        let _ = flip_bench.update(cx, |bench, cx| {
-                            crate::playbook::flip_rule_scope(bench, &rule, cx)
-                        });
-                    }),
-            )
-        })
-        .when(!rule.undone, |line| {
-            line.child("·").child(
-                div()
-                    .id(SharedString::from(format!("kept-rule-{}", rule.id)))
-                    .text_color(looks.ink)
-                    .child(t!("Undo"))
-                    .clicks(move |_, _, cx| {
-                        let rule = rule.clone();
-                        let _ = undo_bench
-                            .update(cx, |bench, cx| crate::playbook::undo_rule(bench, &rule, cx));
-                    }),
-            )
-        })
+        .child(notice_head(head))
+        .children(quote)
+        .children(notice_actions(actions))
         .into_any_element()
 }
 
@@ -1319,46 +1324,43 @@ fn decided(notice: &AgentNotice, looks: &Drawn) -> AnyElement {
     let Some(decided) = notice.decided.clone() else {
         return div().into_any_element();
     };
-    let quoted = t!("“{text}”", text = decided.text.clone());
     let (bench, agent) = (looks.bench.clone(), looks.agent.clone());
     let id = format!(
         "decided-{}-{}",
         decided.goal.unwrap_or_default(),
         decided.decision
     );
+    let quote = notice_quote(&decided.text, looks);
+    let why = decided
+        .why
+        .as_deref()
+        .map(sikemux_base::text::one_line)
+        .filter(|why| !why.is_empty());
+    let actions = vec![notice_action(
+        SharedString::from(id),
+        t!("Overrule"),
+        looks,
+        move |_, _, cx| {
+            let decided = decided.clone();
+            let _ = bench.update(cx, |bench, cx| {
+                let target = bench.chat_target(&agent);
+                let decision = (decided.project, decided.goal, decided.decision);
+                crate::playbook::overrule(bench, &target, decision, cx)
+            });
+        },
+    )];
     notice_box(looks)
         .child(ui::icon(Icon::Check, 12.).text_color(looks.quiet))
-        .child(div().flex_none().child(t!("Decided")))
-        .child(
-            div()
-                .min_w_0()
-                .truncate()
-                .text_color(looks.ink)
-                .child(format!("· {quoted}")),
-        )
-        .children(decided.why.clone().map(|why| {
+        .child(notice_head(t!("Decided")))
+        .children(quote)
+        .children(why.map(|why| {
             div()
                 .min_w_0()
                 .flex_shrink(1000.)
                 .truncate()
                 .child(format!("· {why}"))
         }))
-        .child(div().flex_none().child("·"))
-        .child(
-            div()
-                .id(SharedString::from(id))
-                .flex_none()
-                .text_color(looks.ink)
-                .child(t!("Overrule"))
-                .clicks(move |_, _, cx| {
-                    let decided = decided.clone();
-                    let _ = bench.update(cx, |bench, cx| {
-                        let target = bench.chat_target(&agent);
-                        let decision = (decided.project, decided.goal, decided.decision);
-                        crate::playbook::overrule(bench, &target, decision, cx)
-                    });
-                }),
-        )
+        .children(notice_actions(actions))
         .into_any_element()
 }
 
@@ -1399,8 +1401,6 @@ fn overruled(notice: &AgentNotice, looks: &Drawn) -> AnyElement {
         ),
         (false, false, _) => (t!("Overruled"), None),
     };
-    let quoted =
-        (!overruled.text.is_empty()).then(|| t!("“{text}”", text = overruled.text.clone()));
     let offers_undo = !overruled.undone && !overruled.stopped_auto;
     let (bench, agent) = (looks.bench.clone(), looks.agent.clone());
     let id = format!(
@@ -1408,33 +1408,35 @@ fn overruled(notice: &AgentNotice, looks: &Drawn) -> AnyElement {
         overruled.goal.unwrap_or_default(),
         overruled.decision
     );
+    let quote = notice_quote(&overruled.text, looks);
+    let actions = if offers_undo {
+        vec![notice_action(
+            SharedString::from(id),
+            t!("Undo"),
+            looks,
+            move |_, _, cx| {
+                let overruled = overruled.clone();
+                let _ = bench.update(cx, |bench, cx| {
+                    let target = bench.chat_target(&agent);
+                    crate::playbook::undo_overrule(bench, &target, overruled, cx)
+                });
+            },
+        )]
+    } else {
+        Vec::new()
+    };
     notice_box(looks)
         .child(ui::icon(Icon::Reply, 12.).text_color(looks.quiet))
-        .child(div().flex_none().child(head))
-        .children(quoted.map(|quoted| {
+        .child(notice_head(head))
+        .children(quote)
+        .children(tail.map(|tail| {
             div()
                 .min_w_0()
+                .flex_shrink(1000.)
                 .truncate()
-                .text_color(looks.ink)
-                .child(format!("· {quoted}"))
+                .child(format!("· {tail}"))
         }))
-        .children(tail.map(|tail| div().flex_none().child(format!("· {tail}"))))
-        .when(offers_undo, |line| {
-            line.child("·").child(
-                div()
-                    .id(SharedString::from(id))
-                    .flex_none()
-                    .text_color(looks.ink)
-                    .child(t!("Undo"))
-                    .clicks(move |_, _, cx| {
-                        let overruled = overruled.clone();
-                        let _ = bench.update(cx, |bench, cx| {
-                            let target = bench.chat_target(&agent);
-                            crate::playbook::undo_overrule(bench, &target, overruled, cx)
-                        });
-                    }),
-            )
-        })
+        .children(notice_actions(actions))
         .into_any_element()
 }
 
@@ -1448,42 +1450,39 @@ fn closed_card(notice: &AgentNotice, looks: &Drawn) -> AnyElement {
         true => t!("Closed by itself, then reopened"),
         false => t!("Closed by itself"),
     };
-    let quoted = t!(
-        "“{text}”",
-        text = format!("#{} {}", closed.card, closed.title)
-    );
     let passed = t!(
         "the check passed on {commit}",
         commit = closed.commit.chars().take(7).collect::<String>()
     );
     let (bench, agent) = (looks.bench.clone(), looks.agent.clone());
+    let quote = notice_quote(&format!("#{} {}", closed.card, closed.title), looks);
+    let actions = if !closed.reopened {
+        vec![notice_action(
+            SharedString::from(format!("closed-card-{}", closed.card)),
+            t!("Undo"),
+            looks,
+            move |_, _, cx| {
+                let closed = closed.clone();
+                let _ = bench.update(cx, |bench, cx| {
+                    let target = bench.chat_target(&agent);
+                    crate::playbook::reopen_card(bench, &target, closed, cx)
+                });
+            },
+        )]
+    } else {
+        Vec::new()
+    };
     notice_box(looks)
         .child(ui::icon(Icon::Check, 12.).text_color(looks.quiet))
-        .child(div().flex_none().child(head))
+        .child(notice_head(head))
+        .children(quote)
         .child(
             div()
-                .min_w_0()
-                .truncate()
-                .text_color(looks.ink)
-                .child(format!("· {quoted}")),
+                .flex_none()
+                .whitespace_nowrap()
+                .child(format!("· {passed}")),
         )
-        .child(div().flex_none().child(format!("· {passed}")))
-        .when(!closed.reopened, |line| {
-            line.child("·").child(
-                div()
-                    .id(SharedString::from(format!("closed-card-{}", closed.card)))
-                    .flex_none()
-                    .text_color(looks.ink)
-                    .child(t!("Undo"))
-                    .clicks(move |_, _, cx| {
-                        let closed = closed.clone();
-                        let _ = bench.update(cx, |bench, cx| {
-                            let target = bench.chat_target(&agent);
-                            crate::playbook::reopen_card(bench, &target, closed, cx)
-                        });
-                    }),
-            )
-        })
+        .children(notice_actions(actions))
         .into_any_element()
 }
 
@@ -1520,35 +1519,35 @@ fn rule_change(notice: &AgentNotice, looks: &Drawn) -> AnyElement {
             Some(t!("by @{name}", name = line.by.clone())),
         ),
     };
-    let quoted = t!("“{text}”", text = line.text);
     let (bench, agent) = (looks.bench.clone(), looks.agent.clone());
+    let quote = notice_quote(&line.text, looks);
+    let actions = if !line.restored {
+        vec![notice_action(
+            SharedString::from(format!("rule-change-{}", line.rule)),
+            t!("Undo"),
+            looks,
+            move |_, _, cx| {
+                let line = line.clone();
+                let _ = bench.update(cx, |bench, cx| {
+                    let target = bench.chat_target(&agent);
+                    crate::playbook::restore_rule(bench, &target, &line, cx)
+                });
+            },
+        )]
+    } else {
+        Vec::new()
+    };
     notice_box(looks)
         .child(ui::icon(Icon::Check, 12.).text_color(looks.quiet))
-        .child(div().flex_none().child(head))
-        .child(
+        .child(notice_head(head))
+        .children(quote)
+        .children(tail.map(|tail| {
             div()
-                .min_w_0()
-                .truncate()
-                .text_color(looks.ink)
-                .child(format!("· {quoted}")),
-        )
-        .children(tail.map(|tail| div().flex_none().child(format!("· {tail}"))))
-        .when(!line.restored, |row| {
-            row.child("·").child(
-                div()
-                    .id(SharedString::from(format!("rule-change-{}", line.rule)))
-                    .flex_none()
-                    .text_color(looks.ink)
-                    .child(t!("Undo"))
-                    .clicks(move |_, _, cx| {
-                        let line = line.clone();
-                        let _ = bench.update(cx, |bench, cx| {
-                            let target = bench.chat_target(&agent);
-                            crate::playbook::restore_rule(bench, &target, &line, cx)
-                        });
-                    }),
-            )
-        })
+                .flex_none()
+                .whitespace_nowrap()
+                .child(format!("· {tail}"))
+        }))
+        .children(notice_actions(actions))
         .into_any_element()
 }
 
@@ -1628,6 +1627,7 @@ fn week_count(week: &ChiefWeek, looks: &Drawn) -> AnyElement {
 
 pub(super) fn notice_box(looks: &Drawn) -> Div {
     div()
+        .w_full()
         .min_h(px(26.))
         .flex()
         .items_center()
@@ -1635,6 +1635,61 @@ pub(super) fn notice_box(looks: &Drawn) -> Div {
         .min_w_0()
         .text_size(crate::theme::ui_text(TEXT_XS_H))
         .text_color(looks.quiet)
+}
+
+fn notice_head(label: impl Into<SharedString>) -> Div {
+    div().flex_none().whitespace_nowrap().child(label.into())
+}
+
+fn notice_quote(text: &str, looks: &Drawn) -> Option<Div> {
+    let text = sikemux_base::text::one_line(text);
+    if text.is_empty() {
+        return None;
+    }
+    let quoted = t!("“{text}”", text = text);
+    Some(
+        div()
+            .min_w_0()
+            .truncate()
+            .text_color(looks.ink)
+            .child(format!("· {quoted}")),
+    )
+}
+
+fn notice_action(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    looks: &Drawn,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    div()
+        .id(id)
+        .flex_none()
+        .whitespace_nowrap()
+        .text_color(looks.ink)
+        .child(label.into())
+        .clicks(on_click)
+        .into_any_element()
+}
+
+fn notice_actions(actions: Vec<AnyElement>) -> Option<Div> {
+    if actions.is_empty() {
+        return None;
+    }
+    let mut group = div()
+        .ml_auto()
+        .pl(SPACE_2)
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(SPACE_2);
+    for (ix, action) in actions.into_iter().enumerate() {
+        if ix > 0 {
+            group = group.child(div().flex_none().child("·"));
+        }
+        group = group.child(action);
+    }
+    Some(group)
 }
 
 /// What the notice is about, giving way before its state does.

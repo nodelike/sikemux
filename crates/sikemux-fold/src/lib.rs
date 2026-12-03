@@ -3273,6 +3273,11 @@ impl Fold {
                 rule.org = updated.org.clone();
                 rule.waiting = updated.waiting;
                 rule.sensitive = updated.sensitive;
+                if updated.sensitive {
+                    rule.words.clear();
+                } else if !updated.words.is_empty() {
+                    rule.words = updated.words.clone();
+                }
                 notice.title = title.to_owned();
             }
         }

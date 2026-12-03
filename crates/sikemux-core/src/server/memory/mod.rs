@@ -2167,7 +2167,7 @@ pub(super) fn say_kept(
         words: if sensitive {
             String::new()
         } else {
-            words.to_owned()
+            crate::text::one_line(words)
         },
         undone: false,
         org,
