@@ -1321,26 +1321,34 @@ impl Workbench {
                 label,
                 upload,
             } => {
-                let who = self.agent_name(&agent);
                 let host = if domain.is_empty() {
                     t!("this page").to_owned()
                 } else {
                     domain.clone()
                 };
-                let msg = if upload {
-                    t!(
+                let msg = match (upload, self.agent_handle(&agent)) {
+                    (true, Some(who)) => t!(
                         "Blind-uploaded {label} to {host} · hidden from @{who}",
                         label = label,
                         host = host,
                         who = who
-                    )
-                } else {
-                    t!(
+                    ),
+                    (true, None) => t!(
+                        "Blind-uploaded {label} to {host} · hidden from the agent",
+                        label = label,
+                        host = host
+                    ),
+                    (false, Some(who)) => t!(
                         "Blind-filled {label} on {host} · hidden from @{who}",
                         label = label,
                         host = host,
                         who = who
-                    )
+                    ),
+                    (false, None) => t!(
+                        "Blind-filled {label} on {host} · hidden from the agent",
+                        label = label,
+                        host = host
+                    ),
                 };
                 self.notify(toast::success(msg), cx);
                 let now = Instant::now();
@@ -3254,7 +3262,7 @@ impl Workbench {
         tab_id: &str,
         cx: &mut Context<Self>,
     ) {
-        let who = self.agent_name(owner_agent_id).to_owned();
+        let who = self.agent_handle(owner_agent_id);
         let matched_call_id = call_id.map(str::to_owned).or_else(|| {
             self.this_view().and_then(|view| {
                 view.calls
@@ -3277,12 +3285,17 @@ impl Workbench {
         self.parts.redraw_stage(cx);
         if let Some(id) = matched_call_id {
             self.answer_call_done(&id, cx);
-            self.notify(
-                toast::success(t!("Handed back to @{who} · carrying on", who = who)),
-                cx,
-            );
+            let msg = match who {
+                Some(who) => t!("Handed back to @{who} · carrying on", who = who),
+                None => t!("Handed back · carrying on").to_owned(),
+            };
+            self.notify(toast::success(msg), cx);
         } else {
-            self.notify(toast::info(t!("Returned to @{who}", who = who)), cx);
+            let msg = match who {
+                Some(who) => t!("Returned to @{who}", who = who),
+                None => t!("Returned to the agent").to_owned(),
+            };
+            self.notify(toast::info(msg), cx);
         }
     }
 
@@ -3293,16 +3306,17 @@ impl Workbench {
         tab_id: &str,
         cx: &mut Context<Self>,
     ) {
-        let who = self.agent_name(owner_agent_id).to_owned();
+        let who = self.agent_handle(owner_agent_id);
         if let Some(engine) = self.desks.read(cx).engine.clone() {
             engine.unproject_tab(tab_id);
         }
         self.read_strips(cx);
         self.parts.redraw_stage(cx);
-        self.notify(
-            toast::info(t!("Returned to @{who} unfinished", who = who)),
-            cx,
-        );
+        let msg = match who {
+            Some(who) => t!("Returned to @{who} unfinished", who = who),
+            None => t!("Returned unfinished").to_owned(),
+        };
+        self.notify(toast::info(msg), cx);
     }
 
     /// Pulls a borrowed tab back to its owning child desk.
@@ -3761,15 +3775,16 @@ fn head(
         } else {
             page.url.clone()
         };
-        let borrowed_target = borrowed_to
-            .get(&page.id)
-            .map(|target| bench.agent_name(target));
-        let label = match &borrowed_target {
-            Some(target) => t!(
-                "{title} · with @{target}",
-                title = base_label,
-                target = target
-            ),
+        let borrowed_target = borrowed_to.get(&page.id);
+        let label = match borrowed_target {
+            Some(target) => match bench.agent_handle(target) {
+                Some(name) => t!(
+                    "{title} · with @{target}",
+                    title = base_label,
+                    target = name
+                ),
+                None => t!("{title} · borrowed", title = base_label),
+            },
             None => base_label,
         };
         let shown = lit && !any_projected_active && page.active && front_item.is_none();
@@ -3911,7 +3926,7 @@ fn head(
         let mark = desk_agent_mark(bench, owner, 13., cx);
         let (switch_agent, switch_tab) = (agent.to_owned(), page.id.clone());
         let (close_owner, close_tab) = (owner.clone(), page.id.clone());
-        let who = bench.agent_name(owner);
+        let tooltip_text = handover_tooltip(bench.agent_handle(owner).as_deref());
         let tab = pill(
             SharedString::from(format!("desk-projected-{}", page.id)),
             mark,
@@ -3926,7 +3941,7 @@ fn head(
             }),
             cx,
         )
-        .tooltip(ui::tooltip(t!("Handed over by @{who}", who = who)))
+        .tooltip(ui::tooltip(tooltip_text))
         .clicks(cx.listener(move |bench, _, _, cx| {
             bench.desks.update(cx, |desks, cx| {
                 desks.cancel_opening_artifact(&switch_agent, cx);
@@ -4525,6 +4540,20 @@ fn desk_agent_mark(bench: &Workbench, agent_id: &str, size: f32, cx: &App) -> An
     }
 }
 
+fn handover_actor(handle: Option<&str>) -> String {
+    match handle {
+        Some(name) => format!("@{name}"),
+        None => t!("an agent").to_owned(),
+    }
+}
+
+fn handover_tooltip(handle: Option<&str>) -> String {
+    match handle {
+        Some(who) => t!("Handed over by @{who}", who = who),
+        None => t!("Handed over by an agent").to_owned(),
+    }
+}
+
 /// Option A · Quiet Inline Ribbon: slim 36px handover bar directly above a projected child tab.
 fn takeover_ribbon(
     bench: &Workbench,
@@ -4534,7 +4563,7 @@ fn takeover_ribbon(
     let t = Tokens::get(cx).clone();
     let owner = projected.owner_agent_id.clone();
     let tab_id = projected.tab.id.clone();
-    let who = bench.agent_name(&owner);
+    let who = handover_actor(bench.agent_handle(&owner).as_deref());
     let profile = bench.non_default_profile_name(projected.tab.profile_id.as_deref());
     let (ret_owner, ret_tab) = (owner.clone(), tab_id.clone());
     let (done_owner, done_tab) = (owner.clone(), tab_id.clone());
@@ -4571,7 +4600,7 @@ fn takeover_ribbon(
                         .flex_none()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(t.text_primary)
-                        .child(format!("@{who}")),
+                        .child(who),
                 )
                 .when_some(profile, |row, name| {
                     row.child(div().flex_none().text_color(t.text_disabled).child("·"))
@@ -4628,15 +4657,21 @@ fn borrowed_placeholder(
     cx: &mut Context<Workbench>,
 ) -> AnyElement {
     let t = Tokens::get(cx).clone();
-    let target_name = bench.agent_name(target_desk);
+    let target_name = bench.agent_handle(target_desk);
     let profile = bench.non_default_profile_name(tab.profile_id.as_deref());
-    let detail = match profile {
-        Some(profile) => t!(
+    let heading = match &target_name {
+        Some(target) => t!("Handed to @{target}", target = target),
+        None => t!("Handed to another desk").to_owned(),
+    };
+    let detail = match (&target_name, profile) {
+        (Some(target), Some(profile)) => t!(
             "Live on @{target}'s desk · {profile}",
-            target = target_name,
+            target = target,
             profile = profile
         ),
-        None => t!("Live on @{target}'s desk", target = target_name),
+        (Some(target), None) => t!("Live on @{target}'s desk", target = target),
+        (None, Some(profile)) => t!("Live on another desk · {profile}", profile = profile),
+        (None, None) => t!("Live on another desk").to_owned(),
     };
     let tab_id = tab.id.clone();
     div()
@@ -4658,7 +4693,7 @@ fn borrowed_placeholder(
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(t.text_primary)
                 .child(desk_agent_mark(bench, target_desk, 14., cx))
-                .child(t!("Handed to @{target}", target = target_name)),
+                .child(heading),
         )
         .child(
             div()
@@ -5516,14 +5551,17 @@ fn tab_menu(
                     .item(close)
             }
             DeskTab::Projected { owner, id, url } => {
-                let who = bench
+                let return_label = match bench
                     .upgrade()
-                    .map(|workbench| workbench.read(cx).agent_name(owner).to_owned())
-                    .unwrap_or_else(|| owner.clone());
+                    .and_then(|workbench| workbench.read(cx).agent_handle(owner))
+                {
+                    Some(who) => t!("Return to @{who}", who = who),
+                    None => t!("Return to the agent").to_owned(),
+                };
                 let (bench_ret, owner_ret, tab_ret) = (bench.clone(), owner.clone(), id.clone());
                 popup
                     .item(
-                        PopupMenuItem::new(t!("Return to @{who}", who = who))
+                        PopupMenuItem::new(return_label)
                             .icon(Icon::HandOff)
                             .on_click(move |_, _, cx| {
                                 let _ = bench_ret.update(cx, |bench, cx| {
@@ -5932,5 +5970,13 @@ mod tests {
         let active = sim_active_agents(&inbox);
         assert!(active.contains("agent-triggered"));
         assert!(!active.contains("agent-idle"));
+    }
+
+    #[test]
+    fn handover_banner_and_tooltip_format_handle_and_never_leak_raw_agent_ids() {
+        assert_eq!(handover_actor(Some("Gabi")), "@Gabi");
+        assert_eq!(handover_tooltip(Some("Gabi")), "Handed over by @Gabi");
+        assert_eq!(handover_actor(None), "an agent");
+        assert_eq!(handover_tooltip(None), "Handed over by an agent");
     }
 }

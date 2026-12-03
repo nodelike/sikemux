@@ -136,6 +136,15 @@ impl Workbench {
         })
     }
 
+    /// The core-assigned handle of agent `id` without `@` (e.g. `"Chief"` or `"Wren"`), across
+    /// every view this window holds. Never returns the raw `agent_id`.
+    pub fn agent_handle(&self, id: &str) -> Option<String> {
+        let mut places = std::iter::once(self.place())
+            .chain(std::iter::once(Place::This))
+            .chain((self.feeds.hosts()).map(|(host, _)| Place::Account(host.clone())));
+        places.find_map(|place| agent_handle_in_view(self.view_at(&place)?, id))
+    }
+
     /// Agent `id`'s mark as the rail draws it, else the mark of its CLI `cli`.
     pub fn agent_mark(&self, id: &str, cli: &str, size: f32, cx: &App) -> AnyElement {
         match self.agent_by_id(id) {
@@ -337,6 +346,85 @@ pub(crate) fn rows_of(view: &DeviceView) -> impl Iterator<Item = &AgentShown> {
     view.inbox.agents.iter().chain(&view.inbox.kept)
 }
 
+fn clean_handle(raw: &str, id: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_start_matches('@').trim();
+    (!trimmed.is_empty() && trimmed != id).then(|| trimmed.to_owned())
+}
+
+fn shown_handle(row: &AgentShown) -> Option<String> {
+    if row.chief {
+        return Some(CHIEF.trim_start_matches('@').to_owned());
+    }
+    row.name
+        .as_deref()
+        .and_then(|name| clean_handle(name, &row.agent_id))
+}
+
+pub(crate) fn agent_handle_in_view(view: &DeviceView, id: &str) -> Option<String> {
+    if id.is_empty() {
+        return None;
+    }
+    if let Some(handle) = rows_of(view)
+        .find(|row| row.agent_id == id)
+        .and_then(shown_handle)
+    {
+        return Some(handle);
+    }
+    if let Some(handle) = view
+        .inbox
+        .remote_agents
+        .iter()
+        .find(|worker| worker.shown.agent_id == id)
+        .and_then(|worker| shown_handle(&worker.shown))
+    {
+        return Some(handle);
+    }
+    if let Some(handle) = view
+        .workspace
+        .agents
+        .iter()
+        .find(|agent| agent.id == id)
+        .and_then(|agent| agent.name.as_deref())
+        .and_then(|name| clean_handle(name, id))
+    {
+        return Some(handle);
+    }
+    if let Some(handle) = view
+        .chats
+        .iter()
+        .find(|chat| chat.agent_id == id)
+        .and_then(|chat| chat.name.as_deref())
+        .and_then(|name| clean_handle(name, id))
+    {
+        return Some(handle);
+    }
+    if let Some(handle) = view
+        .sessions
+        .iter()
+        .find(|session| session.agent_id.as_deref() == Some(id))
+        .and_then(|session| session.agent_name.as_deref())
+        .and_then(|name| clean_handle(name, id))
+    {
+        return Some(handle);
+    }
+    for call in &view.calls {
+        for asker in std::iter::once(&call.asker)
+            .chain(call.about.iter())
+            .chain(call.joined.iter())
+        {
+            if asker.agent_id == id {
+                if asker.chief {
+                    return Some(CHIEF.trim_start_matches('@').to_owned());
+                }
+                if let Some(handle) = clean_handle(&asker.name, id) {
+                    return Some(handle);
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Each host's ranked rows as one list: a lead keeps its workers after it, and the lists are
 /// taken by whose next team stands highest in urgency and recency.
 fn merged(lists: Vec<Vec<AgentRow>>) -> Vec<AgentRow> {
@@ -536,6 +624,184 @@ mod tests {
         assert_eq!(
             asked_place(&nexus, false, [(Place::This, false)]),
             Place::This
+        );
+    }
+
+    fn empty_view() -> DeviceView {
+        DeviceView {
+            workspace: Default::default(),
+            sessions: Vec::new(),
+            chats: Vec::new(),
+            attentions: Vec::new(),
+            recent: Vec::new(),
+            inbox: Default::default(),
+            calls: Vec::new(),
+            now: Vec::new(),
+            pins: Vec::new(),
+            layout: Default::default(),
+            account: None,
+            face_style: Default::default(),
+            load: None,
+            alerts: Vec::new(),
+            updates: None,
+            chief_targets: Vec::new(),
+            host_kind: Default::default(),
+        }
+    }
+
+    fn shown_agent(id: &str, name: Option<&str>, chief: bool) -> AgentShown {
+        AgentShown {
+            agent_id: id.into(),
+            chief,
+            name: name.map(str::to_owned),
+            cli: "claude".into(),
+            title: "Task".into(),
+            titled: true,
+            session: None,
+            status: AgentStatus::Idle,
+            group: AgentGroup::Idle,
+            label: "Ready".into(),
+            turn: None,
+            unread: false,
+            subagents: 0,
+            tasks: 0,
+            busy: false,
+            failed: false,
+            background: false,
+            active_at: None,
+            started_at: None,
+            next_trigger: None,
+            triggers: 0,
+            line: None,
+            called_at: None,
+            face: None,
+            lead: None,
+            project: None,
+            project_name: None,
+            reconnecting: None,
+            snoozed_until: None,
+            settled_at: None,
+            tags: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn agent_handle_resolves_open_kept_chief_and_call_agents_without_leaking_ids() {
+        let mut view = empty_view();
+        let child_id = "agent-cc728afc74c64ff38f379fc8fac5bb48";
+        let chief_id = "agent-chief-1";
+        let kept_id = "agent-kept-2";
+        let closed_call_id = "agent-closed-3";
+        let leaked_call_id = "agent-leaked-4";
+
+        view.inbox.agents = vec![
+            shown_agent(child_id, Some("Gabi"), false),
+            shown_agent(chief_id, None, true),
+        ];
+        view.inbox.kept = vec![shown_agent(kept_id, Some("Wren"), false)];
+        view.calls = vec![
+            sikemux_view::calls::PersonCall {
+                id: "call-1".into(),
+                project: "proj".into(),
+                kind: sikemux_view::calls::CallKind::Do,
+                title: None,
+                asker: sikemux_view::calls::CallAsker {
+                    agent_id: closed_call_id.into(),
+                    name: "Halfdan".into(),
+                    cli: "claude".into(),
+                    chief: false,
+                },
+                joined: Vec::new(),
+                about: None,
+                from_person: None,
+                page: None,
+                more_pages: Vec::new(),
+                shown_in: Vec::new(),
+                link: None,
+                tab: None,
+                question: "Sign in".into(),
+                headline: "Sign in".into(),
+                context: None,
+                assumption: None,
+                options: Vec::new(),
+                pick: None,
+                against: None,
+                evidence: Vec::new(),
+                opened: Vec::new(),
+                action: None,
+                brief: None,
+                place: None,
+                can_hand_back: false,
+                multi: false,
+                secret: false,
+                raised_at: 0,
+                state: sikemux_view::calls::CallState::Open,
+                snoozed_until: None,
+                answer: None,
+                outcome: None,
+            },
+            sikemux_view::calls::PersonCall {
+                id: "call-2".into(),
+                project: "proj".into(),
+                kind: sikemux_view::calls::CallKind::Do,
+                title: None,
+                asker: sikemux_view::calls::CallAsker {
+                    agent_id: leaked_call_id.into(),
+                    name: leaked_call_id.into(),
+                    cli: "claude".into(),
+                    chief: false,
+                },
+                joined: Vec::new(),
+                about: None,
+                from_person: None,
+                page: None,
+                more_pages: Vec::new(),
+                shown_in: Vec::new(),
+                link: None,
+                tab: None,
+                question: "Sign in".into(),
+                headline: "Sign in".into(),
+                context: None,
+                assumption: None,
+                options: Vec::new(),
+                pick: None,
+                against: None,
+                evidence: Vec::new(),
+                opened: Vec::new(),
+                action: None,
+                brief: None,
+                place: None,
+                can_hand_back: false,
+                multi: false,
+                secret: false,
+                raised_at: 0,
+                state: sikemux_view::calls::CallState::Open,
+                snoozed_until: None,
+                answer: None,
+                outcome: None,
+            },
+        ];
+
+        assert_eq!(
+            agent_handle_in_view(&view, child_id).as_deref(),
+            Some("Gabi")
+        );
+        assert_eq!(
+            agent_handle_in_view(&view, chief_id).as_deref(),
+            Some("Chief")
+        );
+        assert_eq!(
+            agent_handle_in_view(&view, kept_id).as_deref(),
+            Some("Wren")
+        );
+        assert_eq!(
+            agent_handle_in_view(&view, closed_call_id).as_deref(),
+            Some("Halfdan")
+        );
+        assert_eq!(agent_handle_in_view(&view, leaked_call_id), None);
+        assert_eq!(
+            agent_handle_in_view(&view, "agent-unknown-999999999999"),
+            None
         );
     }
 }
