@@ -1125,11 +1125,13 @@ impl Fold {
 /// Where a turn starts: a prompt, or a message the agent began a turn with
 /// by itself.
 fn starts_turn(rows: &[Row], at: usize) -> bool {
-    let Some(message) = rows.get(at).map(|row| &row.msg) else {
+    let Some(row) = rows.get(at) else {
         return false;
     };
     let before = at.checked_sub(1).and_then(|before| rows.get(before));
-    message.role == ChatRole::User
-        || message.opens_turn.is_some()
+    (row.msg.role == ChatRole::User
+        && before
+            .is_none_or(|before| before.msg.role != ChatRole::User || before.index != row.index))
+        || row.msg.opens_turn.is_some()
             && before.is_none_or(|before| before.msg.role != ChatRole::User)
 }

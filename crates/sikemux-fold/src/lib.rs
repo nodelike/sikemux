@@ -396,6 +396,67 @@ impl Transcript {
         self.touch(at);
         at
     }
+
+    fn split_mixed_letters(&mut self, position: usize) -> bool {
+        let Some(row) = self.rows.get_mut(position) else {
+            return false;
+        };
+        if !has_mixed_letters(&row.msg.letters) {
+            return false;
+        }
+        let mut runs = split_letter_runs(std::mem::take(&mut row.msg.letters)).into_iter();
+        let Some(first) = runs.next() else {
+            return false;
+        };
+        let row_index = row.index;
+        let sent_at = row.msg.sent_at;
+        let ask = row.msg.ask;
+        let attachments = std::mem::take(&mut row.msg.attachments);
+        row.local = true;
+        row.raw.clear();
+        row.sides.clear();
+        row.msg.parts.clear();
+        row.msg.spans.clear();
+        row.msg.context.clear();
+        if first
+            .first()
+            .is_some_and(|letter| letter.kind == LetterKind::Answer)
+        {
+            row.msg.attachments = attachments.clone();
+        }
+        row.msg.letters = first;
+        row.fresh = true;
+        let first_id = row.msg.id.clone();
+        self.by_message.retain(|_, id| id != &first_id);
+        self.touch(position);
+
+        for (offset, run) in runs.enumerate() {
+            let insert_at = position + 1 + offset;
+            let id = if insert_at == self.rows.len() {
+                self.next_id(row_index)
+            } else {
+                format!("{first_id}.{}", offset + 1)
+            };
+            let mut next = Row::new(id, ChatRole::User, row_index);
+            next.local = true;
+            next.msg.sent_at = sent_at;
+            next.msg.ask = ask;
+            if run
+                .first()
+                .is_some_and(|letter| letter.kind == LetterKind::Answer)
+            {
+                next.msg.attachments = attachments.clone();
+            }
+            next.msg.letters = run;
+            if insert_at == self.rows.len() {
+                self.push(next);
+            } else {
+                self.rows.insert(insert_at, next);
+                self.touch(insert_at);
+            }
+        }
+        true
+    }
 }
 
 /// Where a tool call's part is, and while it runs, everything said of it.
@@ -1074,6 +1135,7 @@ impl Fold {
                 continue;
             };
             let sent = row.msg.role == ChatRole::User
+                && row.msg.letters.is_empty()
                 && (row.raw.iter())
                     .any(|part| matches!(part, ChatPart::Text { text, .. } if text.contains('/')));
             if !sent {
@@ -1379,6 +1441,7 @@ impl Fold {
         }
         read_sent(&mut row, &self.head.commands);
         let at = self.main.push(row);
+        self.main.split_mixed_letters(at);
         self.note_main_change(&None, at);
         self.suppress_user_echo = true;
         self.head.running = true;
@@ -1702,23 +1765,45 @@ impl Fold {
         if timed {
             return;
         }
-        let Some(last) = self.main.rows.last_mut() else {
+        let Some(last) = self.main.rows.last() else {
             return;
         };
         match last.msg.role {
-            ChatRole::User if last.msg.sent_at.is_some() => return,
+            ChatRole::User if last.msg.sent_at.is_some() => {}
             ChatRole::User => {
-                last.msg.sent_at = Some(at);
-                last.set("sentAt");
+                let index = last.index;
+                let mut first = self.main.rows.len() - 1;
+                while let Some(prev) = first.checked_sub(1) {
+                    let same = self.main.rows.get(prev).is_some_and(|row| {
+                        row.msg.role == ChatRole::User
+                            && row.index == index
+                            && row.msg.sent_at.is_none()
+                    });
+                    if same {
+                        first = prev;
+                    } else {
+                        break;
+                    }
+                }
+                for position in first..self.main.rows.len() {
+                    if let Some(row) = self.main.rows.get_mut(position) {
+                        row.msg.sent_at = Some(at);
+                        row.set("sentAt");
+                    }
+                    self.main.touch(position);
+                }
+                self.note_main_change(&None, first);
             }
             ChatRole::Assistant => {
-                last.msg.ended_at = Some(at);
-                last.set("endedAt");
+                let position = self.main.rows.len() - 1;
+                if let Some(last) = self.main.rows.get_mut(position) {
+                    last.msg.ended_at = Some(at);
+                    last.set("endedAt");
+                }
+                self.main.touch(position);
+                self.note_main_change(&None, position);
             }
         }
-        let position = self.main.rows.len() - 1;
-        self.main.touch(position);
-        self.note_main_change(&None, position);
     }
 
     /// Applies the updates a session streams regardless of whose session it
@@ -1864,6 +1949,7 @@ impl Fold {
             }
             read_sent(row, &commands);
             transcript.touch(position);
+            transcript.split_mixed_letters(position);
             self.note_main_change(within, position);
             return;
         }
@@ -3667,6 +3753,28 @@ fn sent_row(text: &str, paths: &[String]) -> Row {
 
 fn answer_in(row: &Row) -> Option<&AgentLetter> {
     (row.msg.letters.iter()).find(|letter| letter.kind == LetterKind::Answer)
+}
+
+fn has_mixed_letters(letters: &[AgentLetter]) -> bool {
+    let Some(first) = letters.first() else {
+        return false;
+    };
+    letters.iter().any(|letter| letter.kind != first.kind)
+}
+
+fn split_letter_runs(letters: Vec<AgentLetter>) -> Vec<Vec<AgentLetter>> {
+    let mut runs: Vec<Vec<AgentLetter>> = Vec::new();
+    for letter in letters {
+        if let Some(last) = runs
+            .last_mut()
+            .filter(|run| run.first().is_some_and(|first| first.kind == letter.kind))
+        {
+            last.push(letter);
+        } else {
+            runs.push(vec![letter]);
+        }
+    }
+    runs
 }
 
 /// What a person sent with a message is shown by name: their own text stays

@@ -4363,3 +4363,197 @@ fn agent_tools_resolve_pills_across_aliases_gateway_calls_and_settled_outputs() 
     assert_eq!(by_id("send-out").row.target, "@Toyohiro");
     assert_eq!(by_id("send-out").row.agents, vec!["agent-toyohiro"]);
 }
+
+#[test]
+fn mixed_trigger_and_agent_message_turn_splits_and_folds_the_message() {
+    let trigger = "<agent-message from=\"Trigger\" agent-id=\"trigger\">\nNightly check\n\nCheck CI status.\n</agent-message>";
+    let sikemux = format!(
+        "<agent-message from=\"Sikemux\" agent-id=\"sikemux\" cli=\"sikemux\" note=\"Sent by Sikemux itself about agents you started, not by the person or another agent.\">\n{CALM_HEADING}\n- @Kei: Landed fix on main.\n</agent-message>"
+    );
+
+    let mut chat = Chat::new();
+    chat.at(1_795_487_900_000)
+        .prompt(json!({ "text": format!("{trigger}\n\n{sikemux}") }))
+        .turn_started()
+        .update(chunk("-", "a1"))
+        .turn_completed(Some("end_turn"));
+    chat.flush();
+
+    let rows = chat.rows();
+    assert_eq!(rows.len(), 3);
+
+    assert_eq!(rows[0].letters.len(), 1);
+    assert_eq!(rows[0].letters[0].kind, LetterKind::Trigger);
+    assert!(rows[0].letters[0].trigger.is_some());
+    assert!(rows[0].team.is_none());
+    assert_eq!(rows[0].sent_at, Some(1_795_487_900_000));
+
+    assert_eq!(rows[1].letters.len(), 1);
+    assert_eq!(rows[1].letters[0].kind, LetterKind::Message);
+    assert_eq!(rows[1].letters[0].name, "Sikemux");
+    assert_eq!(rows[1].sent_at, Some(1_795_487_900_000));
+    assert_eq!(rows[1].from_event, rows[0].from_event);
+
+    let team_id = rows[1]
+        .team
+        .as_ref()
+        .expect("bundled @Sikemux message opens a team fold")
+        .id
+        .clone();
+    assert_eq!(
+        rows[2].team.as_ref().map(|team| team.id.as_str()),
+        Some(team_id.as_str())
+    );
+    let line = rows[2]
+        .team
+        .as_ref()
+        .and_then(|team| team.line.as_ref())
+        .expect("silent reply carries TeamLine");
+    assert_eq!(line.messages, 1);
+    assert_eq!(
+        line.latest.as_ref().map(|latest| latest.name.as_str()),
+        Some("Sikemux")
+    );
+
+    chat.at(1_795_487_905_000)
+        .prompt(json!({ "text": sikemux }))
+        .turn_started()
+        .update(chunk("All set.", "a2"))
+        .turn_completed(Some("end_turn"))
+        .update(json!({
+            "sessionUpdate": "available_commands_update",
+            "availableCommands": [{ "name": "review", "description": "Review changes" }]
+        }));
+    chat.flush();
+
+    let rows = chat.rows();
+    assert_eq!(rows.len(), 5);
+    assert_eq!(rows[0].letters[0].kind, LetterKind::Trigger);
+    assert!(rows[0].team.is_none());
+    assert_eq!(
+        rows[3].team.as_ref().map(|team| team.id.as_str()),
+        Some(team_id.as_str())
+    );
+    assert_eq!(
+        rows[3]
+            .team
+            .as_ref()
+            .and_then(|team| team.line.as_ref())
+            .map(|line| line.messages),
+        Some(2)
+    );
+    assert!(rows[4].team.is_none());
+}
+
+#[test]
+fn replayed_mixed_trigger_and_message_chunk_splits_and_stamps_both_rows() {
+    let trigger = "<agent-message from=\"Trigger\" agent-id=\"trigger\">\nWebhook\n\nInspect payload.\n</agent-message>";
+    let sikemux = format!(
+        "<agent-message from=\"Sikemux\" agent-id=\"sikemux\" cli=\"sikemux\">\n{CALM_HEADING}\n- @Sho: Done.\n</agent-message>"
+    );
+
+    let mut chat = Chat::new();
+    chat.update(json!({
+        "sessionUpdate": "user_message_chunk",
+        "messageId": "replayed-1",
+        "_meta": { "sikemux": { "at": 1_795_487_910_000u64 } },
+        "content": { "type": "text", "text": format!("{trigger}\n\n{sikemux}") }
+    }));
+    chat.flush();
+
+    let rows = chat.rows();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].letters.len(), 1);
+    assert_eq!(rows[0].letters[0].kind, LetterKind::Trigger);
+    assert!(rows[0].team.is_none());
+    assert_eq!(rows[0].sent_at, Some(1_795_487_910_000));
+
+    assert_eq!(rows[1].letters.len(), 1);
+    assert_eq!(rows[1].letters[0].kind, LetterKind::Message);
+    assert_eq!(rows[1].sent_at, Some(1_795_487_910_000));
+    assert_eq!(rows[1].from_event, rows[0].from_event);
+    let line = rows[1]
+        .team
+        .as_ref()
+        .and_then(|team| team.line.as_ref())
+        .expect("replayed @Sikemux message folds");
+    assert_eq!(line.messages, 1);
+}
+
+#[test]
+fn mixed_answer_or_message_turns_keep_answers_and_triggers_visible() {
+    let answer = "<question-answer asker=\"@Chief\" asker-id=\"agent-chief\" question=\"Ship it?\">\nYes, go ahead.\n</question-answer>";
+    let msg = "<agent-message from=\"Sikemux\" agent-id=\"sikemux\" cli=\"sikemux\">\n- @Kei: Done.\n</agent-message>";
+    let trigger = "<agent-message from=\"Trigger\" agent-id=\"trigger\">\nCron\n\nCheck deploy.\n</agent-message>";
+
+    let mut chat = Chat::new();
+    chat.prompt(json!({
+        "text": format!("{answer}\n\n{msg}"),
+        "paths": ["/tmp/proof.png"]
+    }))
+    .turn_started()
+    .update(chunk("Shipping now.", "a1"))
+    .turn_completed(Some("end_turn"))
+    .prompt(json!({ "text": format!("{msg}\n\n{trigger}") }))
+    .turn_started()
+    .update(chunk("Checked.", "a2"))
+    .turn_completed(Some("end_turn"));
+    chat.flush();
+
+    let rows = chat.rows();
+    assert_eq!(rows.len(), 6);
+
+    assert_eq!(rows[0].letters.len(), 1);
+    assert_eq!(rows[0].letters[0].kind, LetterKind::Answer);
+    assert_eq!(rows[0].letters[0].text, "Yes, go ahead.");
+    assert_eq!(rows[0].letters[0].attachments, vec!["/tmp/proof.png"]);
+    assert!(rows[0].team.is_none());
+
+    assert_eq!(rows[1].letters.len(), 1);
+    assert_eq!(rows[1].letters[0].kind, LetterKind::Message);
+    assert!(rows[1].attachments.is_empty());
+    assert!(rows[1].team.is_some());
+
+    assert_eq!(rows[3].letters.len(), 1);
+    assert_eq!(rows[3].letters[0].kind, LetterKind::Message);
+    assert!(rows[3].team.is_some());
+
+    assert_eq!(rows[4].letters.len(), 1);
+    assert_eq!(rows[4].letters[0].kind, LetterKind::Trigger);
+    assert!(rows[4].team.is_none());
+}
+
+#[test]
+fn pure_trigger_pure_message_and_plain_user_turns_keep_single_row_behavior() {
+    let trigger = "<agent-message from=\"Trigger\" agent-id=\"trigger\">\nMorning\n\nCheck board.\n</agent-message>";
+    let msg = "<agent-message from=\"Otter\" agent-id=\"agent-otter\" cli=\"claude\">\nReady for review.\n</agent-message>";
+
+    let mut chat = Chat::new();
+    chat.prompt(json!({ "text": trigger }))
+        .turn_started()
+        .update(chunk("Checked board.", "a1"))
+        .turn_completed(Some("end_turn"))
+        .prompt(json!({ "text": msg }))
+        .turn_started()
+        .update(chunk("Reviewing.", "a2"))
+        .turn_completed(Some("end_turn"))
+        .prompt(json!({ "text": "Thanks!" }))
+        .turn_started()
+        .update(chunk("Anytime.", "a3"))
+        .turn_completed(Some("end_turn"));
+    chat.flush();
+
+    let rows = chat.rows();
+    assert_eq!(rows.len(), 6);
+
+    assert_eq!(rows[0].letters.len(), 1);
+    assert_eq!(rows[0].letters[0].kind, LetterKind::Trigger);
+    assert!(rows[0].team.is_none());
+
+    assert_eq!(rows[2].letters.len(), 1);
+    assert_eq!(rows[2].letters[0].kind, LetterKind::Message);
+    assert!(rows[2].team.is_some());
+
+    assert!(rows[4].letters.is_empty());
+    assert!(rows[4].team.is_none());
+}
