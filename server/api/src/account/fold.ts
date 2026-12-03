@@ -23,6 +23,12 @@ import {
 } from "../http.ts";
 import { perUser } from "../limits.ts";
 import { makeDueCalls } from "../billing/calls.ts";
+import {
+  seatLimit,
+  seatLimitsByOrg,
+  seatsHeld,
+  seatsHeldByOrg,
+} from "../billing/seats.ts";
 import { inviteTokenHash, seatsChanged } from "../orgs/shared.ts";
 import { dropUnshared } from "../orgvault/projects.ts";
 import { refusalOf, type SignUpRefusal } from "./admission.ts";
@@ -38,6 +44,12 @@ const NEW_MINUTES = 30;
 const ROLE_RANK: Record<OrgRole, number> = { user: 0, admin: 1, owner: 2 };
 
 const NO_FOLD = "That link no longer works: it expired or was already used.";
+const NO_SEATS =
+  "This account holds no org seats to move, so nothing was brought over.";
+const NO_FREE_SEAT =
+  "The org has no free seat: its Team plan lapsed or its seats were cut.";
+
+const normalizeEmail = (address: string) => address.trim().toLowerCase();
 
 const secretHash = (secret: string) =>
   createHash("sha256").update(secret).digest();
@@ -225,10 +237,16 @@ async function fold(
         "This address is verified on a third account, so nothing was brought over.",
       );
 
-    const seats = await moveSeats(trx, side);
+    const { seats, blockedInvite } = await moveSeats(
+      trx,
+      side,
+      locked.why === "seat" && email ? normalizeEmail(email) : null,
+    );
     if (locked.why === "seat" && seats.length === 0)
       throw conflict(
-        "The seat on that account was removed since you started, so nothing was brought over.",
+        blockedInvite
+          ? NO_FREE_SEAT
+          : "The seat on that account was removed since you started, so nothing was brought over.",
       );
     const orgId = locked.org_id ?? (await seatOrg(trx, seats, domain));
     await trx
@@ -312,16 +330,113 @@ async function seatOrg(
   return first?.org_id ?? null;
 }
 
-async function moveSeats(trx: Transaction<Tables>, { from, into }: Side) {
-  const orgs = await trx
+async function openEmailInvites(db: Kysely<Tables>, email: string) {
+  return db
+    .selectFrom("org_invites")
+    .innerJoin("orgs", "orgs.id", "org_invites.org_id")
+    .select(["orgs.id", "orgs.name"])
+    .where("org_invites.email", "=", email)
+    .where("org_invites.accepted_at", "is", null)
+    .where("org_invites.revoked_at", "is", null)
+    .where("org_invites.expires_at", ">", sql<Date>`now()`)
+    .execute();
+}
+
+async function previewSeatNames(
+  db: Kysely<Tables>,
+  side: Side,
+  inviteEmail: string | null,
+): Promise<{ names: string[]; blockedInvite: boolean }> {
+  const memberSeats = await db
+    .selectFrom("org_users")
+    .innerJoin("orgs", "orgs.id", "org_users.org_id")
+    .select(["orgs.id", "orgs.name"])
+    .where("org_users.user_id", "=", side.from)
+    .execute();
+  const orgNames = new Map(memberSeats.map((row) => [row.id, row.name]));
+  let blockedInvite = false;
+
+  if (inviteEmail) {
+    const invites = await openEmailInvites(db, inviteEmail);
+    const extraCounts = new Map<string, number>();
+    const extraNames = new Map<string, string>();
+    for (const invite of invites) {
+      if (orgNames.has(invite.id)) continue;
+      extraCounts.set(invite.id, (extraCounts.get(invite.id) ?? 0) + 1);
+      extraNames.set(invite.id, invite.name);
+    }
+    const extraIds = [...extraCounts.keys()];
+    if (extraIds.length > 0) {
+      const intoMembers = await db
+        .selectFrom("org_users")
+        .select("org_id")
+        .where("user_id", "=", side.into)
+        .where("org_id", "in", extraIds)
+        .execute();
+      const intoSet = new Set(intoMembers.map((row) => row.org_id));
+      const needSeatIds = extraIds.filter((id) => !intoSet.has(id));
+      const [heldMap, limitMap] = needSeatIds.length
+        ? await Promise.all([
+            seatsHeldByOrg(db, needSeatIds),
+            seatLimitsByOrg(db, needSeatIds),
+          ])
+        : [new Map<string, number>(), new Map<string, number>()];
+      for (const [id, name] of extraNames) {
+        const claimable =
+          intoSet.has(id) ||
+          (heldMap.get(id) ?? 0) - (extraCounts.get(id) ?? 0) <
+            (limitMap.get(id) ?? 0);
+        if (claimable) orgNames.set(id, name);
+        else blockedInvite = true;
+      }
+    }
+  }
+
+  return {
+    names: [...orgNames.values()].sort((a, b) => a.localeCompare(b)),
+    blockedInvite,
+  };
+}
+
+function highestRole(roles: OrgRole[]): OrgRole {
+  return roles.reduce((best, role) =>
+    ROLE_RANK[role] > ROLE_RANK[best] ? role : best,
+  );
+}
+
+async function moveSeats(
+  trx: Transaction<Tables>,
+  { from, into }: Side,
+  inviteEmail: string | null,
+) {
+  const memberOrgs = await trx
     .selectFrom("org_users")
     .select("org_id")
     .distinct()
     .where("user_id", "=", from)
-    .orderBy("org_id")
     .execute();
+  const inviteOrgs = inviteEmail
+    ? await trx
+        .selectFrom("org_invites")
+        .select("org_id")
+        .distinct()
+        .where("email", "=", inviteEmail)
+        .where("accepted_at", "is", null)
+        .where("revoked_at", "is", null)
+        .where("expires_at", ">", sql<Date>`now()`)
+        .execute()
+    : [];
+  const orgIds = [
+    ...new Set([
+      ...memberOrgs.map((row) => row.org_id),
+      ...inviteOrgs.map((row) => row.org_id),
+    ]),
+  ].sort();
+
   const seats: { org_id: string; joined_at: Date }[] = [];
-  for (const { org_id } of orgs) {
+  let blockedInvite = false;
+
+  for (const org_id of orgIds) {
     await trx
       .selectFrom("orgs")
       .select("id")
@@ -334,56 +449,143 @@ async function moveSeats(trx: Transaction<Tables>, { from, into }: Side) {
       .where("org_id", "=", org_id)
       .where("user_id", "=", from)
       .executeTakeFirst();
-    if (!seat) continue;
-    seats.push(seat);
+    const invites = inviteEmail
+      ? await trx
+          .selectFrom("org_invites")
+          .select(["id", "role", "invited_by", "created_at"])
+          .where("org_id", "=", org_id)
+          .where("email", "=", inviteEmail)
+          .where("accepted_at", "is", null)
+          .where("revoked_at", "is", null)
+          .where("expires_at", ">", sql<Date>`now()`)
+          .orderBy("created_at")
+          .execute()
+      : [];
+    if (!seat && invites.length === 0) continue;
+
     const kept = await trx
       .selectFrom("org_users")
       .select(["id", "role"])
-      .where("org_id", "=", seat.org_id)
+      .where("org_id", "=", org_id)
       .where("user_id", "=", into)
       .executeTakeFirst();
-    let role = seat.role;
-    if (!kept) {
-      const doubled = await trx
-        .deleteFrom("org_shares")
-        .where("member_id", "=", seat.id)
-        .where("project", "in", (eb) =>
-          eb
-            .selectFrom("org_shares")
-            .select("project")
-            .where("user_id", "=", into),
-        )
-        .executeTakeFirst();
-      if (doubled.numDeletedRows > 0n) await dropUnshared(trx, seat.org_id);
+
+    const acceptInvites = async () => {
+      if (invites.length === 0) return;
       await trx
-        .updateTable("org_users")
-        .set({ user_id: into })
-        .where("id", "=", seat.id)
+        .updateTable("org_invites")
+        .set({ accepted_by: into, accepted_at: sql<Date>`now()` })
+        .where(
+          "id",
+          "in",
+          invites.map((invite) => invite.id),
+        )
         .execute();
-    } else {
-      if (ROLE_RANK[seat.role] > ROLE_RANK[kept.role])
+    };
+
+    if (seat) {
+      const role = highestRole([
+        seat.role,
+        ...(kept ? [kept.role] : []),
+        ...invites.map((invite) => invite.role),
+      ]);
+      if (!kept) {
+        const doubled = await trx
+          .deleteFrom("org_shares")
+          .where("member_id", "=", seat.id)
+          .where("project", "in", (eb) =>
+            eb
+              .selectFrom("org_shares")
+              .select("project")
+              .where("user_id", "=", into),
+          )
+          .executeTakeFirst();
+        if (doubled.numDeletedRows > 0n) await dropUnshared(trx, seat.org_id);
         await trx
           .updateTable("org_users")
-          .set({ role: seat.role })
+          .set({ user_id: into, role })
+          .where("id", "=", seat.id)
+          .execute();
+      } else {
+        if (role !== kept.role)
+          await trx
+            .updateTable("org_users")
+            .set({ role })
+            .where("id", "=", kept.id)
+            .execute();
+        await sql`
+          insert into org_team_members (team_id, member_id)
+          select team_id, ${kept.id} from org_team_members where member_id = ${seat.id}
+          on conflict do nothing`.execute(trx);
+        await trx.deleteFrom("org_users").where("id", "=", seat.id).execute();
+      }
+      await acceptInvites();
+      seats.push(seat);
+      await audit(trx, {
+        userId: into,
+        actor: `user:${into}`,
+        action: "org.seat_moved",
+        subject: org_id,
+        detail: { role, merged: kept !== undefined },
+      });
+      continue;
+    }
+
+    const [firstInvite] = invites;
+    if (!firstInvite) continue;
+    const best = invites.reduce((chosen, invite) =>
+      ROLE_RANK[invite.role] > ROLE_RANK[chosen.role] ? invite : chosen,
+    );
+    const earliest = firstInvite.created_at;
+    if (kept) {
+      await acceptInvites();
+      const role = highestRole([kept.role, best.role]);
+      if (role !== kept.role)
+        await trx
+          .updateTable("org_users")
+          .set({ role })
           .where("id", "=", kept.id)
           .execute();
-      else role = kept.role;
-      await sql`
-        insert into org_team_members (team_id, member_id)
-        select team_id, ${kept.id} from org_team_members where member_id = ${seat.id}
-        on conflict do nothing`.execute(trx);
-      await trx.deleteFrom("org_users").where("id", "=", seat.id).execute();
+      seats.push({ org_id, joined_at: earliest });
+      await audit(trx, {
+        userId: into,
+        actor: `user:${into}`,
+        action: "org.seat_moved",
+        subject: org_id,
+        detail: { role, merged: true },
+      });
+      continue;
     }
+
+    if (
+      (await seatsHeld(trx, org_id)) - invites.length >=
+      (await seatLimit(trx, org_id))
+    ) {
+      blockedInvite = true;
+      continue;
+    }
+    await acceptInvites();
+    await trx
+      .insertInto("org_users")
+      .values({
+        org_id,
+        user_id: into,
+        role: best.role,
+        invited_by: best.invited_by,
+      })
+      .execute();
+    seats.push({ org_id, joined_at: earliest });
     await audit(trx, {
       userId: into,
       actor: `user:${into}`,
       action: "org.seat_moved",
-      subject: seat.org_id,
-      detail: { role, merged: kept !== undefined },
+      subject: org_id,
+      detail: { role: best.role, merged: false },
     });
   }
+
   if (seats.length) await seatsChanged(trx, [from, into]);
-  return seats;
+  return { seats, blockedInvite };
 }
 
 type IntentRow = {
@@ -681,15 +883,14 @@ export function foldRoutes({
           await signUpOf(clerk, side.from),
         );
         const kept = clerk ? await clerk.profile(side.into) : null;
-        const seats = await db
-          .selectFrom("org_users")
-          .innerJoin("orgs", "orgs.id", "org_users.org_id")
-          .select("orgs.name")
-          .where("org_users.user_id", "=", side.from)
-          .orderBy("orgs.name")
-          .execute();
+        const { names: seatNames, blockedInvite } = await previewSeatNames(
+          db,
+          side,
+          intent.why === "seat" ? normalizeEmail(address) : null,
+        );
+        if (intent.why === "seat" && seatNames.length === 0)
+          throw conflict(blockedInvite ? NO_FREE_SEAT : NO_SEATS);
         const named = await orgName(db, intent.org_id);
-        const seatNames = seats.map((seat) => seat.name);
         const body: FoldPreview = {
           why: intent.why,
           address,

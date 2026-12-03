@@ -374,7 +374,7 @@ export function FoldWaiting() {
 
 type Read =
   | { state: "loading" }
-  | { state: "failed"; problem: string; sameAccount: boolean }
+  | { state: "failed"; problem: string; sameAccount: boolean; gone: boolean }
   | { state: "loaded"; preview: FoldPreview }
   | { state: "done"; title: string; words: string };
 
@@ -426,6 +426,7 @@ function ConfirmFold({
           state: "failed",
           problem: problemText(error),
           sameAccount: errorCode(error) === "same_account",
+          gone: status === 404,
         });
       }
     })();
@@ -449,6 +450,7 @@ function ConfirmFold({
         () => say("Couldn't copy the link"),
       );
     };
+    const canSwitch = read.sameAccount || (seatComing && !read.gone);
     return (
       <Gate
         title="Nothing was brought over"
@@ -461,13 +463,15 @@ function ConfirmFold({
         scene="sign"
         tone="failed"
         say={
-          read.sameAccount
+          canSwitch
             ? undefined
-            : "Start again from the account you want to bring over."
+            : seatComing
+              ? "Start again from Sikemux."
+              : "Start again from the account you want to bring over."
         }
       >
         <GateActions>
-          {read.sameAccount ? (
+          {canSwitch ? (
             <>
               {seatComing ? (
                 <Btn onClick={copyLink}>

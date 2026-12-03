@@ -51,21 +51,34 @@ export function previewWords({
   seats: string[];
 }): { title: string; words: string; doneTitle: string; doneWords: string } {
   const seatComing = why === "seat";
+  const plural = seatOrgs.length > 1;
   const kept = keptAccount ?? "your own account";
   const seats =
     seatOrgs.length > 0
-      ? `Its seat${seatOrgs.length > 1 ? "s" : ""} in ${seatOrgs.join(", ")} move${seatOrgs.length > 1 ? "" : "s"} to ${seatComing ? kept : "this account"}.`
+      ? `Its seat${plural ? "s" : ""} in ${seatOrgs.join(", ")} move${plural ? "" : "s"} to ${seatComing ? kept : "this account"}.`
       : "";
   return seatComing
     ? {
-        title: `Move this account's seat to ${kept}?`,
-        words: `This account, made with the address above, holds nothing but its seat. ${seats} Then this account is deleted, and you sign in as ${kept} from here on.`,
-        doneTitle: "Your seat moved",
-        doneWords: `This account is deleted, and its seats are on ${kept} now. Sign in with that account from here on.`,
+        title: `Move this account's ${plural ? "seats" : "seat"} to ${kept}?`,
+        words: [
+          `This account holds nothing but ${plural ? "its seats" : "its seat"}.`,
+          seats,
+          `Then this account is deleted, and you sign in as ${kept} from here on.`,
+        ]
+          .filter(Boolean)
+          .join(" "),
+        doneTitle: `Your ${plural ? "seats" : "seat"} moved`,
+        doneWords: `This account is deleted, and ${plural ? "its seats are" : "its seat is"} on ${kept} now. Sign in with that account from here on.`,
       }
     : {
         title: "Bring this address to this account?",
-        words: `The account you just made with it holds nothing but ${seatOrgs.length ? "a seat" : "its sign-in"}. ${seats} It's deleted, and the address is verified${orgName ? ` for ${orgName}` : ""} on this account. The address never signs you in: keep signing in as you do now.`,
+        words: [
+          `The account you just made with it holds nothing but ${seatOrgs.length ? (plural ? "its seats" : "a seat") : "its sign-in"}.`,
+          seats,
+          `It's deleted, and the address is verified${orgName ? ` for ${orgName}` : ""} on this account. The address never signs you in: keep signing in as you do now.`,
+        ]
+          .filter(Boolean)
+          .join(" "),
         doneTitle: "Brought over",
         doneWords:
           "The address is verified on this account now. The account made with it is deleted, and any seat it held is here.",
