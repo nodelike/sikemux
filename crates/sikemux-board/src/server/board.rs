@@ -78,6 +78,7 @@ mod spend;
 mod task_rows;
 pub mod tickets;
 mod tidy;
+pub mod verifier;
 mod views;
 
 pub use handlers::*;

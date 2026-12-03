@@ -86,6 +86,63 @@ pub struct RoomArtifact {
     pub created_at: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RoomOrigin {
+    #[default]
+    Local,
+    Teammate,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum RoomScope {
+    #[default]
+    Personal,
+    Team {
+        #[serde(rename = "orgId")]
+        org_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "repoHash")]
+        repo_hash: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum CallerEnvelope {
+    LocalPerson,
+    Teammate {
+        #[serde(rename = "personId")]
+        person_id: String,
+        #[serde(rename = "hostId")]
+        host_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "orgId")]
+        org_id: Option<String>,
+    },
+    Agent {
+        #[serde(rename = "agentId")]
+        agent_id: String,
+        #[serde(rename = "hostId")]
+        host_id: String,
+    },
+    OrgAgent {
+        #[serde(rename = "agentId")]
+        agent_id: String,
+        #[serde(rename = "hostId")]
+        host_id: String,
+        #[serde(rename = "orgId")]
+        org_id: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ReceiptTier {
+    #[default]
+    MemberHost,
+    OrgVerified,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VerifiedMetric {
@@ -97,6 +154,12 @@ pub struct VerifiedMetric {
     pub value: f64,
     pub verified: bool,
     pub provenance: RoomProvenance,
+    #[serde(default)]
+    pub tier: ReceiptTier,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cmd: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -111,10 +174,22 @@ pub struct VerifiedMetric {
 pub struct RoomPost {
     pub id: String,
     pub seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub causal_id: Option<String>,
     pub topic: String,
     pub at: u64,
     pub kind: RoomPostKind,
     pub provenance: RoomProvenance,
+    #[serde(default)]
+    pub origin: RoomOrigin,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller: Option<CallerEnvelope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sig: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author_id: Option<String>,
     pub author_name: String,
@@ -178,7 +253,11 @@ pub struct RoomFilter {
 pub struct RoomSummary {
     pub topic: String,
     #[serde(default)]
+    pub scope: RoomScope,
+    #[serde(default)]
     pub paused: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_paused_reason: Option<String>,
     pub post_count: u64,
     pub artifact_count: u64,
     pub latest_seq: u64,
@@ -204,7 +283,11 @@ pub struct RoomFeed {
     pub project: String,
     pub topic: String,
     #[serde(default)]
+    pub scope: RoomScope,
+    #[serde(default)]
     pub paused: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_paused_reason: Option<String>,
     pub latest_seq: u64,
     pub latest_at: u64,
     pub posts: Vec<RoomPost>,

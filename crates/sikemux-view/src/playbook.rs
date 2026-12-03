@@ -16,12 +16,12 @@ pub struct Playbook {
     pub notes: Vec<Entry>,
     pub landing: Landing,
     pub automation: Vec<RunsAlone>,
-    /// Background memory consolidation state and reversible dream log.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dreaming: Option<DreamState>,
     /// Project decisions (standing and overruled), newest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub decisions: Vec<crate::slice::Decision>,
+    /// Signed Kernel Spec ledger digest (`spec:<head>:<prefix>`) covering rules and decisions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec_digest: Option<String>,
 }
 
 /// A rule or knowledge Sikemux keeps, as the Playbook lists it.
@@ -165,79 +165,4 @@ pub enum RunsAlone {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         from_github: bool,
     },
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum DreamStatus {
-    #[default]
-    Idle,
-    Running,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DreamCounts {
-    pub merged: u32,
-    pub retired: u32,
-    pub pinned: u32,
-    pub needs_check: u32,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum DreamChangeKind {
-    Merge,
-    Retire,
-    Pin,
-    Contradiction,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DreamNoteSummary {
-    pub id: u64,
-    pub text: String,
-    pub who: String,
-    pub at: u64,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DreamChangeView {
-    pub id: String,
-    pub kind: DreamChangeKind,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub after: Option<String>,
-    pub before: Vec<DreamNoteSummary>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub short: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub why: Option<String>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub undone: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DreamRunView {
-    pub id: String,
-    pub ran_at: u64,
-    pub how: String,
-    pub checked: u32,
-    pub duration_ms: u64,
-    pub counts: DreamCounts,
-    pub changes: Vec<DreamChangeView>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DreamState {
-    pub status: DreamStatus,
-    #[serde(default)]
-    pub progress: u32,
-    #[serde(default)]
-    pub total: u32,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub runs: Vec<DreamRunView>,
 }

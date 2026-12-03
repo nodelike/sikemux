@@ -149,6 +149,7 @@ pub use sikemux_remote::server::share;
 pub use sikemux_repo::server::desktop_holds;
 pub use sikemux_repo::server::skill_library;
 mod socket;
+pub(crate) mod space;
 pub mod spare;
 mod spawn;
 pub mod ssh;
@@ -582,6 +583,7 @@ impl ServerCore for Core {
                     peer: peer::Peer::new(data_dir),
                     agent_vault: agent_vault::AgentVault::new(data_dir),
                     rooms: rooms::Rooms::new(data_dir),
+                    space: space::SharedSpace::new(data_dir),
                 }) as sikemux_kernel::Parts,
             ]
         });

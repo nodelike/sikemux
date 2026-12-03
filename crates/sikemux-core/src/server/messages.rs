@@ -460,14 +460,15 @@ pub(crate) async fn send(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
 /// correct it, so a message that changes course does not leave the old answer on record.
 fn decided_for(core: &Core, target: &Listed, author: &str) -> Option<String> {
     let since = epoch_ms().saturating_sub(24 * 60 * 60_000);
-    let decided: Vec<String> = super::board::goal::standing_since(core, &target.project, since, 20)
-        .into_iter()
-        .filter(|decision| {
-            decision.holder.as_deref() == Some(target.agent_id.as_str())
-                && decision.learned.agent.as_deref() == Some(author)
-        })
-        .map(|decision| format!("#{} \"{}\"", decision.id, decision.text))
-        .collect();
+    let decided: Vec<String> =
+        super::memory::spec::standing_since(core, &target.project, since, 20)
+            .into_iter()
+            .filter(|decision| {
+                decision.holder.as_deref() == Some(target.agent_id.as_str())
+                    && decision.learned.agent.as_deref() == Some(author)
+            })
+            .map(|decision| format!("#{} \"{}\"", decision.id, decision.text))
+            .collect();
     (!decided.is_empty()).then(|| {
         format!(
             "Your answers to it stand as decisions {}. If this message changes one, correct it with decide, decision: its number.",

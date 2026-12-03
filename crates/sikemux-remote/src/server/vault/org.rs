@@ -1990,6 +1990,12 @@ pub fn holds_key(core: &Core, org: &str) -> Option<bool> {
     }
 }
 
+pub fn held_key(core: &Core, org: &str) -> Option<(i64, Key)> {
+    let state = core.vault().orgs().state.locked();
+    let org = state.orgs.get(org).filter(|org| !org.left)?;
+    Some((org.held.generation, org.held.key?))
+}
+
 /// Makes `org`'s vault when nobody has yet, from an owner's or admin's host.
 pub async fn make(core: &Arc<Core>, org: &str) -> CoreResult<()> {
     if org_status(core, org) != OrgVaultStatus::Unmade {

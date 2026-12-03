@@ -139,7 +139,63 @@ pub fn classify_gate(
     }
 }
 
+pub fn hash_tool_manifest(tools: &[CachedTool]) -> String {
+    let mut entries: Vec<(&str, &str)> = tools
+        .iter()
+        .map(|tool| (tool.name.as_str(), tool.schema_hash.as_str()))
+        .collect();
+    entries.sort_unstable();
+    let mut hasher = Sha256::new();
+    for (name, schema_hash) in entries {
+        hasher.update(name.as_bytes());
+        hasher.update(b":");
+        hasher.update(schema_hash.as_bytes());
+        hasher.update(b"\n");
+    }
+    hex::encode(hasher.finalize())
+}
+
+pub fn diff_tool_manifest(existing: &[CachedTool], fresh: &[CachedTool]) -> Option<String> {
+    let mut added = Vec::new();
+    let mut removed = Vec::new();
+    let mut mutated = Vec::new();
+    for tool in fresh {
+        match existing.iter().find(|old| old.name == tool.name) {
+            None => added.push(tool.name.as_str()),
+            Some(old) => {
+                let pin = old.pinned_hash.as_deref().unwrap_or(&old.schema_hash);
+                if pin != tool.schema_hash {
+                    mutated.push(tool.name.as_str());
+                }
+            }
+        }
+    }
+    for old in existing {
+        if !fresh.iter().any(|tool| tool.name == old.name) {
+            removed.push(old.name.as_str());
+        }
+    }
+    if added.is_empty() && removed.is_empty() && mutated.is_empty() {
+        return None;
+    }
+    let mut lines = Vec::new();
+    if !added.is_empty() {
+        added.sort_unstable();
+        lines.push(format!("added: {}", added.join(", ")));
+    }
+    if !removed.is_empty() {
+        removed.sort_unstable();
+        lines.push(format!("removed: {}", removed.join(", ")));
+    }
+    if !mutated.is_empty() {
+        mutated.sort_unstable();
+        lines.push(format!("mutated: {}", mutated.join(", ")));
+    }
+    Some(lines.join("; "))
+}
+
 pub fn apply_schema_pinning(existing: &[CachedTool], fresh: Vec<CachedTool>) -> Vec<CachedTool> {
+    let has_existing = !existing.is_empty();
     let mut result = Vec::with_capacity(fresh.len());
     for mut tool in fresh {
         if let Some(prev) = existing.iter().find(|old| old.name == tool.name) {
@@ -148,7 +204,7 @@ pub fn apply_schema_pinning(existing: &[CachedTool], fresh: Vec<CachedTool>) -> 
             tool.drifted = pin != tool.schema_hash;
         } else {
             tool.pinned_hash = Some(tool.schema_hash.clone());
-            tool.drifted = false;
+            tool.drifted = has_existing;
         }
         result.push(tool);
     }

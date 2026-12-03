@@ -56,6 +56,7 @@ import { updateAssetRoutes } from "./updates/assets.ts";
 import { updateRoutes } from "./updates/routes.ts";
 import { vaultRoutes } from "./vault/routes.ts";
 import { modRoutes } from "./mods/routes.ts";
+import { orgModRoutes } from "./mods/org.ts";
 import type { Previews } from "./pages/preview/previews.ts";
 import { previewRoutes } from "./pages/preview/routes.ts";
 import { pageRoutes } from "./pages/routes.ts";
@@ -150,6 +151,7 @@ export function createApp(services: Services) {
         "sentry-trace",
         "baggage",
         "x-page-proof",
+        "x-org-vault-generation",
       ],
       exposeHeaders: ["etag", "x-request-id"],
       maxAge: 600,
@@ -164,6 +166,7 @@ export function createApp(services: Services) {
   app.route("/v1/orgs/:orgId/logo", orgLogoRoutes(services));
   // A push carries many sealed documents and a mod's files are uploaded, so mods limit their own bodies too.
   app.route("/v1/mods", modRoutes(services));
+  app.route("/v1/orgs/:orgId/mods", orgModRoutes(services));
   // A shared page is uploaded whole, so pages limit their own bodies too.
   app.route("/v1/pages", pageRoutes(services));
   app.use(limitBody());

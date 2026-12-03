@@ -39,9 +39,9 @@ use super::Core;
 use crate::cli::protocol::HarnessRequest;
 use crate::text::to_keep;
 
+mod anchor;
 mod brief;
 mod check;
-mod dream;
 pub(crate) mod index;
 pub(crate) mod moving;
 mod now_check;
@@ -51,11 +51,13 @@ mod promote;
 mod record;
 mod removed;
 mod seed;
+pub(crate) mod space;
+pub(crate) mod spec;
 mod waiting;
 
+pub(crate) use anchor::check_stale;
 pub(crate) use brief::{after_compaction, brief, for_chat};
 pub(crate) use check::settle;
-pub(crate) use dream::{check_stale, dream_now, dream_state, dream_stop, dream_undo};
 pub(crate) use now_check::{set_aside, why as set_aside_why, SetAside};
 pub(crate) use personal_sync::{sync_personal, COLLECTION as PERSONAL_SYNC_COLLECTION};
 pub(crate) use promote::{promote, promote_all};
@@ -162,9 +164,12 @@ struct Held {
     /// Retired personal entries kept as tombstones for cross-host sync (`sync_id -> retired_at`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     tombstones: BTreeMap<String, u64>,
-    /// Reversible log of background memory consolidation ("Dreaming") runs.
-    #[serde(default, skip_serializing_if = "dream::DreamLog::is_empty")]
-    dream_log: dream::DreamLog,
+    /// Project decisions unified alongside Person Rules in this Kernel Spec store.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    decisions: Vec<sikemux_view::slice::Decision>,
+    /// Signed hash-chained Kernel Spec ledger covering both rules and decisions.
+    #[serde(default, skip_serializing_if = "spec::SpecLedger::is_empty")]
+    spec: spec::SpecLedger,
 }
 
 impl Held {
@@ -193,7 +198,8 @@ impl Held {
             was: BTreeSet::new(),
             renumbered: BTreeMap::new(),
             tombstones: BTreeMap::new(),
-            dream_log: dream::DreamLog::default(),
+            decisions: Vec::new(),
+            spec: spec::SpecLedger::default(),
         }
     }
 
@@ -238,7 +244,11 @@ impl Held {
                 .and_modify(|prev| *prev = (*prev).max(at))
                 .or_insert(at);
         }
-        self.dream_log.take_in(from.dream_log);
+        if self.decisions.is_empty() && !from.decisions.is_empty() {
+            self.decisions = from.decisions;
+        }
+        self.spec.merge_from(from.spec);
+        self.spec.refresh_prefix_hash(&self.rules, &self.decisions);
     }
 }
 
@@ -387,8 +397,6 @@ pub(crate) struct Memory {
     changes: Mutex<VecDeque<MemoryChange>>,
     /// In-memory SQLite FTS5/BM25 index over Rules, Knowledge, and Standing Decisions.
     index: index::MemoryIndex,
-    /// In-flight dreaming consolidation runs keyed by project store key.
-    dreaming: Mutex<HashMap<String, dream::RunningDream>>,
 }
 
 impl Memory {
@@ -421,7 +429,6 @@ impl Memory {
             rev: AtomicU64::new(1),
             changes: Mutex::default(),
             index: index::MemoryIndex::default(),
-            dreaming: Mutex::default(),
         }
     }
 
@@ -592,7 +599,6 @@ impl crate::server::part::Part for Memory {
         vec![
             crate::server::part::on_wake(core, |core| &core.memory().wake, woke),
             tokio::spawn(org::serve(core.clone())),
-            tokio::spawn(dream::serve(core.clone())),
         ]
     }
 
@@ -620,14 +626,6 @@ fn woke(core: &Arc<Core>) {
 /// Current global memory revision counter (rules, knowledge, and project decisions).
 pub(crate) fn revision(core: &Core) -> u64 {
     core.memory().revision()
-}
-
-/// Records a decision change from the board so cache-safe mid-session deltas and FTS5 indexes
-/// advance automatically.
-pub(crate) fn decision_changed(core: &Core, project: &str, line: String) {
-    let key = core.memory().state.locked().key_of(project);
-    core.memory().record_change(Some(key), line);
-    core.changed(What::Read(Topic::Playbook));
 }
 
 /// Returns `(current_rev, delta)` for `project` since `since_rev`, emitting only the lines that
@@ -732,7 +730,7 @@ fn collect_index_docs(core: &Core, project: &str) -> Vec<index::IndexedDoc> {
             }
         }
     }
-    for decision in goal::standing(core, project) {
+    for decision in spec::standing_decisions(core, project) {
         docs.push(index::IndexedDoc {
             kind: index::EntryKind::Decision,
             id: decision.id,
@@ -923,10 +921,11 @@ fn add(core: &Core, project: &str, new: NewMemory, learned: Learned) -> Result<u
             let sensitive = sensitive || crate::sessions::asked::may_hold_pii(&text);
             let line_text = crate::text::one_line(&text);
             let (anchored_paths, anchored_sha) = if is_agent && store == Store::Project {
-                dream::anchor_for(project, &text, &[])
+                anchor::anchor_for(project, &text, &[])
             } else {
                 (Vec::new(), None)
             };
+            let signer = spec::SpecSigner::from_learned(&learned, store);
             held.rules.push(MemoryRule {
                 id,
                 text,
@@ -943,6 +942,7 @@ fn add(core: &Core, project: &str, new: NewMemory, learned: Learned) -> Result<u
                 anchored_sha,
                 stale: None,
             });
+            spec::sign_rule(held, id, spec::SpecAction::Added, signer, &line_text);
             ("Rule", line_text, pinned)
         }
         NewMemory::Knowledge {
@@ -957,7 +957,7 @@ fn add(core: &Core, project: &str, new: NewMemory, learned: Learned) -> Result<u
             let line_text = crate::text::one_line(&text);
             let about = abouts(about)?;
             let (anchored_paths, anchored_sha) = if is_agent && store == Store::Project {
-                dream::anchor_for(project, &text, &about)
+                anchor::anchor_for(project, &text, &about)
             } else {
                 (Vec::new(), None)
             };
@@ -1068,6 +1068,7 @@ fn change(
     update: MemoryUpdateParams,
     by: Learned,
 ) -> Result<(), String> {
+    let by_is_agent = by.agent.is_some();
     let saying = usize::from(update.text.is_some())
         + usize::from(update.wrong.is_some())
         + usize::from(update.retire);
@@ -1252,7 +1253,7 @@ fn change(
                     let sensitive = crate::sessions::asked::may_hold_pii(&text);
                     let (anchored_paths, anchored_sha) =
                         if by.agent.is_some() && store == Store::Project {
-                            dream::anchor_for(project, &text, &[])
+                            anchor::anchor_for(project, &text, &[])
                         } else {
                             (Vec::new(), None)
                         };
@@ -1370,7 +1371,7 @@ fn change(
             reanchor = true;
         }
         if reanchor && known.learned.agent.is_some() && store == Store::Project {
-            let (paths, sha) = dream::anchor_for(project, &known.text, &known.about);
+            let (paths, sha) = anchor::anchor_for(project, &known.text, &known.about);
             known.anchored_paths = paths;
             known.anchored_sha = sha;
             if matches!(known.stale, Some(Stale::CodeChanged { .. })) {
@@ -1462,6 +1463,23 @@ fn change(
         state.wanted.remove(&id);
     }
     if let Some(held) = state.held.get_mut(&key) {
+        if let Some(delta) = &delta_line {
+            if delta.starts_with("Rule #") {
+                let action = if update.retire {
+                    spec::SpecAction::Retired
+                } else {
+                    spec::SpecAction::Updated
+                };
+                let signer = if by_is_agent {
+                    spec::SpecSigner::Agent
+                } else if store == Store::Org {
+                    spec::SpecSigner::OrgAdmin
+                } else {
+                    spec::SpecSigner::LocalPerson
+                };
+                spec::sign_rule(held, id, action, signer, delta);
+            }
+        }
         waiting::recheck(held);
     }
     core.memory().save(&mut state, &key);
@@ -1602,7 +1620,7 @@ pub(crate) fn for_playbook(core: &Core, project: &str, peer: &Peer) -> (Vec<Entr
                     .stale
                     .as_ref()
                     .filter(|_| rule.learned.agent.is_some())
-                    .map(dream::stale_reason),
+                    .map(anchor::stale_reason),
                 pinned: rule.pinned,
                 anchored_paths: rule.anchored_paths.clone(),
                 sensitive: rule.sensitive,
@@ -1636,7 +1654,7 @@ pub(crate) fn for_playbook(core: &Core, project: &str, peer: &Peer) -> (Vec<Entr
                 learned: known.learned.clone(),
                 knowledge: true,
                 stale: known.stale.is_some(),
-                stale_reason: known.stale.as_ref().map(dream::stale_reason),
+                stale_reason: known.stale.as_ref().map(anchor::stale_reason),
                 pinned: known.pinned,
                 anchored_paths: known.anchored_paths.clone(),
                 sensitive: known.sensitive,
@@ -1700,7 +1718,7 @@ pub(crate) fn stale(core: &Core) -> Vec<StaleKnowledge> {
                 Some(Stale::Failed { since, why }) => (why.clone(), *since, None),
                 Some(Stale::Disputed { why, by }) => (why.clone(), by.at, by.agent.clone()),
                 Some(stale @ Stale::CodeChanged { since, .. }) => {
-                    (dream::stale_reason(stale), *since, None)
+                    (anchor::stale_reason(stale), *since, None)
                 }
             };
             let project = match held.store {
@@ -2471,7 +2489,7 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
                     let stale = known.stale.as_ref().map(|stale| match stale {
                         Stale::Failed { why, .. } => why.clone(),
                         Stale::Disputed { why, by } => format!("{} said: {why}", said_by(by)),
-                        Stale::CodeChanged { .. } => dream::stale_reason(stale),
+                        Stale::CodeChanged { .. } => anchor::stale_reason(stale),
                     });
                     let mut entry = serde_json::Map::new();
                     entry.insert("id".into(), json!(known.id));
@@ -2665,6 +2683,10 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
             "hint".into(),
             json!("Pass query (full-text BM25 search), pinned: true, about, or limit to inspect more."),
         );
+    }
+
+    if let Some(space_memory) = space::list_summary(&project) {
+        listed.insert("spaceMemory".into(), space_memory);
     }
 
     Ok(Value::Object(listed))

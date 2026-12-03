@@ -26,7 +26,8 @@ pub(crate) async fn read(
 }
 
 pub(crate) fn playbook_view(core: &Core, project: &str, peer: &Peer) -> Playbook {
-    let (rules, notes) = super::memory::for_playbook(core, project, peer);
+    let (rules, notes, decisions, spec_digest) =
+        super::memory::spec::for_playbook(core, project, peer);
     let settings = super::board::settings_of(core, project);
     let lands = match settings.landing {
         sikemux_calls::board::Landing::Core => Lands::Agents,
@@ -40,7 +41,7 @@ pub(crate) fn playbook_view(core: &Core, project: &str, peer: &Peer) -> Playbook
             means: Some(super::landing::means_now(core, project)),
         },
         automation: super::triggers::for_playbook(core, project),
-        dreaming: Some(super::memory::dream_state(core, project)),
-        decisions: super::board::goal::all_decisions(core, project),
+        decisions,
+        spec_digest,
     }
 }

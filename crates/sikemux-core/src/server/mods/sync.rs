@@ -11,6 +11,7 @@
 
 mod folder_rows;
 mod folders;
+pub(crate) mod org;
 pub(crate) mod personal;
 mod rows;
 
@@ -68,6 +69,11 @@ const FUTURE_MS: u64 = 24 * 60 * 60 * 1000;
 /// Removal markers are kept this long, as the server keeps them.
 const REMOVALS_KEPT_MS: u64 = 90 * 24 * 60 * 60 * 1000;
 const SWEEP_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// Org-scoped space namespaces stay out of personal account sync.
+pub(super) fn is_personal_sync_module(module: &str) -> bool {
+    !crate::server::space::is_org_space_namespace(module)
+}
 
 #[derive(Default)]
 pub(crate) struct Sync {
@@ -311,6 +317,7 @@ async fn round(core: &Arc<Core>) -> CoreResult<Next> {
     let worker = core.clone();
     let retried = blocking(move || worker.mods().data.unopened(generation)).await?;
     let arrivals: Vec<Incoming> = (retried.into_iter())
+        .filter(|copy| is_personal_sync_module(&copy.module))
         .map(|copy| arrival(sealing, copy))
         .collect();
     take_in(core, arrivals).await?;
@@ -425,6 +432,7 @@ async fn pull(core: &Arc<Core>, sealing: (&Key, i64), mut since: i64) -> CoreRes
         if let Some(listed) = &mut listed {
             listed.extend(
                 (pulled.documents.iter())
+                    .filter(|document| is_personal_sync_module(&document.r#mod))
                     .map(|document| (document.r#mod.clone(), document.id.clone())),
             );
         }
@@ -437,11 +445,12 @@ async fn pull(core: &Arc<Core>, sealing: (&Key, i64), mut since: i64) -> CoreRes
             own
         };
         let mut arrivals: Vec<(i64, Incoming)> = (pulled.purges.into_iter())
-            .filter(|purge| !own.contains(&purge.seq))
+            .filter(|purge| !own.contains(&purge.seq) && is_personal_sync_module(&purge.r#mod))
             .map(|purge| (purge.seq, Incoming::Purge(purge.r#mod)))
             .collect();
         arrivals.extend(
             (pulled.documents.into_iter())
+                .filter(|document| is_personal_sync_module(&document.r#mod))
                 .map(|document| (document.seq, arrival(sealing, copy_of(document)))),
         );
         arrivals.sort_by_key(|(seq, _)| *seq);
@@ -498,7 +507,10 @@ async fn sweep(core: &Arc<Core>) -> CoreResult<()> {
 async fn purge(core: &Arc<Core>) -> CoreResult<Option<Duration>> {
     let worker = core.clone();
     let waiting = blocking(move || worker.mods().data.purging()).await?;
-    for module in waiting {
+    for module in waiting
+        .into_iter()
+        .filter(|module| is_personal_sync_module(module))
+    {
         let path = format!("/v1/mods/{module}/documents");
         match ask::<ModsPurged>(core, Method::DELETE, &path, None).await? {
             Answer::Got(purged) => {
@@ -525,8 +537,14 @@ async fn name(core: &Arc<Core>, sealing: (&Key, i64)) -> CoreResult<Option<Durat
     .await?;
     let mut keys = Vec::new();
     let mut documents = Vec::new();
-    let mut named = stale;
-    for module in unnamed {
+    let mut named: Vec<(String, String, i64)> = stale
+        .into_iter()
+        .filter(|(module, _, _)| is_personal_sync_module(module))
+        .collect();
+    for module in unnamed
+        .into_iter()
+        .filter(|module| is_personal_sync_module(module))
+    {
         let naming =
             random_key().ok_or_else(|| CoreError::from("no randomness for a mod's naming key"))?;
         named.push((module, hex::encode(naming), 0));
@@ -601,6 +619,8 @@ async fn push(core: &Arc<Core>, sealing: (&Key, i64)) -> CoreResult<Next> {
         revision,
         changed,
     } in outgoing
+        .into_iter()
+        .filter(|item| is_personal_sync_module(&item.module))
     {
         let removed = super::data::shown(&document).is_none();
         let sealed = Sealed::Document {
@@ -628,6 +648,9 @@ async fn push(core: &Arc<Core>, sealing: (&Key, i64)) -> CoreResult<Next> {
             id,
             changed,
         });
+    }
+    if documents.is_empty() {
+        return Ok(Next::Idle);
     }
     cut |= documents.len() == MOST_PUSHED;
     let pushed = match send_push(core, generation, documents).await? {
@@ -758,5 +781,131 @@ async fn ask<T: DeserializeOwned>(
             Ok(Answer::Full)
         }
         _ => Err(format!("the accounts server answered {status}: {said}").into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, HashSet};
+
+    use serde_json::{json, Map};
+
+    use super::*;
+    use crate::server::mods::data::{Change, Store, Write};
+    use crate::server::space::Scope;
+
+    fn write_doc(store: &Store, module: &str, id: &str) {
+        let mut fields = Map::new();
+        fields.insert("body".into(), json!("value"));
+        store
+            .write(
+                module,
+                vec![Write {
+                    collection: "notes".into(),
+                    id: id.into(),
+                    change: Change::Set(fields),
+                }],
+                &BTreeMap::new(),
+                ("host-1", "agent-1"),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn org_space_namespaces_never_enter_personal_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(Some(dir.path()));
+
+        let personal = Scope::Personal;
+        let project = Scope::Project {
+            repo_key: "repo-1".into(),
+        };
+        let org = Scope::Org {
+            org_id: "org-1".into(),
+            repo_key: None,
+        };
+        let org_project = Scope::Org {
+            org_id: "org-1".into(),
+            repo_key: Some("repo-1".into()),
+        };
+
+        assert!(personal.uses_personal_sync());
+        assert!(project.uses_personal_sync());
+        assert!(!org.uses_personal_sync());
+        assert!(!org_project.uses_personal_sync());
+
+        let personal_ns = personal.namespace();
+        let project_ns = project.namespace();
+        let org_ns = org.namespace();
+        let org_project_ns = org_project.namespace();
+
+        assert!(is_personal_sync_module(&personal_ns));
+        assert!(is_personal_sync_module(&project_ns));
+        assert!(!is_personal_sync_module(&org_ns));
+        assert!(!is_personal_sync_module(&org_project_ns));
+
+        write_doc(&store, &personal_ns, "p1");
+        write_doc(&store, &project_ns, "pr1");
+        write_doc(&store, &org_ns, "o1");
+        write_doc(&store, &org_project_ns, "op1");
+
+        let unnamed = store.unnamed().unwrap();
+        assert!(unnamed.contains(&personal_ns));
+        assert!(unnamed.contains(&project_ns));
+        assert!(!unnamed.contains(&org_ns));
+        assert!(!unnamed.contains(&org_project_ns));
+
+        let key = hex::encode([7u8; 32]);
+        let arrivals = [&personal_ns, &project_ns, &org_ns, &org_project_ns]
+            .into_iter()
+            .map(|module| Incoming::Naming {
+                module: module.clone(),
+                key: key.clone(),
+                place: (1, 1),
+            })
+            .collect();
+        store.take_in(arrivals, 1_000).unwrap();
+
+        let outgoing_mods: HashSet<String> = store
+            .outgoing(1, 100)
+            .unwrap()
+            .into_iter()
+            .map(|item| item.module)
+            .collect();
+        assert!(outgoing_mods.contains(&personal_ns));
+        assert!(outgoing_mods.contains(&project_ns));
+        assert!(!outgoing_mods.contains(&org_ns));
+        assert!(!outgoing_mods.contains(&org_project_ns));
+
+        let stale_mods: HashSet<String> = store
+            .stale_namings(2)
+            .unwrap()
+            .into_iter()
+            .map(|(module, _, _)| module)
+            .collect();
+        assert!(stale_mods.contains(&personal_ns));
+        assert!(stale_mods.contains(&project_ns));
+        assert!(!stale_mods.contains(&org_ns));
+        assert!(!stale_mods.contains(&org_project_ns));
+
+        store.drop_unlisted(&HashSet::new()).unwrap();
+        assert!(store
+            .one(&org_ns, "notes", "o1", &|_| None)
+            .unwrap()
+            .is_some());
+        assert!(store
+            .one(&org_project_ns, "notes", "op1", &|_| None)
+            .unwrap()
+            .is_some());
+
+        store.send_all_again(&HashSet::new()).unwrap();
+        let after_reset: HashSet<String> = store
+            .outgoing(1, 100)
+            .unwrap()
+            .into_iter()
+            .map(|item| item.module)
+            .collect();
+        assert!(!after_reset.contains(&org_ns));
+        assert!(!after_reset.contains(&org_project_ns));
     }
 }

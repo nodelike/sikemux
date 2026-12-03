@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use sikemux_fold::{ChatEvent, ChatEventKind};
 use sikemux_process::files::{create_private, private_folder, private_options};
@@ -18,6 +19,8 @@ use sikemux_process::files::{create_private, private_folder, private_options};
 /// cannot fill the disk. Its earliest turns are then out of reach.
 pub const MAX_HISTORY_BYTES: u64 = 512 * 1024 * 1024;
 const ZST_LEVEL: i32 = 3;
+
+const GENESIS_HASH: &str = "genesis";
 
 /// One line of the file: an event and where it stands, so a core that
 /// starts after this one can read the file back.
@@ -31,6 +34,130 @@ struct Line<E> {
     starts_turn: bool,
     point: bool,
     event: E,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prev_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    entry_hash: Option<String>,
+}
+
+/// Summary returned by [`verify_chain`] over a chat history log.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChainReport {
+    pub legacy_lines: u64,
+    pub chained_lines: u64,
+    pub head_hash: Option<String>,
+}
+
+fn compute_entry_hash<E: Serialize>(
+    index: u64,
+    seq: u64,
+    starts_turn: bool,
+    point: bool,
+    event: &E,
+    prev_hash: &str,
+) -> Option<String> {
+    let event_bytes = serde_json::to_vec(event).ok()?;
+    let mut hasher = Sha256::new();
+    hasher.update(b"sikemux-chat-log/v1\n");
+    hasher.update(index.to_le_bytes());
+    hasher.update(seq.to_le_bytes());
+    hasher.update([u8::from(starts_turn), u8::from(point)]);
+    hasher.update(prev_hash.as_bytes());
+    hasher.update(b"\n");
+    hasher.update(&event_bytes);
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    Some(out)
+}
+
+/// Verifies the SHA-256 hash chain of a chat history log (plain or zstd-compressed).
+/// Unchained legacy lines written before hash chaining began are tolerated until the first
+/// chained entry; every subsequent entry must link strictly by `prev_hash` and `entry_hash`.
+pub fn verify_chain(dir: &Path, name: &str) -> Result<ChainReport, String> {
+    let plain = plain_path(dir, name);
+    let zst = compressed_path(dir, name);
+    if plain.is_file() {
+        let file = File::open(&plain).map_err(|error| error.to_string())?;
+        verify_chain_reader(BufReader::new(file))
+    } else if zst.is_file() {
+        let file = File::open(&zst).map_err(|error| error.to_string())?;
+        let decoder = zstd::stream::read::Decoder::new(file).map_err(|error| error.to_string())?;
+        verify_chain_reader(BufReader::new(decoder))
+    } else {
+        Ok(ChainReport {
+            legacy_lines: 0,
+            chained_lines: 0,
+            head_hash: None,
+        })
+    }
+}
+
+fn verify_chain_reader(mut reader: impl BufRead) -> Result<ChainReport, String> {
+    let mut legacy_lines = 0u64;
+    let mut chained_lines = 0u64;
+    let mut expected_prev: Option<String> = None;
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let read = reader
+            .read_until(b'\n', &mut line)
+            .map_err(|error| error.to_string())?;
+        if read == 0 {
+            break;
+        }
+        if line.last() != Some(&b'\n') {
+            break;
+        }
+        let kept: Line<ChatEvent> = serde_json::from_slice(&line)
+            .map_err(|error| format!("corrupt transcript entry: {error}"))?;
+        match (&kept.prev_hash, &kept.entry_hash) {
+            (None, None) if chained_lines == 0 => {
+                legacy_lines += 1;
+            }
+            (Some(prev), Some(entry)) => {
+                if let Some(expected) = &expected_prev {
+                    if prev != expected {
+                        return Err(format!(
+                            "hash chain broken at index {}: expected prevHash {expected}, got {prev}",
+                            kept.index
+                        ));
+                    }
+                }
+                let recomputed = compute_entry_hash(
+                    kept.index,
+                    kept.seq,
+                    kept.starts_turn,
+                    kept.point,
+                    &kept.event,
+                    prev,
+                )
+                .ok_or_else(|| format!("failed to serialize event at index {}", kept.index))?;
+                if entry != &recomputed {
+                    return Err(format!(
+                        "entryHash mismatch at index {}: log entry was tampered with",
+                        kept.index
+                    ));
+                }
+                chained_lines += 1;
+                expected_prev = Some(entry.clone());
+            }
+            _ => {
+                return Err(format!(
+                    "incomplete or unchained entry at index {} after chained entries began",
+                    kept.index
+                ));
+            }
+        }
+    }
+    Ok(ChainReport {
+        legacy_lines,
+        chained_lines,
+        head_hash: expected_prev,
+    })
 }
 
 /// An event read back from a file an earlier core left.
@@ -72,6 +199,8 @@ pub struct History {
     rewrites: Arc<AtomicU64>,
     /// The chat is closed or asleep and can be opened again, so the file stays when it is let go.
     outlives_chat: bool,
+    /// SHA-256 hash of the last chained entry written or scanned in this log.
+    last_hash: Option<String>,
 }
 
 enum ReaderSource {
@@ -102,6 +231,8 @@ pub struct HistoryState {
     first: u64,
     next: u64,
     points: Vec<Point>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_hash: Option<String>,
 }
 
 /// Events from before some index, and where the page before them starts.
@@ -409,6 +540,7 @@ impl History {
             points: Vec::new(),
             rewrites: Arc::default(),
             outlives_chat: false,
+            last_hash: None,
         }
     }
 
@@ -440,6 +572,7 @@ impl History {
                     points: Vec::new(),
                     rewrites: Arc::default(),
                     outlives_chat: false,
+                    last_hash: None,
                 };
                 history.scan_lines(BufReader::new(&file), &mut each);
                 let cut = file
@@ -475,6 +608,7 @@ impl History {
                     points: Vec::new(),
                     rewrites: Arc::default(),
                     outlives_chat: false,
+                    last_hash: None,
                 };
                 history.scan_lines(BufReader::new(decoder), &mut each);
                 history
@@ -513,6 +647,9 @@ impl History {
             }
             self.bytes += read as u64;
             self.next = kept.index + 1;
+            if kept.entry_hash.is_some() {
+                self.last_hash = kept.entry_hash;
+            }
             each(Recovered {
                 index: kept.index,
                 seq: kept.seq,
@@ -622,6 +759,7 @@ impl History {
             first: self.first,
             next: self.next,
             points: std::mem::take(&mut self.points),
+            last_hash: self.last_hash.take(),
         }
     }
 
@@ -659,6 +797,7 @@ impl History {
                 points: state.points,
                 rewrites: Arc::default(),
                 outlives_chat: false,
+                last_hash: state.last_hash,
             },
             Err(error) => {
                 eprintln!(
@@ -695,6 +834,7 @@ impl History {
                     points: Vec::new(),
                     rewrites: Arc::default(),
                     outlives_chat: false,
+                    last_hash: None,
                 };
                 history.scan_lines(BufReader::new(&file), &mut |_| {});
                 let cut = file
@@ -721,6 +861,7 @@ impl History {
                     points: Vec::new(),
                     rewrites: Arc::default(),
                     outlives_chat: false,
+                    last_hash: None,
                 }
             }
         }
@@ -764,12 +905,19 @@ impl History {
         if self.bytes == 0 {
             self.first = index;
         }
+        let prev_hash = self
+            .last_hash
+            .clone()
+            .unwrap_or_else(|| GENESIS_HASH.to_owned());
+        let entry_hash = compute_entry_hash(index, seq, starts_turn, point, event, &prev_hash);
         let Ok(mut line) = serde_json::to_vec(&Line {
             index,
             seq,
             starts_turn,
             point,
             event,
+            prev_hash: Some(prev_hash),
+            entry_hash: entry_hash.clone(),
         }) else {
             return;
         };
@@ -783,6 +931,7 @@ impl History {
             self.fail(&error);
             return;
         }
+        self.last_hash = entry_hash;
         self.bytes += line.len() as u64;
         self.next = index + 1;
         if point || offset == 0 {
@@ -875,6 +1024,8 @@ impl History {
                 starts_turn: *starts_turn,
                 point: *point,
                 event,
+                prev_hash: None,
+                entry_hash: None,
             }) else {
                 continue;
             };
@@ -943,6 +1094,20 @@ impl History {
         self.points.retain(|point| point.offset < offset);
         if offset == 0 {
             self.first = index;
+            self.last_hash = None;
+        } else if let Ok(file) = File::open(&self.path) {
+            let mut reader = BufReader::new(file);
+            let mut last = None;
+            let mut buf = Vec::new();
+            while reader.read_until(b'\n', &mut buf).unwrap_or(0) > 0 {
+                if let Ok(kept) = serde_json::from_slice::<Line<serde_json::Value>>(&buf) {
+                    if kept.entry_hash.is_some() {
+                        last = kept.entry_hash;
+                    }
+                }
+                buf.clear();
+            }
+            self.last_hash = last;
         }
         self.next = index;
     }

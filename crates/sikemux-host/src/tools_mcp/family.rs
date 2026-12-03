@@ -104,7 +104,10 @@ fn declaration(family: &Family, members: &[(&str, &Tool)]) -> Value {
             }
         }
     }
-    json!({
+    let always_load = declared
+        .iter()
+        .any(|(_, tool)| tool.pointer("/_meta/anthropic~1alwaysLoad") == Some(&json!(true)));
+    let mut out = json!({
         "name": family.name,
         "description": description,
         "inputSchema": {
@@ -113,7 +116,13 @@ fn declaration(family: &Family, members: &[(&str, &Tool)]) -> Value {
             "required": required,
             "additionalProperties": false,
         },
-    })
+    });
+    if always_load {
+        if let Some(fields) = out.as_object_mut() {
+            fields.insert("_meta".into(), json!({ "anthropic/alwaysLoad": true }));
+        }
+    }
+    out
 }
 
 fn text<'a>(declared: &'a Value, key: &str) -> &'a str {

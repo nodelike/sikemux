@@ -5,9 +5,10 @@ use std::sync::Arc;
 use sikemux_board::server::board;
 use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
-use sikemux_view::rooms::{RoomPost, RoomProvenance};
+use sikemux_view::rooms::{CallerEnvelope, RoomOrigin, RoomPost, RoomProvenance, RoomScope};
 
-use super::store::{post_kind_label, provenance_tag, DEFAULT_TOPIC};
+use super::scoreboard;
+use super::store::{post_kind_label, provenance_tag, Subscription, DEFAULT_TOPIC};
 use crate::server::chat_state::ChatParts;
 use crate::server::parts::Parts;
 use crate::server::roster::{listed, Listed, Reach};
@@ -80,11 +81,39 @@ pub(super) async fn notify_subscribers(
     project: &str,
     post: &RoomPost,
     paused: bool,
-    wake_subscribers: Vec<String>,
+    scope: &RoomScope,
+    spend_cap_usd: Option<f64>,
+    subscriptions: BTreeMap<String, Subscription>,
 ) -> Vec<String> {
     if paused {
         return Vec::new();
     }
+    if let Some(cap) = spend_cap_usd.filter(|cap| cap.is_finite() && *cap > 0.0) {
+        let all_posts = core
+            .rooms()
+            .store
+            .locked()
+            .project_mut(project)
+            .posts
+            .clone();
+        if let Some(board) = scoreboard::fold(core, project, &post.topic, &all_posts) {
+            if board.spend_usd >= cap {
+                let reason = format!(
+                    "Auto-paused: spend cap reached (${:.2} / ${:.2}).",
+                    board.spend_usd, cap
+                );
+                let _ = core
+                    .rooms()
+                    .store
+                    .locked()
+                    .pause_with_reason(project, &post.topic, reason);
+                return Vec::new();
+            }
+        }
+    }
+
+    let remote_team_post =
+        matches!(scope, RoomScope::Team { .. }) && post.origin == RoomOrigin::Teammate;
     let agents: Vec<Listed> = listed(core)
         .into_iter()
         .filter(|agent| {
@@ -106,14 +135,26 @@ pub(super) async fn notify_subscribers(
                     .as_deref()
                     .is_some_and(|name| name.eq_ignore_ascii_case(wanted))
         }) {
+            if remote_team_post
+                && !subscriptions
+                    .get(&found.agent_id)
+                    .is_some_and(|sub| sub.wake_on_teammate_mention)
+            {
+                continue;
+            }
             if Some(found.agent_id.as_str()) != author_id && seen.insert(found.agent_id.clone()) {
                 target_ids.push(found.agent_id.clone());
             }
         }
     }
 
-    for agent_id in wake_subscribers {
-        if Some(agent_id.as_str()) == author_id {
+    for (agent_id, sub) in subscriptions {
+        let allow_wake = if remote_team_post {
+            sub.wake && sub.wake_on_teammate_mention
+        } else {
+            sub.wake
+        };
+        if !allow_wake || Some(agent_id.as_str()) == author_id {
             continue;
         }
         if agents.iter().any(|agent| agent.agent_id == agent_id) && seen.insert(agent_id.clone()) {
@@ -125,7 +166,9 @@ pub(super) async fn notify_subscribers(
         return Vec::new();
     }
 
-    let from_person = post.provenance == RoomProvenance::Person;
+    let from_person = post.origin == RoomOrigin::Local
+        && post.provenance == RoomProvenance::Person
+        && matches!(post.caller, None | Some(CallerEnvelope::LocalPerson));
     let preview = crate::text::clipped(&crate::text::one_line(&post.text), WAKE_PREVIEW_CHARS);
     let artifacts_note = if post.files.is_empty() {
         String::new()

@@ -9861,6 +9861,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "sha2 0.11.0",
  "sikemux-agents",
  "sikemux-calls",
  "sikemux-corekit",
@@ -10146,6 +10147,7 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
+ "sha2 0.11.0",
  "sikemux-agents",
  "sikemux-calls",
  "sikemux-corekit",

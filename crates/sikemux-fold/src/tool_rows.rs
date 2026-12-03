@@ -939,6 +939,17 @@ pub(super) const SPECS: &[(&str, Spec)] = &[
         },
     ),
     (
+        "space",
+        Spec {
+            verb: "space",
+            kind: "edit",
+            icon: "board",
+            target: &["{action} {collection}", "{action} {resource}", "{action}"],
+            detail: &[],
+            plugin: None,
+        },
+    ),
+    (
         "app_console",
         Spec {
             verb: "console",
@@ -2221,7 +2232,17 @@ pub(super) const SPECS: &[(&str, Spec)] = &[
 ];
 
 pub(super) const FAMILIES: &[&str] = &[
+    "browser",
     "sim",
+    "process",
+    "agent",
+    "page",
+    "task",
+    "memory",
+    "trigger",
+    "vault",
+    "mod",
+    "theme",
     "aws",
     "bitbucket",
     "cloudflare",

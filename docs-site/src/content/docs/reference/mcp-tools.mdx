@@ -11,26 +11,26 @@ Every agent Sikemux starts gets these tools through the `sikemux-tools` MCP serv
 
 | Tool | What it does |
 |---|---|
-| `browser_navigate` | Go to a URL, back, forward or reload. |
-| `browser_state` | Read tab elements, text, tabs, downloads. |
-| `browser_find` | Find elements by visible text or accessible name. |
-| `browser_click` | Click by number, text, selector or point. |
-| `browser_type` | Type into a field or pick a \<select> option. |
-| `browser_press` | Press a key or chord, such as Meta+a. |
-| `browser_drive` | Drive tabs with async JS (parallel). |
-| `browser_drag` | Drag from one element or point to another. |
-| `browser_upload` | Give files to a file input. |
-| `browser_dialog` | Answer a dialog or HTTP auth. |
-| `browser_viewport` | Set this tab's viewport. |
-| `browser_scroll` | Scroll to an element, deltaY or end. |
-| `browser_evaluate` | Eval one tab's DOM; browser_drive for flows. |
-| `browser_network` | Page requests with status and body. |
-| `browser_console` | Page console messages and errors. |
-| `browser_screenshot` | Capture the tab or the whole page. |
-| `browser_annotate` | Box an element or caption the page. |
-| `browser_record` | Record this tab to MP4, or stop. |
-| `browser_wait` | Wait for text, a selector, a URL or quiet network. |
-| `browser_close_tab` | Close one of your tabs. |
+| `browser navigate` | Go to a URL, back, forward or reload. |
+| `browser state` | Read tab elements, text, tabs, downloads. |
+| `browser find` | Find elements by text or name. |
+| `browser click` | Click by number, text, selector or point. |
+| `browser type` | Type into a field or pick an option. |
+| `browser press` | Press a key or chord, such as Meta+a. |
+| `browser drive` | Drive tabs with async JS (parallel). |
+| `browser drag` | Drag from one element or point to another. |
+| `browser upload` | Give files to a file input. |
+| `browser dialog` | Answer a dialog or HTTP auth. |
+| `browser viewport` | Set this tab's viewport. |
+| `browser scroll` | Scroll to an element, deltaY or end. |
+| `browser evaluate` | Eval one tab's DOM; browser_drive for flows. |
+| `browser network` | Page requests with status and body. |
+| `browser console` | Page console messages and errors. |
+| `browser screenshot` | Capture the tab or the whole page. |
+| `browser annotate` | Box an element or caption the page. |
+| `browser record` | Record this tab to MP4, or stop. |
+| `browser wait` | Wait for text, selector, URL, or idle network. |
+| `browser close_tab` | Close one of your tabs. |
 
 ## sim
 
@@ -59,22 +59,22 @@ Every agent Sikemux starts gets these tools through the `sikemux-tools` MCP serv
 
 | Tool | What it does |
 |---|---|
-| `workspace_inspect` | The open project: processes, runs and ports. |
+| `workspace_inspect` | Open project processes, runs, and ports. |
 
 ## setup
 
 | Tool | What it does |
 |---|---|
-| `setup_check` | Prove sikemux.json setup on two fresh checkouts. |
+| `setup_check` | Verify sikemux.json on fresh checkouts. |
 
 ## process
 
 | Tool | What it does |
 |---|---|
-| `process_start` | Start a sikemux.json process or a command. |
-| `process_restart` | Restart a process's latest run. |
-| `process_read` | Read process output by cursor, tail or search. |
-| `process_stop` | Stop a run and everything it started. |
+| `process start` | Start a sikemux.json process or a command. |
+| `process restart` | Restart a process's latest run. |
+| `process read` | Read output by cursor, tail, or search. |
+| `process stop` | Stop a run and everything it started. |
 
 ## hold
 
@@ -92,44 +92,44 @@ Every agent Sikemux starts gets these tools through the `sikemux-tools` MCP serv
 
 | Tool | What it does |
 |---|---|
-| `mod_read` | Read a mod's collections, or their documents. |
-| `mod_write` | Write a mod's data, all or none. |
+| `mod read` | Read mod collections or documents. |
+| `mod write` | Write a mod's data, all or none. |
 
 ## page
 
 | Tool | What it does |
 |---|---|
-| `page_preview` | Check a page before you show it. |
-| `page_show` | Open a page in a desk tab. |
-| `page_list` | Find pages shown before, by title words. |
-| `page_share` | Share or unshare a page. |
+| `page preview` | Check a page before you show it. |
+| `page show` | Open a page in a desk tab. |
+| `page list` | Find pages shown before, by title words. |
+| `page share` | Share or unshare a page. |
 
 ## events
 
 | Tool | What it does |
 |---|---|
-| `events_wait` | Wait for process or UI events, a file or a pid. |
+| `events_wait` | Wait for process, UI, file, or pid events. |
 
 ## agent
 
 | Tool | What it does |
 |---|---|
-| `agent_list` | List agents and hosts. |
-| `agent_send` | Message a Sikemux agent. |
-| `agent_spawn` | Start a Sikemux agent. |
-| `agent_sessions` | Search past agent sessions. |
-| `agent_read` | Read what an agent said. |
-| `agent_wait` | Wait until agents stop. |
-| `agent_close` | Close agents. |
-| `agent_stop` | Stop your agents' turns now. |
-| `agent_account` | Move agents' chats to another account. |
-| `agent_hire` | @Chief only: hire for a standing role. |
+| `agent list` | List agents and hosts. |
+| `agent send` | Message a Sikemux agent. |
+| `agent spawn` | Start a Sikemux agent. |
+| `agent sessions` | Search past agent sessions. |
+| `agent read` | Read what an agent said. |
+| `agent wait` | Wait until agents stop. |
+| `agent close` | Close agents. |
+| `agent stop` | Stop your agents' turns now. |
+| `agent account` | Move agents' chats to another account. |
+| `agent hire` | @Chief only: hire for a standing role. |
 
 ## who
 
 | Tool | What it does |
 |---|---|
-| `who_wrote` | Who broke CI, a test or a commit; how to reach them. |
+| `who_wrote` | Who broke CI, a test, or a commit. |
 
 ## why
 
@@ -141,7 +141,7 @@ Every agent Sikemux starts gets these tools through the `sikemux-tools` MCP serv
 
 | Tool | What it does |
 |---|---|
-| `sign_in` | Show sign-in card for connectors or harnesses. |
+| `sign_in` | Sign-in card for connectors or harnesses. |
 
 ## ask
 
@@ -153,10 +153,10 @@ Every agent Sikemux starts gets these tools through the `sikemux-tools` MCP serv
 
 | Tool | What it does |
 |---|---|
-| `task_add` | Add a task. |
-| `task_list` | List tasks. |
-| `task_claim` | Claim a task. |
-| `task_update` | Change a task. |
+| `task add` | Add a task. |
+| `task list` | List tasks. |
+| `task claim` | Claim a task. |
+| `task update` | Change a task. |
 
 ## decide
 
@@ -168,17 +168,17 @@ Every agent Sikemux starts gets these tools through the `sikemux-tools` MCP serv
 
 | Tool | What it does |
 |---|---|
-| `memory_add` | Keep a rule or knowledge. |
-| `memory_update` | Mend what is kept. |
-| `memory_list` | List what is kept. |
+| `memory add` | Keep a rule or knowledge. |
+| `memory update` | Mend what is kept. |
+| `memory list` | List what is kept. |
 
 ## trigger
 
 | Tool | What it does |
 |---|---|
-| `trigger_add` | Prompt this chat later. |
-| `trigger_list` | List your triggers. |
-| `trigger_remove` | Stop a trigger. |
+| `trigger add` | Prompt this chat later. |
+| `trigger list` | List your triggers. |
+| `trigger remove` | Stop a trigger. |
 
 ## git
 
@@ -198,6 +198,12 @@ Every agent Sikemux starts gets these tools through the `sikemux-tools` MCP serv
 |---|---|
 | `room` | Project rooms. |
 
+## space
+
+| Tool | What it does |
+|---|---|
+| `space` | Shared Space. |
+
 ## app
 
 | Tool | What it does |
@@ -208,16 +214,16 @@ Every agent Sikemux starts gets these tools through the `sikemux-tools` MCP serv
 
 | Tool | What it does |
 |---|---|
-| `theme_read` | Sikemux's themes. |
-| `theme_set` | Restyle Sikemux when the person asks. |
+| `theme read` | Sikemux's themes. |
+| `theme set` | Restyle Sikemux when the person asks. |
 
 ## vault
 
 | Tool | What it does |
 |---|---|
-| `vault_list` | List Vault entries. |
-| `vault_request` | Request Vault card (no prose). |
-| `vault_fill` | Blind-fill Vault ref. |
+| `vault list` | List Vault entries. |
+| `vault request` | Request Vault card (no prose). |
+| `vault fill` | Blind-fill Vault ref. |
 
 ## desktop
 

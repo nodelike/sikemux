@@ -268,7 +268,7 @@ pub(crate) fn after_compaction(core: &Core, agent_id: &str) -> Option<String> {
     if !rules.is_empty() {
         sections.push(format!("Rules:\n{}", rules.join("\n")));
     }
-    let pinned_decisions: Vec<String> = board::goal::pinned_standing(core, &project)
+    let pinned_decisions: Vec<String> = super::spec::pinned_decisions(core, &project)
         .into_iter()
         .map(|decision| format_decision(&decision, None))
         .collect();
@@ -524,6 +524,9 @@ fn body(core: &Core, reader: Reader) -> Option<String> {
         let notes = cap_lines(notes, max_count, max_chars, more_notes_hint);
         sections.push(format!("{AGENT_NOTES}\n{}", notes.join("\n")));
     }
+    if let Some(space_note) = super::space::brief_line(&project) {
+        sections.push(space_note);
+    }
     if let Some(profiles) = crate::server::browser_profiles::brief_line(core, &project) {
         sections.push(profiles);
     }
@@ -533,7 +536,7 @@ fn body(core: &Core, reader: Reader) -> Option<String> {
 /// Pinned standing decisions always lead, followed by FTS5/BM25 matches for `task` (or newest
 /// goal/project decisions when `task` is empty or matches nothing).
 fn decided(core: &Core, project: &str, goal: Option<u64>, task: &str) -> Vec<String> {
-    let standing = board::goal::standing(core, project);
+    let standing = super::spec::standing_decisions(core, project);
     let mut picked: Vec<&Decision> = standing.iter().filter(|d| d.pinned).collect();
     let mut seen: HashSet<u64> = picked.iter().map(|d| d.id).collect();
 

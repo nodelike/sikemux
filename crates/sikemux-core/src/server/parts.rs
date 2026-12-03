@@ -20,8 +20,8 @@ use super::{streams, themes, ServerConfig};
 use super::{
     agent_vault, chief, device_view, finished, git, goal_summary, goals, harness, hooks,
     host_stats, hosts, inbox, layout, lifecycle, line, memory, mods, now, outside, pictures, pins,
-    remote_image, rooms, session_watch, settling, spare, stalls, tasks, tools, triggers, updates,
-    Core,
+    remote_image, rooms, session_watch, settling, space, spare, stalls, tasks, tools, triggers,
+    updates, Core,
 };
 
 pub(crate) struct Fields {
@@ -69,6 +69,7 @@ pub(crate) struct Fields {
     pub(super) peer: super::peer::Peer,
     pub(super) agent_vault: agent_vault::AgentVault,
     pub(super) rooms: rooms::Rooms,
+    pub(super) space: space::SharedSpace,
 }
 
 pub(crate) trait Parts {
@@ -110,6 +111,7 @@ pub(crate) trait Parts {
     fn peer(&self) -> &super::peer::Peer;
     fn agent_vault(&self) -> &agent_vault::AgentVault;
     fn rooms(&self) -> &rooms::Rooms;
+    fn space(&self) -> &space::SharedSpace;
 }
 
 impl Parts for Core {
@@ -264,11 +266,15 @@ impl Parts for Core {
     fn rooms(&self) -> &rooms::Rooms {
         &self.kept::<Fields>().rooms
     }
+
+    fn space(&self) -> &space::SharedSpace {
+        &self.kept::<Fields>().space
+    }
 }
 
 /// Walking every part of the core.
 pub(crate) trait PartCore {
-    fn parts(&self) -> [&dyn Part; 44];
+    fn parts(&self) -> [&dyn Part; 45];
 
     /// Every feature's tasks, to end when the core stops.
     fn start_parts(self: &Arc<Self>) -> Vec<JoinHandle<()>>;
@@ -280,7 +286,7 @@ pub(crate) trait PartCore {
 }
 
 impl PartCore for Core {
-    fn parts(&self) -> [&dyn Part; 44] {
+    fn parts(&self) -> [&dyn Part; 45] {
         [
             self.harness(),
             self.outside(),
@@ -293,6 +299,7 @@ impl PartCore for Core {
             self.peer(),
             self.agent_vault(),
             self.rooms(),
+            self.space(),
             self.waits(),
             self.inbox(),
             self.collisions(),

@@ -48,22 +48,33 @@ pub fn learned(core: &Core, agent: Option<&str>) -> Learned {
     }
 }
 
-/// The rules a goal card keeps, with the last id it gave them.
+/// The rules and verifier ledger a goal card keeps, with the last id it gave rules.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Goal {
     last: u64,
     #[serde(default)]
     rules: Vec<GoalRule>,
+    #[serde(default, skip_serializing_if = "super::verifier::GoalLedger::is_empty")]
+    ledger: super::verifier::GoalLedger,
 }
 
 impl Goal {
     pub fn is_none(&self) -> bool {
-        self.last == 0
+        self.last == 0 && self.ledger.is_empty()
     }
 
-    /// Takes in `other`'s rules as [`Decided::merge`] takes in decisions.
+    pub fn ledger(&self) -> &super::verifier::GoalLedger {
+        &self.ledger
+    }
+
+    pub fn ledger_mut(&mut self) -> &mut super::verifier::GoalLedger {
+        &mut self.ledger
+    }
+
+    /// Takes in `other`'s rules and verifier ledger as [`Decided::merge`] takes in decisions.
     pub(super) fn merge(&mut self, other: Goal) {
+        self.ledger.merge(other.ledger);
         for mut rule in other.rules {
             let said = Said::rule(&rule);
             match (self.rules.iter_mut()).find(|own| said.same(&Said::rule(own))) {
@@ -246,6 +257,15 @@ pub fn standing(core: &Core, project: &str) -> Vec<Decision> {
         .unwrap_or_default()
 }
 
+/// All decisions kept on the board for `project` (including retired/superseded), for one-time
+/// hydration into the unified Kernel Spec ledger.
+pub fn all_raw(core: &Core, project: &str) -> Vec<Decision> {
+    let state = core.boards().state.locked();
+    (state.of(project))
+        .map(|board| board.decided.decisions.clone())
+        .unwrap_or_default()
+}
+
 /// The project's decisions (standing and overruled, excluding superseded), newest first.
 pub fn all_decisions(core: &Core, project: &str) -> Vec<Decision> {
     let state = core.boards().state.locked();
@@ -300,8 +320,24 @@ pub fn update_decision_staleness(core: &Core, project: &str, updates: &[Decision
             }
         }
     }
-    if changed {
+    let snapshot = if changed {
+        let decisions = board.decided.decisions.clone();
         core.boards().save(&mut state, project);
+        Some(decisions)
+    } else {
+        None
+    };
+    drop(state);
+    if let Some(decisions) = snapshot {
+        let first_id = updates.first().map_or(0, |(id, _, _, _)| *id);
+        (core.board_above().memory_decision_changed)(
+            core,
+            project,
+            decisions,
+            first_id,
+            false,
+            format!("Decision #{first_id} updated: code anchor status refreshed."),
+        );
     }
 }
 
@@ -621,7 +657,8 @@ pub fn change(
         }
     }
     let mut decided = None;
-    let mut delta_note: Option<String> = None;
+    let mut delta_note: Option<(u64, bool, String)> = None;
+    let by_person = by.agent.is_none();
     let said = match (list, goal) {
         (List::Decisions, _) => {
             let whose = goal.map_or("The project's".to_owned(), |goal| format!("Goal #{goal}'s"));
@@ -676,9 +713,13 @@ pub fn change(
                     let sup_tag = supersedes
                         .map(|old| format!(" (supersedes #{old})"))
                         .unwrap_or_default();
-                    delta_note = Some(format!(
-                        "Decision #{id}{pin_tag}: {}{sup_tag}",
-                        crate::text::one_line(&decision.text)
+                    delta_note = Some((
+                        id,
+                        by_person,
+                        format!(
+                            "Decision #{id}{pin_tag}: {}{sup_tag}",
+                            crate::text::one_line(&decision.text)
+                        ),
                     ));
                     decided = decision.holder.is_some().then_some(decision);
                     let on = goal.map_or("for the project".to_owned(), |goal| {
@@ -738,14 +779,18 @@ pub fn change(
                             }
                         }
                     }
-                    delta_note = Some(format!("Decision #{id} updated{pin_tag}: {updated_text}"));
+                    delta_note = Some((
+                        id,
+                        by_person,
+                        format!("Decision #{id} updated{pin_tag}: {updated_text}"),
+                    ));
                     format!("{whose} decision #{id} is corrected.")
                 }
                 change @ Change::Retire { .. } => {
                     let id = change.id().unwrap_or(0);
                     let decision = board.decided.find(goal, id);
                     let res = apply(decision, &whose, change, by)?;
-                    delta_note = Some(format!("Decision #{id} retired."));
+                    delta_note = Some((id, by_person, format!("Decision #{id} retired.")));
                     res
                 }
             }
@@ -780,10 +825,11 @@ pub fn change(
             }
         }
     };
+    let decisions_snapshot = delta_note.as_ref().map(|_| board.decided.decisions.clone());
     core.boards().save(&mut state, project);
     drop(state);
-    if let Some(note) = delta_note {
-        (core.board_above().memory_decision_changed)(core, project, note);
+    if let (Some((id, by_person, note)), Some(decisions)) = (delta_note, decisions_snapshot) {
+        (core.board_above().memory_decision_changed)(core, project, decisions, id, by_person, note);
     }
     if let Some(decision) = decided {
         (core.board_above().chief_decided)(core, project, goal, &decision);
@@ -970,11 +1016,15 @@ pub fn keep_settled(core: &Core, settled: Settled) -> Option<(Option<u64>, u64)>
         anchored_sha,
         stale: None,
     });
+    let decisions_snapshot = board.decided.decisions.clone();
     core.boards().save(&mut state, &project);
     drop(state);
     (core.board_above().memory_decision_changed)(
         core,
         &project,
+        decisions_snapshot,
+        decision.id,
+        false,
         format!(
             "Decision #{}: {}",
             decision.id,
@@ -1032,18 +1082,19 @@ pub async fn overrule(core: &Arc<Core>, params: OverruleParams) -> Result<Projec
                 decision.retired = Some(by);
                 decision.clone()
             });
+            let snapshot = overruled.as_ref().map(|_| board.decided.decisions.clone());
             if overruled.is_some() {
                 core.boards().save(&mut state, &project);
             }
             drop(state);
             let view = project_view(&core, &project);
-            let overruled = overruled.map(|decision| (decision, params.instead));
+            let overruled = overruled.map(|decision| (decision, params.instead, snapshot));
             Ok((project, overruled, view))
         })
         .await
         .map_err(|error| error.to_string())?
     };
-    let Some((decision, instead)) = overruled else {
+    let Some((decision, instead, snapshot)) = overruled else {
         return Ok(view);
     };
     let told: Vec<String> = (decision.holder.iter())
@@ -1079,11 +1130,16 @@ pub async fn overrule(core: &Arc<Core>, params: OverruleParams) -> Result<Projec
             );
         }
     }
-    (core.board_above().memory_decision_changed)(
-        core,
-        &project,
-        format!("Decision #{} overruled by the person.", decision.id),
-    );
+    if let Some(decisions) = snapshot {
+        (core.board_above().memory_decision_changed)(
+            core,
+            &project,
+            decisions,
+            decision.id,
+            true,
+            format!("Decision #{} overruled by the person.", decision.id),
+        );
+    }
     (core.board_above().chief_overruled)(core, &project, goal, (decision.id, &decision.text), told);
     Ok(view)
 }
@@ -1124,24 +1180,30 @@ pub async fn undo_overrule(
                     Some((overrule, decision.text.clone()))
                 }
             };
+            let snapshot = undone.as_ref().map(|_| board.decided.decisions.clone());
             if undone.is_some() {
                 core.boards().save(&mut state, &project);
             }
             drop(state);
             let view = project_view(&core, &project);
-            Ok((project, undone, view))
+            Ok((project, undone.map(|(o, t)| (o, t, snapshot)), view))
         })
         .await
         .map_err(|error| error.to_string())?
     };
-    let Some((overrule, text)) = undone else {
+    let Some((overrule, text, snapshot)) = undone else {
         return Ok(view);
     };
-    (core.board_above().memory_decision_changed)(
-        core,
-        &project,
-        format!("Decision #{id} restored: {}", crate::text::one_line(&text)),
-    );
+    if let Some(decisions) = snapshot {
+        (core.board_above().memory_decision_changed)(
+            core,
+            &project,
+            decisions,
+            id,
+            true,
+            format!("Decision #{id} restored: {}", crate::text::one_line(&text)),
+        );
+    }
     (core.board_above().chief_overrule_undone)(core, &project, goal, (id, &text), overrule).await;
     Ok(view)
 }

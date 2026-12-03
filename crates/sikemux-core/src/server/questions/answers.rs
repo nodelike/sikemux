@@ -186,6 +186,7 @@ pub(crate) async fn answer_all(core: &Arc<Core>, mut params: AnswersParams) -> R
     let mut letters: Vec<Letter> = Vec::new();
     let mut remaining = taken.into_iter();
     while let Some((question, given, text)) = remaining.next() {
+        core.space().taint().clear(&question.agent_id);
         let reopen_all =
             |letters: Vec<Letter>,
              question: Question,

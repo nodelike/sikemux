@@ -3,7 +3,7 @@
 //! reads and writes. The core lists them, follows their files and serves their pages.
 
 mod bridge;
-mod data;
+pub(crate) mod data;
 mod folder;
 pub(super) mod github;
 mod schema;
@@ -144,6 +144,10 @@ impl Mods {
         self.sync.changed();
     }
 
+    pub(crate) fn data(&self) -> &data::Store {
+        &self.data
+    }
+
     pub(crate) fn new(data_dir: Option<&Path>) -> Self {
         let kept = Kept::new(data_dir, SETTLED);
         let owners_kept = Kept::new(data_dir, OWNERS);
@@ -212,6 +216,7 @@ impl Mods {
 pub fn is_mod_id(id: &str) -> bool {
     !id.is_empty()
         && id != sync::personal::MODULE
+        && !super::space::is_space_namespace(id)
         && id.len() <= MAX_ID
         && !id.starts_with('-')
         && id

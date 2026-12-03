@@ -2749,6 +2749,181 @@
       }
     },
     {
+      "method": "post",
+      "path": "/v1/orgs/{orgId}/mods/documents",
+      "operationId": "pushOrgModDocuments",
+      "summary": "Store encrypted org Shared Space or mod LWW-CRDT documents under the org vault key",
+      "auth": "host",
+      "request": "ModsPush",
+      "responses": {
+        "200": {
+          "description": "What was stored and what conflicted.",
+          "body": "ModsPushed"
+        },
+        "400": {
+          "description": "Invalid push payload or X-Org-Vault-Generation mismatch.",
+          "body": "ApiError"
+        },
+        "403": {
+          "description": "Host does not hold the org vault key or Team plan is inactive.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "Org or org vault not found.",
+          "body": "ApiError"
+        },
+        "409": {
+          "description": "Org vault key generation changed.",
+          "body": "ApiError"
+        },
+        "413": {
+          "description": "Org sealed document limit exceeded.",
+          "body": "ApiError"
+        },
+        "429": {
+          "description": "Rate limit exceeded.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "get",
+      "path": "/v1/orgs/{orgId}/mods/documents",
+      "operationId": "pullOrgModDocuments",
+      "summary": "Pull encrypted org Shared Space or mod LWW-CRDT documents and purges after a seq",
+      "auth": "host",
+      "query": {
+        "since": "ModSeqParam"
+      },
+      "responses": {
+        "200": {
+          "description": "Encrypted org documents and purges since the cursor.",
+          "body": "ModsPulled"
+        },
+        "400": {
+          "description": "since is missing or invalid.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "Account is not a member of that org.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "get",
+      "path": "/v1/orgs/{orgId}/mods/{mod}/files",
+      "operationId": "listOrgModFiles",
+      "summary": "List encrypted 64-hex blob ids held for an org space or mod",
+      "auth": "host",
+      "responses": {
+        "200": {
+          "description": "Encrypted blob ids.",
+          "body": "ModFiles"
+        },
+        "400": {
+          "description": "Invalid namespace id.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "Account is not a member of that org.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "put",
+      "path": "/v1/orgs/{orgId}/mods/{mod}/files/{file}",
+      "operationId": "putOrgModFile",
+      "summary": "Store an encrypted 64-hex blob for an org space or mod under the org vault key",
+      "auth": "host",
+      "bytes": "request",
+      "responses": {
+        "200": {
+          "description": "Stored or already present.",
+          "body": "ModFileStored"
+        },
+        "400": {
+          "description": "Missing X-Org-Vault-Generation or invalid id.",
+          "body": "ApiError"
+        },
+        "403": {
+          "description": "Host does not hold the org vault key or Team plan is inactive.",
+          "body": "ApiError"
+        },
+        "409": {
+          "description": "Org vault key generation changed.",
+          "body": "ApiError"
+        },
+        "413": {
+          "description": "File or org blob quota exceeded.",
+          "body": "ApiError"
+        },
+        "503": {
+          "description": "Server keeps no files for org spaces.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "get",
+      "path": "/v1/orgs/{orgId}/mods/{mod}/files/{file}",
+      "operationId": "getOrgModFile",
+      "summary": "Read an encrypted 64-hex blob for an org space or mod",
+      "auth": "host",
+      "bytes": "response",
+      "responses": {
+        "200": {
+          "description": "The sealed bytes."
+        },
+        "404": {
+          "description": "Org or file not found.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "delete",
+      "path": "/v1/orgs/{orgId}/mods/{mod}/files/{file}",
+      "operationId": "removeOrgModFile",
+      "summary": "Remove an encrypted 64-hex blob from an org space or mod",
+      "auth": "host",
+      "responses": {
+        "204": {
+          "description": "Removed."
+        },
+        "403": {
+          "description": "Host does not hold the org vault key or Team plan is inactive.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "delete",
+      "path": "/v1/orgs/{orgId}/mods/{mod}/documents",
+      "operationId": "purgeOrgModDocuments",
+      "summary": "Purge every document and blob of an org space or mod namespace",
+      "auth": "host",
+      "responses": {
+        "200": {
+          "description": "Purged.",
+          "body": "ModsPurged"
+        },
+        "400": {
+          "description": "Invalid namespace id.",
+          "body": "ApiError"
+        },
+        "403": {
+          "description": "Requires org owner/admin with active Team plan and org vault key.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "Org or org vault not found.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
       "method": "get",
       "path": "/v1/billing/catalog",
       "operationId": "getBillingCatalog",

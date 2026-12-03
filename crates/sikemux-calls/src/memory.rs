@@ -112,22 +112,6 @@ pub struct MemoryAddParams {
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct DreamNowParams {
-    pub project: String,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DreamChangeParams {
-    pub project: String,
-    pub run_id: String,
-    pub change_id: String,
-    #[serde(default)]
-    pub redo: bool,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct MemoryCheckStaleParams {
     pub project: String,
     pub id: u64,

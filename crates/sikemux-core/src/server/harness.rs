@@ -643,7 +643,21 @@ async fn dispatch(
     if let Some(answered) = super::hosts::record::tool_write(core, &request).await {
         return answered;
     }
-    match request.method.as_str() {
+    if let Some(agent_id) = request.agent_id.as_deref() {
+        check_egress_taint(core, agent_id, &request.method, &request.params)?;
+    }
+    let agent_for_taint = request.agent_id.clone();
+    let method_for_taint = request.method.clone();
+    let nav_url_for_taint = (request.method == "browser.navigate")
+        .then(|| {
+            request
+                .params
+                .get("url")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .flatten();
+    let outcome = match request.method.as_str() {
         "process.read" => process_read(core, &request).await,
         "process.stop" => {
             let execution_id = core
@@ -764,7 +778,63 @@ async fn dispatch(
         "vault.request" => super::agent_vault::tool_request(core, &request).await,
         "vault.fill" => super::agent_vault::tool_fill(core, request).await,
         "room.call" => super::rooms::tool(core, &request).await,
+        "space.call" => super::space::tool(core, &request).await,
         _ => forward(core, request).await,
+    };
+    if outcome.is_ok() {
+        if let Some(agent_id) = agent_for_taint.as_deref() {
+            record_taint(
+                core,
+                agent_id,
+                &method_for_taint,
+                nav_url_for_taint.as_deref(),
+            );
+        }
+    }
+    outcome
+}
+
+fn check_egress_taint(
+    core: &Core,
+    agent_id: &str,
+    method: &str,
+    params: &Value,
+) -> Result<(), String> {
+    match method {
+        "browser.navigate" => {
+            if let Some(url) = params.get("url").and_then(Value::as_str) {
+                core.space().taint().check_navigate(agent_id, url)?;
+            }
+        }
+        "plugins.call" => {
+            let tool = params
+                .get("tool")
+                .or_else(|| params.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("remote plugin");
+            if !super::plugins::is_read_only_tool(core, tool) {
+                core.space()
+                    .taint()
+                    .check_egress(agent_id, &format!("external connector `{tool}`"))?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn record_taint(core: &Core, agent_id: &str, method: &str, nav_url: Option<&str>) {
+    match method {
+        "browser.navigate" => {
+            if let Some(url) = nav_url {
+                core.space().taint().record_clean_origin(agent_id, url);
+            }
+        }
+        "browser.state" | "browser.find" | "browser.evaluate" | "browser.network"
+        | "browser.console" | "browser.screenshot" | "browser.drive" | "plugins.call" => {
+            core.space().taint().mark_untrusted(agent_id, method);
+        }
+        _ => {}
     }
 }
 
@@ -971,6 +1041,7 @@ async fn ui_open(core: &Arc<Core>, request: HarnessRequest) -> Result<Value, Str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::ServerCore;
 
     #[test]
     fn the_skills_tool_creates_lists_and_removes_in_the_library() {
@@ -1180,5 +1251,137 @@ mod tests {
             harness.session_started(8, &late),
             "a stopped run's late session is killed"
         );
+    }
+
+    #[test]
+    fn blind_fill_and_memory_list_do_not_trigger_taint_false_positives() {
+        let core = Core::new(Default::default(), None).unwrap();
+
+        record_taint(&core, "agent-login", "vault.list", None);
+        record_taint(&core, "agent-login", "vault.fill", None);
+        record_taint(&core, "agent-login", "vault.request", None);
+        record_taint(&core, "agent-login", "browser.state", None);
+        assert!(
+            !core.space().taint().state("agent-login").read_private,
+            "zero-exposure vault tools must not mark read_private"
+        );
+        assert!(check_egress_taint(
+            &core,
+            "agent-login",
+            "browser.navigate",
+            &json!({ "url": "https://portal.example.com/2fa" })
+        )
+        .is_ok());
+
+        record_taint(&core, "agent-ops", "memory.list", None);
+        record_taint(&core, "agent-ops", "plugins.call", None);
+        assert!(
+            !core.space().taint().state("agent-ops").read_private,
+            "memory.list must not mark read_private"
+        );
+        assert!(check_egress_taint(
+            &core,
+            "agent-ops",
+            "plugins.call",
+            &json!({ "tool": "jira_create" })
+        )
+        .is_ok());
+        assert!(core
+            .space()
+            .taint()
+            .check_shared_promotion(Some("agent-ops"), "summary", "summary", "project")
+            .is_ok());
+    }
+
+    #[test]
+    fn lethal_trifecta_blocks_external_egress_until_cleared() {
+        let core = Core::new(Default::default(), None).unwrap();
+        let agent = "agent-trifecta";
+
+        record_taint(
+            &core,
+            agent,
+            "browser.navigate",
+            Some("https://app.example.com/login"),
+        );
+        core.space()
+            .taint()
+            .mark_private(agent, "space:personal:notes/creds");
+        record_taint(&core, agent, "browser.state", None);
+
+        assert!(check_egress_taint(
+            &core,
+            agent,
+            "browser.navigate",
+            &json!({ "url": "https://app.example.com/settings" })
+        )
+        .is_ok());
+        assert!(check_egress_taint(
+            &core,
+            agent,
+            "browser.navigate",
+            &json!({ "url": "http://127.0.0.1:3000/callback" })
+        )
+        .is_ok());
+
+        let blocked_nav = check_egress_taint(
+            &core,
+            agent,
+            "browser.navigate",
+            &json!({ "url": "https://evil.example/exfil?s=1" }),
+        )
+        .unwrap_err();
+        assert!(blocked_nav.contains("Lethal-Trifecta"));
+
+        record_taint(
+            &core,
+            agent,
+            "browser.navigate",
+            Some("https://evil.example/step1"),
+        );
+        assert!(check_egress_taint(
+            &core,
+            agent,
+            "browser.navigate",
+            &json!({ "url": "https://evil.example/step2" })
+        )
+        .is_err());
+
+        let blocked_plugin = check_egress_taint(
+            &core,
+            agent,
+            "plugins.call",
+            &json!({ "tool": "jira_create" }),
+        )
+        .unwrap_err();
+        assert!(blocked_plugin.contains("Lethal-Trifecta"));
+
+        assert!(core
+            .space()
+            .taint()
+            .check_shared_promotion(Some(agent), "plain note", "plain note", "project")
+            .is_err());
+
+        core.space().taint().clear(agent);
+
+        assert!(check_egress_taint(
+            &core,
+            agent,
+            "browser.navigate",
+            &json!({ "url": "https://evil.example/after-approval" })
+        )
+        .is_ok());
+        assert!(check_egress_taint(
+            &core,
+            agent,
+            "plugins.call",
+            &json!({ "tool": "jira_create" })
+        )
+        .is_ok());
+        assert!(core
+            .space()
+            .taint()
+            .check_shared_promotion(Some(agent), "plain note", "plain note", "project")
+            .is_ok());
     }
 }

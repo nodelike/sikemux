@@ -337,7 +337,7 @@ pub(super) fn chat_above() -> ChatAbove {
             super::rooms::delta_delivered(core, agent, ok);
         },
         agent_accounts_note_live: agent_accounts::note_live,
-        board_standing_since: board::goal::standing_since,
+        board_standing_since: memory::spec::standing_since,
         memory_after_compaction: memory::after_compaction,
         memory_for_chat: memory::for_chat,
         memory_revision: memory::revision,
@@ -540,7 +540,7 @@ pub(super) fn board_above() -> BoardAbove {
     BoardAbove {
         person_name: memory::moving::first_name,
         memory_brief: memory::brief,
-        memory_decision_changed: memory::decision_changed,
+        memory_decision_changed: memory::spec::on_board_decisions_changed,
         messages_from_board: |core, to, text, note| {
             Box::pin(messages::from_board(core, to, text, note))
         },

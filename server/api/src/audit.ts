@@ -46,6 +46,7 @@ export type AuditAction =
   | "org_vault.entry_removed"
   | "org_vault.remade"
   | "mods.purged"
+  | "org_mods.purged"
   | "billing.checkout_opened"
   | "billing.subscription_changed"
   | "billing.change_taken_back"

@@ -30,7 +30,7 @@ use crate::trailers::Agent;
 use super::access::Peer;
 use super::chat::history;
 use super::connection::blocking;
-use super::{board, memory, person_calls, who_wrote, Core};
+use super::{memory, person_calls, who_wrote, Core};
 
 /// The most facts one answer gives.
 const MAX_FACTS: usize = 12;
@@ -423,7 +423,7 @@ fn agent_facts(core: &Core, asked: &Asked, agent: &str, at: u64, facts: &mut Fac
 
 /// Every decision kept in `project` that still stands, newest first.
 fn decisions_newest_first(core: &Core, project: &str) -> Vec<sikemux_view::slice::Decision> {
-    let mut decisions = board::goal::standing(core, project);
+    let mut decisions = memory::spec::standing_decisions(core, project);
     decisions.sort_by_key(|decision| Reverse(decision.learned.at));
     decisions
 }
@@ -995,7 +995,7 @@ impl Checking<'_> {
                 chip(WhyKind::Rule, Some(rule.learned.at), false, open)
             }
             Pointer::Decision { card, id } => {
-                let found = (board::goal::standing(core, project).into_iter())
+                let found = (memory::spec::standing_decisions(core, project).into_iter())
                     .find(|decision| decision.goal == card && decision.id == id);
                 let Some(decision) = found else {
                     return Checked::Absent;

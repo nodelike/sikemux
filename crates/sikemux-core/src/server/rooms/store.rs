@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sikemux_process::clock::epoch_ms;
 use sikemux_view::rooms::{
-    RoomArtifact, RoomArtifactData, RoomFilter, RoomPost, RoomPostKind, RoomProvenance,
+    RoomArtifact, RoomArtifactData, RoomFilter, RoomPost, RoomPostKind, RoomProvenance, RoomScope,
     VerifiedMetric,
 };
 
@@ -20,6 +20,7 @@ pub(super) const MAX_TOPIC_CHARS: usize = 96;
 pub(super) const DEFAULT_FEED_LIMIT: usize = 100;
 pub(super) const MAX_FEED_LIMIT: usize = 500;
 pub(super) const DEFAULT_TOPIC: &str = "#project";
+pub(super) const DEFAULT_LOOP_BREAKER_TURNS: u32 = 8;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -28,6 +29,14 @@ pub(super) struct TopicMeta {
     pub(super) paused: bool,
     #[serde(default)]
     pub(super) created_at: u64,
+    #[serde(default)]
+    pub(super) scope: RoomScope,
+    #[serde(default)]
+    pub(super) consecutive_agent_turns: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) loop_paused_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) spend_cap_usd: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -35,6 +44,8 @@ pub(super) struct TopicMeta {
 pub(super) struct Subscription {
     #[serde(default)]
     pub(super) wake: bool,
+    #[serde(default)]
+    pub(super) wake_on_teammate_mention: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -174,8 +185,8 @@ impl Store {
                     meta.topics
                         .entry(post.topic.clone())
                         .or_insert_with(|| TopicMeta {
-                            paused: false,
                             created_at: post.at,
+                            ..TopicMeta::default()
                         });
                     for artifact in &post.files {
                         meta.artifacts
@@ -199,11 +210,11 @@ impl Store {
         project: &str,
         base_dir: &Path,
         paths: &[String],
+        blobs: &crate::server::space::blobs::BlobPool,
     ) -> Result<Vec<RoomArtifact>, String> {
         if paths.is_empty() {
             return Ok(Vec::new());
         }
-        let root = self.root.clone();
         let mut prepared = Vec::with_capacity(paths.len());
         for raw in paths {
             let trimmed = raw.trim();
@@ -229,62 +240,22 @@ impl Store {
                     MAX_ARTIFACT_BYTES
                 ));
             }
-            let bytes = fs::read(&resolved)
-                .map_err(|error| format!("could not read {}: {error}", resolved.display()))?;
-            if bytes.len() as u64 > MAX_ARTIFACT_BYTES {
-                return Err(format!(
-                    "{} exceeds {} bytes",
-                    resolved.display(),
-                    MAX_ARTIFACT_BYTES
-                ));
-            }
-            let sha256 = sha256_hex(&bytes);
-            let name = resolved
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("artifact")
-                .to_owned();
-            let mime = guess_mime(&name);
-            let stored_path = match &root {
-                Some(root) => {
-                    let artifacts_dir = project_dir(root, project).join("artifacts");
-                    fs::create_dir_all(&artifacts_dir)
-                        .map_err(|error| format!("could not create artifact store: {error}"))?;
-                    let target = artifacts_dir.join(&sha256);
-                    if !target.exists() {
-                        let tmp =
-                            artifacts_dir.join(format!(".{sha256}.{}.tmp", uuid::Uuid::new_v4()));
-                        fs::write(&tmp, &bytes)
-                            .map_err(|error| format!("could not store artifact: {error}"))?;
-                        if let Err(error) = fs::rename(&tmp, &target) {
-                            let _ = fs::remove_file(&tmp);
-                            if !target.exists() {
-                                return Err(format!("could not store artifact: {error}"));
-                            }
-                        }
-                    }
-                    target.to_string_lossy().into_owned()
-                }
-                None => format!("memory://rooms/{}/{sha256}", project_hash(project)),
-            };
+            let stored = blobs.put_file(&resolved)?;
             let artifact = RoomArtifact {
-                id: sha256.clone(),
-                name,
-                path: stored_path,
-                bytes: bytes.len() as u64,
-                mime,
-                sha256,
-                created_at: epoch_ms(),
+                id: stored.id,
+                name: stored.name,
+                path: stored.path,
+                bytes: stored.bytes,
+                mime: stored.mime,
+                sha256: stored.sha256,
+                created_at: stored.created_at,
             };
-            prepared.push((artifact, bytes));
+            prepared.push(artifact);
         }
 
         let state = self.project_mut(project);
         let mut out = Vec::with_capacity(prepared.len());
-        for (artifact, bytes) in prepared {
-            if root.is_none() {
-                state.memory_blobs.insert(artifact.id.clone(), bytes);
-            }
+        for artifact in prepared {
             state
                 .meta
                 .artifacts
@@ -306,17 +277,51 @@ impl Store {
         state.meta.next_seq = state.meta.next_seq.saturating_add(1);
         post.seq = state.meta.next_seq;
         post.id = format!("p{}", post.seq);
+        if post.causal_id.is_none() {
+            let host_tag = post
+                .host_id
+                .as_deref()
+                .and_then(|id| id.get(..12))
+                .unwrap_or("local");
+            post.causal_id = Some(format!("{}:{}:{}", post.at, host_tag, post.seq));
+        }
         if post.at > state.meta.latest_at {
             state.meta.latest_at = post.at;
         }
-        state
+        let topic_meta = state
             .meta
             .topics
             .entry(post.topic.clone())
             .or_insert_with(|| TopicMeta {
-                paused: false,
                 created_at: post.at,
+                ..TopicMeta::default()
             });
+        match post.provenance {
+            RoomProvenance::Person => {
+                topic_meta.consecutive_agent_turns = 0;
+                if topic_meta.loop_paused_reason.is_some() {
+                    topic_meta.loop_paused_reason = None;
+                    topic_meta.paused = false;
+                }
+            }
+            RoomProvenance::CoreVerified => {
+                if post.metric.as_ref().is_some_and(|metric| metric.verified) {
+                    topic_meta.consecutive_agent_turns = 0;
+                    topic_meta.loop_paused_reason = None;
+                }
+            }
+            RoomProvenance::Agent | RoomProvenance::Unknown => {
+                topic_meta.consecutive_agent_turns =
+                    topic_meta.consecutive_agent_turns.saturating_add(1);
+                if topic_meta.consecutive_agent_turns >= DEFAULT_LOOP_BREAKER_TURNS {
+                    topic_meta.paused = true;
+                    topic_meta.loop_paused_reason = Some(format!(
+                        "Auto-paused after {} consecutive agent turns without human input or a CoreVerified metric delta.",
+                        topic_meta.consecutive_agent_turns
+                    ));
+                }
+            }
+        }
         for artifact in &post.files {
             state
                 .meta
@@ -364,8 +369,13 @@ impl Store {
             .or_insert_with(|| TopicMeta {
                 paused,
                 created_at: now,
+                ..TopicMeta::default()
             });
         entry.paused = paused;
+        if !paused {
+            entry.consecutive_agent_turns = 0;
+            entry.loop_paused_reason = None;
+        }
         if now > state.meta.latest_at {
             state.meta.latest_at = now;
         }
@@ -381,12 +391,78 @@ impl Store {
         Ok(latest_at)
     }
 
+    pub(super) fn pause_with_reason(
+        &mut self,
+        project: &str,
+        topic: &str,
+        reason: String,
+    ) -> Result<(), String> {
+        let root = self.root.clone();
+        let now = epoch_ms();
+        let state = self.project_mut(project);
+        let entry = state
+            .meta
+            .topics
+            .entry(topic.to_owned())
+            .or_insert_with(|| TopicMeta {
+                paused: true,
+                created_at: now,
+                ..TopicMeta::default()
+            });
+        entry.paused = true;
+        entry.loop_paused_reason = Some(reason);
+        if let Some(root) = &root {
+            let dir = project_dir(root, project);
+            save_meta(&dir, &state.meta)?;
+            state.dirty = false;
+        } else {
+            state.dirty = true;
+        }
+        Ok(())
+    }
+
+    pub(super) fn configure_topic(
+        &mut self,
+        project: &str,
+        topic: &str,
+        scope: Option<RoomScope>,
+        spend_cap_usd: Option<Option<f64>>,
+    ) -> Result<TopicMeta, String> {
+        let root = self.root.clone();
+        let now = epoch_ms();
+        let state = self.project_mut(project);
+        let entry = state
+            .meta
+            .topics
+            .entry(topic.to_owned())
+            .or_insert_with(|| TopicMeta {
+                created_at: now,
+                ..TopicMeta::default()
+            });
+        if let Some(scope) = scope {
+            entry.scope = scope;
+        }
+        if let Some(cap) = spend_cap_usd {
+            entry.spend_cap_usd = cap;
+        }
+        let cloned = entry.clone();
+        if let Some(root) = &root {
+            let dir = project_dir(root, project);
+            save_meta(&dir, &state.meta)?;
+            state.dirty = false;
+        } else {
+            state.dirty = true;
+        }
+        Ok(cloned)
+    }
+
     pub(super) fn set_subscription(
         &mut self,
         project: &str,
         topic: &str,
         agent_id: &str,
         wake: bool,
+        wake_on_teammate_mention: bool,
         only_if_absent: bool,
     ) -> Result<(), String> {
         let root = self.root.clone();
@@ -397,8 +473,8 @@ impl Store {
             .topics
             .entry(topic.to_owned())
             .or_insert_with(|| TopicMeta {
-                paused: false,
                 created_at: now,
+                ..TopicMeta::default()
             });
         let subs = state
             .meta
@@ -408,7 +484,13 @@ impl Store {
         if only_if_absent && subs.contains_key(agent_id) {
             return Ok(());
         }
-        subs.insert(agent_id.to_owned(), Subscription { wake });
+        subs.insert(
+            agent_id.to_owned(),
+            Subscription {
+                wake,
+                wake_on_teammate_mention,
+            },
+        );
         if let Some(root) = &root {
             let dir = project_dir(root, project);
             save_meta(&dir, &state.meta)?;
@@ -424,6 +506,7 @@ impl Store {
         project: &str,
         artifact_id: &str,
         include_bytes: bool,
+        blobs: &crate::server::space::blobs::BlobPool,
     ) -> Result<RoomArtifactData, String> {
         let id = artifact_id.trim().to_ascii_lowercase();
         if !is_sha256_hex(&id) {
@@ -437,12 +520,12 @@ impl Store {
             .get(&id)
             .cloned()
             .ok_or_else(|| format!("no artifact {id} in this project"))?;
-        let raw = match &root {
-            Some(root) => {
-                let path = project_dir(root, project).join("artifacts").join(&id);
-                fs::read(&path).map_err(|error| format!("could not read artifact {id}: {error}"))?
-            }
-            None => state
+        let legacy_path = root
+            .as_ref()
+            .map(|root| project_dir(root, project).join("artifacts").join(&id));
+        let raw = match blobs.get_bytes(&id, legacy_path.as_deref()) {
+            Ok(bytes) => bytes,
+            Err(_) => state
                 .memory_blobs
                 .get(&id)
                 .cloned()
@@ -638,41 +721,11 @@ fn save_meta(dir: &Path, meta: &ProjectMeta) -> Result<(), String> {
     })
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    hex::encode(hasher.finalize())
-}
-
 fn is_sha256_hex(value: &str) -> bool {
     value.len() == 64
         && value
             .bytes()
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-fn guess_mime(name: &str) -> Option<String> {
-    let ext = Path::new(name)
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .map(str::to_ascii_lowercase)?;
-    let mime = match ext.as_str() {
-        "txt" | "log" => "text/plain",
-        "md" | "markdown" => "text/markdown",
-        "json" | "jsonl" => "application/json",
-        "yaml" | "yml" => "application/yaml",
-        "toml" => "application/toml",
-        "csv" => "text/csv",
-        "html" | "htm" => "text/html",
-        "svg" => "image/svg+xml",
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "webp" => "image/webp",
-        "pdf" => "application/pdf",
-        "rs" | "ts" | "tsx" | "js" | "mjs" | "py" | "sh" | "diff" | "patch" => "text/plain",
-        _ => return None,
-    };
-    Some(mime.to_owned())
 }
 
 pub(super) fn post_kind_label(kind: RoomPostKind) -> &'static str {
