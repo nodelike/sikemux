@@ -32,7 +32,7 @@ use crate::icons::Icon;
 use crate::rail::Rail;
 use crate::theme::{
     radius_1, radius_2, radius_3, radius_4, Tokens, SPACE_1, SPACE_1H, SPACE_2, SPACE_2H, TEXT_2XS,
-    TEXT_2XS_H, TEXT_3XS, TEXT_3XS_H,
+    TEXT_2XS_H, TEXT_3XS, TEXT_3XS_H, TEXT_XS,
 };
 use crate::ui::IconButton;
 use crate::workbench::Workbench;
@@ -51,6 +51,7 @@ const ROW_COMPACT: f32 = 28.;
 const ROW_GAP: f32 = 2.;
 
 const HEADER: f32 = 24.;
+const FLOAT_HEAD: f32 = 34.;
 const FLOAT_TOP: f32 = 4.;
 const FLOAT_BOTTOM: f32 = 6.;
 const GROUP_GAP: f32 = 4.;
@@ -343,7 +344,8 @@ pub(crate) fn limits(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<i
     let rows = rest_accounts(&agents, !every).len();
     let row = if compact { ROW_COMPACT } else { ROW };
     let tall = HEADER + rows as f32 * row + (rows as f32 - 1.) * ROW_GAP;
-    let room = (bench.rails.frame.get()[3] - RAIL_HEAD - tall - FLOAT_MARGIN).max(FLOAT_LEAST);
+    let room = (bench.rails.frame.get()[3] - RAIL_HEAD - tall - FLOAT_MARGIN - FLOAT_HEAD)
+        .max(FLOAT_LEAST);
     let view = view(bench, !every, compact, room, cx.weak_entity());
     let open = bench.accounts.limits.open;
     let hovered = |this: WeakEntity<Workbench>, over: fn(&mut Reveal) -> &mut bool| {
@@ -383,6 +385,7 @@ pub(crate) fn limits(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<i
                     .on_hover(hovered(view.this.clone(), |reveal| &mut reveal.over_float))
                     .child(
                         floating(cx)
+                            .child(float_header(&view, cx))
                             .child(every_account(&view, &agents, cx))
                             .with_animation(
                                 "limits-float-in",
@@ -436,12 +439,52 @@ fn view(
 fn floating(cx: &App) -> Div {
     let t = Tokens::get(cx);
     div()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
         .bg(t.surface_overlay)
         .backdrop_blur(px(20.))
         .border(crate::theme::border())
         .border_color(t.border)
         .rounded(radius_4())
         .shadow(t.shadow_float())
+}
+
+fn float_header(view: &View, cx: &App) -> Div {
+    let t = Tokens::get(cx);
+    let this = view.this.clone();
+    div()
+        .flex_none()
+        .h(px(FLOAT_HEAD))
+        .pl(SPACE_2H)
+        .pr(SPACE_1H)
+        .border_b(crate::theme::border())
+        .border_color(t.border)
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(SPACE_2)
+        .child(
+            ui::text(t!("Plan limits"), TEXT_XS, FontWeight::MEDIUM)
+                .min_w_0()
+                .truncate()
+                .text_color(t.text_primary),
+        )
+        .child(
+            small_button(
+                "limits-agent-settings",
+                Icon::Settings,
+                t!("Settings → Agents").into(),
+            )
+            .on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                let _ = this.update(cx, |bench, cx| {
+                    bench.accounts.limits.pointer_gone();
+                    redraw(bench, cx);
+                    bench.open_settings(crate::settings::Page::Agents, window, cx);
+                });
+            }),
+        )
 }
 
 fn small_button(id: impl Into<gpui_kit::ElementId>, icon: Icon, label: String) -> IconButton {
