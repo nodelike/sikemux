@@ -25,6 +25,7 @@ import { HookHosts } from "./hooks/hosts.ts";
 import { attachHooks } from "./hooks/server.ts";
 import { Presence } from "./live/hub.ts";
 import { attachLive } from "./live/server.ts";
+import { createOauthBroker } from "./oauth-broker/providers.ts";
 import { openPreviews } from "./pages/preview/previews.ts";
 import { PageViewBatcher } from "./pages/store.ts";
 import { resendInviteMailer } from "./orgs/mail.ts";
@@ -154,6 +155,13 @@ export async function startServer(config: Config, log: Logger) {
   const inviteMail = config.resend ? resendInviteMailer(config.resend) : null;
   if (!inviteMail)
     log.warn("RESEND_API_KEY is not set: email org invites answer unavailable");
+  const configuredBrokerProviders = Object.keys(config.oauthBroker);
+  if (configuredBrokerProviders.length > 0)
+    log.info(
+      { providers: configuredBrokerProviders },
+      "stateless Remote MCP OAuth broker configured",
+    );
+  const oauthBroker = createOauthBroker(config.oauthBroker, config.apiOrigin);
   const standing = new StandingCache();
   attachStandingCache(database.db, standing);
   const pageViews = new PageViewBatcher(database.db, log);
@@ -191,6 +199,7 @@ export async function startServer(config: Config, log: Logger) {
     signInVerifier,
     addressProofKey: config.addressProofKey,
     workGoogle: config.workGoogle ? workGoogle(config.workGoogle) : null,
+    oauthBroker,
     limiter,
     relayAccess,
     clerk,

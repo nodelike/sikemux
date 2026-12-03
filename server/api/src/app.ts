@@ -40,6 +40,8 @@ import type { JoinSigner } from "./join/signer.ts";
 import { clientAddress, limit, type RateLimiter } from "./limits.ts";
 import type { Logger } from "./log.ts";
 import { networkRoutes } from "./network/routes.ts";
+import type { OauthBroker } from "./oauth-broker/providers.ts";
+import { oauthBrokerRoutes } from "./oauth-broker/routes.ts";
 import { membershipRoutes } from "./orgs/host.ts";
 import { orgLogoRoutes } from "./orgs/logo.ts";
 import type { InviteMailer } from "./orgs/mail.ts";
@@ -111,6 +113,8 @@ export interface Services {
   txtRecords: (name: string) => Promise<string[]>;
   /** Sends org invite emails via Resend; null when RESEND_API_KEY is unset. */
   inviteMail: InviteMailer | null;
+  /** Stateless OAuth broker for non-DCR Remote MCP providers. */
+  oauthBroker: OauthBroker;
   billing: {
     /** Null when BILLING_PROVIDER is not set, and buying or changing anything answers unavailable. */
     provider: BillingProvider | null;
@@ -202,6 +206,7 @@ export function createApp(services: Services) {
   );
   app.route("/v1/hooks", hookRoutes(services));
   app.route("/v1/billing", billingRoutes(services));
+  app.route("/v1/oauth/broker", oauthBrokerRoutes(services));
   app.route("/updates", updateRoutes(database, limiter));
   app.route("/updates", updateAssetRoutes(services.r2, limiter));
 

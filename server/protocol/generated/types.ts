@@ -1043,6 +1043,54 @@ export interface Network {
   flags?: Flags;
 }
 
+/** Public OAuth client details the desktop needs to open a brokered provider's sign-in page. */
+export interface OauthBrokerConfig {
+  provider: string;
+  displayName: string;
+  clientId: string;
+  authorizationEndpoint: string;
+  redirectUri: string;
+  defaultScopes: string[];
+  extraAuthParams: OauthParam[];
+  issuer?: string;
+  issParameterSupported: boolean;
+  sendResource: boolean;
+}
+
+/** The authorization code and PKCE verifier the desktop sends to trade for tokens. */
+export interface OauthBrokerExchangeRequest {
+  code: string;
+  codeVerifier: string;
+  redirectUri: string;
+  resource?: string;
+}
+
+/** A refresh token the desktop sends to obtain a fresh access token without storing credentials on the server. */
+export interface OauthBrokerRefreshRequest {
+  refreshToken: string;
+  resource?: string;
+}
+
+/** A token the desktop asks the broker to revoke at the upstream provider on sign-out. */
+export interface OauthBrokerRevokeRequest {
+  token: string;
+  tokenTypeHint?: string;
+}
+
+/** Tokens returned straight from the upstream provider to the desktop; the broker never stores them. */
+export interface OauthBrokerTokens {
+  accessToken: string;
+  refreshToken?: string;
+  expiresIn?: number;
+  scope?: string;
+}
+
+/** An extra query parameter a provider requires on its authorization URL. */
+export interface OauthParam {
+  key: string;
+  value: string;
+}
+
 /** An org you are in. */
 export interface Org {
   id: OrgId;
@@ -2738,6 +2786,12 @@ export interface Definitions {
   ModStored: ModStored;
   Money: Money;
   Network: Network;
+  OauthBrokerConfig: OauthBrokerConfig;
+  OauthBrokerExchangeRequest: OauthBrokerExchangeRequest;
+  OauthBrokerRefreshRequest: OauthBrokerRefreshRequest;
+  OauthBrokerRevokeRequest: OauthBrokerRevokeRequest;
+  OauthBrokerTokens: OauthBrokerTokens;
+  OauthParam: OauthParam;
   Org: Org;
   OrgAuditAction: OrgAuditAction;
   OrgAuditCursor: OrgAuditCursor;

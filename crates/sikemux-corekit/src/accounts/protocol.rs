@@ -1034,6 +1034,73 @@ pub struct Money {
     pub currency: Currency,
 }
 
+/// Public OAuth client details the desktop needs to open a brokered provider's sign-in page.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OauthBrokerConfig {
+    pub provider: String,
+    pub display_name: String,
+    pub client_id: String,
+    pub authorization_endpoint: String,
+    pub redirect_uri: String,
+    pub default_scopes: Vec<String>,
+    pub extra_auth_params: Vec<OauthParam>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub issuer: Option<String>,
+    pub iss_parameter_supported: bool,
+    pub send_resource: bool,
+}
+
+/// The authorization code and PKCE verifier the desktop sends to trade for tokens.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OauthBrokerExchangeRequest {
+    pub code: String,
+    pub code_verifier: String,
+    pub redirect_uri: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
+}
+
+/// A refresh token the desktop sends to obtain a fresh access token without storing credentials on the server.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OauthBrokerRefreshRequest {
+    pub refresh_token: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
+}
+
+/// A token the desktop asks the broker to revoke at the upstream provider on sign-out.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OauthBrokerRevokeRequest {
+    pub token: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token_type_hint: Option<String>,
+}
+
+/// Tokens returned straight from the upstream provider to the desktop; the broker never stores them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OauthBrokerTokens {
+    pub access_token: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refresh_token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_in: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+}
+
+/// An extra query parameter a provider requires on its authorization URL.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OauthParam {
+    pub key: String,
+    pub value: String,
+}
+
 /// An org you are in.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -2433,6 +2500,12 @@ pub(crate) fn round_trip(name: &str, json: &str) -> Option<super::RoundTrip> {
         "MacSignInState" => through::<MacSignInState>(json),
         "MemberName" => through::<MemberName>(json),
         "Money" => through::<Money>(json),
+        "OauthBrokerConfig" => through::<OauthBrokerConfig>(json),
+        "OauthBrokerExchangeRequest" => through::<OauthBrokerExchangeRequest>(json),
+        "OauthBrokerRefreshRequest" => through::<OauthBrokerRefreshRequest>(json),
+        "OauthBrokerRevokeRequest" => through::<OauthBrokerRevokeRequest>(json),
+        "OauthBrokerTokens" => through::<OauthBrokerTokens>(json),
+        "OauthParam" => through::<OauthParam>(json),
         "Org" => through::<Org>(json),
         "OrgAuditAction" => through::<OrgAuditAction>(json),
         "OrgAuditCursor" => through::<OrgAuditCursor>(json),

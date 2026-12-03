@@ -3324,6 +3324,152 @@
           "body": "ApiError"
         }
       }
+    },
+    {
+      "method": "get",
+      "path": "/v1/oauth/broker/{provider}/config",
+      "operationId": "getOauthBrokerConfig",
+      "summary": "Public OAuth client details for signing in to a brokered Remote MCP provider",
+      "auth": "none",
+      "responses": {
+        "200": {
+          "description": "Public OAuth parameters for the provider.",
+          "body": "OauthBrokerConfig"
+        },
+        "404": {
+          "description": "Unknown broker provider.",
+          "body": "ApiError"
+        },
+        "429": {
+          "description": "Too many requests from this address.",
+          "body": "ApiError"
+        },
+        "503": {
+          "description": "The provider's OAuth app credentials are not configured on this server.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "get",
+      "path": "/v1/oauth/broker/{provider}/callback",
+      "operationId": "oauthBrokerCallback",
+      "summary": "Stateless OAuth redirect relay back to the desktop's local loopback listener",
+      "auth": "none",
+      "responses": {
+        "302": {
+          "description": "Redirects the browser to the desktop's 127.0.0.1 loopback callback with the authorization code and unwrapped CSRF state."
+        },
+        "400": {
+          "description": "The OAuth state envelope is missing or invalid.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "Unknown broker provider.",
+          "body": "ApiError"
+        },
+        "429": {
+          "description": "Too many requests from this address.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "post",
+      "path": "/v1/oauth/broker/{provider}/exchange",
+      "operationId": "exchangeOauthBrokerCode",
+      "summary": "Statelessly exchange an OAuth authorization code and PKCE verifier for tokens using server-held client credentials",
+      "auth": "none",
+      "request": "OauthBrokerExchangeRequest",
+      "responses": {
+        "200": {
+          "description": "Tokens returned from the upstream provider without server-side persistence.",
+          "body": "OauthBrokerTokens"
+        },
+        "400": {
+          "description": "The request body or redirect URI is invalid.",
+          "body": "ApiError"
+        },
+        "401": {
+          "description": "The upstream provider refused the authorization code or PKCE verifier.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "Unknown broker provider.",
+          "body": "ApiError"
+        },
+        "429": {
+          "description": "Too many requests from this address.",
+          "body": "ApiError"
+        },
+        "503": {
+          "description": "The provider is not configured on this server or could not be reached.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "post",
+      "path": "/v1/oauth/broker/{provider}/refresh",
+      "operationId": "refreshOauthBrokerToken",
+      "summary": "Statelessly refresh an OAuth access token using server-held client credentials",
+      "auth": "none",
+      "request": "OauthBrokerRefreshRequest",
+      "responses": {
+        "200": {
+          "description": "Refreshed tokens returned from the upstream provider without server-side persistence.",
+          "body": "OauthBrokerTokens"
+        },
+        "400": {
+          "description": "The request body is invalid.",
+          "body": "ApiError"
+        },
+        "401": {
+          "description": "The upstream provider refused the refresh token.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "Unknown broker provider.",
+          "body": "ApiError"
+        },
+        "429": {
+          "description": "Too many requests from this address.",
+          "body": "ApiError"
+        },
+        "503": {
+          "description": "The provider is not configured on this server or could not be reached.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "post",
+      "path": "/v1/oauth/broker/{provider}/revoke",
+      "operationId": "revokeOauthBrokerToken",
+      "summary": "Statelessly revoke an OAuth token at the upstream provider on sign-out",
+      "auth": "none",
+      "request": "OauthBrokerRevokeRequest",
+      "responses": {
+        "204": {
+          "description": "Revocation sent, or the provider does not offer a revocation endpoint."
+        },
+        "400": {
+          "description": "The request body is invalid.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "Unknown broker provider.",
+          "body": "ApiError"
+        },
+        "429": {
+          "description": "Too many requests from this address.",
+          "body": "ApiError"
+        },
+        "503": {
+          "description": "The provider is not configured on this server.",
+          "body": "ApiError"
+        }
+      }
     }
   ]
 }

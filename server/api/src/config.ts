@@ -14,6 +14,10 @@ import type { AppleKey } from "./apple-key.ts";
 import { settingsFrom } from "./env.ts";
 import { readJoinSigner, type JoinSigner } from "./join/signer.ts";
 import { readNetwork } from "./network/network.ts";
+import {
+  readOauthBroker,
+  type OauthBrokerSettings,
+} from "./oauth-broker/providers.ts";
 import { readResend, type ResendSettings } from "./orgs/mail.ts";
 import { readPush, type PushSettings } from "./push/settings.ts";
 import { readR2Settings, type R2Settings } from "./storage/r2.ts";
@@ -77,6 +81,8 @@ export interface Config extends MigrationConfig {
   workGoogle: WorkGoogleSettings | null;
   /** Resend API settings for org invite emails; null when RESEND_API_KEY is unset. */
   resend: ResendSettings | null;
+  /** Pre-registered OAuth app credentials for non-DCR Remote MCP providers. */
+  oauthBroker: OauthBrokerSettings;
   billing: BillingSettings;
   /** Counts a host online only while it is connected, for a film that puts one to sleep. */
   presenceLiveOnly: boolean;
@@ -271,6 +277,7 @@ export function loadConfig(
     standInIssuer ? clerkIssuer : null,
   );
   const resend = readResend(env, problems);
+  const oauthBroker = readOauthBroker(env, problems);
 
   const provider = oneOf(
     "BILLING_PROVIDER",
@@ -319,6 +326,7 @@ export function loadConfig(
     reviewAccountUserId,
     workGoogle,
     resend,
+    oauthBroker,
     billing,
     presenceLiveOnly,
     logLevel,

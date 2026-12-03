@@ -1920,6 +1920,102 @@ export const schema = {
       required: ["relays", "minimumVersions"],
       additionalProperties: false,
     },
+    OauthBrokerConfig: {
+      description:
+        "Public OAuth client details the desktop needs to open a brokered provider's sign-in page.",
+      type: "object",
+      properties: {
+        provider: { type: "string", minLength: 1, maxLength: 32 },
+        displayName: { type: "string", minLength: 1, maxLength: 64 },
+        clientId: { type: "string", minLength: 1, maxLength: 256 },
+        authorizationEndpoint: { type: "string", minLength: 1, maxLength: 512 },
+        redirectUri: { type: "string", minLength: 1, maxLength: 512 },
+        defaultScopes: {
+          type: "array",
+          items: { type: "string", minLength: 1, maxLength: 256 },
+          maxItems: 64,
+        },
+        extraAuthParams: {
+          type: "array",
+          items: { $ref: "#/$defs/OauthParam" },
+          maxItems: 16,
+        },
+        issuer: { type: "string", minLength: 1, maxLength: 512 },
+        issParameterSupported: { type: "boolean" },
+        sendResource: { type: "boolean" },
+      },
+      required: [
+        "provider",
+        "displayName",
+        "clientId",
+        "authorizationEndpoint",
+        "redirectUri",
+        "defaultScopes",
+        "extraAuthParams",
+        "issParameterSupported",
+        "sendResource",
+      ],
+      additionalProperties: false,
+    },
+    OauthBrokerExchangeRequest: {
+      description:
+        "The authorization code and PKCE verifier the desktop sends to trade for tokens.",
+      type: "object",
+      properties: {
+        code: { type: "string", minLength: 1, maxLength: 4096 },
+        codeVerifier: { type: "string", minLength: 43, maxLength: 128 },
+        redirectUri: { type: "string", minLength: 1, maxLength: 512 },
+        resource: { type: "string", minLength: 1, maxLength: 512 },
+      },
+      required: ["code", "codeVerifier", "redirectUri"],
+      additionalProperties: false,
+    },
+    OauthBrokerRefreshRequest: {
+      description:
+        "A refresh token the desktop sends to obtain a fresh access token without storing credentials on the server.",
+      type: "object",
+      properties: {
+        refreshToken: { type: "string", minLength: 1, maxLength: 4096 },
+        resource: { type: "string", minLength: 1, maxLength: 512 },
+      },
+      required: ["refreshToken"],
+      additionalProperties: false,
+    },
+    OauthBrokerRevokeRequest: {
+      description:
+        "A token the desktop asks the broker to revoke at the upstream provider on sign-out.",
+      type: "object",
+      properties: {
+        token: { type: "string", minLength: 1, maxLength: 4096 },
+        tokenTypeHint: { type: "string", minLength: 1, maxLength: 64 },
+      },
+      required: ["token"],
+      additionalProperties: false,
+    },
+    OauthBrokerTokens: {
+      description:
+        "Tokens returned straight from the upstream provider to the desktop; the broker never stores them.",
+      type: "object",
+      properties: {
+        accessToken: { type: "string", minLength: 1, maxLength: 8192 },
+        refreshToken: { type: "string", minLength: 1, maxLength: 8192 },
+        expiresIn: { type: "integer", minimum: 0 },
+        scope: { type: "string", maxLength: 4096 },
+      },
+      required: ["accessToken"],
+      additionalProperties: false,
+    },
+    OauthParam: {
+      description:
+        "An extra query parameter a provider requires on its authorization URL.",
+      type: "object",
+      properties: {
+        key: { type: "string", minLength: 1, maxLength: 64 },
+        value: { type: "string", minLength: 1, maxLength: 256 },
+      },
+      required: ["key", "value"],
+      additionalProperties: false,
+    },
     Org: {
       description: "An org you are in.",
       type: "object",

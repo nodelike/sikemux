@@ -48,6 +48,11 @@ import type {
   ModsPush,
   ModsPushed,
   Network,
+  OauthBrokerConfig,
+  OauthBrokerExchangeRequest,
+  OauthBrokerRefreshRequest,
+  OauthBrokerRevokeRequest,
+  OauthBrokerTokens,
   Org,
   OrgAuditCursor,
   OrgAuditPage,
@@ -735,6 +740,48 @@ export function apiClient(send: Send) {
       send<BillingLink>("GET", `/v1/billing/portal${search(query)}`),
     /** What the checkout page opens Paddle's checkout with. */
     getPaddleCheckout: () => send<PaddleCheckout>("GET", `/v1/billing/paddle`),
+    /** Public OAuth client details for signing in to a brokered Remote MCP provider. */
+    getOauthBrokerConfig: (provider: string) =>
+      send<OauthBrokerConfig>(
+        "GET",
+        `/v1/oauth/broker/${encodeURIComponent(provider)}/config`,
+      ),
+    /** Stateless OAuth redirect relay back to the desktop's local loopback listener. */
+    oauthBrokerCallback: (provider: string) =>
+      send<void>(
+        "GET",
+        `/v1/oauth/broker/${encodeURIComponent(provider)}/callback`,
+      ),
+    /** Statelessly exchange an OAuth authorization code and PKCE verifier for tokens using server-held client credentials. */
+    exchangeOauthBrokerCode: (
+      provider: string,
+      body: OauthBrokerExchangeRequest,
+    ) =>
+      send<OauthBrokerTokens>(
+        "POST",
+        `/v1/oauth/broker/${encodeURIComponent(provider)}/exchange`,
+        body,
+      ),
+    /** Statelessly refresh an OAuth access token using server-held client credentials. */
+    refreshOauthBrokerToken: (
+      provider: string,
+      body: OauthBrokerRefreshRequest,
+    ) =>
+      send<OauthBrokerTokens>(
+        "POST",
+        `/v1/oauth/broker/${encodeURIComponent(provider)}/refresh`,
+        body,
+      ),
+    /** Statelessly revoke an OAuth token at the upstream provider on sign-out. */
+    revokeOauthBrokerToken: (
+      provider: string,
+      body: OauthBrokerRevokeRequest,
+    ) =>
+      send<void>(
+        "POST",
+        `/v1/oauth/broker/${encodeURIComponent(provider)}/revoke`,
+        body,
+      ),
   };
 }
 

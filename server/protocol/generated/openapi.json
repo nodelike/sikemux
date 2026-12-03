@@ -7703,6 +7703,351 @@
           }
         }
       }
+    },
+    "/v1/oauth/broker/{provider}/config": {
+      "get": {
+        "operationId": "getOauthBrokerConfig",
+        "summary": "Public OAuth client details for signing in to a brokered Remote MCP provider",
+        "security": [],
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Public OAuth parameters for the provider.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/OauthBrokerConfig" }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown broker provider.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many requests from this address.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "503": {
+            "description": "The provider's OAuth app credentials are not configured on this server.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "default": {
+            "description": "Something went wrong.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/oauth/broker/{provider}/callback": {
+      "get": {
+        "operationId": "oauthBrokerCallback",
+        "summary": "Stateless OAuth redirect relay back to the desktop's local loopback listener",
+        "security": [],
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "302": {
+            "description": "Redirects the browser to the desktop's 127.0.0.1 loopback callback with the authorization code and unwrapped CSRF state."
+          },
+          "400": {
+            "description": "The OAuth state envelope is missing or invalid.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown broker provider.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many requests from this address.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "default": {
+            "description": "Something went wrong.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/oauth/broker/{provider}/exchange": {
+      "post": {
+        "operationId": "exchangeOauthBrokerCode",
+        "summary": "Statelessly exchange an OAuth authorization code and PKCE verifier for tokens using server-held client credentials",
+        "security": [],
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OauthBrokerExchangeRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Tokens returned from the upstream provider without server-side persistence.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/OauthBrokerTokens" }
+              }
+            }
+          },
+          "400": {
+            "description": "The request body or redirect URI is invalid.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "401": {
+            "description": "The upstream provider refused the authorization code or PKCE verifier.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown broker provider.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many requests from this address.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "503": {
+            "description": "The provider is not configured on this server or could not be reached.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "default": {
+            "description": "Something went wrong.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/oauth/broker/{provider}/refresh": {
+      "post": {
+        "operationId": "refreshOauthBrokerToken",
+        "summary": "Statelessly refresh an OAuth access token using server-held client credentials",
+        "security": [],
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OauthBrokerRefreshRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Refreshed tokens returned from the upstream provider without server-side persistence.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/OauthBrokerTokens" }
+              }
+            }
+          },
+          "400": {
+            "description": "The request body is invalid.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "401": {
+            "description": "The upstream provider refused the refresh token.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown broker provider.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many requests from this address.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "503": {
+            "description": "The provider is not configured on this server or could not be reached.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "default": {
+            "description": "Something went wrong.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/oauth/broker/{provider}/revoke": {
+      "post": {
+        "operationId": "revokeOauthBrokerToken",
+        "summary": "Statelessly revoke an OAuth token at the upstream provider on sign-out",
+        "security": [],
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OauthBrokerRevokeRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "Revocation sent, or the provider does not offer a revocation endpoint."
+          },
+          "400": {
+            "description": "The request body is invalid.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown broker provider.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many requests from this address.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "503": {
+            "description": "The provider is not configured on this server.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "default": {
+            "description": "Something went wrong.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -9527,6 +9872,116 @@
           "flags": { "$ref": "#/components/schemas/Flags" }
         },
         "required": ["relays", "minimumVersions"],
+        "additionalProperties": false
+      },
+      "OauthBrokerConfig": {
+        "description": "Public OAuth client details the desktop needs to open a brokered provider's sign-in page.",
+        "type": "object",
+        "properties": {
+          "provider": { "type": "string", "minLength": 1, "maxLength": 32 },
+          "displayName": { "type": "string", "minLength": 1, "maxLength": 64 },
+          "clientId": { "type": "string", "minLength": 1, "maxLength": 256 },
+          "authorizationEndpoint": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "redirectUri": { "type": "string", "minLength": 1, "maxLength": 512 },
+          "defaultScopes": {
+            "type": "array",
+            "items": { "type": "string", "minLength": 1, "maxLength": 256 },
+            "maxItems": 64
+          },
+          "extraAuthParams": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/OauthParam" },
+            "maxItems": 16
+          },
+          "issuer": { "type": "string", "minLength": 1, "maxLength": 512 },
+          "issParameterSupported": { "type": "boolean" },
+          "sendResource": { "type": "boolean" }
+        },
+        "required": [
+          "provider",
+          "displayName",
+          "clientId",
+          "authorizationEndpoint",
+          "redirectUri",
+          "defaultScopes",
+          "extraAuthParams",
+          "issParameterSupported",
+          "sendResource"
+        ],
+        "additionalProperties": false
+      },
+      "OauthBrokerExchangeRequest": {
+        "description": "The authorization code and PKCE verifier the desktop sends to trade for tokens.",
+        "type": "object",
+        "properties": {
+          "code": { "type": "string", "minLength": 1, "maxLength": 4096 },
+          "codeVerifier": {
+            "type": "string",
+            "minLength": 43,
+            "maxLength": 128
+          },
+          "redirectUri": { "type": "string", "minLength": 1, "maxLength": 512 },
+          "resource": { "type": "string", "minLength": 1, "maxLength": 512 }
+        },
+        "required": ["code", "codeVerifier", "redirectUri"],
+        "additionalProperties": false
+      },
+      "OauthBrokerRefreshRequest": {
+        "description": "A refresh token the desktop sends to obtain a fresh access token without storing credentials on the server.",
+        "type": "object",
+        "properties": {
+          "refreshToken": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          },
+          "resource": { "type": "string", "minLength": 1, "maxLength": 512 }
+        },
+        "required": ["refreshToken"],
+        "additionalProperties": false
+      },
+      "OauthBrokerRevokeRequest": {
+        "description": "A token the desktop asks the broker to revoke at the upstream provider on sign-out.",
+        "type": "object",
+        "properties": {
+          "token": { "type": "string", "minLength": 1, "maxLength": 4096 },
+          "tokenTypeHint": { "type": "string", "minLength": 1, "maxLength": 64 }
+        },
+        "required": ["token"],
+        "additionalProperties": false
+      },
+      "OauthBrokerTokens": {
+        "description": "Tokens returned straight from the upstream provider to the desktop; the broker never stores them.",
+        "type": "object",
+        "properties": {
+          "accessToken": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 8192
+          },
+          "refreshToken": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 8192
+          },
+          "expiresIn": { "type": "integer", "minimum": 0 },
+          "scope": { "type": "string", "maxLength": 4096 }
+        },
+        "required": ["accessToken"],
+        "additionalProperties": false
+      },
+      "OauthParam": {
+        "description": "An extra query parameter a provider requires on its authorization URL.",
+        "type": "object",
+        "properties": {
+          "key": { "type": "string", "minLength": 1, "maxLength": 64 },
+          "value": { "type": "string", "minLength": 1, "maxLength": 256 }
+        },
+        "required": ["key", "value"],
         "additionalProperties": false
       },
       "Org": {
