@@ -13,10 +13,10 @@ use gpui::{
     App, AvailableSpace, Bounds, ClipboardItem, Corners, DispatchPhase, Div, Element, ElementId,
     Font, FontStyle, FontWeight, Global, GlobalElementId, HighlightStyle, HitboxBehavior, Hsla,
     ImageSource, ImgResourceLoader, InspectorElementId, InteractiveElement, InteractiveText,
-    IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseUpEvent, ObjectFit, ParentElement,
-    Pixels, Point, RenderImage, Resource, ScrollEvent, ScrollHandle, SharedString, Size, Stateful,
-    StatefulInteractiveElement, StrikethroughStyle, Styled, StyledText, TextAlign, TextLayout,
-    UnderlineStyle, Window,
+    IntoElement, LayoutId, LetterSpacing, MouseButton, MouseDownEvent, MouseUpEvent, ObjectFit,
+    ParentElement, Pixels, Point, RenderImage, Resource, ScrollEvent, ScrollHandle, SharedString,
+    Size, Stateful, StatefulInteractiveElement, StrikethroughStyle, Styled, StyledText, TextAlign,
+    TextLayout, TextRun, TextStyle, UnderlineStyle, Window,
 };
 
 use crate::markdown::{
@@ -500,6 +500,7 @@ impl Blocks {
             underlined: false,
             align: TextAlign::Left,
             capitals: false,
+            text_scale: 1.,
         };
         draw.block(block, ix, window, cx)
     }
@@ -926,6 +927,8 @@ struct Draw<'a> {
     align: TextAlign,
     /// Draws the text's letters as capitals, for a heading set as a label.
     capitals: bool,
+    /// Current text size relative to `style.text_size`, so inline icons match heading and table text.
+    text_scale: f32,
 }
 
 impl Draw<'_> {
@@ -963,9 +966,11 @@ impl Draw<'_> {
                     (true, 3) => style.text_size * 0.4,
                     _ => style.text_size * (scale * 0.4),
                 };
-                self.capitals = label;
+                let outer_capitals = std::mem::replace(&mut self.capitals, label);
+                let outer_scale = std::mem::replace(&mut self.text_scale, scale);
                 let words = self.flow(node, window, cx);
-                self.capitals = false;
+                self.text_scale = outer_scale;
+                self.capitals = outer_capitals;
                 div()
                     .when(ix > 0, |heading| heading.pt(room))
                     .text_size(style.text_size * scale)
@@ -1051,10 +1056,10 @@ impl Draw<'_> {
                 None if style.editorial && self.leads(node, ix) => {
                     let size = style.text_size * 1.07;
                     self.quotable(node, 0, window, cx, move |draw, window, cx| {
-                        div()
-                            .text_size(size)
-                            .child(draw.flow(node, window, cx))
-                            .into_any_element()
+                        let outer_scale = std::mem::replace(&mut draw.text_scale, 1.07);
+                        let content = draw.flow(node, window, cx);
+                        draw.text_scale = outer_scale;
+                        div().text_size(size).child(content).into_any_element()
                     })
                 }
                 None => self.quotable(node, 0, window, cx, |draw, window, cx| {
@@ -1327,9 +1332,14 @@ impl Draw<'_> {
         let style = &*on.style;
         let (place, own) = self.marked(rich);
         let chips = chips_in(rich, &style.chips, style.link_chip.as_ref());
-        let mono = rich.marks.iter().filter(|(range, marks)| {
-            marks.has(Marks::CODE) && !chips.iter().any(|(chip, _)| overlap(chip, range))
-        });
+        let mono: Vec<Range<usize>> = rich
+            .marks
+            .iter()
+            .filter(|(range, marks)| {
+                marks.has(Marks::CODE) && !chips.iter().any(|(chip, _)| overlap(chip, range))
+            })
+            .map(|(range, _)| range.clone())
+            .collect();
         let files: Vec<(Range<usize>, SharedString, FileKind)> = match &style.file_of {
             Some(file_of) => rich
                 .paths
@@ -1372,16 +1382,12 @@ impl Draw<'_> {
             Some(colours) => combine_highlights(colours.iter().cloned(), own).collect(),
             None => own,
         };
-        let icon_size = style.text_size * FILE_ICON_EMS;
+        let text_size = style.text_size * self.text_scale;
+        let icon_size = text_size * FILE_ICON_EMS;
         let mut gaps: Vec<(usize, Pixels)> = match &style.file_icon {
             Some(_) => files
                 .iter()
-                .map(|(range, _, _)| {
-                    (
-                        range.start,
-                        icon_size + style.text_size * FILE_ICON_SPACE_EMS,
-                    )
-                })
+                .map(|(range, _, _)| (range.start, icon_size + text_size * FILE_ICON_SPACE_EMS))
                 .collect(),
             None => Vec::new(),
         };
@@ -1398,45 +1404,54 @@ impl Draw<'_> {
         gaps.extend(
             link_icons
                 .iter()
-                .map(|(at, _)| (*at, icon_size + style.text_size * FILE_ICON_SPACE_EMS)),
+                .map(|(at, _)| (*at, icon_size + text_size * FILE_ICON_SPACE_EMS)),
         );
         gaps.extend(chips.iter().map(|(range, chip)| (range.start, chip.width)));
         gaps.sort_by_key(|(at, _)| *at);
         gaps.dedup_by_key(|(at, _)| *at);
         #[cfg(feature = "counts")]
         crate::counts::add(&crate::counts::TEXTS, 1);
+        let literal = literal_ranges(rich, &chips, &files);
         let words = match self.capitals {
-            true => SharedString::from(rich.text.to_ascii_uppercase()),
+            true => uppercase_outside(&rich.text, &literal),
             false => rich.text.clone(),
         };
-        let text = StyledText::new(words)
-            .with_highlights(looks)
-            .with_font_family_overrides(
-                mono.map(|(range, _)| (range.clone(), style.mono.family.clone())),
-            )
-            .with_gaps(gaps);
-        let layout = text.layout().clone();
         let links: Vec<&(Range<usize>, SharedString)> = rich
             .links
             .iter()
             .filter(|(range, _)| !files.iter().any(|(file, _, _)| file == range))
             .filter(|(range, _)| !chips.iter().any(|(chip, _)| overlap(chip, range)))
             .collect();
-        let inner = if links.is_empty() {
-            text.into_any_element()
+        let clickable = (!links.is_empty()).then(|| ClickableLinks {
+            id: self.id("text"),
+            ranges: links.iter().map(|(range, _)| range.clone()).collect(),
+            hrefs: links.iter().map(|(_, href)| href.clone()).collect(),
+            on_link: style.on_link.clone(),
+        });
+        let (layout, inner) = if literal.is_empty() {
+            let text = StyledText::new(words)
+                .with_highlights(looks)
+                .with_font_family_overrides(
+                    mono.into_iter()
+                        .map(|range| (range, style.mono.family.clone())),
+                )
+                .with_gaps(gaps);
+            let layout = text.layout().clone();
+            (layout, wrap_links(text, clickable))
         } else {
-            let ranges = links.iter().map(|(range, _)| range.clone()).collect();
-            let links: Rc<[SharedString]> = links.iter().map(|(_, href)| href.clone()).collect();
-            let on_link = style.on_link.clone();
-            InteractiveText::new(self.id("text"), text)
-                .on_click(ranges, move |ix, window, cx| {
-                    match (&on_link, links.get(ix)) {
-                        (Some(on_link), Some(href)) => on_link(href, window, cx),
-                        (None, Some(href)) => cx.open_url(href),
-                        _ => {}
-                    }
-                })
-                .into_any_element()
+            let text = StyledText::new(words.clone()).with_gaps(gaps);
+            let layout = text.layout().clone();
+            let inner = StyledRuns {
+                text: Some(text),
+                words,
+                looks,
+                mono,
+                mono_family: style.mono.family.clone(),
+                plain_tracking: literal,
+                links: clickable,
+            }
+            .into_any_element();
+            (layout, inner)
         };
         let file_icon = style.file_icon.clone().filter(|_| !files.is_empty());
         let inner = if file_icon.is_none() && link_icons.is_empty() {
@@ -1515,7 +1530,13 @@ impl Draw<'_> {
                                     } else {
                                         chip.width
                                     };
-                                    let mut drawn = (chip.draw)(window, cx);
+                                    let mut drawn = div()
+                                        .size_full()
+                                        .font_weight(FontWeight::NORMAL)
+                                        .not_italic()
+                                        .letter_spacing(0.)
+                                        .child((chip.draw)(window, cx))
+                                        .into_any_element();
                                     drawn.prepaint_as_root(
                                         point(at.x, at.y),
                                         size(
@@ -2073,6 +2094,12 @@ impl Draw<'_> {
             .text_size(px(10.))
             .text_color(style.ink_faint)
             .invisible();
+        let table_scale = if style.text_size > px(0.) {
+            f32::from(style.table_size) / f32::from(style.text_size)
+        } else {
+            1.
+        };
+        let outer_scale = std::mem::replace(&mut self.text_scale, table_scale);
         let rows: Vec<_> = rows
             .into_iter()
             .enumerate()
@@ -2112,6 +2139,7 @@ impl Draw<'_> {
                 .children(cells)
             })
             .collect();
+        self.text_scale = outer_scale;
         div()
             .id(self.id("table"))
             .group("table")
@@ -2302,6 +2330,256 @@ fn mention_before_slash(text: &str) -> bool {
 
 fn overlap(a: &Range<usize>, b: &Range<usize>) -> bool {
     a.start < b.end && b.start < a.end
+}
+
+struct ClickableLinks {
+    id: ElementId,
+    ranges: Vec<Range<usize>>,
+    hrefs: Rc<[SharedString]>,
+    on_link: Option<OnLink>,
+}
+
+fn wrap_links(text: StyledText, links: Option<ClickableLinks>) -> AnyElement {
+    match links {
+        None => text.into_any_element(),
+        Some(links) => {
+            let hrefs = links.hrefs;
+            let on_link = links.on_link;
+            InteractiveText::new(links.id, text)
+                .on_click(links.ranges, move |ix, window, cx| {
+                    match (&on_link, hrefs.get(ix)) {
+                        (Some(on_link), Some(href)) => on_link(href, window, cx),
+                        (None, Some(href)) => cx.open_url(href),
+                        _ => {}
+                    }
+                })
+                .into_any_element()
+        }
+    }
+}
+
+/// Defers `StyledText` run construction until layout so runs inside a tracked heading can keep
+/// heading tracking on prose while clearing letter-spacing on chips, code, paths, and bare URLs.
+struct StyledRuns {
+    text: Option<StyledText>,
+    words: SharedString,
+    looks: Looks,
+    mono: Vec<Range<usize>>,
+    mono_family: SharedString,
+    plain_tracking: Vec<Range<usize>>,
+    links: Option<ClickableLinks>,
+}
+
+impl IntoElement for StyledRuns {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for StyledRuns {
+    type RequestLayoutState = AnyElement;
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, AnyElement) {
+        let Some(text) = self.text.take() else {
+            let mut empty = div().into_any_element();
+            return (empty.request_layout(window, cx), empty);
+        };
+        let base = window.text_style();
+        let text = if base.letter_spacing.0 != 0. && !self.plain_tracking.is_empty() {
+            let runs = build_runs(
+                &self.words,
+                &base,
+                &self.looks,
+                &self.mono,
+                &self.mono_family,
+                &self.plain_tracking,
+            );
+            text.with_runs(runs)
+        } else {
+            let family = self.mono_family.clone();
+            text.with_highlights(std::mem::take(&mut self.looks))
+                .with_font_family_overrides(
+                    std::mem::take(&mut self.mono)
+                        .into_iter()
+                        .map(move |range| (range, family.clone())),
+                )
+        };
+        let mut element = wrap_links(text, self.links.take());
+        (element.request_layout(window, cx), element)
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        element: &mut AnyElement,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        element.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        element: &mut AnyElement,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        element.paint(window, cx);
+    }
+}
+
+/// Ranges whose literal casing and unspaced tracking must not be altered by a parent heading:
+/// chips, inline code, file/folder paths, and bare URLs.
+fn literal_ranges(
+    rich: &Rich,
+    chips: &[(Range<usize>, Chip)],
+    files: &[(Range<usize>, SharedString, FileKind)],
+) -> Vec<Range<usize>> {
+    let mut ranges: Vec<Range<usize>> = Vec::new();
+    ranges.extend(chips.iter().map(|(range, _)| range.clone()));
+    ranges.extend(
+        rich.marks
+            .iter()
+            .filter(|(_, marks)| marks.has(Marks::CODE))
+            .map(|(range, _)| range.clone()),
+    );
+    ranges.extend(rich.paths.iter().map(|(range, _)| range.clone()));
+    ranges.extend(files.iter().map(|(range, _, _)| range.clone()));
+    ranges.extend(rich.links.iter().filter_map(|(range, href)| {
+        let shown = rich.text.get(range.clone())?;
+        (shown == href.as_ref() || shown.starts_with("http://") || shown.starts_with("https://"))
+            .then(|| range.clone())
+    }));
+    merge_ranges(ranges, rich.text.len())
+}
+
+fn merge_ranges(mut ranges: Vec<Range<usize>>, len: usize) -> Vec<Range<usize>> {
+    ranges.retain_mut(|range| {
+        range.start = range.start.min(len);
+        range.end = range.end.min(len);
+        range.start < range.end
+    });
+    ranges.sort_by_key(|range| (range.start, range.end));
+    let mut merged: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        match merged.last_mut() {
+            Some(last) if range.start <= last.end => {
+                last.end = last.end.max(range.end);
+            }
+            _ => merged.push(range),
+        }
+    }
+    merged
+}
+
+/// Uppercases ASCII prose outside `kept` while keeping byte offsets identical.
+fn uppercase_outside(text: &str, kept: &[Range<usize>]) -> SharedString {
+    if kept.is_empty() {
+        return SharedString::from(text.to_ascii_uppercase());
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    for range in kept {
+        let start = text.floor_char_boundary(range.start.min(text.len()));
+        let end = text.floor_char_boundary(range.end.min(text.len()));
+        if at < start {
+            if let Some(prose) = text.get(at..start) {
+                out.push_str(&prose.to_ascii_uppercase());
+            }
+        }
+        if start < end {
+            if let Some(verbatim) = text.get(start..end) {
+                out.push_str(verbatim);
+            }
+        }
+        at = at.max(end);
+    }
+    if at < text.len() {
+        if let Some(tail) = text.get(at..) {
+            out.push_str(&tail.to_ascii_uppercase());
+        }
+    }
+    SharedString::from(out)
+}
+
+fn build_runs(
+    text: &str,
+    base: &TextStyle,
+    highlights: &[(Range<usize>, HighlightStyle)],
+    mono: &[Range<usize>],
+    mono_family: &SharedString,
+    plain_tracking: &[Range<usize>],
+) -> Vec<TextRun> {
+    let mut edges: Vec<usize> =
+        Vec::with_capacity(2 + (highlights.len() + mono.len() + plain_tracking.len()) * 2);
+    edges.push(0);
+    edges.push(text.len());
+    for (range, _) in highlights {
+        edges.push(range.start);
+        edges.push(range.end);
+    }
+    for range in mono.iter().chain(plain_tracking) {
+        edges.push(range.start);
+        edges.push(range.end);
+    }
+    for edge in &mut edges {
+        *edge = text.floor_char_boundary((*edge).min(text.len()));
+    }
+    edges.sort_unstable();
+    edges.dedup();
+
+    let inside =
+        |outer: &Range<usize>, start: usize, end: usize| outer.start <= start && end <= outer.end;
+
+    edges
+        .windows(2)
+        .filter_map(|edge| {
+            let &[start, end] = edge else {
+                return None;
+            };
+            if start >= end {
+                return None;
+            }
+            let mut style = base.clone();
+            if let Some((_, look)) = highlights
+                .iter()
+                .find(|(range, _)| inside(range, start, end))
+            {
+                style = style.highlight(*look);
+            }
+            let mut run = style.to_run(end - start);
+            if mono.iter().any(|range| inside(range, start, end)) {
+                run.font.family = mono_family.clone();
+            }
+            if plain_tracking.iter().any(|range| inside(range, start, end)) {
+                run.font.letter_spacing = LetterSpacing::default();
+            }
+            Some(run)
+        })
+        .collect()
 }
 
 /// The text's looks with the words under each chip shrunk to nothing and unseen.
@@ -2826,5 +3104,206 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn editorial_h3_keeps_exact_case_and_zero_tracking_on_chips_paths_and_code() {
+        let doc = Markdown::new(
+            &json!([{
+                "t": "h",
+                "l": 3,
+                "c": [
+                    "1. OpenCode Mobile (",
+                    { "t": "code", "v": "@Chiaotzu" },
+                    " checked both X posts + pulled ",
+                    {
+                        "t": "path",
+                        "href": "~/proj/pers/harnesses/opencode",
+                        "c": [{ "t": "code", "v": "~/proj/pers/harnesses/opencode" }]
+                    },
+                    " and ",
+                    { "t": "path", "href": "src/MyFile.rs", "c": ["src/MyFile.rs"] },
+                    " via ",
+                    { "t": "code", "v": "camelCaseFn" },
+                    " ",
+                    { "t": "a", "href": "https://example.com/MyRepo", "c": ["https://example.com/MyRepo"] },
+                    " ",
+                    { "t": "a", "href": "https://example.com", "c": ["see docs"] },
+                    ")"
+                ]
+            }]),
+            0,
+        );
+        let rich = match doc.blocks()[0].flow() {
+            [Piece::Text(rich)] => rich.clone(),
+            other => panic!("expected a single text flow, got {} pieces", other.len()),
+        };
+        let chips = chips_in(&rich, &[chip("@Chiaotzu")], None);
+        let files = vec![(
+            rich.paths[0].0.clone(),
+            rich.paths[0].1.clone(),
+            FileKind::Folder,
+        )];
+        let literal = literal_ranges(&rich, &chips, &files);
+        let words = uppercase_outside(&rich.text, &literal);
+        assert_eq!(words.len(), rich.text.len());
+        assert_eq!(
+            words.as_ref(),
+            "1. OPENCODE MOBILE (@Chiaotzu CHECKED BOTH X POSTS + PULLED ~/proj/pers/harnesses/opencode AND src/MyFile.rs VIA camelCaseFn https://example.com/MyRepo SEE DOCS)"
+        );
+
+        let style = Style {
+            editorial: true,
+            ..Style::default()
+        };
+        let looks = hide_chip_words(highlights(&rich, None, &[], &style), &chips);
+        let mono: Vec<Range<usize>> = rich
+            .marks
+            .iter()
+            .filter(|(range, marks)| {
+                marks.has(Marks::CODE) && !chips.iter().any(|(chip, _)| overlap(chip, range))
+            })
+            .map(|(range, _)| range.clone())
+            .collect();
+
+        for tracking in [0.16, -0.015] {
+            let base = TextStyle {
+                font_weight: FontWeight::SEMIBOLD,
+                letter_spacing: LetterSpacing(tracking),
+                ..TextStyle::default()
+            };
+            let runs = build_runs(&words, &base, &looks, &mono, &style.mono.family, &literal);
+            let mut offset = 0;
+            for run in &runs {
+                let slice = words.get(offset..offset + run.len).unwrap_or_default();
+                offset += run.len;
+                let expected = if matches!(
+                    slice,
+                    "@Chiaotzu"
+                        | "~/proj/pers/harnesses/opencode"
+                        | "src/MyFile.rs"
+                        | "camelCaseFn"
+                        | "https://example.com/MyRepo"
+                ) {
+                    0.
+                } else {
+                    tracking
+                };
+                assert_eq!(
+                    run.font.letter_spacing.0, expected,
+                    "unexpected letter_spacing on run {slice:?}"
+                );
+            }
+            assert_eq!(offset, words.len());
+        }
+    }
+
+    #[gpui::test]
+    fn h3_heading_chip_has_no_trailing_tracking_gap_and_isolated_text_style(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let doc = Rc::new(Markdown::new(
+            &json!([{
+                "t": "h",
+                "l": 3,
+                "c": [
+                    "1. OpenCode Mobile (",
+                    { "t": "code", "v": "@Chiaotzu" },
+                    " checked both X posts + pulled ",
+                    {
+                        "t": "path",
+                        "href": "~/proj/pers/harnesses/opencode",
+                        "c": [{ "t": "code", "v": "~/proj/pers/harnesses/opencode" }]
+                    },
+                    ")"
+                ]
+            }]),
+            0,
+        ));
+        let chip_text_style: Rc<RefCell<Option<TextStyle>>> = Rc::new(RefCell::new(None));
+        let chip_width = px(80.);
+
+        struct HeadingView {
+            doc: Rc<Markdown>,
+            select: crate::DocSelect,
+            chip_width: Pixels,
+            chip_text_style: Rc<RefCell<Option<TextStyle>>>,
+        }
+
+        impl gpui::Render for HeadingView {
+            fn render(
+                &mut self,
+                window: &mut Window,
+                cx: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                let style_slot = self.chip_text_style.clone();
+                let style = Rc::new(Style {
+                    editorial: true,
+                    chips: Rc::from([Chip {
+                        written: "@Chiaotzu".into(),
+                        width: self.chip_width,
+                        draw: Rc::new(move |_, _| {
+                            let style_slot = style_slot.clone();
+                            canvas(
+                                move |_, window, _| {
+                                    *style_slot.borrow_mut() = Some(window.text_style());
+                                },
+                                |_, (), _, _| {},
+                            )
+                            .size_full()
+                            .into_any_element()
+                        }),
+                    }]),
+                    ..Style::default()
+                });
+                let pen = self.select.pen(style, &self.doc, None);
+                div()
+                    .w(px(900.))
+                    .child(pen.markdown("doc", &self.doc, window, cx))
+            }
+        }
+
+        let (view, cx) = cx.add_window_view({
+            let chip_text_style = chip_text_style.clone();
+            move |_, _| HeadingView {
+                doc,
+                select: crate::DocSelect::default(),
+                chip_width,
+                chip_text_style,
+            }
+        });
+        cx.simulate_resize(size(px(900.), px(200.)));
+        cx.run_until_parked();
+
+        let captured = chip_text_style
+            .borrow()
+            .clone()
+            .expect("chip should prepaint inside H3");
+        assert_eq!(captured.letter_spacing.0, 0.);
+        assert_eq!(captured.font_weight, FontWeight::NORMAL);
+        assert_eq!(captured.font_style, FontStyle::Normal);
+
+        let (gap_start, after_chip) = view.read_with(cx, |view, _| {
+            let shown = view.select.shown.borrow();
+            let heading = shown.first().expect("heading text layout recorded");
+            let rich = match view.doc.blocks()[0].flow() {
+                [Piece::Text(rich)] => rich,
+                _ => panic!("expected heading text"),
+            };
+            let start = rich.text.find("@Chiaotzu").expect("chip start");
+            let end = start + "@Chiaotzu".len();
+            (
+                heading.layout.gap_origin(start).expect("chip gap origin"),
+                heading
+                    .layout
+                    .position_for_index(end)
+                    .expect("position right after hidden chip"),
+            )
+        });
+        let hidden_run_width = after_chip.x - (gap_start.x + chip_width);
+        assert!(
+            hidden_run_width < px(2.),
+            "hidden chip run should not add spurious letter-spacing width, got {hidden_run_width:?}"
+        );
     }
 }

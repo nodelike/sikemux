@@ -14,8 +14,9 @@ use gpui_kit::component::{Sizable, WindowExt};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     div, px, AnimationExt, App, AppContext, Axis, ClipboardEntry, ClipboardItem, Context, Div,
-    ExternalPaths, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    PathPromptOptions, SharedString, Styled, StyledImage, WeakEntity, Window,
+    ExternalPaths, FontStyle, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, PathPromptOptions, Pixels, SharedString, Styled, StyledImage, WeakEntity,
+    Window,
 };
 use gpui_transcript::FilePress;
 use sikemux_view::chat::{
@@ -877,6 +878,9 @@ fn chip_face(
             t.surface_raised
         })
         .text_color(t.text_primary)
+        .font_weight(FontWeight::NORMAL)
+        .not_italic()
+        .letter_spacing(0.)
         .whitespace_nowrap()
         .child(
             div()
@@ -1156,6 +1160,19 @@ pub(crate) fn with_agent_chips(
     })
 }
 
+fn measure_chip_text(text: &str, size: Pixels, font: &SharedString, window: &mut Window) -> Pixels {
+    let mut style = window.text_style();
+    style.font_family = font.clone();
+    style.font_weight = FontWeight::NORMAL;
+    style.font_style = FontStyle::Normal;
+    style.letter_spacing = gpui::LetterSpacing::default();
+    let run = style.to_run(text.len());
+    window
+        .text_system()
+        .shape_line(text.to_owned().into(), size, &[run], None)
+        .width
+}
+
 /// The chip drawn in an answer's text for an agent resolved by the core that is no longer open;
 /// clicking it reopens that agent's chat.
 fn closed_agent_chip(
@@ -1168,13 +1185,7 @@ fn closed_agent_chip(
 ) -> gpui_transcript::Chip {
     let (size, font) = (look.text_size, look.font.clone());
     let height = (size * look.line_height).floor() - px(4.);
-    let mut style = window.text_style();
-    style.font_family = font.clone();
-    let run = style.to_run(written.len());
-    let words = window
-        .text_system()
-        .shape_line(written.clone().into(), size, &[run], None)
-        .width;
+    let words = measure_chip_text(&written, size, &font, window);
     let width = (words + px(CHIP_FRAME + 1.)).min(px(CHIP_WIDEST)).ceil();
     let label: SharedString = written.clone().into();
     let bench = bench.clone();
@@ -1249,20 +1260,11 @@ fn mention_chip(
 ) -> gpui_transcript::Chip {
     let (size, font) = (look.text_size, look.font.clone());
     let height = (size * look.line_height).floor() - px(4.);
-    let measure = |text: &str| {
-        let mut style = window.text_style();
-        style.font_family = font.clone();
-        let run = style.to_run(text.len());
-        window
-            .text_system()
-            .shape_line(text.to_owned().into(), size, &[run], None)
-            .width
-    };
     let (key, title) = chip_words(&id, &label.into());
-    let words = measure(&key)
-        + title
-            .as_ref()
-            .map_or(px(0.), |title| px(CHIP_TITLE_GAP) + measure(title));
+    let words = measure_chip_text(&key, size, &font, window)
+        + title.as_ref().map_or(px(0.), |title| {
+            px(CHIP_TITLE_GAP) + measure_chip_text(title, size, &font, window)
+        });
     let width = (words + px(CHIP_FRAME + 1.)).min(px(CHIP_WIDEST)).ceil();
     let bench = bench.clone();
     gpui_transcript::Chip {
@@ -1335,19 +1337,12 @@ pub fn with_why(
     }
     let (size, font) = (look.text_size, look.font.clone());
     let height = (size * look.line_height).floor() - px(4.);
-    let measure = |text: &str| {
-        let mut style = window.text_style();
-        style.font_family = look.font.clone();
-        let run = style.to_run(text.len());
-        window
-            .text_system()
-            .shape_line(text.to_owned().into(), size, &[run], None)
-            .width
-    };
     let chips: Vec<(String, gpui_transcript::Chip)> = (message.chips.iter())
         .map(|chip| {
             let (icon, key, title) = why_words(chip);
-            let words = measure(&key) + px(CHIP_TITLE_GAP) + measure(&title);
+            let words = measure_chip_text(&key, size, &font, window)
+                + px(CHIP_TITLE_GAP)
+                + measure_chip_text(&title, size, &font, window);
             let width = (words + px(CHIP_FRAME + 1.)).min(px(CHIP_WIDEST)).ceil();
             let (bench, font, open) = (bench.clone(), font.clone(), chip.open.clone());
             let id = SharedString::from(format!("why:{}", chip.href));
@@ -2136,5 +2131,93 @@ mod tests {
             children[1].size.width
         );
         assert!(pill.size.width > children[1].size.width);
+    }
+
+    #[gpui::test]
+    fn chip_inside_tracked_heading_matches_measured_width_without_clipping(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(cx);
+        });
+
+        struct HeadingChipProbe {
+            tracked: bool,
+            pill: Rc<RefCell<Option<Bounds<Pixels>>>>,
+            measured: Rc<RefCell<Option<Pixels>>>,
+        }
+
+        impl Render for HeadingChipProbe {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let font = SharedString::from(".SystemUIFont");
+                let size = px(14.5);
+                let words = measure_chip_text("@Chiaotzu", size, &font, window);
+                *self.measured.borrow_mut() = Some((words + px(CHIP_FRAME + 1.)).ceil());
+                let pill_slot = self.pill.clone();
+                let face = chip_face(
+                    "@Chiaotzu".into(),
+                    None,
+                    false,
+                    div().size(px(14.)).into_any_element(),
+                    cx,
+                )
+                .h(px(20.));
+                div()
+                    .when(self.tracked, |heading| {
+                        heading
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .letter_spacing(0.16)
+                            .italic()
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .text_size(size)
+                            .font_family(font)
+                            .on_children_prepainted(move |bounds, _, _| {
+                                *pill_slot.borrow_mut() = bounds.first().copied();
+                            })
+                            .child(face),
+                    )
+            }
+        }
+
+        let plain_pill = Rc::new(RefCell::new(None));
+        let plain_measured = Rc::new(RefCell::new(None));
+        let (_, plain_cx) = cx.add_window_view({
+            let (pill, measured) = (plain_pill.clone(), plain_measured.clone());
+            move |_, _| HeadingChipProbe {
+                tracked: false,
+                pill,
+                measured,
+            }
+        });
+        plain_cx.refresh().ok();
+
+        let heading_pill = Rc::new(RefCell::new(None));
+        let heading_measured = Rc::new(RefCell::new(None));
+        let (_, heading_cx) = cx.add_window_view({
+            let (pill, measured) = (heading_pill.clone(), heading_measured.clone());
+            move |_, _| HeadingChipProbe {
+                tracked: true,
+                pill,
+                measured,
+            }
+        });
+        heading_cx.refresh().ok();
+
+        let plain_w = plain_pill.borrow().expect("plain pill").size.width;
+        let heading_w = heading_pill.borrow().expect("heading pill").size.width;
+        let measured_w = heading_measured.borrow().expect("measured width");
+        assert!(
+            (heading_w - plain_w).abs() < px(0.5),
+            "chip width inside tracked heading ({heading_w:?}) should match plain chip ({plain_w:?})"
+        );
+        assert!(
+            heading_w <= measured_w,
+            "chip width ({heading_w:?}) should fit measured box ({measured_w:?}) without clipping"
+        );
     }
 }
