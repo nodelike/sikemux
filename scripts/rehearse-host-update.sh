@@ -16,6 +16,10 @@ TO="${1:?usage: $0 <candidate version> [from version]}"
 FROM="${2:-$(gh release view -R nodelike/sikemux --json tagName -q .tagName | sed 's/^v//')}"
 ARCH="$(uname -m)"
 UPDATE_LIMIT=300
+case "${TO%%+*}" in
+  *-nightly.*) CHANNEL=nightly ;;
+  *) CHANNEL=stable ;;
+esac
 
 fail() {
   echo "Update rehearsal failed: $*" >&2
@@ -27,7 +31,7 @@ as_root() { if [[ "$(id -u)" == 0 ]]; then "$@"; else sudo "$@"; fi; }
 WORK="$(mktemp -d)"
 WWW="$WORK/www"
 RELEASES="$WWW/nodelike/sikemux/releases"
-mkdir -p "$RELEASES/download/v$FROM" "$RELEASES/download/v$TO" "$RELEASES/latest/download"
+mkdir -p "$RELEASES/download/v$FROM" "$RELEASES/download/v$TO" "$RELEASES/download/nightly" "$RELEASES/latest/download"
 
 host_core() { echo "sikemux-host-$1-linux-$ARCH.tar.gz"; }
 
@@ -41,7 +45,7 @@ else
     -p "$(host_core "$TO")" -p "$(host_core "$TO").sig"
 fi
 
-# The feed a stable machine reads: host core, plus native Linux tarball when present.
+# The feed a machine reads: host core, plus native Linux tarball when present.
 feed() {
   local version="$1" file tar_file="" deb_arch
   file="$(host_core "$version")"
@@ -75,11 +79,20 @@ print(json.dumps({
 }, indent=2))
 PY
 }
-latest() {
-  echo "$1" >"$WORK/latest"
-  feed "$1" >"$RELEASES/latest/download/latest.json"
+offer() {
+  local channel="$1" version="$2"
+  case "$channel" in
+    stable)
+      echo "$version" >"$WORK/latest"
+      feed "$version" >"$RELEASES/latest/download/latest.json"
+      ;;
+    nightly)
+      feed "$version" >"$RELEASES/download/nightly/latest.json"
+      ;;
+  esac
 }
-latest "$FROM"
+offer stable "$FROM"
+offer nightly "$FROM"
 
 echo "→ Serving github.com from this machine"
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=Sikemux update rehearsal" \
@@ -160,6 +173,22 @@ untracked() {
   [[ " $names " == *" DO_NOT_TRACK "* ]] || fail "the core would report usage: DO_NOT_TRACK is not in its environment"
 }
 
+if [[ "$CHANNEL" == nightly ]]; then
+  if [[ "${XDG_DATA_HOME:-}" == /* ]]; then
+    DATA_DIR="$XDG_DATA_HOME/com.nodelike.sikemux"
+  else
+    DATA_DIR="$HOME/.local/share/com.nodelike.sikemux"
+  fi
+  mkdir -p "$DATA_DIR"
+  python3 - "$DATA_DIR/preferences.json" <<'PY'
+import json, pathlib, sys
+path = pathlib.Path(sys.argv[1])
+prefs = json.loads(path.read_text()) if path.exists() else {}
+prefs["updateChannel"] = "nightly"
+path.write_text(json.dumps(prefs, indent=2) + "\n")
+PY
+fi
+
 echo "→ Installing v$FROM with its own installer"
 curl -fsSL -o "$WORK/install.sh" "https://github.com/nodelike/sikemux/releases/download/v$FROM/install.sh" ||
   fail "could not fetch the v$FROM installer from the local github.com"
@@ -173,8 +202,8 @@ for _ in $(seq 30); do [[ "$(core_version)" == "$FROM" ]] && break; sleep 1; don
 [[ "$(core_version)" == "$FROM" ]] || fail "the v$FROM core does not answer"
 untracked
 
-echo "→ Offering v$TO on the stable feed"
-latest "$TO"
+echo "→ Offering v$TO on the $CHANNEL feed"
+offer "$CHANNEL" "$TO"
 began=$SECONDS
 sikemux update || echo "  sikemux update exited with $?; the core may already be taking it by itself"
 until [[ "$(core_version)" == "$TO" ]]; do
