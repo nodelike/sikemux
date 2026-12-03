@@ -185,9 +185,36 @@ systemctl enable --now sikemux-purge.timer >/dev/null
 systemctl enable --now sikemux-places.timer >/dev/null
 [ -f /var/lib/sikemux-places/dbip-asn-lite.mmdb ] || systemctl start sikemux-places
 
-step "backups: nightly, encrypted to an offline age key, sent to R2"
-if ! command -v age >/dev/null || ! command -v rclone >/dev/null; then
-  DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends age rclone >/dev/null
+AGE_VERSION=1.4.0
+case "$(uname -m)" in
+  x86_64)
+    AGE_ARCH=amd64
+    AGE_SHA256=63d2f666efd5456eff86c956449ecb322f2b6eb6c5a5af4714ebb318650867cd
+    ;;
+  aarch64)
+    AGE_ARCH=arm64
+    AGE_SHA256=2d6f8a8c3eb30f365103993601a71fce71e57eeccf6a4c43c42192f899eab436
+    ;;
+  *) echo "no age build for $(uname -m)" >&2; exit 1 ;;
+esac
+
+step "backups: nightly, encrypted to an offline post-quantum age key (age v$AGE_VERSION), sent to R2"
+command -v rclone >/dev/null ||
+  DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends rclone >/dev/null
+if ! /usr/local/bin/age --version 2>/dev/null | grep -qx "v$AGE_VERSION"; then
+  download="$(mktemp -d)"
+  curl -fsSL -o "$download/age.tar.gz" \
+    "https://github.com/FiloSottile/age/releases/download/v$AGE_VERSION/age-v$AGE_VERSION-linux-$AGE_ARCH.tar.gz"
+  echo "$AGE_SHA256  $download/age.tar.gz" | sha256sum --check --quiet
+  tar -xzf "$download/age.tar.gz" -C "$download" age/age age/age-keygen age/age-inspect
+  for bin in age age-keygen age-inspect; do
+    install -D -m 755 -o root -g root "$download/age/$bin" "/usr/local/bin/$bin.new"
+    mv -f "/usr/local/bin/$bin.new" "/usr/local/bin/$bin"
+  done
+  rm -rf "$download"
+fi
+if dpkg-query -W -f='${Status}' age 2>/dev/null | grep -q 'install ok installed'; then
+  DEBIAN_FRONTEND=noninteractive apt-get remove -y age >/dev/null
 fi
 id sikemux-backup >/dev/null 2>&1 ||
   useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin sikemux-backup
@@ -205,7 +232,7 @@ fi
 chown root:root /etc/sikemux/backup.env
 chmod 600 /etc/sikemux/backup.env
 if [ ! -f /etc/sikemux/backup-recipients.txt ]; then
-  printf '# age public keys (age1...), one per line. Their private keys never come to this server.\n' \
+  printf '# post-quantum age public keys (age1pq1...), one per line. Their private keys never come to this server.\n' \
     >/etc/sikemux/backup-recipients.txt
 fi
 chown root:root /etc/sikemux/backup-recipients.txt
@@ -240,8 +267,8 @@ install -m 644 "$here/sikemux-backup.service" /etc/systemd/system/sikemux-backup
 install -m 644 "$here/sikemux-backup.timer" /etc/systemd/system/sikemux-backup.timer
 systemctl daemon-reload
 systemctl enable --now sikemux-backup.timer >/dev/null
-grep -q '^age1' /etc/sikemux/backup-recipients.txt ||
-  echo "backups will fail until an age public key is in /etc/sikemux/backup-recipients.txt" >&2
+grep -qE '^age1pq1[a-z0-9]+$' /etc/sikemux/backup-recipients.txt ||
+  echo "backups will fail until a post-quantum age public key (age1pq1...) is in /etc/sikemux/backup-recipients.txt" >&2
 grep -q '^R2_SECRET_ACCESS_KEY=.' /etc/sikemux/backup.env ||
   echo "backups will fail until the R2 credentials are in /etc/sikemux/backup.env" >&2
 

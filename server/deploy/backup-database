@@ -15,7 +15,22 @@ use_r2
 # none is kept past 30 days.
 prune_older_than=708h
 
-grep -q '^age1' "$recipients" || { echo "no age public key in $recipients" >&2; exit 1; }
+age_version="$(age --version 2>/dev/null | sed 's/^v//')"
+IFS=. read -r age_major age_minor _ <<<"${age_version%%-*}"
+if ! [[ "${age_major:-}" =~ ^[0-9]+$ && "${age_minor:-}" =~ ^[0-9]+$ ]] ||
+  [ "$age_major" -lt 1 ] || { [ "$age_major" -eq 1 ] && [ "$age_minor" -lt 3 ]; }; then
+  echo "age 1.3.0 or newer is required for post-quantum backups (found ${age_version:-none})" >&2
+  exit 1
+fi
+
+grep -qE '^age1pq1[a-z0-9]+$' "$recipients" || {
+  echo "no post-quantum age public key (age1pq1...) in $recipients" >&2
+  exit 1
+}
+if grep -E '^[[:space:]]*[^#[:space:]]' "$recipients" | grep -qvE '^age1pq1[a-z0-9]+$'; then
+  echo "non-PQ recipient in $recipients; every backup recipient must be an age1pq1... key" >&2
+  exit 1
+fi
 
 stamp="$(date -u +%Y%m%dT%H%M%SZ)"
 object="sikemux/$(date -u +%Y/%m/%d)/sikemux-$stamp.dump.age"
