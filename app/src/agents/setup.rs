@@ -410,6 +410,13 @@ fn tell_updated(
             AgentStatus::Missing | AgentStatus::Broken { .. }
         );
         let ready_now = matches!(agent.status, AgentStatus::Ready { .. });
+        let sync = SyncSignInHarnessParams {
+            kind: kind.clone(),
+            host_id: host.clone(),
+            missing: missing_now,
+            signed_in: ready_now,
+            failed: failed.clone(),
+        };
         if let Some(card_agent_id) = bench
             .agent_setup
             .card_waits
@@ -417,13 +424,9 @@ fn tell_updated(
         {
             bench
                 .chat_target(&card_agent_id)
-                .call_typed::<call::SyncSignInHarness>(SyncSignInHarnessParams {
-                    kind: kind.clone(),
-                    host_id: host.clone(),
-                    missing: missing_now,
-                    signed_in: ready_now,
-                    failed: failed.clone(),
-                });
+                .call_typed::<call::SyncSignInHarness>(sync);
+        } else if host.is_some() {
+            Target::here(&bench.asks).call_typed::<call::SyncSignInHarness>(sync);
         }
         let on = host.map(|host| bench.host_name(&host));
         let agent_name = &agent.label;
@@ -1041,6 +1044,8 @@ fn ended(
         let _ = forgot.await;
         let (status, _) = availability(&asks, &kind, config).await;
         let _ = bench.update(cx, |bench, cx| {
+            let missing = matches!(status, AgentStatus::Missing | AgentStatus::Broken { .. });
+            let ready = matches!(status, AgentStatus::Ready { .. });
             let found = !matches!(status, AgentStatus::Missing);
             let setup = &mut bench.agent_setup;
             if found {
@@ -1048,6 +1053,17 @@ fn ended(
             }
             if let Some(sheet) = setup.running(session) {
                 sheet.phase = Phase::Done(found.then_some(status));
+            }
+            if !missing || ready {
+                Target::here(&bench.asks).call_typed::<call::SyncSignInHarness>(
+                    SyncSignInHarnessParams {
+                        kind: kind.clone(),
+                        host_id: None,
+                        missing,
+                        signed_in: ready,
+                        failed: None,
+                    },
+                );
             }
             read(bench, cx);
         });

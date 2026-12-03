@@ -817,7 +817,7 @@ pub(crate) fn seed(core: &Core, feed: &crate::server::chat::feed::Feed, agent_id
     feed.set_mail(waiting_texts(core, agent_id));
 }
 
-pub(super) fn waiting_texts(core: &Core, agent_id: &str) -> Vec<String> {
+pub(crate) fn waiting_texts(core: &Core, agent_id: &str) -> Vec<String> {
     let state = core.harness().mailbox.state.locked();
     (state.waiting.get(agent_id).into_iter().flatten())
         .map(|queued| queued.text.clone())

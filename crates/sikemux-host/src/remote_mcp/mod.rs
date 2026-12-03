@@ -215,6 +215,7 @@ impl RemoteMcpManager {
     ) -> Listed {
         let enabled = !disabled.contains(preset.id);
         let connected = stored.is_some_and(|s| s.connected);
+        let auth_ok = connected && stored.is_none_or(|s| s.last_error.is_none());
         let drifted: Vec<String> = stored
             .map(|s| {
                 s.tools
@@ -236,7 +237,7 @@ impl RemoteMcpManager {
             id: preset.id.to_owned(),
             name: preset.name.to_owned(),
             enabled,
-            signed_in: Some(connected),
+            signed_in: Some(auth_ok),
             signed_in_as,
             problem: stored.and_then(|s| s.last_error.clone()),
             browser_sign_in: true,
@@ -261,6 +262,7 @@ impl RemoteMcpManager {
 
     fn custom_listed(&self, server: &StoredServer, disabled: &HashSet<String>) -> Listed {
         let enabled = !disabled.contains(&server.id);
+        let auth_ok = server.connected && server.last_error.is_none();
         let drifted: Vec<String> = server
             .tools
             .iter()
@@ -282,7 +284,7 @@ impl RemoteMcpManager {
             id: server.id.clone(),
             name: server.name.clone(),
             enabled,
-            signed_in: Some(server.connected),
+            signed_in: Some(auth_ok),
             signed_in_as,
             problem: server.last_error.clone(),
             browser_sign_in: true,
@@ -687,7 +689,7 @@ impl RemoteMcpManager {
             return json!({
                 "configured": server.connected,
                 "ok": server.connected && server.last_error.is_none(),
-                "authFailed": !server.connected && server.last_error.is_some(),
+                "authFailed": server.last_error.is_some(),
                 "signedInAs": signed_in_as,
                 "message": server.last_error,
                 "browserSignIn": true,
@@ -1246,7 +1248,17 @@ impl RemoteMcpManager {
                         status: Some(403),
                     });
                 }
-                Err(error) => return Err(mcp_failure(plugin_id, error)),
+                Err(error) => {
+                    if let McpCallError::AuthRequired {
+                        status: 401,
+                        ref message,
+                        ..
+                    } = error
+                    {
+                        self.record_auth_error(plugin_id, message);
+                    }
+                    return Err(mcp_failure(plugin_id, error));
+                }
             }
         }
 
@@ -1267,9 +1279,17 @@ impl RemoteMcpManager {
         if let Some(sid) = self.sessions.locked().get(plugin_id).cloned() {
             return Ok(Some(sid));
         }
-        let init = client::initialize(http, url, token)
-            .await
-            .map_err(|err| mcp_failure(plugin_id, err))?;
+        let init = client::initialize(http, url, token).await.map_err(|err| {
+            if let McpCallError::AuthRequired {
+                status: 401,
+                ref message,
+                ..
+            } = err
+            {
+                self.record_auth_error(plugin_id, message);
+            }
+            mcp_failure(plugin_id, err)
+        })?;
         if let Some(sid) = &init.session_id {
             self.sessions
                 .locked()
@@ -1496,5 +1516,36 @@ fn mcp_failure(plugin_id: &str, error: McpCallError) -> PluginFailure {
         McpCallError::Protocol(message) => {
             PluginFailure::new(plugin_id, FailureCategory::own("protocol"), message)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auth_error_on_connected_server_marks_signed_in_false_until_reauthenticated() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = RemoteMcpManager::new(dir.path(), HashSet::new()).unwrap();
+        let plugin_id = "mcp.notion";
+        let mut server = manager.ensure_server_record(plugin_id).unwrap();
+        server.connected = true;
+        server.last_error = None;
+        manager
+            .state
+            .write_locked()
+            .servers
+            .insert(plugin_id.to_owned(), server);
+
+        assert_eq!(manager.status_of(plugin_id)["authFailed"], json!(false));
+        let listed = manager.listed(&HashSet::new());
+        let entry = listed.iter().find(|p| p.id == plugin_id).unwrap();
+        assert_eq!(entry.signed_in, Some(true));
+
+        manager.record_auth_error(plugin_id, "refresh token expired");
+        assert_eq!(manager.status_of(plugin_id)["authFailed"], json!(true));
+        let listed = manager.listed(&HashSet::new());
+        let entry = listed.iter().find(|p| p.id == plugin_id).unwrap();
+        assert_eq!(entry.signed_in, Some(false));
     }
 }

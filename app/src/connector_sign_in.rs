@@ -170,6 +170,7 @@ pub fn open(bench: &mut Workbench, plugin: &str, window: &mut Window, cx: &mut C
 fn read_profiles(bench: &Workbench, cx: &mut Context<Workbench>) {
     let profiles = ask::<Vec<Profile>>(bench, AWS, "profiles", Value::Null);
     let status = ask::<Value>(bench, AWS, "status", Value::Null);
+    let picks = ask::<Value>(bench, AWS, "agentProfilePicks", Value::Null);
     cx.spawn(async move |bench, cx| {
         let profiles: Vec<String> = (profiles.await.unwrap_or_default().into_iter())
             .map(|profile| profile.name)
@@ -178,11 +179,22 @@ fn read_profiles(bench: &Workbench, cx: &mut Context<Workbench>) {
             let profile = status.get("profile")?.as_str()?;
             (!profile.is_empty()).then(|| profile.to_owned())
         });
+        let fallback = picks
+            .await
+            .ok()
+            .and_then(|picks| {
+                let profile = picks.get("effective")?.get("profile")?.as_str()?;
+                (!profile.is_empty()).then(|| profile.to_owned())
+            })
+            .or_else(|| match profiles.as_slice() {
+                [only] => Some(only.clone()),
+                _ => None,
+            });
         let _ = bench.update(cx, |bench, cx| {
             change(bench, cx, |signing| {
                 signing.profiles = profiles;
                 if signing.profile.is_none() {
-                    signing.profile = account;
+                    signing.profile = account.or(fallback);
                 }
             });
         });

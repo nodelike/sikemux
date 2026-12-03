@@ -6,6 +6,7 @@ use sikemux_plugin_api::{FailureCategory, PluginError};
 #[derive(Debug)]
 pub enum AwsError {
     Aws(String),
+    SignInFailed(String),
     CliMissing(String),
     TokenExpired(String),
     NoCredentials(String),
@@ -23,6 +24,7 @@ impl fmt::Display for AwsError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Aws(message) => write!(formatter, "aws: {message}"),
+            Self::SignInFailed(message) => formatter.write_str(message),
             Self::CliMissing(bin) => write!(
                 formatter,
                 "The AWS CLI is not installed ({bin} is not on PATH). Ask the person to install it."
@@ -90,7 +92,9 @@ impl From<AwsError> for PluginError {
             | AwsError::Json(_)
             | AwsError::CliMissing(_)
             | AwsError::NoProfiles => FailureCategory::own("aws"),
-            AwsError::TokenExpired(_) | AwsError::NoCredentials(_) => FailureCategory::Auth,
+            AwsError::TokenExpired(_) | AwsError::NoCredentials(_) | AwsError::SignInFailed(_) => {
+                FailureCategory::Auth
+            }
             AwsError::NotFound(_) => FailureCategory::NotFound,
             AwsError::ChooseProfile(_)
             | AwsError::UnknownProfile(..)

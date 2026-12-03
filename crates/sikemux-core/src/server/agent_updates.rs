@@ -285,13 +285,27 @@ pub(super) async fn install(core: &Arc<Core>, asked: InstallAgent) -> super::Cor
         );
         super::workspace::refresh_launchers(core.clone()).await;
         match failed {
-            None => super::sign_in_asks::harness_moved(
-                &core,
-                def.kind,
-                None,
-                false,
-                sikemux_view::chat::SignInState::Waiting,
-            ),
+            None => {
+                let ready = super::agent_accounts::availability(
+                    &core,
+                    sikemux_calls::agent_accounts::Account {
+                        provider: def.kind.to_owned(),
+                        config_path: None,
+                    },
+                )
+                .await
+                .is_ok_and(|found| {
+                    matches!(
+                        found.status,
+                        sikemux_agents::agent_accounts::status::AgentStatus::Ready { .. }
+                    )
+                });
+                let state = match ready {
+                    true => sikemux_view::chat::SignInState::SignedIn,
+                    false => sikemux_view::chat::SignInState::Waiting,
+                };
+                super::sign_in_asks::harness_moved(&core, def.kind, None, false, state);
+            }
             Some(reason) => super::sign_in_asks::harness_moved(
                 &core,
                 def.kind,

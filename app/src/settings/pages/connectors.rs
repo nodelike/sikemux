@@ -1111,7 +1111,7 @@ fn recheck(
     window: &mut Window,
     cx: &mut Context<Workbench>,
 ) {
-    let checked = ask::<Value>(bench, id, "status", Value::Null);
+    let checked = ask::<Value>(bench, id, "status", json!({ "fresh": true }));
     let name = name.to_owned();
     cx.spawn_in(window, async move |bench, cx| {
         let answer = checked.await;

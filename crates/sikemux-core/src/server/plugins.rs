@@ -60,7 +60,16 @@ pub(crate) async fn window_call(core: &Core, call: PluginCall) -> PluginOutcome 
         wrote(&core, &call.plugin, &call.method, &call.params);
     }
     tell_agents_if_theirs(core, &call.plugin);
-    sign_in_moved(core, &call.plugin, &call.method, outcome.as_ref().err());
+    let recheck_ok = call.method == "status"
+        && call.params.get("fresh").and_then(Value::as_bool) == Some(true)
+        && outcome.is_ok();
+    sign_in_moved(
+        core,
+        &call.plugin,
+        &call.method,
+        outcome.as_ref().err(),
+        recheck_ok,
+    );
     match outcome {
         Ok(value) => PluginOutcome::Value(value),
         Err(failure) => PluginOutcome::Failed(failure),
@@ -201,6 +210,20 @@ pub(crate) async fn listed(core: &Core) -> Vec<Listed> {
     all
 }
 
+/// Whether `plugin` (built-in or Remote MCP) is currently signed in, asked of it alone.
+pub(crate) async fn signed_in(core: &Core, plugin: &str) -> bool {
+    let checking = sikemux_plugin_api::vault::Caller {
+        checking: true,
+        ..Default::default()
+    };
+    let status = call(core, plugin, "status", json!({ "fresh": true }));
+    match sikemux_plugin_api::vault::as_caller(checking, status).await {
+        Ok(status) => serde_json::from_value::<SignInStatus<IgnoredAny>>(status)
+            .is_ok_and(|status| status.configured && !status.auth_failed),
+        Err(_) => false,
+    }
+}
+
 /// A plugin's call may have signed it in or out, or picked another account,
 /// so clients read the plugins again, and a sign-in card waiting on it moves.
 pub(crate) fn sign_in_moved(
@@ -208,6 +231,7 @@ pub(crate) fn sign_in_moved(
     plugin: &str,
     method: &str,
     failure: Option<&PluginFailure>,
+    recheck_ok: bool,
 ) {
     let account_moved = manifest(core, plugin).is_some_and(|manifest| {
         manifest
@@ -228,10 +252,14 @@ pub(crate) fn sign_in_moved(
                     | "removeServer"
             )
     });
-    if account_moved {
+    if account_moved || recheck_ok {
         core.vault().touched();
         core.changed(What::Read(Topic::Plugins));
-        super::sign_in_asks::moved(core, plugin, failure);
+        let sign_in_failure = match method {
+            "signOut" | "forgetApp" | "removeServer" | "status" => None,
+            _ => failure,
+        };
+        super::sign_in_asks::moved(core, plugin, sign_in_failure);
     }
 }
 
@@ -277,7 +305,7 @@ pub(crate) fn stream(
             Some(failure) => stream.fail(serde_json::to_value(failure).unwrap_or_default()),
         }
         tell_agents_if_theirs(&core, &plugin);
-        sign_in_moved(&core, &plugin, &method, failure.as_ref());
+        sign_in_moved(&core, &plugin, &method, failure.as_ref(), false);
     });
     Ok(json!({ "stream": id }))
 }

@@ -54,7 +54,10 @@ impl Plugin for Aws {
         Box::pin(async move {
             match method {
                 "profiles" => reply(auth::profiles().await),
-                "status" => reply(auth::status(ctx).await),
+                "status" => {
+                    let fresh = input.get("fresh").and_then(Value::as_bool).unwrap_or(false);
+                    reply(auth::status(ctx, fresh).await)
+                }
                 "setDefaultAccount" => {
                     let Account { profile } = params(input)?;
                     reply(Account {
@@ -76,7 +79,7 @@ impl Plugin for Aws {
 
     fn stream<'a>(
         &'a self,
-        _ctx: &'a PluginContext,
+        ctx: &'a PluginContext,
         method: &'a str,
         input: Value,
         sink: StreamSink,
@@ -85,7 +88,8 @@ impl Plugin for Aws {
             match method {
                 "signIn" => {
                     let ProfileParams { profile } = params(input)?;
-                    sink.send(reply(auth::sso_login(profile).await)?)
+                    let result = auth::sso_login(ctx, profile).await?;
+                    sink.send(reply(result)?)
                 }
                 _ => Err(PluginError::unknown_method(method)),
             }

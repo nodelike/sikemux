@@ -34,6 +34,8 @@ mod reports;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+pub(crate) use delivery::waiting_texts;
 pub(crate) use delivery::{
     drop_waiting, from_person, person_wrote, prompt_settled, prompt_taken, seed, settle, used_tool,
     worked,
