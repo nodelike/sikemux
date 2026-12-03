@@ -72,8 +72,8 @@ pub(in crate::settings) const ENTRIES: &[Entry] = &[
     row(
         Account,
         "Orgs",
-        "Add an account",
-        "add account org seat another work fold link merge",
+        "Link work email",
+        "add account org seat another work email fold link merge",
     ),
     section(Account, "Delete account", "delete account… remove web"),
 ];
@@ -721,7 +721,7 @@ fn orgs_section(
             let start_this = this.clone();
             ui::Button::new(
                 "account-add-account",
-                t!("Add an account"),
+                t!("Link work email"),
                 ui::Variant::Outline,
             )
             .icon(Icon::Plus)
@@ -744,9 +744,9 @@ fn orgs_section(
             )
         }))
         .child(rows::row(
-            t!("Add an account"),
+            t!("Link work email"),
             Some(t!(
-                "Bring an org seat from another account into this session."
+                "Bring a work email and its org seats into your account."
             )),
             add_control,
             cx,

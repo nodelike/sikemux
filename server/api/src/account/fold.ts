@@ -161,6 +161,10 @@ interface Side {
   into: string;
 }
 
+interface FoldResult extends Side {
+  email: string | null;
+}
+
 /**
  * Folds `from` into `into`, in one transaction that is safe to run twice: from's seats move to
  * into, keeping the higher role where both sit in one org; the work address's proof goes to into;
@@ -182,7 +186,7 @@ async function fold(
     address: (side: Side) => Promise<string>;
     proofKey: Buffer;
   },
-): Promise<Side> {
+): Promise<FoldResult> {
   const intent = await openIntent(db, foldId, secret, caller, {
     allowDone: true,
   });
@@ -197,7 +201,11 @@ async function fold(
       .executeTakeFirstOrThrow();
     if (locked.done_at) {
       if (locked.from_user === caller || locked.into_user === caller)
-        return { from: locked.from_user ?? "", into: locked.into_user ?? "" };
+        return {
+          from: locked.from_user ?? "",
+          into: locked.into_user ?? "",
+          email: null,
+        };
       throw notFound(NO_FOLD);
     }
     if (locked.expires_at <= new Date()) throw notFound(NO_FOLD);
@@ -299,7 +307,7 @@ async function fold(
       })
       .where("id", "=", locked.id)
       .execute();
-    return side;
+    return { ...side, email: sideAddress };
   });
 }
 
@@ -950,7 +958,19 @@ export function foldRoutes({
         const log = c.get("log");
         if (provider) await makeDueCalls(db, provider, log);
         log.info({ folded: side.from }, "folded an account");
-        if (side.from) await deleteInClerk(db, clerk, log, side.from);
+        const deleted = side.from
+          ? await deleteInClerk(db, clerk, log, side.from)
+          : false;
+        if (deleted && clerk && side.into && side.email) {
+          await clerk
+            .addVerifiedEmail(side.into, side.email)
+            .catch((error: unknown) => {
+              log.warn(
+                { err: error, into: side.into },
+                "attaching folded work address in Clerk failed",
+              );
+            });
+        }
         return c.body(null, 204);
       },
     );

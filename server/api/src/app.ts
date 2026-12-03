@@ -193,7 +193,6 @@ export function createApp(services: Services) {
       webhookSecret,
       services.billing.provider,
       services.clerk,
-      services.addressProofKey,
       services.review,
       services.stash,
     ),

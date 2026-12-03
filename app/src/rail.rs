@@ -2197,7 +2197,7 @@ fn add_account_item() -> PopupMenuItem {
         let t = Tokens::get(cx);
         div()
             .id("add-account")
-            .aria_label(t!("Add an account"))
+            .aria_label(t!("Link work email"))
             .flex_1()
             .min_w_0()
             .flex()
@@ -2212,7 +2212,7 @@ fn add_account_item() -> PopupMenuItem {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .child(t!("Add an account")),
+                    .child(t!("Link work email")),
             )
     })
 }

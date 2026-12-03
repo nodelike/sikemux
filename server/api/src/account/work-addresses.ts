@@ -62,6 +62,7 @@ export function workAddressRoutes({
   database: { db },
   verifier,
   limiter,
+  clerk,
   appOrigin,
   addressProofKey,
   workGoogle,
@@ -70,6 +71,7 @@ export function workAddressRoutes({
   | "database"
   | "verifier"
   | "limiter"
+  | "clerk"
   | "appOrigin"
   | "addressProofKey"
   | "workGoogle"
@@ -185,6 +187,16 @@ export function workAddressRoutes({
           { domain, orgId: proven.id },
           "proved a work address",
         );
+        if (clerk) {
+          await clerk
+            .addVerifiedEmail(userId, email)
+            .catch((error: unknown) => {
+              c.get("log").warn(
+                { err: error, domain },
+                "attaching verified work address in Clerk failed",
+              );
+            });
+        }
         const [workAddress] = await proofsOf(db, userId, hash);
         if (!workAddress) throw notFound(NO_SITTING);
         const offers = await offersFor(db, userId, [domain]);

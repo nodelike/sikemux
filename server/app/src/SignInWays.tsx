@@ -385,6 +385,6 @@ function removalWords(removal: SignInRemoval): string {
     ? `A ${PROVIDERS[removal.provider]?.name ?? removal.provider} sign-in at ${removal.domain}`
     : `An address at ${removal.domain}`;
   return removal.orgName
-    ? `${what} was removed. Addresses there belong to ${removal.orgName}, so it can't sign in to your account.`
-    : `${what} was removed. It's already verified as a work address, so it can't sign in to your account.`;
+    ? `${what} was removed when your ${removal.orgName} seat ended.`
+    : `${what} was removed when your org seat ended.`;
 }

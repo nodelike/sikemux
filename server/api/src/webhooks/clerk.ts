@@ -1,11 +1,10 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { Hono } from "hono";
 
-import { signsIn, type ClerkBackend } from "../account/clerk.ts";
+import type { ClerkBackend } from "../account/clerk.ts";
 import { markDeleted } from "../account/deletion.ts";
 import { mergeAccount } from "../account/merge.ts";
 import type { ReviewAccount } from "../account/review-sign-in.ts";
-import { noteAddresses, stripWorkSignIns } from "../account/sign-ins.ts";
 import { audit } from "../audit.ts";
 import { makeDueCalls } from "../billing/calls.ts";
 import { followAddress } from "../billing/customers.ts";
@@ -65,13 +64,6 @@ class SeenIds {
 
 interface ClerkUserPayload {
   id?: unknown;
-  email_addresses?: {
-    email_address?: unknown;
-    created_at?: unknown;
-    reserved?: boolean;
-    verification?: { status?: string } | null;
-  }[];
-  external_accounts?: { email_address?: unknown; created_at?: unknown }[];
 }
 
 interface ClerkEvent {
@@ -84,35 +76,6 @@ interface ClerkEvent {
 
 const CLERK_USER_ID = /^user_[A-Za-z0-9]+$/;
 
-/** The addresses a user payload shows, its connected accounts' too, each with when Clerk says it was added. */
-function shownAddresses(user: ClerkUserPayload | undefined) {
-  const listed = (list: unknown) =>
-    (Array.isArray(list) ? list : []) as NonNullable<
-      ClerkUserPayload["email_addresses"]
-    >;
-  return [
-    ...listed(user?.email_addresses).map((address) => ({
-      address,
-      signsIn: signsIn(address),
-    })),
-    ...listed(user?.external_accounts).map((address) => ({
-      address,
-      signsIn: true,
-    })),
-  ].flatMap(({ address, signsIn }) =>
-    typeof address.email_address === "string" &&
-    typeof address.created_at === "number"
-      ? [
-          {
-            email: address.email_address,
-            addedAt: new Date(address.created_at),
-            signsIn,
-          },
-        ]
-      : [],
-  );
-}
-
 /**
  * Clerk's webhook. On user.deleted it cleans up as if the person deleted the account here; on
  * user.updated it moves their payment customer to the email they now sign in with; on user.merged
@@ -123,7 +86,6 @@ export function clerkWebhookRoutes(
   secret: string | null,
   provider: BillingProvider | null,
   clerk: ClerkBackend | null,
-  proofKey: Buffer | null,
   review: ReviewAccount | null,
   stash: StashFiles | null = null,
 ) {
@@ -213,12 +175,6 @@ export function clerkWebhookRoutes(
           );
           await endDeletedBilling(db, provider, log, sourceUserId);
         }
-        await noteAddresses(
-          db,
-          proofKey,
-          targetUserId,
-          shownAddresses(event.data?.user),
-        );
         if (provider) {
           await makeDueCalls(db, provider, log);
           if (clerk)
@@ -254,9 +210,6 @@ export function clerkWebhookRoutes(
     await reloadReview(userId);
 
     if (event.type === "user.updated") {
-      await noteAddresses(db, proofKey, userId, shownAddresses(event.data));
-      if (clerk)
-        await stripWorkSignIns(db, clerk, proofKey, c.get("log"), userId);
       if (provider && clerk)
         await followAddress(db, provider, clerk, c.get("log"), userId);
       seen.remember(id);

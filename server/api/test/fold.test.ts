@@ -370,7 +370,7 @@ describe("seat fold with pending email invites", () => {
     const preview = await body(previewResponse, "FoldPreview");
     expect(preview.fromApp).toBe(true);
     expect(preview.doneTitle).toBe("Seat linked");
-    expect(preview.doneWords).toContain("Return to Sikemux");
+    expect(preview.doneWords).toContain("return to Sikemux");
     expect(preview.doneWords.toLowerCase()).not.toContain("deleted");
     expect(preview.words.toLowerCase()).not.toContain("deleted");
 
@@ -411,7 +411,36 @@ describe("seat fold with pending email invites", () => {
     expect(previewResponse.status).toBe(200);
     const preview = await body(previewResponse, "FoldPreview");
     expect(preview.fromApp).toBeUndefined();
-    expect(preview.doneWords).toContain("Sign in");
+    expect(preview.doneWords).toContain("sign in with either address");
     expect(preview.doneWords.toLowerCase()).not.toContain("deleted");
+  });
+
+  it("attaches the folded work email onto the kept Clerk user after deleting the source user", async () => {
+    await admitUser(PERSONAL);
+    const orgId = await createOrgWithPlan(OTHER_OWNER, "SwishX", 4);
+    const workEmail = "founder@swishx.example";
+    await createEmailInvite(orgId, OTHER_OWNER, workEmail, "user");
+    setSignUp(PERSONAL, "kishore@personal.example");
+    setSignUp(WORK, workEmail);
+
+    const intent = await startSeatFold(PERSONAL);
+    const confirmResponse = await call(
+      `/v1/account/folds/${intent.id}/confirm`,
+      await verified(WORK),
+      { method: "POST", json: { secret: intent.secret } },
+    );
+    expect(confirmResponse.status).toBe(204);
+    expect(clerk.deleted).toContain(WORK);
+    expect(clerk.addedEmails).toContainEqual({
+      userId: PERSONAL,
+      email: workEmail,
+    });
+    expect(
+      clerk.signUps
+        .get(PERSONAL)
+        ?.addresses.some(
+          (entry) => entry.email === workEmail && entry.verified,
+        ),
+    ).toBe(true);
   });
 });

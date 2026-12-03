@@ -16,13 +16,13 @@ export function catchWords({
   if (mustFold && why === "domain")
     return {
       title: `This is an ${orgName ?? "org"} address`,
-      words: `Addresses at ${address.split("@")[1] ?? "this domain"} belong to ${orgName ?? "your org"}, so one can't have a Sikemux account of its own. Sign in with your own Google, Apple or email, and this address comes along to show you belong to ${orgName ?? "the org"}. It never signs you in.`,
+      words: `Addresses at ${address.split("@")[1] ?? "this domain"} belong to ${orgName ?? "your org"}, so one can't start a separate Sikemux account. Sign in to your Sikemux account to link this work address and join ${orgName ?? "the org"}. Once linked, it can sign you in too.`,
     };
   if (mustFold)
     return {
       title: "This address is already on Sikemux",
       words:
-        "This address is already verified on a Sikemux account, so it can't have one of its own. Sign in to that account with its own Google, Apple or email, and this new one is removed.",
+        "This address is already linked to a Sikemux account, so it can't start a separate one. Sign in to that account to finish linking it.",
     };
   return {
     title: "Already on Sikemux?",
@@ -67,24 +67,23 @@ export function previewWords({
         : "Your seat and this work address";
     return {
       title: `Link ${plural ? "these seats" : "this seat"} to ${kept}?`,
-      words: `${seatPhrase} will be linked to ${kept}, so everything stays on one account.`,
+      words: `${seatPhrase} will be linked to ${kept}, so you keep one account and can sign in with either address.`,
       doneTitle: plural ? "Seats linked" : "Seat linked",
       doneWords: fromApp
-        ? `${seatPhrase} are now on ${kept}. Return to Sikemux to keep working.`
-        : `${seatPhrase} are now on ${kept}. Sign in as ${kept} to continue.`,
+        ? `${seatPhrase} are now on ${kept}. You can sign in with this work address too — return to Sikemux to keep working.`
+        : `${seatPhrase} are now on ${kept}. You can sign in with either address from here on.`,
     };
   }
   return {
-    title: "Bring this address to this account?",
+    title: "Link this address to this account?",
     words: [
-      `The account you just made with it holds nothing but ${seatOrgs.length ? (plural ? "its seats" : "a seat") : "its sign-in"}.`,
       seats,
-      `It's deleted, and the address is verified${orgName ? ` for ${orgName}` : ""} on this account. The address never signs you in: keep signing in as you do now.`,
+      `The address will be linked${orgName ? ` for ${orgName}` : ""} to this account, so you can sign in with it too.`,
     ]
       .filter(Boolean)
       .join(" "),
-    doneTitle: "Brought over",
+    doneTitle: "Address linked",
     doneWords:
-      "The address is verified on this account now. The account made with it is deleted, and any seat it held is here.",
+      "This work address is linked to your account now, and any seat it held is here. You can sign in with it too.",
   };
 }
