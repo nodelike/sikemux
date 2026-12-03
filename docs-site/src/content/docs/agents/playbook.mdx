@@ -11,7 +11,7 @@ A strip at the top holds the project's name, its branch and four tabs: **Overvie
 
 ## Overview
 
-A strip of three cells sums the project up: its agents at work; its decisions, with how many are open and yours; and its memory, with how many entries are stale and when it last dreamed. Under it come the asks waiting on you, the agents open in the project, drawn as the same tree as the tab rail, with its rows, order and folding, and the project's processes, each of which you can start, stop, restart, edit or remove, with **Add a process**.
+A strip of three cells sums the project up: its agents at work; its decisions, with how many are open and yours; and its memory, with its rules and notes and how many entries are stale. Under it come the asks waiting on you, the agents open in the project, drawn as the same tree as the tab rail, with its rows, order and folding, and the project's processes, each of which you can start, stop, restart, edit or remove, with **Add a process**.
 
 ## Memory
 
@@ -25,7 +25,7 @@ Point at a rule for its actions, which float over the row; a long line of tags u
 
 **Knowledge** lists what agents noticed while working, and the knowledge Sikemux keeps of how things are. It guides agents, and never widens what they may do. **Remove** drops a note. [What Sikemux remembers](/agents/memory/) says how agents are handed both.
 
-Agents' notes are tidied by themselves. A thin **Dreaming** strip at the top of the page says when that last ran: it merges notes that overlap, drops ones that are out of date or name files that are gone, and points out notes that contradict each other. It runs quietly when things are idle and overnight, and **Dream now** runs it at once. Click the strip to open its log, which shows each change before and after with **Undo** and **Redo**. A note tied to code gets a **Stale** pill once that code has changed since it was written; **Check now** looks again and **Still stands** clears it. Your own rules are never touched.
+A note tied to files in the repository gets a **Stale** pill once those anchored paths change in Git; **Check now** re-checks the note against the repository and **Still stands** clears the pill. Durable project notes can also live as plain Markdown in `.sikemux/space/memory/` with an `index.md` under 200 lines: Sikemux runs a deterministic linter over that tree—checking for a missing or oversized `index.md`, broken relative links and possible secrets—and reports any issues to agents. Your own rules are never touched.
 
 ## Decisions
 

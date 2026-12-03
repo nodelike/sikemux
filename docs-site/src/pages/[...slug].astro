@@ -4,7 +4,15 @@ import type { TOCItemType } from "fumadocs-core/toc";
 import { Docs } from "@/components/docs";
 import { mdxComponents } from "@/components/mdx";
 import Layout from "@/components/layout.astro";
-import { markdownUrl, source } from "@/lib/source";
+import {
+  DOCS_OG_IMAGE,
+  alternatesForPage,
+  lastModifiedForPage,
+  localeForSlugs,
+  markdownUrl,
+  sectionForPage,
+  source,
+} from "@/lib/source";
 
 export function getStaticPaths() {
   return source.getPages().map((page) => ({
@@ -24,6 +32,11 @@ const toc: TOCItemType[] = headings.map((heading) => ({
 
 const isLanding = page.slugs.length === 0;
 const pageUrl = new URL(page.url, Astro.site).href;
+const locale = localeForSlugs(page.slugs);
+const alternates = alternatesForPage(page, Astro.site);
+const dateModified = lastModifiedForPage(page);
+const section = sectionForPage(page);
+
 const orgId = "https://sikemux.com/#organization";
 const organization = {
   "@context": "https://schema.org",
@@ -40,6 +53,14 @@ const organization = {
     "https://apps.apple.com/app/sikemux/id6819588876",
   ],
 };
+
+const breadcrumbs = [
+  { name: "Sikemux", item: "https://sikemux.com/" },
+  { name: "Docs", item: "https://docs.sikemux.com/" },
+  ...(section ? [{ name: section.name, item: new URL(section.url, Astro.site).href }] : []),
+  { name: title, item: pageUrl },
+].map((crumb, index) => ({ "@type": "ListItem", position: index + 1, ...crumb }));
+
 const structuredData: Record<string, unknown>[] = isLanding
   ? [
       {
@@ -49,6 +70,7 @@ const structuredData: Record<string, unknown>[] = isLanding
         name: "Sikemux docs",
         alternateName: ["Sikemux", "sikemux docs"],
         url: "https://docs.sikemux.com/",
+        inLanguage: locale.lang,
         publisher: { "@id": orgId },
       },
       organization,
@@ -60,17 +82,23 @@ const structuredData: Record<string, unknown>[] = isLanding
         headline: title,
         description,
         url: pageUrl,
-        isPartOf: { "@type": "WebSite", name: "Sikemux docs", url: "https://docs.sikemux.com/" },
+        mainEntityOfPage: pageUrl,
+        inLanguage: locale.lang,
+        image: DOCS_OG_IMAGE,
+        ...(dateModified ? { dateModified } : {}),
+        author: { "@type": "Organization", "@id": orgId, name: "Sikemux", url: "https://sikemux.com/" },
         publisher: organization,
+        isPartOf: {
+          "@type": "WebSite",
+          "@id": "https://docs.sikemux.com/#website",
+          name: "Sikemux docs",
+          url: "https://docs.sikemux.com/",
+        },
       },
       {
         "@context": "https://schema.org",
         "@type": "BreadcrumbList",
-        itemListElement: [
-          { "@type": "ListItem", position: 1, name: "Sikemux", item: "https://sikemux.com/" },
-          { "@type": "ListItem", position: 2, name: "Docs", item: "https://docs.sikemux.com/" },
-          { "@type": "ListItem", position: 3, name: title, item: pageUrl },
-        ],
+        itemListElement: breadcrumbs,
       },
     ];
 ---
@@ -78,6 +106,11 @@ const structuredData: Record<string, unknown>[] = isLanding
 <Layout
   title={isLanding ? "Sikemux docs · own your software factory" : `${title} · Sikemux`}
   description={description}
+  lang={locale.lang}
+  ogLocale={locale.ogLocale}
+  ogType={isLanding ? "website" : "article"}
+  modifiedTime={dateModified}
+  alternates={alternates}
   structuredData={structuredData}
 >
   <Docs
