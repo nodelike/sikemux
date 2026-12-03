@@ -278,7 +278,8 @@ fn fitted(mut layout: Layout, workspace: &Workspace, sessions: &[SessionInfo]) -
         | PaneKind::ProjectSettings
         | PaneKind::InstallSikemux
         | PaneKind::Stash
-        | PaneKind::Hosts => true,
+        | PaneKind::Hosts
+        | PaneKind::Room => true,
     };
     let shown = |kind: PaneKind, target: &str| shown_in(None, kind, target);
     layout
@@ -1082,7 +1083,8 @@ pub(crate) async fn lay_out_carried(
         | PaneKind::Git
         | PaneKind::ProjectSettings
         | PaneKind::Stash
-        | PaneKind::Hosts => true,
+        | PaneKind::Hosts
+        | PaneKind::Room => true,
     };
     let mut carried = Vec::new();
     for mut tab in tabs {

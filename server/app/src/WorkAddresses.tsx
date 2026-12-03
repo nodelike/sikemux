@@ -1,3 +1,4 @@
+import { useUser } from "@clerk/react";
 import type {
   OrgOffer,
   TeamAccess,
@@ -29,6 +30,7 @@ import {
 
 /** Addresses the person proved through Google are theirs at a domain an org verified, so they can join it. */
 export function WorkAddressesCard({ team }: { team: TeamAccess }) {
+  const { user } = useUser();
   const client = useClient();
   const action = useAction();
   const { run } = action;
@@ -63,13 +65,14 @@ export function WorkAddressesCard({ team }: { team: TeamAccess }) {
       const done = await (
         await client("verify the work address")
       ).finishWorkAddressVerify({ code, state });
+      await user?.reload().catch(() => undefined);
       setProven(done);
       setAddresses((now) => [
         ...(now ?? []).filter((each) => each.id !== done.workAddress.id),
         done.workAddress,
       ]);
     }, problemText);
-  }, [run, client]);
+  }, [run, client, user]);
 
   const start = () => {
     setWorking("start");
@@ -118,8 +121,8 @@ export function WorkAddressesCard({ team }: { team: TeamAccess }) {
         }
         foot={
           addresses.length > 0
-            ? "It never signs you in. We keep the domain, not the address."
-            : "Through the Google account at your work domain. We keep the domain, not the address."
+            ? "Linked work addresses can sign you in and are removed automatically if your org seat ends."
+            : "Verify a work Google account to join orgs at your work domain and sign in with it too."
         }
       >
         {addresses.length === 0 ? (

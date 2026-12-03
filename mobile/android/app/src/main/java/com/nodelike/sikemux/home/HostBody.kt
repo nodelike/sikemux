@@ -1,15 +1,12 @@
 package com.nodelike.sikemux.home
 
-import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.layout.Column
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.pager.PagerState
-import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -42,7 +39,7 @@ fun HostBody(
     onCloseSearch: () -> Unit,
     callbacks: HomeCallbacks,
     modifier: Modifier = Modifier,
-    initialTab: HomeTab = HomeTab.Agents,
+    activeTab: HomeTab = HomeTab.Agents,
     backEnabled: Boolean = true,
     asksTabContent: (@Composable (core: String, scope: ProjectInfo?) -> Unit)? = null,
     artifactsTabContent: (@Composable (core: String, scope: ProjectInfo?) -> Unit)? = null,
@@ -70,7 +67,7 @@ fun HostBody(
         searching = searching,
         onCloseSearch = onCloseSearch,
         callbacks = callbacks,
-        initialTab = initialTab,
+        activeTab = activeTab,
         backEnabled = backEnabled,
         asksTabContent = asksTabContent,
         artifactsTabContent = artifactsTabContent,
@@ -88,56 +85,20 @@ private fun HostBodyLoaded(
     searching: Boolean,
     onCloseSearch: () -> Unit,
     callbacks: HomeCallbacks,
-    initialTab: HomeTab,
+    activeTab: HomeTab,
     backEnabled: Boolean,
     asksTabContent: (@Composable (core: String, scope: ProjectInfo?) -> Unit)?,
     artifactsTabContent: (@Composable (core: String, scope: ProjectInfo?) -> Unit)?,
     modifier: Modifier = Modifier,
 ) {
-    val haptics = LocalHaptics.current
     val scope = rememberCoroutineScope()
     val nowMs = rememberMinuteClockMs()
+    val reduced = SikemuxTheme.reducedMotion
     val projectScope =
         remember(view, entry.device.project) {
             view.workspace.projects.firstOrNull { it.id == entry.device.project }
         }
-    var providerFilter by remember(entry.core) { mutableStateOf("all") }
-    var pickingProject by remember(entry.core) { mutableStateOf(false) }
     var refreshing by remember(entry.core) { mutableStateOf(false) }
-
-    val providers = remember(view, projectScope?.id) { collectScopeProviders(view, projectScope) }
-    val activeProvider = if (providerFilter in providers) providerFilter else "all"
-    val reduced = SikemuxTheme.reducedMotion
-    val pagerState = rememberPagerState(initialPage = initialTab.ordinal, pageCount = { HomeTab.entries.size })
-    var programmaticPage by remember(entry.core) { mutableStateOf<Int?>(null) }
-
-    fun selectTab(tab: HomeTab) {
-        programmaticPage = tab.ordinal
-        scope.launch {
-            if (reduced) {
-                pagerState.scrollToPage(tab.ordinal)
-            } else {
-                pagerState.animateScrollToPage(tab.ordinal, animationSpec = SikemuxMotion.snappy(false))
-            }
-        }
-    }
-
-    LaunchedEffect(initialTab) {
-        if (pagerState.currentPage != initialTab.ordinal) {
-            programmaticPage = initialTab.ordinal
-            pagerState.scrollToPage(initialTab.ordinal)
-        }
-    }
-    PagerTabSwipeHaptics(pagerState) { settled ->
-        val expected = programmaticPage
-        if (expected == settled) {
-            programmaticPage = null
-            true
-        } else {
-            programmaticPage = null
-            false
-        }
-    }
 
     if (searching) {
         ChatSearch(
@@ -159,22 +120,15 @@ private fun HostBodyLoaded(
         return
     }
 
-    BackHandler(enabled = backEnabled && !pickingProject && pagerState.currentPage != HomeTab.Agents.ordinal) {
-        haptics.tabSwitch()
-        selectTab(HomeTab.Agents)
-    }
-
-    val openAsksCount = remember(view, projectScope) { projectScope?.calls?.toInt() ?: openCallsOf(view).size }
-    val factsLine = remember(entry, view) { resolveFactsLine(entry, view) }
-    val pickable = view.workspace.projects.isNotEmpty() || providers.size > 1
     val treeResult =
-        remember(entry, projectScope?.id, activeProvider) {
-            buildSingleHostTeams(entry, projectScope, activeProvider)
+        remember(entry, projectScope?.id) {
+            buildSingleHostTeams(entry, projectScope, "all")
         }
     val recentItems =
-        remember(entry, view.recent, projectScope?.id, activeProvider) {
-            collectSingleRecent(entry, view, projectScope, activeProvider)
+        remember(entry, view.recent, projectScope?.id) {
+            collectSingleRecent(entry, view, projectScope)
         }
+    val emptyAgents = if (projectScope != null) "No agents in ${projectScope.name}." else "No agents running."
 
     fun triggerRefresh() {
         refreshing = true
@@ -185,91 +139,11 @@ private fun HostBodyLoaded(
         }
     }
 
-    Column(modifier = modifier.fillMaxSize()) {
-        ProjectHeader(
-            title = projectScope?.name ?: "All projects",
-            subtitle = factsLine,
-            provider = activeProvider.takeIf { it != "all" },
-            pickable = pickable,
-            onPick = {
-                haptics.tabSwitch()
-                pickingProject = true
-            },
-        )
-        HostBodyPager(
-            pagerState = pagerState,
-            openAsksCount = openAsksCount,
-            onSelectTab = ::selectTab,
-            entry = entry,
-            view = view,
-            projectScope = projectScope,
-            treeResult = treeResult,
-            recentItems = recentItems,
-            hub = hub,
-            foldedStore = foldedStore,
-            toast = toast,
-            nowMs = nowMs,
-            refreshing = refreshing,
-            onRefresh = ::triggerRefresh,
-            callbacks = callbacks,
-            asksTabContent = asksTabContent,
-            artifactsTabContent = artifactsTabContent,
-            modifier = Modifier.weight(1f).fillMaxWidth(),
-        )
-    }
-
-    if (pickingProject) {
-        ProjectSheet(
-            hostName = entry.name,
-            view = view,
-            chosenProjectId = projectScope?.id,
-            allDescription = summarizeHostView(view),
-            offeredProviders = providers,
-            chosenProvider = activeProvider,
-            onChooseProvider = { providerFilter = it },
-            onChooseProject = { nextProjectId ->
-                pickingProject = false
-                hub.updateOptimistic(entry.core) { it.copy(project = nextProjectId) }
-            },
-            onDismiss = { pickingProject = false },
-        )
-    }
-}
-
-@Composable
-private fun HostBodyPager(
-    pagerState: PagerState,
-    openAsksCount: Int,
-    onSelectTab: (HomeTab) -> Unit,
-    entry: UnifiedHostEntry,
-    view: DeviceView,
-    projectScope: ProjectInfo?,
-    treeResult: UnifiedTreeResult,
-    recentItems: List<RecentFeedItem>,
-    hub: Hub,
-    foldedStore: FoldedGroupsStore,
-    toast: AwayToastController,
-    nowMs: Long,
-    refreshing: Boolean,
-    onRefresh: () -> Unit,
-    callbacks: HomeCallbacks,
-    asksTabContent: (@Composable (core: String, scope: ProjectInfo?) -> Unit)?,
-    artifactsTabContent: (@Composable (core: String, scope: ProjectInfo?) -> Unit)?,
-    modifier: Modifier = Modifier,
-) {
-    val emptyAgents = if (projectScope != null) "No agents in ${projectScope.name}." else "No agents running."
-    val onNewChat: (() -> Unit)? =
-        if (entry.full) {
-            { callbacks.onOpenNewChat(entry.core, entry.device.project) }
-        } else {
-            null
-        }
-    HomeTabDeck(
-        pagerState = pagerState,
-        openAsksCount = openAsksCount,
-        onSelectTab = onSelectTab,
-        onNewChat = onNewChat,
-        modifier = modifier,
+    Crossfade(
+        targetState = activeTab,
+        animationSpec = if (reduced) snap() else tween(SikemuxMotion.DUR_1_MS),
+        label = "hostTab",
+        modifier = modifier.fillMaxSize(),
     ) { tab ->
         when (tab) {
             HomeTab.Agents ->
@@ -284,7 +158,7 @@ private fun HostBodyPager(
                     toast = toast,
                     nowMs = nowMs,
                     refreshing = refreshing,
-                    onRefresh = onRefresh,
+                    onRefresh = ::triggerRefresh,
                     onOpenChat = { c, a -> callbacks.onOpenChat(c, a, null) },
                 )
             HomeTab.Asks ->
@@ -349,32 +223,11 @@ private fun UnpairedHostPrompt(
     }
 }
 
-private fun collectScopeProviders(
-    view: DeviceView,
-    scope: ProjectInfo?,
-): List<String> {
-    val set = LinkedHashSet<String>()
-    view.chats.filter { scope == null || projectOf(view, it.agentId) == scope.id }.forEach { set.add(it.provider) }
-    view.recent.filter { scope == null || it.project == scope.id }.forEach { set.add(it.provider) }
-    return set.toList()
-}
-
 private fun collectSingleRecent(
     entry: UnifiedHostEntry,
     view: DeviceView,
     scope: ProjectInfo?,
-    provider: String,
 ): List<RecentFeedItem> =
     view.recent
-        .filter { it.agentId == null && listedInScope(scope, provider, it.project, it.provider) }
+        .filter { it.agentId == null && listedInScope(scope, "all", it.project, it.provider) }
         .map { chat -> RecentFeedItem("rec:${entry.core}:${chat.id}", entry, chat, null) }
-
-private fun resolveFactsLine(
-    entry: UnifiedHostEntry,
-    view: DeviceView,
-): String =
-    if (entry.showOnline && !entry.status.online) {
-        listOfNotNull(entry.device.channelLabel, summarizeHostView(view)).joinToString(" · ")
-    } else {
-        entry.status.facts
-    }

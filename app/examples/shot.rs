@@ -151,6 +151,7 @@ fn main() -> anyhow::Result<()> {
             flags: Vec::new(),
             features: None,
             orgs: Vec::new(),
+            last_fold_id: None,
         };
         cx.update(|cx| {
             bench.update(cx, |bench, cx| {

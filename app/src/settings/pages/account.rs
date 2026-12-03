@@ -72,8 +72,8 @@ pub(in crate::settings) const ENTRIES: &[Entry] = &[
     row(
         Account,
         "Orgs",
-        "Add an account",
-        "add account org seat another work fold link merge",
+        "Link work email",
+        "add account org seat another work email fold link merge",
     ),
     section(Account, "Delete account", "delete account… remove web"),
 ];
@@ -673,9 +673,9 @@ fn orgs_section(
             let copy_this = this.clone();
             let cancel_this = this.clone();
             let status = if state.busy {
-                t!("Starting sign-in…")
+                t!("Opening browser…")
             } else {
-                t!("Waiting for sign-in…")
+                t!("Waiting to link seat…")
             };
             div()
                 .flex()
@@ -721,7 +721,7 @@ fn orgs_section(
             let start_this = this.clone();
             ui::Button::new(
                 "account-add-account",
-                t!("Add an account"),
+                t!("Link work email"),
                 ui::Variant::Outline,
             )
             .icon(Icon::Plus)
@@ -736,7 +736,7 @@ fn orgs_section(
         .flex_col()
         .children(orgs.iter().map(|org| {
             rows::row_with(
-                Some(ui::org_mark(&org.name, &org.id, 24.).into_any_element()),
+                Some(ui::org_mark(&org.name, &org.id, 24., cx).into_any_element()),
                 org.name.clone(),
                 Some(ui::org_role_name(org.role).into()),
                 plan_state(org, cx),
@@ -744,9 +744,9 @@ fn orgs_section(
             )
         }))
         .child(rows::row(
-            t!("Add an account"),
+            t!("Link work email"),
             Some(t!(
-                "Bring an org seat from another account into this session."
+                "Bring a work email and its org seats into your account."
             )),
             add_control,
             cx,

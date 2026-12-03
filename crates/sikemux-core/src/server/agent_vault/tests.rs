@@ -1854,3 +1854,303 @@ fn sweep_stale_staging_removes_expired_dirs_and_keeps_fresh_ones() {
     assert!(!stale_dir.exists());
     assert!(!fresh_dir.exists());
 }
+
+#[tokio::test]
+async fn timed_out_vault_approval_and_requests_queue_wakeup_instead_of_dropping() {
+    use crate::server::names::Starting;
+    use crate::server::workspace::{AddProjectParams, AddProjectParamsExt};
+    use crate::server::workspace_state::WorkspaceParts;
+    use sikemux_calls::messages::{MessageKind, MessageOutcome};
+    use sikemux_calls::vault::VaultPendingApproval;
+    use std::collections::HashSet;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let core = test_core(Some(dir.path()));
+    let project =
+        crate::server::workspace::add_project(&core, AddProjectParams::at(dir.path().to_owned()))
+            .await
+            .expect("project");
+    let folder = project.path.to_string_lossy().into_owned();
+    let draft = json!({
+        "id": "agent-pan",
+        "provider": "antigravity",
+        "project": project.id,
+        "cwd": dir.path(),
+        "title": "Play IDV",
+        "permissionMode": "auto",
+    })
+    .as_object()
+    .cloned()
+    .expect("draft");
+    core.workspaces().put_agent_draft(draft).expect("agent");
+    core.names().give(
+        Starting {
+            agent_id: "agent-pan",
+            project: folder.clone(),
+            provider: Some("antigravity"),
+            resume_id: None,
+        },
+        HashSet::from(["agent-pan".to_owned()]),
+    );
+
+    let doc_bytes = b"%PDF-1.4\nPAN-CARD-TEST\n%%EOF";
+    let entry = upsert(
+        &core,
+        VaultUpsertParams {
+            id: None,
+            title: "Proprietor PAN Card".into(),
+            category: VaultCategory::Documents,
+            scope: VaultScope::Personal,
+            source: VaultSource::Sikemux,
+            delivery_mode: None,
+            domains: vec![],
+            require_approval: true,
+            fields: vec![],
+            document: Some(VaultDocumentInput {
+                filename: "pan.pdf".into(),
+                mime_type: Some("application/pdf".into()),
+                source_path: None,
+                data_base64: Some(BASE64_STANDARD.encode(doc_bytes)),
+            }),
+            subtitle: None,
+        },
+    )
+    .expect("upsert pan");
+
+    // Simulate an approval whose 50s inline wait already timed out (`waiter: None`).
+    let approval_id = "vap_timed_out_pan_test".to_owned();
+    {
+        let mut flows = core.agent_vault().flows.locked();
+        flows.approvals.insert(
+            approval_id.clone(),
+            super::flow::OpenApproval {
+                view: VaultPendingApproval {
+                    id: approval_id.clone(),
+                    agent_id: "agent-pan".into(),
+                    agent_name: "@Agent".into(),
+                    entry_id: entry.id.clone(),
+                    entry_title: entry.title.clone(),
+                    category: VaultCategory::Documents,
+                    field_keys: vec!["document".into()],
+                    domain: "play.google.com".into(),
+                    masked_summary: entry.subtitle.clone(),
+                    requires_biometric: false,
+                    reason: "Always requires approval".into(),
+                    created_at: 1_000,
+                    shown_in: Vec::new(),
+                },
+                waiter: None,
+            },
+        );
+    }
+
+    answer_approval(
+        &core,
+        &Peer::App,
+        VaultApprovalAnswerParams {
+            id: approval_id,
+            approved: true,
+            remember_domain: false,
+            ephemeral_values: BTreeMap::new(),
+        },
+    )
+    .await
+    .expect("answer_approval");
+
+    assert!(
+        core.harness().mailbox.has_waiting("agent-pan"),
+        "approval wakeup must queue for delivery instead of being dropped"
+    );
+    let logged = crate::server::messages::logged(&core, &folder, Some(20));
+    let approval_msg = logged
+        .iter()
+        .find(|entry| entry.to == "agent-pan" && entry.from.as_deref() == Some("sikemux"))
+        .expect("approval wakeup logged");
+    assert_eq!(approval_msg.kind, Some(MessageKind::Message));
+    assert_eq!(approval_msg.outcome, MessageOutcome::Waiting);
+
+    // The single-use grant lets the immediate retry succeed without a second approval.
+    let resolved = resolve_for_browser(
+        &core,
+        VaultResolveBrowserParams {
+            agent_id: "agent-pan".into(),
+            reference: format!("vault:{}", entry.id),
+            domain: "play.google.com".into(),
+            tool: "browser.upload".into(),
+            for_upload: true,
+        },
+    )
+    .await
+    .expect("one-time grant consumed on retry");
+    match resolved {
+        VaultResolvedBrowser::File { staged_path, .. } => {
+            let _ = std::fs::remove_file(&staged_path);
+        }
+        other => panic!("expected File payload, got {other:?}"),
+    }
+
+    // A non-blocking Vault request cancelled by the person must also queue instead of dropping.
+    let req = tool_request(
+        &core,
+        &HarnessRequest {
+            id: "vreq-cancel".into(),
+            method: "vault.request".into(),
+            params: json!({
+                "category": "documents",
+                "title": "Extra Doc",
+                "waitMs": 0
+            }),
+            project: folder.clone(),
+            agent_id: Some("agent-pan".into()),
+        },
+    )
+    .await
+    .expect("tool_request");
+    let request_id = req["requestId"].as_str().expect("requestId").to_owned();
+    cancel_request(
+        &core,
+        VaultRequestCancelParams {
+            request_id,
+            reason: Some("not needed".into()),
+        },
+    )
+    .await
+    .expect("cancel_request");
+
+    let logged = crate::server::messages::logged(&core, &folder, Some(20));
+    let sikemux_msgs: Vec<_> = logged
+        .iter()
+        .filter(|entry| entry.to == "agent-pan" && entry.from.as_deref() == Some("sikemux"))
+        .collect();
+    assert_eq!(sikemux_msgs.len(), 2);
+    assert!(sikemux_msgs
+        .iter()
+        .all(|entry| entry.kind == Some(MessageKind::Message)
+            && entry.outcome == MessageOutcome::Waiting));
+}
+
+#[tokio::test]
+async fn retrying_fill_reuses_open_timed_out_approval_without_duplicates() {
+    use sikemux_calls::vault::VaultPendingApproval;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let core = test_core(Some(dir.path()));
+    let entry = upsert(
+        &core,
+        VaultUpsertParams {
+            id: None,
+            title: "Proprietor PAN Card".into(),
+            category: VaultCategory::Documents,
+            scope: VaultScope::Personal,
+            source: VaultSource::Sikemux,
+            delivery_mode: None,
+            domains: vec![],
+            require_approval: true,
+            fields: vec![],
+            document: Some(VaultDocumentInput {
+                filename: "pan.pdf".into(),
+                mime_type: Some("application/pdf".into()),
+                source_path: None,
+                data_base64: Some(BASE64_STANDARD.encode(b"PAN-BYTES")),
+            }),
+            subtitle: None,
+        },
+    )
+    .expect("upsert pan");
+
+    let original_id = "vap_existing_pending_pan".to_owned();
+    {
+        let mut flows = core.agent_vault().flows.locked();
+        flows.approvals.insert(
+            original_id.clone(),
+            super::flow::OpenApproval {
+                view: VaultPendingApproval {
+                    id: original_id.clone(),
+                    agent_id: "agent-pan".into(),
+                    agent_name: "@Agent".into(),
+                    entry_id: entry.id.clone(),
+                    entry_title: entry.title.clone(),
+                    category: VaultCategory::Documents,
+                    field_keys: vec!["document".into()],
+                    domain: "play.google.com".into(),
+                    masked_summary: entry.subtitle.clone(),
+                    requires_biometric: false,
+                    reason: "Always requires approval".into(),
+                    created_at: 1_000,
+                    shown_in: Vec::new(),
+                },
+                waiter: None,
+            },
+        );
+    }
+
+    let retry_core = Arc::clone(&core);
+    let entry_id = entry.id.clone();
+    let retry_task = tokio::spawn(async move {
+        resolve_for_browser(
+            &retry_core,
+            VaultResolveBrowserParams {
+                agent_id: "agent-pan".into(),
+                reference: format!("vault:{entry_id}"),
+                domain: "play.google.com".into(),
+                tool: "browser.upload".into(),
+                for_upload: true,
+            },
+        )
+        .await
+    });
+
+    // Wait until the retry re-attaches its waiter to the existing pending approval.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let attached = {
+            let flows = core.agent_vault().flows.locked();
+            flows.approvals.len() == 1
+                && flows
+                    .approvals
+                    .get(&original_id)
+                    .is_some_and(|open| open.waiter.is_some())
+        };
+        if attached {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "retry did not re-attach to existing approval"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    let open = approvals(
+        &core,
+        VaultApprovalsParams {
+            agent_id: Some("agent-pan".into()),
+        },
+    );
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].id, original_id);
+
+    answer_approval(
+        &core,
+        &Peer::App,
+        VaultApprovalAnswerParams {
+            id: original_id,
+            approved: true,
+            remember_domain: false,
+            ephemeral_values: BTreeMap::new(),
+        },
+    )
+    .await
+    .expect("answer_approval");
+
+    let resolved = retry_task
+        .await
+        .expect("join retry task")
+        .expect("retry resolved inline");
+    match resolved {
+        VaultResolvedBrowser::File { staged_path, .. } => {
+            let _ = std::fs::remove_file(&staged_path);
+        }
+        other => panic!("expected File payload, got {other:?}"),
+    }
+}

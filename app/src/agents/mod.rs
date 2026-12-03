@@ -178,8 +178,164 @@ fn tree_key(bench: &Workbench) -> TreeKey {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RowSurface {
+    Rail,
+    Home,
+}
+
+impl RowSurface {
+    fn key(self, base: String) -> String {
+        match self {
+            Self::Rail => base,
+            Self::Home => format!("home-{base}"),
+        }
+    }
+
+    fn id(self, base: String) -> SharedString {
+        SharedString::from(self.key(base))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RowDraw {
+    surface: RowSurface,
+    glided: bool,
+    show_project: bool,
+}
+
+struct DrawnTrees {
+    rows: Vec<(String, AnyElement)>,
+    shown: Vec<(String, AgentRow)>,
+}
+
+struct TreeInput<'a> {
+    listed: Vec<AgentRow>,
+    pins: &'a [&'a RecentInfo],
+    projects: Vec<ProjectInfo>,
+    scope_copies: Vec<(Place, String)>,
+    all_projects: bool,
+    teams: bool,
+}
+
+struct DerivedTree {
+    snoozed: Vec<tree::Placed>,
+    agents: Vec<AgentRow>,
+    chief_led: HashSet<String>,
+    trees: Vec<FeedTree>,
+    multi_project: bool,
+    pinned_teams: HashMap<String, Vec<tree::Placed>>,
+    held_ids: HashSet<String>,
+    active: Vec<AgentRow>,
+}
+
+pub(crate) struct ProjectAgents {
+    pub open: Vec<AgentRow>,
+    trees: Vec<FeedTree>,
+    snoozed: Vec<tree::Placed>,
+    teams: bool,
+}
+
+impl ProjectAgents {
+    pub fn is_empty(&self) -> bool {
+        self.open.is_empty()
+    }
+}
+
+fn agent_matches_query(agent: &AgentRow, query: &str) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    agent.title.to_lowercase().contains(query)
+        || agent
+            .name
+            .as_deref()
+            .is_some_and(|name| name.to_lowercase().contains(query))
+        || agent.provider.to_lowercase().contains(query)
+        || (agent.chief && rows::chief_role().to_lowercase().contains(query))
+}
+
+pub(crate) fn project_agents(
+    bench: &Workbench,
+    project: &ProjectInfo,
+    query: &str,
+) -> ProjectAgents {
+    let place = bench.place();
+    let folded = bench.folded_of(&place, &project.id);
+    let scope_copies = match &folded {
+        Some(folded) => (folded.copies.iter())
+            .map(|copy| (copy.place.clone(), copy.project.clone()))
+            .collect(),
+        None => vec![(place.clone(), project.id.clone())],
+    };
+    let mut listed = match &folded {
+        Some(folded) => bench.agents_of_folded(folded),
+        None => bench.agents_at(&place, &project.id),
+    };
+    if !query.is_empty() {
+        listed.retain(|agent| agent_matches_query(agent, query));
+    }
+    let teams = query.is_empty();
+    let projects = if teams || listed.iter().any(|agent| agent.chief) {
+        vec![project.clone()]
+    } else {
+        Vec::new()
+    };
+    let derived = derive_trees(
+        bench,
+        TreeInput {
+            listed,
+            pins: &[],
+            projects,
+            scope_copies,
+            all_projects: false,
+            teams,
+        },
+    );
+    let mut open = derived.active;
+    open.extend(derived.snoozed.iter().map(|placed| placed.row.clone()));
+    ProjectAgents {
+        open,
+        trees: derived.trees,
+        snoozed: derived.snoozed,
+        teams,
+    }
+}
+
 fn derive_agents(bench: &Workbench, pins: &[&RecentInfo], key: TreeKey) -> DerivedAgents {
-    let mut listed = bench.listed_agents();
+    let projects: Vec<ProjectInfo> = match bench.rails.all_projects {
+        true => ranked_projects(bench),
+        false => bench.project().cloned().into_iter().collect(),
+    };
+    let scope_copies: Vec<(Place, String)> = (bench.folded_in_front().into_iter())
+        .flat_map(|folded| folded.copies)
+        .map(|copy| (copy.place, copy.project))
+        .collect();
+    let derived = derive_trees(
+        bench,
+        TreeInput {
+            listed: bench.listed_agents(),
+            pins,
+            projects,
+            scope_copies,
+            all_projects: bench.rails.all_projects,
+            teams: bench.filter_text().is_empty(),
+        },
+    );
+    DerivedAgents {
+        key,
+        snoozed: derived.snoozed,
+        agents: derived.agents,
+        chief_led: derived.chief_led,
+        trees: derived.trees,
+        multi_project: derived.multi_project,
+        pinned_teams: derived.pinned_teams,
+        held_ids: derived.held_ids,
+    }
+}
+
+fn derive_trees(bench: &Workbench, input: TreeInput<'_>) -> DerivedTree {
+    let mut listed = input.listed;
     let chiefs: HashSet<String> = (listed.iter())
         .filter(|agent| agent.chief)
         .map(|agent| agent.id.clone())
@@ -191,7 +347,7 @@ fn derive_agents(bench: &Workbench, pins: &[&RecentInfo], key: TreeKey) -> Deriv
             chief_led.insert(agent.id.clone());
         }
     }
-    let pinned_ids: HashSet<&str> = (pins.iter())
+    let pinned_ids: HashSet<&str> = (input.pins.iter())
         .filter_map(|pin| pin.agent_id.as_deref())
         .collect();
     let held_ids = tree::under(&listed, &pinned_ids);
@@ -211,10 +367,7 @@ fn derive_agents(bench: &Workbench, pins: &[&RecentInfo], key: TreeKey) -> Deriv
     let snoozed = tree::tree(&snoozed_rows, 0, &HashSet::new());
     let homes = home_projects(bench);
     let place = bench.place();
-    let mut projects: Vec<ProjectInfo> = match bench.rails.all_projects {
-        true => ranked_projects(bench),
-        false => bench.project().cloned().into_iter().collect(),
-    };
+    let mut projects = input.projects;
     for project in &mut projects {
         if let Some(home) = home_project(bench, &homes, &place, &project.id) {
             *project = home.clone();
@@ -237,12 +390,14 @@ fn derive_agents(bench: &Workbench, pins: &[&RecentInfo], key: TreeKey) -> Deriv
                 || (agent.place != Place::This && !leading_chiefs.contains(agent.id.as_str()))
         })
         .collect();
-    let teams = bench.filter_text().is_empty();
+    let teams = input.teams;
     let mut rows: Vec<AgentRow> = agents.clone();
     let mut team_chief_led = chief_led.clone();
     match teams {
         true => {
-            let workers: Vec<AgentRow> = (remote_workers(bench, &agents).into_iter())
+            let workers: Vec<AgentRow> =
+                (remote_workers(bench, &agents, input.all_projects, &input.scope_copies)
+                    .into_iter())
                 .filter_map(|worker| {
                     let mut row = (agents.iter())
                         .find(|agent| agent.id == worker.shown.agent_id)
@@ -301,9 +456,9 @@ fn derive_agents(bench: &Workbench, pins: &[&RecentInfo], key: TreeKey) -> Deriv
             own_rows.push(row);
         }
     }
-    let multi_project = bench.rails.all_projects && distinct_projects.len() > 1;
+    let multi_project = input.all_projects && distinct_projects.len() > 1;
     let folded = &bench.rails.folded_teams;
-    let mut ranked_entries: Vec<(TreeSortKey, FeedTree)> =
+    let mut ranked_entries: Vec<(TreeSortKey, FeedTree, Vec<AgentRow>)> =
         Vec::with_capacity(heads.len() + own_rows.len());
     let mut seq = 0usize;
     for (project, chief) in heads {
@@ -333,6 +488,11 @@ fn derive_agents(bench: &Workbench, pins: &[&RecentInfo], key: TreeKey) -> Deriv
         } else {
             tree::tree(&team, 1, folded)
         };
+        let mut entry_rows = Vec::with_capacity(usize::from(chief.is_some()) + team.len());
+        if let Some(chief_row) = &chief {
+            entry_rows.push(chief_row.clone());
+        }
+        entry_rows.extend(team);
         let section = HeadSection {
             project,
             chief,
@@ -349,6 +509,7 @@ fn derive_agents(bench: &Workbench, pins: &[&RecentInfo], key: TreeKey) -> Deriv
                 seq,
             },
             FeedTree::Chief(Box::new(section)),
+            entry_rows,
         ));
         seq += 1;
     }
@@ -362,15 +523,21 @@ fn derive_agents(bench: &Workbench, pins: &[&RecentInfo], key: TreeKey) -> Deriv
                 seq,
             },
             FeedTree::Own(placed_own),
+            own_tree.rows,
         ));
         seq += 1;
     }
-    if bench.rails.all_projects {
-        ranked_entries.sort_by_key(|(key, _)| *key);
+    if input.all_projects {
+        ranked_entries.sort_by_key(|(key, _, _)| *key);
     }
-    let trees: Vec<FeedTree> = ranked_entries.into_iter().map(|(_, tree)| tree).collect();
+    let mut trees = Vec::with_capacity(ranked_entries.len());
+    let mut active = Vec::new();
+    for (_, tree, entry_rows) in ranked_entries {
+        trees.push(tree);
+        active.extend(entry_rows);
+    }
     let mut pinned_teams = HashMap::new();
-    for pin in pins {
+    for pin in input.pins {
         if let Some(id) = pin.agent_id.as_deref() {
             if held.iter().any(|agent| agent.id == id) {
                 let mine = tree::under(&held, &HashSet::from([id]));
@@ -385,8 +552,7 @@ fn derive_agents(bench: &Workbench, pins: &[&RecentInfo], key: TreeKey) -> Deriv
             }
         }
     }
-    DerivedAgents {
-        key,
+    DerivedTree {
         snoozed,
         agents,
         chief_led,
@@ -394,6 +560,7 @@ fn derive_agents(bench: &Workbench, pins: &[&RecentInfo], key: TreeKey) -> Deriv
         multi_project,
         pinned_teams,
         held_ids,
+        active,
     }
 }
 
@@ -582,12 +749,15 @@ fn agents_page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
             .iter()
             .map(|placed| {
                 agent_row(
+                    RowDraw {
+                        surface: RowSurface::Rail,
+                        glided: false,
+                        show_project: derived.multi_project,
+                    },
                     bench,
                     &placed.row,
                     &placed.hang,
                     None,
-                    false,
-                    derived.multi_project,
                     cx,
                 )
             })
@@ -615,12 +785,15 @@ fn agents_page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
                                 count: placed.below,
                             });
                             agent_row(
+                                RowDraw {
+                                    surface: RowSurface::Rail,
+                                    glided: false,
+                                    show_project: derived.multi_project,
+                                },
                                 bench,
                                 &placed.row,
                                 &placed.hang,
                                 fold,
-                                false,
-                                derived.multi_project,
                                 cx,
                             )
                         });
@@ -1329,6 +1502,98 @@ pub(crate) fn new_row(
 /// The agent rows the rail drew last, for telling those that have just come and gone.
 pub type RailSeen = crate::motion::ListMemory<AgentRow>;
 
+fn draw_trees(
+    draw: RowDraw,
+    bench: &Workbench,
+    trees: &[FeedTree],
+    teams: bool,
+    cx: &mut Context<Workbench>,
+) -> DrawnTrees {
+    let folded = &bench.rails.folded_teams;
+    let mut rows: Vec<(String, AnyElement)> = Vec::new();
+    let mut shown: Vec<(String, AgentRow)> = Vec::new();
+    let mut place = |placed: &[tree::Placed],
+                     rows: &mut Vec<(String, AnyElement)>,
+                     cx: &mut Context<Workbench>| {
+        for placed in placed {
+            let fold = (teams && placed.below > 0).then(|| Fold {
+                open: !folded.contains(&placed.row.id),
+                count: placed.below,
+            });
+            let row = agent_row(draw, bench, &placed.row, &placed.hang, fold, cx);
+            rows.push((placed.row.id.clone(), row));
+            shown.push((placed.row.id.clone(), placed.row.clone()));
+        }
+    };
+    for tree in trees {
+        match tree {
+            FeedTree::Chief(section) => {
+                let head = chief_row(draw, bench, section, cx);
+                let head = match section.team.is_empty() {
+                    true => head,
+                    false => div()
+                        .relative()
+                        .child(head)
+                        .children(hang_lines(
+                            &tree::Hang {
+                                open: true,
+                                ..Default::default()
+                            },
+                            cx,
+                        ))
+                        .into_any_element(),
+                };
+                rows.push((section.fold_id.clone(), head));
+                place(&section.team, &mut rows, cx);
+            }
+            FeedTree::Own(placed) => {
+                place(placed, &mut rows, cx);
+            }
+        }
+    }
+    DrawnTrees { rows, shown }
+}
+
+pub(crate) fn project_agents_list(
+    bench: &Workbench,
+    agents: &ProjectAgents,
+    cx: &mut Context<Workbench>,
+) -> AnyElement {
+    let draw = RowDraw {
+        surface: RowSurface::Home,
+        glided: false,
+        show_project: false,
+    };
+    let drawn = draw_trees(draw, bench, &agents.trees, agents.teams, cx);
+    let rows: Vec<AnyElement> = drawn.rows.into_iter().map(|(_, row)| row).collect();
+    let snoozed: Vec<AnyElement> = agents
+        .snoozed
+        .iter()
+        .map(|placed| agent_row(draw, bench, &placed.row, &placed.hang, None, cx))
+        .collect();
+    let has_rows = !rows.is_empty();
+    div()
+        .id("home-agents-list")
+        .flex()
+        .flex_col()
+        .when(has_rows, |wrap| {
+            wrap.child(div().flex().flex_col().gap(SPACE_0).children(rows))
+        })
+        .when(!snoozed.is_empty(), |wrap| {
+            let group = folding(Group::new(t!("Snoozed"), ""), SNOOZED, bench, cx);
+            let group = match has_rows {
+                true => group,
+                false => group.first(),
+            };
+            wrap.child(
+                div()
+                    .id("home-agents-snoozed")
+                    .child(group.children(snoozed)),
+            )
+        })
+        .into_any_element()
+}
+
 /// The rows, each lead's workers under it on a tree the lead folds, unless the list is
 /// filtered and a team may have lost its lead. Only the agents a chief started hang under its
 /// head; those the person started stand at the root below it.
@@ -1344,66 +1609,18 @@ fn team_rows(
         .borrow_mut()
         .choose(chosen, cx.reduce_motion());
     let teams = bench.filter_text().is_empty();
-    let folded = &bench.rails.folded_teams;
-    let mut drawn: Vec<(String, AnyElement)> =
-        Vec::with_capacity(derived.agents.len() + derived.trees.len());
-    let mut shown = Vec::new();
     let multi_project = derived.multi_project;
-    let mut place = |placed: &[tree::Placed],
-                     drawn: &mut Vec<(String, AnyElement)>,
-                     cx: &mut Context<Workbench>| {
-        for placed in placed {
-            let fold = (teams && placed.below > 0).then(|| Fold {
-                open: !folded.contains(&placed.row.id),
-                count: placed.below,
-            });
-            let row = agent_row(
-                bench,
-                &placed.row,
-                &placed.hang,
-                fold,
-                glided,
-                multi_project,
-                cx,
-            );
-            drawn.push((placed.row.id.clone(), row));
-            shown.push((placed.row.id.clone(), placed.row.clone()));
-        }
-    };
-    for tree in &derived.trees {
-        match tree {
-            FeedTree::Chief(section) => {
-                let head = chief_row(
-                    bench,
-                    &section.project,
-                    section.chief.as_ref(),
-                    multi_project,
-                    section.fold.as_ref(),
-                    section.team_needs_you,
-                    cx,
-                );
-                let head = match section.team.is_empty() {
-                    true => head,
-                    false => div()
-                        .relative()
-                        .child(head)
-                        .children(hang_lines(
-                            &tree::Hang {
-                                open: true,
-                                ..Default::default()
-                            },
-                            cx,
-                        ))
-                        .into_any_element(),
-                };
-                drawn.push((section.fold_id.clone(), head));
-                place(&section.team, &mut drawn, cx);
-            }
-            FeedTree::Own(placed) => {
-                place(placed, &mut drawn, cx);
-            }
-        }
-    }
+    let DrawnTrees { rows: drawn, shown } = draw_trees(
+        RowDraw {
+            surface: RowSurface::Rail,
+            glided,
+            show_project: multi_project,
+        },
+        bench,
+        &derived.trees,
+        teams,
+        cx,
+    );
     let view = format!(
         "{}:{}:{}",
         bench.rails.all_projects,
@@ -1429,12 +1646,15 @@ fn team_rows(
         .collect();
     for gone in left {
         let row = agent_row(
+            RowDraw {
+                surface: RowSurface::Rail,
+                glided: false,
+                show_project: multi_project,
+            },
             bench,
             &gone.item,
             &tree::Hang::default(),
             None,
-            false,
-            multi_project,
             cx,
         );
         let key = SharedString::from(format!("depart:{}", gone.id));
@@ -1506,7 +1726,12 @@ const INDENT: f32 = 18.;
 
 /// The workers started on linked hosts that the rail lists, as each lead's core lists them in
 /// team order: those of the projects shown, or under a lead listed.
-fn remote_workers<'a>(bench: &'a Workbench, agents: &[AgentRow]) -> Vec<&'a RemoteAgent> {
+fn remote_workers<'a>(
+    bench: &'a Workbench,
+    agents: &[AgentRow],
+    all_projects: bool,
+    shown: &[(Place, String)],
+) -> Vec<&'a RemoteAgent> {
     let mut places: Vec<&Place> = Vec::new();
     for agent in agents {
         if !places.contains(&&agent.place) {
@@ -1520,14 +1745,10 @@ fn remote_workers<'a>(bench: &'a Workbench, agents: &[AgentRow]) -> Vec<&'a Remo
         })
         .filter(|(_, worker)| worker.shown.lead.is_some())
         .collect();
-    if bench.rails.all_projects {
+    if all_projects {
         return workers.into_iter().map(|(_, worker)| worker).collect();
     }
-    let shown: Vec<(Place, String)> = (bench.folded_in_front().into_iter())
-        .flat_map(|folded| folded.copies)
-        .map(|copy| (copy.place, copy.project))
-        .collect();
-    in_scope(workers, agents, &shown)
+    in_scope(workers, agents, shown)
 }
 
 /// Of `workers`, those of a project in `shown`, by its place and id there, or led by one of
@@ -1568,6 +1789,7 @@ impl Workbench {
         }
         self.rails.folded_teams_rev = self.rails.folded_teams_rev.wrapping_add(1);
         self.redraw_rail(Rail::Agents, cx);
+        self.parts.redraw_stage(cx);
     }
 }
 
@@ -1580,6 +1802,7 @@ struct Fold {
 
 /// A row's mark that swaps on hover for the chevron folding its team.
 fn fold_mark(
+    surface: RowSurface,
     id: &str,
     base: AnyElement,
     fold: Option<&Fold>,
@@ -1600,7 +1823,7 @@ fn fold_mark(
         )
         .child(
             div()
-                .id(SharedString::from(format!("team-fold:{id}")))
+                .id(surface.id(format!("team-fold:{id}")))
                 .absolute()
                 .inset_0()
                 .flex()
@@ -1613,7 +1836,7 @@ fn fold_mark(
                     bench.fold_team(&fold_id, cx);
                 }))
                 .child(motion::turn(
-                    format!("team-chevron:{id}"),
+                    surface.key(format!("team-chevron:{id}")),
                     motion::fold_angle(fold.open),
                     motion::LANE_FOLD,
                     ui::icon(Icon::Chevron, 11.).text_color(t.text_secondary),
@@ -1642,24 +1865,27 @@ fn fold_count_pill(fold: Option<&Fold>, cx: &App) -> Option<AnyElement> {
 }
 
 fn agent_row(
+    draw: RowDraw,
     bench: &Workbench,
     agent: &AgentRow,
     hang: &tree::Hang,
     fold: Option<Fold>,
-    glided: bool,
-    show_project: bool,
     cx: &mut Context<Workbench>,
 ) -> AnyElement {
+    let RowDraw {
+        surface,
+        glided,
+        show_project,
+    } = draw;
+    let in_rail = surface == RowSurface::Rail;
     let elsewhere = agent.place != bench.place();
-    let project = bench
-        .rails
-        .all_projects
+    let project = (in_rail && bench.rails.all_projects)
         .then(|| bench.project_on(&agent.place, &agent.project))
         .flatten()
         .map(|project| project.name.clone());
-    let chosen = bench.agent().is_some_and(|front| front.id == agent.id);
+    let chosen = in_rail && bench.agent().is_some_and(|front| front.id == agent.id);
     let id = agent.id.clone();
-    let mark = fold_mark(&agent.id, agent.mark(20., cx), fold.as_ref(), cx);
+    let mark = fold_mark(surface, &agent.id, agent.mark(20., cx), fold.as_ref(), cx);
     let worker = !agent.chief
         && (bench.project_on(&agent.place, &agent.project))
             .is_some_and(|project| project.chief.is_some());
@@ -1675,17 +1901,23 @@ fn agent_row(
     let pin = (bench.chat_of(&agent.id))
         .filter(|_| !elsewhere)
         .map(|chat| (chat.pinned, pin_chat(&cx.entity(), chat).1));
-    let editing = bench
-        .overlays
-        .retitling
-        .as_ref()
-        .filter(|retitling| retitling.agent == agent.id && retitling.in_rail)
-        .map(|retitling| crate::home::retitle_field(retitling, 13., cx).w_full());
-    let said = (bench.chat_of(&agent.id)).and_then(|chat| bench.said_in(&chat.id));
+    let editing = in_rail
+        .then(|| {
+            bench
+                .overlays
+                .retitling
+                .as_ref()
+                .filter(|retitling| retitling.agent == agent.id && retitling.in_rail)
+                .map(|retitling| crate::home::retitle_field(retitling, 13., cx).w_full())
+        })
+        .flatten();
+    let said = in_rail
+        .then(|| (bench.chat_of(&agent.id)).and_then(|chat| bench.said_in(&chat.id)))
+        .flatten();
     let place_name = (show_project && hang.depth == 0)
         .then(|| project.clone())
         .flatten();
-    let host = host_tag(bench, agent, cx);
+    let host = host_tag(surface, bench, agent, cx);
     let lead_apart = (hang.lead_apart.as_deref())
         .and_then(|lead| bench.agent_by_id(lead))
         .and_then(|lead| lead.name)
@@ -1743,7 +1975,7 @@ fn agent_row(
         ),
     };
     let row = Row::new(
-        SharedString::from(format!("agent-{}", agent.id)),
+        surface.id(format!("agent-{}", agent.id)),
         agent.title.clone(),
     )
     .title_view(editing)
@@ -1762,22 +1994,25 @@ fn agent_row(
     .on_click(cx.listener({
         let id = id.clone();
         move |bench, event: &ClickEvent, window, cx| {
-            if bench
-                .overlays
-                .retitling
-                .as_ref()
-                .is_some_and(|retitling| retitling.agent == id)
+            if in_rail
+                && bench
+                    .overlays
+                    .retitling
+                    .as_ref()
+                    .is_some_and(|retitling| retitling.agent == id)
             {
                 return;
             }
-            match event.click_count() {
-                2 => bench.retitle(&id, true, window, cx),
-                _ => {
-                    if worker {
-                        crate::keymap::counted("chat.openWorker", cx);
-                    }
-                    bench.open_found_agent(&id, cx)
-                }
+            if in_rail && event.click_count() == 2 {
+                bench.retitle(&id, true, window, cx);
+                return;
+            }
+            if worker {
+                crate::keymap::counted("chat.openWorker", cx);
+            }
+            match in_rail {
+                true => bench.open_found_agent(&id, cx),
+                false => bench.open_agent(&id, cx),
             }
         }
     }))
@@ -1790,7 +2025,9 @@ fn agent_row(
     .children(turn_time)
     .children(counts);
     let lines = hang_lines(hang, cx);
-    let card = crate::agents::card::view(bench, agent, project.as_deref(), cx);
+    let card = in_rail
+        .then(|| crate::agents::card::view(bench, agent, project.as_deref(), cx))
+        .flatten();
     let close = agent.id.clone();
     let actions = ui::hover_actions(AGENT_ROW)
         .top_0()
@@ -1804,17 +2041,13 @@ fn agent_row(
                 true => t!("Unpin {title}", title = agent.title),
                 false => t!("Pin {title}", title = agent.title),
             };
-            IconButton::new(
-                SharedString::from(format!("pin-{}", agent.id)),
-                Icon::Pin,
-                label,
-            )
-            .small()
-            .pressed(pinned)
-            .on_click(move |_, window, cx| pin(window, cx))
+            IconButton::new(surface.id(format!("pin-{}", agent.id)), Icon::Pin, label)
+                .small()
+                .pressed(pinned)
+                .on_click(move |_, window, cx| pin(window, cx))
         }))
         .child(ui::close_button(
-            SharedString::from(format!("close-{}", agent.id)),
+            surface.id(format!("close-{}", agent.id)),
             t!("Close {title}", title = agent.title),
             cx.listener({
                 let row = agent.clone();
@@ -1836,7 +2069,7 @@ fn agent_row(
     };
     let (menu_bench, menu_row) = (cx.weak_entity(), agent.clone());
     let wrap = div()
-        .id(SharedString::from(format!("agent-menu-{}", agent.id)))
+        .id(surface.id(format!("agent-menu-{}", agent.id)))
         .group(AGENT_ROW)
         .relative();
     let label = match &agent.name {
@@ -1846,17 +2079,21 @@ fn agent_row(
     let keyed_id = format!("agent-{}", agent.id);
     let row = crate::drag::chat(wrap, dragged, cx.weak_entity())
         .pl(px(INDENT * hang.depth as f32))
-        .on_hover({
-            let id = id.clone();
-            cx.listener(move |bench, inside: &bool, _, cx| bench.rest_on_agent(&id, *inside, cx))
+        .when(in_rail, |wrap| {
+            wrap.on_hover({
+                let id = id.clone();
+                cx.listener(move |bench, inside: &bool, _, cx| {
+                    bench.rest_on_agent(&id, *inside, cx)
+                })
+            })
+            .on_mouse_move(cx.listener(move |bench, _, _, cx| bench.move_on_agent(&id, cx)))
+            .on_mouse_down(
+                gpui_kit::MouseButton::Left,
+                cx.listener(|bench, _, _, cx| bench.close_card(cx)),
+            )
         })
-        .on_mouse_move(cx.listener(move |bench, _, _, cx| bench.move_on_agent(&id, cx)))
-        .on_mouse_down(
-            gpui_kit::MouseButton::Left,
-            cx.listener(|bench, _, _, cx| bench.close_card(cx)),
-        )
         .child(row)
-        .children(called(agent, cx))
+        .children(called(surface, agent, cx))
         .child(actions)
         .children(lines)
         .when(card.is_some(), |wrap| {
@@ -1869,7 +2106,10 @@ fn agent_row(
                 _ => popup,
             }
         }));
-    (bench.rails.keyed(Rail::Agents)).row(keyed_id, label, row, cx)
+    match in_rail {
+        true => (bench.rails.keyed(Rail::Agents)).row(keyed_id, label, row, cx),
+        false => row.into_any_element(),
+    }
 }
 
 /// The projects a list of every project shows, each led by its @Chief: those with a chief's chat
@@ -1947,18 +2187,28 @@ fn project_place(name: String, cx: &App) -> gpui_kit::Div {
 /// projects mix, the host it lives on when that is another, and how its turn stands. Opening it
 /// opens the chief's chat, made the first time on the host it lives on.
 fn chief_row(
+    draw: RowDraw,
     bench: &Workbench,
-    project: &ProjectInfo,
-    chief: Option<&AgentRow>,
-    named: bool,
-    fold: Option<&Fold>,
-    team_needs_you: bool,
+    section: &HeadSection,
     cx: &mut Context<Workbench>,
 ) -> AnyElement {
+    let surface = draw.surface;
+    let project = &section.project;
+    let chief = section.chief.as_ref();
+    let named = draw.show_project;
+    let fold = section.fold.as_ref();
+    let team_needs_you = section.team_needs_you;
     let t = Tokens::get(cx).clone();
-    let chosen = chief.is_some_and(|chief| bench.agent().is_some_and(|front| front.id == chief.id));
+    let chosen = surface == RowSurface::Rail
+        && chief.is_some_and(|chief| bench.agent().is_some_and(|front| front.id == chief.id));
     let fold_id = format!("chief:{}", project.id);
-    let mark = fold_mark(&fold_id, ui::chief_mark(20.).into_any_element(), fold, cx);
+    let mark = fold_mark(
+        surface,
+        &fold_id,
+        ui::chief_mark(20.).into_any_element(),
+        fold,
+        cx,
+    );
     let status = chief
         .and_then(|chief| ui::turn_mark(&chief.id, chief.turn.as_ref()))
         .or_else(|| {
@@ -1981,7 +2231,7 @@ fn chief_row(
             None => t!("Runs on {host}", host = home.host_name),
         };
         host_mark(
-            format!("chief-home-{}", project.id),
+            surface.key(format!("chief-home-{}", project.id)),
             bench.host_kind_by_key(&home.host),
             said.into(),
             cx,
@@ -1992,7 +2242,7 @@ fn chief_row(
         .map(|_| {
             let project_id = project.id.clone();
             ui::Button::new(
-                SharedString::from(format!("chief-take-over-{}", project.id)),
+                surface.id(format!("chief-take-over-{}", project.id)),
                 t!("Take over here"),
                 ui::Variant::Outline,
             )
@@ -2017,7 +2267,7 @@ fn chief_row(
         Some((home.host.clone(), copy.project.clone()))
     });
     Row::new(
-        SharedString::from(format!("chief-{}", project.id)),
+        surface.id(format!("chief-{}", project.id)),
         rows::CHIEF.to_owned(),
     )
     .mark(22., mark)
@@ -2044,7 +2294,12 @@ fn chief_row(
 }
 
 /// The host an agent runs on, on its row, while that is not this host.
-fn host_tag(bench: &Workbench, agent: &AgentRow, cx: &App) -> Option<AnyElement> {
+fn host_tag(
+    surface: RowSurface,
+    bench: &Workbench,
+    agent: &AgentRow,
+    cx: &App,
+) -> Option<AnyElement> {
     let Place::Account(key) = &agent.place else {
         return None;
     };
@@ -2068,7 +2323,7 @@ fn host_tag(bench: &Workbench, agent: &AgentRow, cx: &App) -> Option<AnyElement>
         said.push_str(&format!(" · {hint}"));
     }
     Some(host_mark(
-        format!("host-of-{}", agent.id),
+        surface.key(format!("host-of-{}", agent.id)),
         bench.host_kind_by_key(key),
         said.into(),
         cx,
@@ -2097,7 +2352,7 @@ fn host_mark(
 
 /// A band of light that passes once over the row each time the agent is named with `@` or
 /// messaged by another agent.
-pub fn called(agent: &AgentRow, cx: &App) -> Option<AnyElement> {
+fn called(surface: RowSurface, agent: &AgentRow, cx: &App) -> Option<AnyElement> {
     let called_at = agent.called_at?;
     let lit = Hsla {
         a: 0.09,
@@ -2106,7 +2361,7 @@ pub fn called(agent: &AgentRow, cx: &App) -> Option<AnyElement> {
     let clear = Hsla { a: 0., ..lit };
     Some(
         motion::replay(
-            format!("called:{}", agent.id),
+            surface.key(format!("called:{}", agent.id)),
             called_at,
             motion::CALLED,
             move |through| {

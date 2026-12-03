@@ -66,6 +66,7 @@ mod rail;
 mod reading;
 mod reads;
 mod retry;
+mod rooms;
 mod screens;
 #[cfg(target_os = "linux")]
 pub mod second_start;

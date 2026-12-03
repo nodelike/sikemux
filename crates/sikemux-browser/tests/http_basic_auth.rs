@@ -125,7 +125,7 @@ fn main() {
         fn dialog(&self, dialog: Option<PageDialog>) {
             *self.current.lock().expect("lock") = dialog;
         }
-        fn upload(&self) -> Option<Vec<PathBuf>> {
+        fn upload(&self, _cross_origin_frame: bool) -> Option<Vec<PathBuf>> {
             None
         }
         fn document(&self, _event: DocumentEvent) {}

@@ -464,6 +464,14 @@ pub const CHAT_DRAFT: &str = "chat:";
 /// belongs to no agent.
 pub const START_COMPOSER: &str = "goals-start";
 
+/// Starts the composer id of a project room, which keeps its draft and attachments on the core
+/// without belonging to one agent.
+pub const ROOM_COMPOSER: &str = "room:";
+
+pub fn is_room_composer(agent: &str) -> bool {
+    agent.starts_with(ROOM_COMPOSER)
+}
+
 pub fn chat_draft_key(agent: &str) -> String {
     format!("{CHAT_DRAFT}{agent}")
 }

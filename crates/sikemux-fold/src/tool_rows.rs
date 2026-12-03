@@ -1138,6 +1138,39 @@ pub(super) const SPECS: &[(&str, Spec)] = &[
         },
     ),
     (
+        "aws_route53_zones",
+        Spec {
+            verb: "list",
+            kind: "read",
+            icon: "globe",
+            target: &["{name}", "Route 53 zones"],
+            detail: &[],
+            plugin: Some("sikemux.aws"),
+        },
+    ),
+    (
+        "aws_route53_records",
+        Spec {
+            verb: "list",
+            kind: "read",
+            icon: "network",
+            target: &["{zone} DNS"],
+            detail: &["{type}", "{name}"],
+            plugin: Some("sikemux.aws"),
+        },
+    ),
+    (
+        "aws_route53_upsert",
+        Spec {
+            verb: "upsert",
+            kind: "edit",
+            icon: "network",
+            target: &["{type} {name} in {zone}", "{zone} DNS"],
+            detail: &[],
+            plugin: Some("sikemux.aws"),
+        },
+    ),
+    (
         "bitbucket_pulls",
         Spec {
             verb: "list",

@@ -3832,6 +3832,20 @@ esac
         let shot_req: Value =
             serde_json::from_str(&std::fs::read_to_string(&last_shot_req).unwrap()).unwrap();
         assert_eq!(shot_req["pointSize"], json!(true));
+
+        android
+            .request(
+                "screenshot",
+                fields(json!({ "udid": "adb:pixel", "format": "png", "pointSize": false })),
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("full resolution screenshot");
+        let full_req: Value =
+            serde_json::from_str(&std::fs::read_to_string(&last_shot_req).unwrap()).unwrap();
+        assert_eq!(full_req["pointSize"], json!(false));
+        assert_eq!(full_req["scale"], json!(1.0));
+        assert_eq!(full_req["format"], json!("png"));
         android.drain();
     }
 

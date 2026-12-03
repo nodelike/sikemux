@@ -989,3 +989,105 @@ async fn snooze_clears_on_edit_answer_and_withdraw() {
     assert_eq!(withdrawn.state, CallState::Closed);
     assert_eq!(withdrawn.snoozed_until, None);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ask_and_edit_enforce_visible_question_budget_while_ignoring_markdown_link_urls() {
+    use crate::cli::protocol::HarnessRequest;
+    use crate::server::parts::Parts;
+    use crate::server::{Core, ServerCore};
+
+    let data = tempfile::tempdir().unwrap();
+    let core = Core::new(Default::default(), Some(data.path())).unwrap();
+    let project = data.path().to_string_lossy().into_owned();
+    let make_req = |id: &str, params: serde_json::Value| HarnessRequest {
+        id: id.into(),
+        project: project.clone(),
+        agent_id: Some("chief".into()),
+        method: "agent.ask".into(),
+        params,
+    };
+
+    // Reproduces a ~150-word multi-paragraph Play Console IDV wall-of-text ask.
+    let essay = "\
+Google Play Console is now asking us to complete organization identity verification before the next app update can go out, and the form has several steps that depend on which documents we choose to upload today.\n\n\
+I checked the current Vault entries and found the Indian passport details as well as both the registered business address and the Bangalore delivery address, plus the DUNS confirmation email from earlier this month. However, the Play Console upload screen specifically asks for a government-issued photo ID matching the account holder name, and submitting the wrong document or mismatched address could trigger a manual review hold that delays our production release window.\n\n\
+Please let me know whether you want to proceed right now using the Indian passport and the registered government address on file, or wait until tomorrow after we verify the exact spelling on the bank statement and upload everything together in one clean pass.";
+    assert!(essay.split_whitespace().count() >= 140);
+
+    let err = super::ask(
+        &core,
+        &make_req("r1", serde_json::json!({ "question": essay })),
+    )
+    .await
+    .expect_err("150-word essay must be rejected");
+    assert!(err.contains("visible words"), "{err}");
+    assert!(err.contains("max 80 words and 520 chars"), "{err}");
+    assert!(err.contains("page_show"), "{err}");
+    assert!(core.harness().questions.state.locked().open.is_empty());
+
+    // Over 520 visible chars even with fewer than 80 words is rejected.
+    let long_chars = vec!["verylongidentifiersegment"; 25].join(" ");
+    assert!(long_chars.split_whitespace().count() <= 80);
+    assert!(long_chars.chars().count() > 520);
+    let err = super::ask(
+        &core,
+        &make_req("r2", serde_json::json!({ "question": long_chars })),
+    )
+    .await
+    .expect_err("over 520 visible chars must be rejected");
+    assert!(err.contains("visible chars"), "{err}");
+
+    // A crisp ~55-word ask with very long markdown URLs (including balanced parens) passes even
+    // though raw length exceeds 520 chars.
+    let long_url_a = format!(
+        "https://play.google.com/console/u/0/developers/1234567890/identity-verification/step_(2)?token={}",
+        "a".repeat(260)
+    );
+    let long_url_b = format!(
+        "https://support.google.com/googleplay/android-developer/answer/10788890?hl=en&ref={}",
+        "b".repeat(260)
+    );
+    let crisp = format!(
+        "Submit [Play Console IDV]({long_url_a}) now using the Indian passport and registered business address?\n\
+         Pick: Submit now — Vault passport and DUNS records already match the form fields per [Google's checklist]({long_url_b}).\n\
+         Against: Any address spelling mismatch can trigger a seven-day manual review lock, though our DUNS record matches the passport."
+    );
+    assert!(crisp.chars().count() > 650);
+    let created = super::ask(
+        &core,
+        &make_req("r3", serde_json::json!({ "question": crisp })),
+    )
+    .await
+    .expect("crisp ask with long markdown URLs must pass");
+    let call_id = created["questionId"].as_str().expect("id").to_owned();
+
+    // Editing with an oversized question is rejected and leaves the existing text intact.
+    let edit_err = super::ask(
+        &core,
+        &make_req(
+            "r4",
+            serde_json::json!({ "edit": call_id, "question": essay }),
+        ),
+    )
+    .await
+    .expect_err("edit with 150-word essay must be rejected");
+    assert!(
+        edit_err.contains("max 80 words and 520 chars"),
+        "{edit_err}"
+    );
+    assert_eq!(core.harness().questions.state.locked().open[0].text, crisp);
+
+    // Editing with a short question succeeds.
+    super::ask(
+        &core,
+        &make_req(
+            "r5",
+            serde_json::json!({
+                "edit": call_id,
+                "question": "Submit Play Console IDV now with the Indian passport?\nPick: Submit now — records match.\nAgainst: Mismatch risks a review lock.",
+            }),
+        ),
+    )
+    .await
+    .expect("short edit must pass");
+}

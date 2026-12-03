@@ -5,7 +5,7 @@ use gpui_kit::base::Button as BaseButton;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     div, px, AnyElement, App, Context, Entity, FontWeight, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, SharedString, Styled,
+    ParentElement, SharedString, Styled,
 };
 use sikemux_agents::harness::runs::RunStatus;
 use sikemux_calls::tasks::{RunView, Source, TaskView};
@@ -16,13 +16,14 @@ use sikemux_wire::protocol::AgentStatus;
 
 use super::{section_head, PlaybookTab, Tab};
 use crate::agents::rows::AgentRow;
+use crate::agents::{self, ProjectAgents};
 use crate::calls::list::{self as asks_list, AsksList};
 use crate::icons::Icon;
 use crate::theme::{
     self, Tokens, SPACE_1, SPACE_1H, SPACE_2, SPACE_2H, SPACE_4, TEXT_2XS, TEXT_2XS_H, TEXT_SM,
     TEXT_XS, TEXT_XS_H,
 };
-use crate::ui::{self, Button, Clicks, IconButton, Variant};
+use crate::ui::{self, Button, IconButton, Variant};
 use crate::workbench::Workbench;
 
 const PROC_ROW: &str = "home-proc-row";
@@ -63,23 +64,9 @@ pub(super) fn filter_asks(calls: &[PersonCall], query: &str) -> Vec<PersonCall> 
         .collect()
 }
 
-pub(super) fn project_agents(bench: &Workbench, folder: &str) -> Vec<AgentRow> {
-    let Some(project) = bench.project_at(folder) else {
-        return Vec::new();
-    };
-    let place = bench.place();
-    let mut agents = bench.agents_at(&place, &project.id);
-    agents.sort_by_key(|agent| {
-        let rank = match agent.status {
-            AgentStatus::Blocked => 0u8,
-            AgentStatus::Working => 1,
-            AgentStatus::Starting => 2,
-            _ if agent.busy => 3,
-            _ => 4,
-        };
-        (rank, std::cmp::Reverse(agent.active_at))
-    });
-    agents
+fn project_agents(bench: &Workbench, folder: &str, query: &str) -> Option<ProjectAgents> {
+    let project = bench.project_at(folder)?;
+    Some(agents::project_agents(bench, project, query))
 }
 
 pub(super) fn own_tasks(bench: &Workbench, folder: &str) -> Vec<TaskView> {
@@ -105,27 +92,12 @@ pub(super) fn filter_count(bench: &Workbench, folder: &str, query: &str) -> usiz
     }
     let (active, snoozed) = project_asks(bench, folder);
     let ask_hits = filter_asks(&active, query).len() + filter_asks(&snoozed, query).len();
-    let agent_hits = project_agents(bench, folder)
-        .into_iter()
-        .filter(|a| agent_matches(a, query))
-        .count();
+    let agent_hits = project_agents(bench, folder, query).map_or(0, |agents| agents.open.len());
     let task_hits = own_tasks(bench, folder)
         .into_iter()
         .filter(|t| task_matches(t, query))
         .count();
     ask_hits + agent_hits + task_hits
-}
-
-fn agent_matches(agent: &AgentRow, query: &str) -> bool {
-    if query.is_empty() {
-        return true;
-    }
-    agent.title.to_lowercase().contains(query)
-        || agent
-            .name
-            .as_deref()
-            .is_some_and(|name| name.to_lowercase().contains(query))
-        || agent.provider.to_lowercase().contains(query)
 }
 
 fn task_matches(task: &TaskView, query: &str) -> bool {
@@ -150,12 +122,7 @@ pub(super) fn page(
     let (all_active, all_snoozed) = project_asks(bench, folder);
     let active_asks = filter_asks(&all_active, query);
     let snoozed_asks = filter_asks(&all_snoozed, query);
-    let all_agents = project_agents(bench, folder);
-    let agents: Vec<AgentRow> = all_agents
-        .iter()
-        .filter(|a| agent_matches(a, query))
-        .cloned()
-        .collect();
+    let agents = project_agents(bench, folder, query);
     let all_tasks = own_tasks(bench, folder);
     let tasks: Vec<TaskView> = all_tasks
         .iter()
@@ -180,8 +147,9 @@ pub(super) fn page(
                 .child(hero_text)
                 .into_any_element(),
         );
+        let open_agents = agents.as_ref().map_or(&[][..], |agents| &agents.open);
         sections.push(stat_strip(
-            &all_agents,
+            open_agents,
             playbook,
             settings.wide_stats(),
             folder,
@@ -295,23 +263,21 @@ pub(super) fn page(
         );
     }
 
-    let show_agents = query.is_empty() || !agents.is_empty();
+    let agent_count = agents.as_ref().map_or(0, |agents| agents.open.len());
+    let show_agents = query.is_empty() || agent_count > 0;
     if show_agents {
-        let count_str = (!agents.is_empty()).then(|| SharedString::from(agents.len().to_string()));
-        let rows: AnyElement = if agents.is_empty() {
-            div()
+        let count_str = (agent_count > 0).then(|| SharedString::from(agent_count.to_string()));
+        let rows: AnyElement = match agents.as_ref().filter(|agents| !agents.is_empty()) {
+            None => div()
                 .py(px(7.))
                 .text_size(theme::ui_text(TEXT_XS))
                 .text_color(t.text_tertiary)
                 .child(t!("No open agents in this project."))
-                .into_any_element()
-        } else {
-            div()
-                .mx(px(-10.))
-                .flex()
-                .flex_col()
-                .children(agents.iter().map(|agent| agent_row(bench, agent, this, cx)))
-                .into_any_element()
+                .into_any_element(),
+            Some(agents) => div()
+                .mx(px(-4.))
+                .child(agents::project_agents_list(bench, agents, cx))
+                .into_any_element(),
         };
         sections.push(
             div()
@@ -632,103 +598,6 @@ fn stat_strip(
         .child(cell_decisions)
         .child(divider())
         .child(cell_memory)
-        .into_any_element()
-}
-
-fn agent_row(
-    bench: &Workbench,
-    agent: &AgentRow,
-    this: &Entity<Workbench>,
-    cx: &App,
-) -> AnyElement {
-    let t = Tokens::get(cx).clone();
-    let name = agent.name.as_deref().unwrap_or(&agent.provider);
-    let mark = ui::mark(&agent.provider, 12., cx);
-    let target = bench.target();
-    let bench_weak = this.downgrade();
-    let pill = match bench.agent_by_id(&agent.id) {
-        Some(known) => crate::chat::agent_pill(&known, 11.5, &bench_weak, cx).into_any_element(),
-        None => {
-            crate::chat::unknown_agent_pill(&agent.id, name, mark, 11.5, target, &bench_weak, cx)
-        }
-    };
-    let title = if agent.title.is_empty() {
-        format!("@{name}")
-    } else {
-        agent.title.clone()
-    };
-    let status_text = match agent.status {
-        AgentStatus::Working => Some(t!("Working")),
-        AgentStatus::Blocked => Some(t!("Waiting on you")),
-        AgentStatus::Starting => Some(t!("Starting")),
-        AgentStatus::Stopped => Some(t!("Stopped")),
-        _ => None,
-    };
-    let age = if agent.active_at > 0 {
-        ui::time::ago(agent.active_at)
-    } else {
-        String::new()
-    };
-    let (this_open, id) = (this.clone(), agent.id.clone());
-
-    div()
-        .id(SharedString::from(format!("home-agent-{}", agent.id)))
-        .h(px(32.))
-        .px(px(10.))
-        .rounded(theme::radius_2())
-        .flex()
-        .items_center()
-        .gap(SPACE_2H)
-        .cursor_pointer()
-        .hover(move |s| s.bg(t.surface_hover))
-        .clicks(move |_, _, cx| {
-            let id = id.clone();
-            this_open.update(cx, |bench, cx| bench.open_agent(&id, cx));
-        })
-        .child(
-            div()
-                .w(px(108.))
-                .flex_none()
-                .flex()
-                .items_center()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(pill),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .text_size(theme::ui_text(TEXT_SM))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(t.text_primary)
-                .child(title),
-        )
-        .children(status_text.map(|words| {
-            let color = match agent.status {
-                AgentStatus::Blocked => t.warn,
-                AgentStatus::Working => t.live,
-                _ => t.text_tertiary,
-            };
-            div()
-                .flex_none()
-                .text_size(theme::ui_text(TEXT_2XS_H))
-                .text_color(color)
-                .whitespace_nowrap()
-                .child(words)
-        }))
-        .child(
-            div()
-                .w(px(36.))
-                .flex_none()
-                .flex()
-                .justify_end()
-                .text_size(theme::ui_text(TEXT_2XS_H))
-                .font_features(theme::tabular())
-                .text_color(t.text_tertiary)
-                .whitespace_nowrap()
-                .child(age),
-        )
         .into_any_element()
 }
 

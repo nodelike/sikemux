@@ -14,6 +14,7 @@ pub enum AwsError {
     UnknownProfile(String, Vec<String>),
     NotFound(String),
     BadArg(&'static str),
+    BadInput(String),
     Io(io::Error),
     Json(serde_json::Error),
 }
@@ -47,6 +48,7 @@ impl fmt::Display for AwsError {
             ),
             Self::NotFound(message) => formatter.write_str(message),
             Self::BadArg(message) => write!(formatter, "invalid argument: {message}"),
+            Self::BadInput(message) => write!(formatter, "invalid argument: {message}"),
             Self::Io(error) => write!(formatter, "io: {error}"),
             Self::Json(error) => write!(formatter, "json: {error}"),
         }
@@ -90,9 +92,10 @@ impl From<AwsError> for PluginError {
             | AwsError::NoProfiles => FailureCategory::own("aws"),
             AwsError::TokenExpired(_) | AwsError::NoCredentials(_) => FailureCategory::Auth,
             AwsError::NotFound(_) => FailureCategory::NotFound,
-            AwsError::ChooseProfile(_) | AwsError::UnknownProfile(..) | AwsError::BadArg(_) => {
-                FailureCategory::BadParams
-            }
+            AwsError::ChooseProfile(_)
+            | AwsError::UnknownProfile(..)
+            | AwsError::BadArg(_)
+            | AwsError::BadInput(_) => FailureCategory::BadParams,
         };
         PluginError::new(category, error.to_string())
     }

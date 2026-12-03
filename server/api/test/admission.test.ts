@@ -88,3 +88,47 @@ it("admits a brand-new Google account at a domain no org claimed", async () => {
 
   expect(response.status).toBe(200);
 });
+
+it("admits an already-admitted account that has a linked work email at an org-claimed domain", async () => {
+  const hourAgo = new Date(Date.now() - 3_600_000);
+  await database.db
+    .insertInto("users")
+    .values({ id: OWNER, admitted_at: hourAgo })
+    .execute();
+  const { id: orgId } = await database.db
+    .insertInto("orgs")
+    .values({ name: "Acme", created_by: OWNER })
+    .returning("id")
+    .executeTakeFirstOrThrow();
+  await database.db
+    .insertInto("org_domains")
+    .values({
+      org_id: orgId,
+      domain: "acme.example",
+      token: "a".repeat(22),
+      added_by: OWNER,
+      joining: "offered",
+      verified_at: hourAgo,
+      ours_since: hourAgo,
+    })
+    .execute();
+
+  const clerk = new FakeClerk();
+  clerk.signUps.set(OWNER, {
+    createdAt: hourAgo,
+    email: "owner@acme.example",
+    addresses: [
+      { email: "owner@personal.example", verified: true, addedAt: hourAgo },
+      { email: "owner@acme.example", verified: true, addedAt: new Date() },
+    ],
+  });
+  const app = testApp(database, new RateLimiter(), {
+    clerk,
+    verifier: admittingVerifier(verifier, database.db, clerk, null, log),
+  });
+  const call = caller(app);
+
+  const response = await call("/v1/devices", await sessionToken(OWNER));
+
+  expect(response.status).toBe(200);
+});

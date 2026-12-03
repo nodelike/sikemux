@@ -9,6 +9,7 @@ use std::time::Duration;
 use gpui_kit::component::button::{Button as KitButton, ButtonVariants};
 use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
     div, px, Anchor, AnyElement, App, ClickEvent, Context, Div, DragMoveEvent, Entity, FontWeight,
     InteractiveElement, IntoElement, ParentElement, SharedString, StatefulInteractiveElement,
@@ -952,7 +953,7 @@ fn project_tree(
             .as_ref()
     });
     let mark = match shared.filter(|shared| !shared.name.is_empty()) {
-        Some(shared) => ui::org_mark(&shared.name, &shared.org, 14.).into_any_element(),
+        Some(shared) => ui::org_mark(&shared.name, &shared.org, 14., cx).into_any_element(),
         None => project_glyph(13., cx).into_any_element(),
     };
     let status = rollup(bench, folded, cx);
@@ -1376,47 +1377,52 @@ fn surfaces(
 ) -> impl IntoElement {
     let keyed = workbench.rails.keyed(Rail::Side);
     let bench = cx.entity().downgrade();
-    let surfaces = crate::pane_kind::SURFACES
-        .into_iter()
-        .enumerate()
-        .map(|(index, surface)| {
-            let (kind, command) = (surface.kind, surface.command);
-            let bench = bench.clone();
-            let git_tail = (kind == PaneKind::Git)
-                .then(|| changes_tail(workbench, cx))
-                .flatten();
-            let keys = if git_tail.is_some() {
-                None
-            } else {
-                keymap::hint(command, cx)
-            };
-            let row = tree_row(
-                SharedString::from(format!("surface-{index}")),
-                crate::pane_kind::of(kind).icon,
-                surface.label,
-                Some(kind) == front,
-                false,
-                keys,
-                cx,
-            )
-            .children(git_tail)
-            .clicks(move |_, window, cx| {
-                if let Some(page) = crate::pane_kind::page_of(kind) {
-                    let _ = bench.update(cx, |bench, cx| {
-                        if bench.rails.tab_open {
-                            bench.show_rail_page(page, cx);
-                        }
-                    });
-                }
-                keymap::dispatch(command, window, cx);
-            });
-            keyed.row(
-                format!("surface-{index}"),
-                crate::i18n::tr(surface.label),
-                row,
-                cx,
-            )
+    let mut rows: Vec<AnyElement> = Vec::new();
+    for (index, surface) in crate::pane_kind::SURFACES.into_iter().enumerate() {
+        let (kind, command) = (surface.kind, surface.command);
+        let bench = bench.clone();
+        let git_tail = (kind == PaneKind::Git)
+            .then(|| changes_tail(workbench, cx))
+            .flatten();
+        let keys = if git_tail.is_some() {
+            None
+        } else {
+            keymap::hint(command, cx)
+        };
+        let row = tree_row(
+            SharedString::from(format!("surface-{index}")),
+            crate::pane_kind::of(kind).icon,
+            surface.label,
+            Some(kind) == front,
+            false,
+            keys,
+            cx,
+        )
+        .children(git_tail)
+        .clicks(move |_, window, cx| {
+            if let Some(page) = crate::pane_kind::page_of(kind) {
+                let _ = bench.update(cx, |bench, cx| {
+                    if bench.rails.tab_open {
+                        bench.show_rail_page(page, cx);
+                    }
+                });
+            }
+            keymap::dispatch(command, window, cx);
         });
+        rows.push(
+            keyed
+                .row(
+                    format!("surface-{index}"),
+                    crate::i18n::tr(surface.label),
+                    row,
+                    cx,
+                )
+                .into_any_element(),
+        );
+        if kind == PaneKind::Agent {
+            rows.push(rooms_section(workbench, front, cx).into_any_element());
+        }
+    }
     let pages = crate::workbench::actions::FocusPages::ID;
     let pages = tree_row(
         "surface-pages".into(),
@@ -1447,9 +1453,299 @@ fn surfaces(
         .ml(px(13.5))
         .py(SPACE_0)
         .pr(SPACE_1H)
-        .children(surfaces)
+        .children(rows)
         .child(pages)
         .child(playbook)
+}
+
+const TREE_ROW_HEIGHT: f32 = 25.;
+const ROOM_ROW_HEIGHT: f32 = 23.;
+const TREE_BRANCH_WIDTH: f32 = 9.;
+const TREE_ELBOW_RADIUS: f32 = 4.;
+const TREE_ICON_SLOT: f32 = 16.;
+const NESTED_SPINE_X: f32 = TREE_BRANCH_WIDTH + 8. + TREE_ICON_SLOT / 2. - 0.5;
+const ROOM_ROW_INSET: f32 = NESTED_SPINE_X + TREE_BRANCH_WIDTH + 2.5;
+
+fn tree_branch(left: f32, row_height: f32, tail: bool, t: &Tokens) -> Vec<AnyElement> {
+    let mid = (row_height - 1.) / 2.;
+    let spine = div().absolute().left(px(left)).top_0();
+    if tail {
+        vec![spine
+            .w(px(TREE_BRANCH_WIDTH))
+            .h(px(mid + 1.))
+            .border_l(crate::theme::border())
+            .border_b(crate::theme::border())
+            .border_color(t.tree_spine)
+            .rounded_bl(px(TREE_ELBOW_RADIUS))
+            .into_any_element()]
+    } else {
+        vec![
+            spine
+                .bottom_0()
+                .w(px(1.))
+                .bg(t.tree_spine)
+                .into_any_element(),
+            div()
+                .absolute()
+                .left(px(left))
+                .top(px(mid))
+                .w(px(TREE_BRANCH_WIDTH))
+                .h(px(1.))
+                .bg(t.tree_tick)
+                .into_any_element(),
+        ]
+    }
+}
+
+/// Collapsible `Rooms` section under the active project in the left rail (Option 1).
+fn rooms_section(
+    workbench: &Workbench,
+    front: Option<PaneKind>,
+    cx: &Context<Workbench>,
+) -> impl IntoElement {
+    let t = Tokens::get(cx).clone();
+    let keyed = workbench.rails.keyed(Rail::Side);
+    let bench = cx.entity().downgrade();
+    let project_id = workbench
+        .project()
+        .map(|project| project.id.clone())
+        .unwrap_or_default();
+    let project_path = workbench
+        .project()
+        .map(|project| project.path.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let place = workbench.place();
+    let expanded = workbench.rooms.is_expanded(&project_id);
+    let front_topic = (front == Some(PaneKind::Room))
+        .then(|| workbench.front_room_topic())
+        .flatten();
+    let summaries = workbench.room_summaries();
+    let any_unread = summaries.iter().any(|room| {
+        let normalized = crate::rooms::normalize_topic(&room.topic);
+        let active = front_topic.as_deref() == Some(normalized.as_str());
+        let key = crate::rooms::RoomKey::new(place.clone(), project_path.clone(), &normalized);
+        !active && workbench.rooms.is_unread(&key, room.latest_seq)
+    });
+
+    let toggle_id = project_id.clone();
+    let toggle_bench = bench.clone();
+    let header_lit = front == Some(PaneKind::Room) && !expanded;
+    let header = tree_row(
+        "surface-rooms".into(),
+        Icon::Message,
+        n!("Rooms"),
+        header_lit,
+        false,
+        None,
+        cx,
+    )
+    .role(gpui::Role::Button)
+    .aria_label(t!("Rooms"))
+    .test_support()
+    .when(expanded, |row| {
+        row.child(
+            div()
+                .absolute()
+                .left(px(NESTED_SPINE_X))
+                .top(px(21.))
+                .bottom_0()
+                .w(px(1.))
+                .bg(t.tree_spine),
+        )
+    })
+    .child(
+        div()
+            .ml_auto()
+            .flex()
+            .items_center()
+            .gap(SPACE_1H)
+            .when(!expanded && any_unread, |tail| {
+                tail.child(div().size(px(6.)).rounded_full().bg(t.accent))
+            })
+            .child(
+                ui::icon(
+                    if expanded {
+                        Icon::ChevronDown
+                    } else {
+                        Icon::Chevron
+                    },
+                    10.,
+                )
+                .text_color(t.text_tertiary)
+                .opacity(0.65),
+            ),
+    )
+    .clicks(move |_, _, cx| {
+        let project_id = toggle_id.clone();
+        let _ = toggle_bench.update(cx, |bench, cx| {
+            bench.rooms.toggle_expanded(&project_id);
+            bench.parts.redraw(&bench.parts.side, cx);
+        });
+    });
+    let header = keyed.row("surface-rooms", t!("Rooms"), header, cx);
+
+    let children: Vec<AnyElement> = if !expanded {
+        Vec::new()
+    } else if summaries.is_empty() {
+        let topic = "#general".to_owned();
+        let active = front_topic.as_deref() == Some("#general");
+        vec![room_tree_row(
+            "room-general".into(),
+            &topic,
+            active,
+            false,
+            false,
+            None,
+            true,
+            bench.clone(),
+            cx,
+        )]
+    } else {
+        let last = summaries.len().saturating_sub(1);
+        summaries
+            .iter()
+            .enumerate()
+            .map(|(ix, room)| {
+                let normalized = crate::rooms::normalize_topic(&room.topic);
+                let active = front_topic.as_deref() == Some(normalized.as_str());
+                let key =
+                    crate::rooms::RoomKey::new(place.clone(), project_path.clone(), &normalized);
+                let unread = !active && workbench.rooms.is_unread(&key, room.latest_seq);
+                let score = room
+                    .scoreboard
+                    .as_ref()
+                    .and_then(crate::rooms::rail_score_tail);
+                room_tree_row(
+                    SharedString::from(format!("room-{ix}-{}", room.topic)),
+                    &normalized,
+                    active,
+                    unread,
+                    room.paused,
+                    score,
+                    ix == last,
+                    bench.clone(),
+                    cx,
+                )
+            })
+            .collect()
+    };
+
+    div()
+        .flex()
+        .flex_col()
+        .child(header)
+        .when(!children.is_empty(), |col| col.children(children))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn room_tree_row(
+    id: SharedString,
+    topic: &str,
+    active: bool,
+    unread: bool,
+    paused: bool,
+    score: Option<String>,
+    tail: bool,
+    bench: gpui_kit::WeakEntity<Workbench>,
+    cx: &Context<Workbench>,
+) -> AnyElement {
+    let t = Tokens::get(cx).clone();
+    let display = crate::rooms::topic_name(topic).to_owned();
+    let open_topic = topic.to_owned();
+    let name_color = if active {
+        t.accent
+    } else if unread {
+        t.text_primary
+    } else {
+        t.text_tertiary
+    };
+    let hash_color = if active {
+        t.accent
+    } else {
+        t.text_tertiary.opacity(0.75)
+    };
+    let label = SharedString::from(topic.to_owned());
+    div()
+        .relative()
+        .h(px(ROOM_ROW_HEIGHT))
+        .pl(px(ROOM_ROW_INSET))
+        .flex()
+        .items_center()
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .top_0()
+                .bottom_0()
+                .w(px(1.))
+                .bg(t.tree_spine),
+        )
+        .children(tree_branch(NESTED_SPINE_X, ROOM_ROW_HEIGHT, tail, &t))
+        .child(
+            div()
+                .id(id)
+                .role(gpui::Role::Button)
+                .aria_label(label)
+                .test_support()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .pl(px(5.))
+                .pr(SPACE_2)
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .rounded(radius_2())
+                .cursor_pointer()
+                .when(active, |row| row.bg(t.surface_chosen))
+                .when(!active, |row| {
+                    row.hover(move |style| style.bg(t.surface_hover).text_color(t.text_primary))
+                })
+                .child(
+                    ui::text("#", TEXT_XS_H, FontWeight::MEDIUM)
+                        .font_family(crate::theme::mono_font())
+                        .text_color(hash_color)
+                        .flex_none(),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(crate::theme::ui_text(TEXT_XS_H))
+                        .font_weight(if active || unread {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(name_color)
+                        .child(display),
+                )
+                .when(paused, |row| {
+                    row.child(ui::icon(Icon::Pause, 10.).text_color(t.warn).flex_none())
+                })
+                .when(!paused, |row| {
+                    row.when_some(score, |row, score| {
+                        row.child(
+                            div()
+                                .flex_none()
+                                .font_family(crate::theme::mono_font())
+                                .font_features(crate::theme::tabular())
+                                .text_size(crate::theme::ui_text(TEXT_3XS))
+                                .text_color(if active { t.accent } else { t.text_secondary })
+                                .child(score),
+                        )
+                    })
+                    .when(unread, |row| {
+                        row.child(div().flex_none().size(px(6.)).rounded_full().bg(t.accent))
+                    })
+                })
+                .clicks(move |_, _, cx| {
+                    let topic = open_topic.clone();
+                    let _ = bench.update(cx, |bench, cx| bench.open_room(&topic, cx));
+                }),
+        )
+        .into_any_element()
 }
 
 /// One row of a project's tree; the `tail` ends the spine.
@@ -1463,11 +1759,10 @@ fn tree_row(
     cx: &Context<Workbench>,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     let t = Tokens::get(cx).clone();
-    let spine = div().absolute().left_0().top_0();
     div()
         .id(id)
         .relative()
-        .h(px(25.))
+        .h(px(TREE_ROW_HEIGHT))
         .pr(SPACE_2)
         .flex()
         .items_center()
@@ -1477,31 +1772,10 @@ fn tree_row(
         .when(!lit, |row| {
             row.hover(move |style| style.text_color(t.text_primary))
         })
-        .child(if tail {
-            spine
-                .w(px(9.))
-                .h(px(13.))
-                .border_l(crate::theme::border())
-                .border_b(crate::theme::border())
-                .border_color(t.tree_spine)
-                .rounded_bl(px(4.))
-        } else {
-            spine.bottom_0().w(px(1.)).bg(t.tree_spine)
-        })
-        .when(!tail, |row| {
-            row.child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .top(px(12.))
-                    .w(px(9.))
-                    .h(px(1.))
-                    .bg(t.tree_tick),
-            )
-        })
-        .child(div().w(px(9.)).flex_none())
+        .children(tree_branch(0., TREE_ROW_HEIGHT, tail, &t))
+        .child(div().w(px(TREE_BRANCH_WIDTH)).flex_none())
         .child(ui::mark_box(
-            16.,
+            TREE_ICON_SLOT,
             ui::icon(glyph, 13.).text_color(if lit { t.live } else { t.text_tertiary }),
         ))
         .child(ui::text(crate::i18n::tr(label), TEXT_XS_H, FontWeight::MEDIUM).letter_spacing(0.01))
@@ -1890,7 +2164,7 @@ fn orgs_menu_block(orgs: &[AccountOrg], cx: &App) -> Div {
                 .items_center()
                 .gap(SPACE_2)
                 .py(px(3.))
-                .child(ui::org_mark(&org.name, &org.id, 18.))
+                .child(ui::org_mark(&org.name, &org.id, 18., cx))
                 .child(
                     div()
                         .flex_1()
@@ -1923,7 +2197,7 @@ fn add_account_item() -> PopupMenuItem {
         let t = Tokens::get(cx);
         div()
             .id("add-account")
-            .aria_label(t!("Add an account"))
+            .aria_label(t!("Link work email"))
             .flex_1()
             .min_w_0()
             .flex()
@@ -1938,7 +2212,7 @@ fn add_account_item() -> PopupMenuItem {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .child(t!("Add an account")),
+                    .child(t!("Link work email")),
             )
     })
 }
@@ -1947,9 +2221,9 @@ fn add_account_bar(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<Any
     let state = bench.adding_account.as_ref()?;
     let t = Tokens::get(cx).clone();
     let label = if state.busy {
-        t!("Starting sign-in…")
+        t!("Opening browser…")
     } else {
-        t!("Waiting for sign-in…")
+        t!("Waiting to link seat…")
     };
     let has_link = state.link.is_some();
     let copied = state.copied;
@@ -2420,6 +2694,7 @@ impl Workbench {
         }
         self.keep_rails(cx);
         self.redraw_rail(Rail::Agents, cx);
+        self.parts.redraw_stage(cx);
     }
 
     /// Opens both rails when either is closed, else closes both.

@@ -1,13 +1,14 @@
 package com.nodelike.sikemux.home
 
-import androidx.activity.compose.BackHandler
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
@@ -48,56 +49,21 @@ fun UnifiedHome(
     toast: AwayToastController,
     callbacks: HomeCallbacks,
     modifier: Modifier = Modifier,
-    initialTab: HomeTab = HomeTab.Agents,
-    backEnabled: Boolean = true,
-    onNewChat: (() -> Unit)? = null,
-    asksTabContent: (@Composable (hosts: List<UnifiedHostEntry>) -> Unit)? = null,
-    artifactsTabContent: (@Composable (hosts: List<UnifiedHostEntry>) -> Unit)? = null,
+    activeTab: HomeTab = HomeTab.Agents,
+    selectedProject: SidebarProject? = null,
+    asksTabContent: (@Composable (hosts: List<UnifiedHostEntry>, scope: SidebarProject?) -> Unit)? = null,
+    artifactsTabContent: (@Composable (hosts: List<UnifiedHostEntry>, scope: SidebarProject?) -> Unit)? = null,
 ) {
-    val haptics = LocalHaptics.current
     val scope = rememberCoroutineScope()
     val nowMs = rememberMinuteClockMs()
     val reduced = SikemuxTheme.reducedMotion
-    val pagerState = rememberPagerState(initialPage = initialTab.ordinal, pageCount = { HomeTab.entries.size })
-    var programmaticPage by remember { mutableStateOf<Int?>(null) }
-
-    fun selectTab(tab: HomeTab) {
-        programmaticPage = tab.ordinal
-        scope.launch {
-            if (reduced) {
-                pagerState.scrollToPage(tab.ordinal)
-            } else {
-                pagerState.animateScrollToPage(tab.ordinal, animationSpec = SikemuxMotion.snappy(false))
-            }
-        }
-    }
-
-    androidx.compose.runtime.LaunchedEffect(initialTab) {
-        if (pagerState.currentPage != initialTab.ordinal) {
-            programmaticPage = initialTab.ordinal
-            pagerState.scrollToPage(initialTab.ordinal)
-        }
-    }
-    PagerTabSwipeHaptics(pagerState) { settled ->
-        val expected = programmaticPage
-        if (expected == settled) {
-            programmaticPage = null
-            true
-        } else {
-            programmaticPage = null
-            false
-        }
-    }
-    BackHandler(enabled = backEnabled && pagerState.currentPage != HomeTab.Agents.ordinal) {
-        haptics.tabSwitch()
-        selectTab(HomeTab.Agents)
-    }
     var refreshing by remember { mutableStateOf(false) }
 
-    val totalOpenAsks = remember(hosts) { hosts.sumOf { openCallsOf(it.view).size } }
-    val treeResult = remember(hosts) { buildUnifiedTeams(hosts) }
-    val recentItems = remember(hosts) { collectUnifiedRecent(hosts) }
+    val rawTree = remember(hosts) { buildUnifiedTeams(hosts) }
+    val treeResult = remember(rawTree, selectedProject) { filterUnifiedTree(rawTree, selectedProject) }
+    val recentItems = remember(hosts, selectedProject) { collectUnifiedRecent(hosts, selectedProject) }
     val reachState = remember(hosts, unpaired, joinStates) { resolveUnifiedReachState(hosts, unpaired, joinStates) }
+    val emptyAgents = if (selectedProject != null) "No agents in ${selectedProject.name}." else "No agents running."
 
     fun triggerRefresh() {
         refreshing = true
@@ -109,12 +75,11 @@ fun UnifiedHome(
         }
     }
 
-    HomeTabDeck(
-        pagerState = pagerState,
-        openAsksCount = totalOpenAsks,
-        onSelectTab = ::selectTab,
-        onNewChat = onNewChat,
-        modifier = modifier,
+    Crossfade(
+        targetState = activeTab,
+        animationSpec = if (reduced) snap() else tween(SikemuxMotion.DUR_1_MS),
+        label = "unifiedTab",
+        modifier = modifier.fillMaxSize(),
     ) { tab ->
         when (tab) {
             HomeTab.Agents ->
@@ -122,6 +87,8 @@ fun UnifiedHome(
                     reachState = reachState,
                     treeResult = treeResult,
                     hostCount = hosts.size,
+                    mixedProjects = selectedProject == null,
+                    emptyText = emptyAgents,
                     recentItems = recentItems,
                     hub = hub,
                     foldedStore = foldedStore,
@@ -133,10 +100,11 @@ fun UnifiedHome(
                 )
             HomeTab.Asks -> {
                 if (asksTabContent != null) {
-                    asksTabContent(hosts)
+                    asksTabContent(hosts, selectedProject)
                 } else {
                     DefaultUnifiedAsksTab(
                         hosts = hosts,
+                        selectedProject = selectedProject,
                         nowMs = nowMs,
                         onOpenAsk = callbacks.onOpenAsk,
                     )
@@ -144,13 +112,48 @@ fun UnifiedHome(
             }
             HomeTab.Artifacts -> {
                 if (artifactsTabContent != null) {
-                    artifactsTabContent(hosts)
+                    artifactsTabContent(hosts, selectedProject)
                 } else {
                     HomeEmptyState(icon = PhoneIcons.Presentation, text = "No artifacts yet.")
                 }
             }
         }
     }
+}
+
+private fun filterUnifiedTree(
+    tree: UnifiedTreeResult,
+    selected: SidebarProject?,
+): UnifiedTreeResult {
+    if (selected == null) return tree
+    val filteredTeams =
+        tree.teams.mapNotNull { team ->
+            if (team.id == selected.key) {
+                team
+            } else if (team.project != null) {
+                val ids = selected.projectIdsByCore[team.host?.core].orEmpty()
+                if (team.project.id in ids) team else null
+            } else {
+                val kept = team.items.filter { itemMatchesProject(it, selected) }
+                if (kept.isEmpty()) null else team.copy(items = kept)
+            }
+        }
+    val filteredSnoozed = tree.snoozed.filter { itemMatchesProject(it, selected) }
+    return tree.copy(
+        teams = filteredTeams,
+        snoozed = filteredSnoozed,
+        multiProject = false,
+    )
+}
+
+private fun itemMatchesProject(
+    item: UnifiedItem,
+    selected: SidebarProject,
+): Boolean {
+    if (item.project == selected.key) return true
+    val allowedIds = selected.projectIdsByCore[item.host.core].orEmpty()
+    val rawProjectId = item.agent?.project ?: item.worker?.project
+    return rawProjectId != null && rawProjectId in allowedIds
 }
 
 private enum class UnifiedReachState {
@@ -197,6 +200,8 @@ private fun UnifiedAgentsPage(
     reachState: UnifiedReachState,
     treeResult: UnifiedTreeResult,
     hostCount: Int,
+    mixedProjects: Boolean,
+    emptyText: String,
     recentItems: List<RecentFeedItem>,
     hub: Hub,
     foldedStore: FoldedGroupsStore,
@@ -241,9 +246,9 @@ private fun UnifiedAgentsPage(
             AgentFeedList(
                 treeResult = treeResult,
                 hostCount = hostCount,
-                mixedProjects = true,
+                mixedProjects = mixedProjects,
                 recentItems = recentItems,
-                emptyText = "No agents running.",
+                emptyText = emptyText,
                 hub = hub,
                 foldedStore = foldedStore,
                 toast = toast,
@@ -258,13 +263,18 @@ private fun UnifiedAgentsPage(
 @Composable
 private fun DefaultUnifiedAsksTab(
     hosts: List<UnifiedHostEntry>,
+    selectedProject: SidebarProject?,
     nowMs: Long,
     onOpenAsk: (core: String, callId: String) -> Unit,
 ) {
     val openAll =
-        remember(hosts) {
+        remember(hosts, selectedProject) {
             hosts.flatMap { host ->
-                openCallsOf(host.view).map { call -> host to call }
+                val paths = selectedProject?.pathsByCore?.get(host.core).orEmpty()
+                val ids = selectedProject?.projectIdsByCore?.get(host.core).orEmpty()
+                openCallsOf(host.view)
+                    .filter { call -> selectedProject == null || call.project in paths || call.project in ids }
+                    .map { call -> host to call }
             }.sortedByDescending { it.second.raisedAt }
         }
     if (openAll.isEmpty()) {
@@ -315,21 +325,27 @@ private fun DefaultUnifiedAsksTab(
     }
 }
 
-private fun collectUnifiedRecent(hosts: List<UnifiedHostEntry>): List<RecentFeedItem> {
+private fun collectUnifiedRecent(
+    hosts: List<UnifiedHostEntry>,
+    selectedProject: SidebarProject?,
+): List<RecentFeedItem> {
     val recent = mutableListOf<RecentFeedItem>()
     for (host in hosts) {
         val view = host.view ?: continue
+        val allowedIds = selectedProject?.projectIdsByCore?.get(host.core)
         val projectById = view.workspace.projects.associate { it.id to it.name }
         for (chat in view.recent) {
-            if (chat.agentId != null) continue
-            recent.add(
-                RecentFeedItem(
-                    key = "rec:${host.core}:${chat.id}",
-                    host = host,
-                    chat = chat,
-                    projectName = projectById[chat.project],
-                ),
-            )
+            val matchesScope = selectedProject == null || (allowedIds != null && chat.project in allowedIds)
+            if (chat.agentId == null && matchesScope) {
+                recent.add(
+                    RecentFeedItem(
+                        key = "rec:${host.core}:${chat.id}",
+                        host = host,
+                        chat = chat,
+                        projectName = if (selectedProject == null) projectById[chat.project] else null,
+                    ),
+                )
+            }
         }
     }
     recent.sortByDescending { it.chat.activeAt }

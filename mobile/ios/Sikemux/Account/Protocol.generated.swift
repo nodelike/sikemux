@@ -35,6 +35,8 @@ struct AccountEvent: Codable, Hashable, Sendable {
     var reason: RevokeReason?
     /// The stash item the event is about. On stash events but stash.seen, which is about the whole stash.
     var stashId: StashItemId?
+    /// The fold that finished, on orgs.changed.
+    var foldId: String?
 }
 
 enum AccountEventType: String, Codable, Hashable, Sendable {
@@ -245,6 +247,8 @@ struct FoldPreview: Codable, Hashable, Sendable {
     var doneTitle: String
     /// What the confirmation screen says once the fold is done.
     var doneWords: String
+    /// True when the fold was started from the Sikemux app rather than the web app.
+    var fromApp: Bool?
 }
 
 struct FoldSecret: Codable, Hashable, Sendable {

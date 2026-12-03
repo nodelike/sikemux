@@ -1,5 +1,6 @@
 //! What a core sent: one path per update, whichever core it came from, and what follows it.
 
+use sikemux_calls::account::OrgLogoParams;
 use sikemux_calls::activity_log::ActivitySummaryParams;
 use sikemux_calls::call;
 use sikemux_calls::drafts::DraftsParams;
@@ -312,7 +313,7 @@ impl Workbench {
         if prev.inbox != next.inbox {
             dirty |= PartSet::AGENTS;
             agents_dirty = true;
-            if prev.inbox.projects != next.inbox.projects {
+            if prev.inbox.projects != next.inbox.projects || prev.inbox.rooms != next.inbox.rooms {
                 dirty |= PartSet::SIDE;
             }
             if finder_open {
@@ -414,7 +415,7 @@ impl Workbench {
             crate::notifications::badge(self);
             crate::notifications::kept_running(self, cx);
             self.note_place();
-            self.watch_picture();
+            self.watch_picture(cx);
             self.settle_add_account(cx);
         }
         // This host's view says which host is in front, so it can move what the front shows.
@@ -488,6 +489,9 @@ impl Workbench {
         }
         if topic == Topic::Pages {
             self.pages_moved(&place, cx);
+        }
+        if topic == Topic::Rooms {
+            self.rooms_moved(&place, project.as_deref(), cx);
         }
         if topic == Topic::AgentSignIn {
             crate::accounts::pages_moved_on(self, &place, cx);
@@ -627,6 +631,12 @@ impl Workbench {
                 };
                 target.watch::<call::Tasks>(Read::Tasks, of_project());
                 crate::task_list::watch(&target, path);
+                target.watch::<call::RoomList>(
+                    Read::Rooms,
+                    sikemux_calls::rooms::RoomListParams {
+                        project: path.clone(),
+                    },
+                );
                 target.watch_plain(Read::Runs);
                 target.watch::<call::ProjectConfig>(Read::ProjectConfig, of_project());
                 target.watch::<call::Ports>(
@@ -648,6 +658,7 @@ impl Workbench {
                     Read::Tasks,
                     Read::TaskList,
                     Read::Sharing,
+                    Read::Rooms,
                     Read::Runs,
                     Read::ProjectConfig,
                     Read::Ports,
@@ -659,6 +670,7 @@ impl Workbench {
                 feed.tasks = None;
                 feed.task_list = None;
                 feed.sharing = None;
+                feed.rooms.clear();
                 feed.runs.clear();
                 feed.ports.clear();
             }
@@ -705,6 +717,7 @@ impl Workbench {
                     chat.composer.is_some() && crate::chat::draft::is_elsewhere(chat) == elsewhere
                 })
                 .map(|(agent, _)| agent.as_str())
+                .chain(self.rooms.owner_ids_at(elsewhere))
                 .map(sikemux_view::chat::chat_draft_key)
                 .collect()
         };
@@ -721,11 +734,40 @@ impl Workbench {
         }
     }
 
-    /// Asks for the account's picture when it is one this window has not got.
-    pub(crate) fn watch_picture(&mut self) {
-        let hash = self
-            .this_view()
-            .and_then(|view| view.account.as_ref()?.picture_hash.clone());
+    /// Asks for the account's picture and org logos when this window does not hold them yet.
+    pub(crate) fn watch_picture(&mut self, cx: &mut Context<Self>) {
+        let account = self.this_view().and_then(|view| view.account.as_deref());
+        let hash = account.and_then(|account| account.picture_hash.clone());
+        let orgs = account.map_or(&[][..], |account| account.orgs.as_slice());
+        let fetch = cx.default_global::<crate::picture::OrgLogos>().follow(orgs);
         self.picture.follow(hash, &self.asks);
+        for logo in fetch {
+            let asked = Target::here(&self.asks)
+                .request_typed::<call::OrgLogo>(OrgLogoParams { logo: logo.clone() });
+            cx.spawn(async move |this, cx| {
+                let fetched = asked.await.ok().flatten();
+                let image = match fetched {
+                    Some(picture) => {
+                        cx.background_executor()
+                            .spawn(
+                                async move { crate::picture::decode(&picture.mime, &picture.data) },
+                            )
+                            .await
+                    }
+                    None => None,
+                };
+                let _ = this.update(cx, |bench, cx| {
+                    if cx
+                        .default_global::<crate::picture::OrgLogos>()
+                        .finish(&logo, image)
+                    {
+                        bench
+                            .parts
+                            .redraw_set(PartSet::SIDE | PartSet::STAGE | PartSet::OVER, cx);
+                    }
+                });
+            })
+            .detach();
+        }
     }
 }

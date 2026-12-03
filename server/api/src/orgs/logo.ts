@@ -3,7 +3,7 @@ import type { Transaction } from "kysely";
 
 import type { Services } from "../app.ts";
 import { audit } from "../audit.ts";
-import { requireIdentity, type AuthEnv } from "../auth.ts";
+import { allow, requireIdentity, type AuthEnv } from "../auth.ts";
 import { requireTeam } from "../billing/team.ts";
 import type { OrgLogoMime, Tables } from "../db.ts";
 import { badRequest, limitBody, notFound } from "../http.ts";
@@ -71,7 +71,7 @@ export function orgLogoRoutes({
   };
 
   return new Hono<AuthEnv>()
-    .use(requireIdentity(verifier, db))
+    .use(requireIdentity(verifier, db, { accept: ["session", "host"] }))
     .use(requireTeam(db, live))
     .get("/", async (c) => {
       const orgId = orgIdOf(c);
@@ -97,6 +97,7 @@ export function orgLogoRoutes({
     })
     .put(
       "/",
+      allow("session"),
       perUser(limiter, "org-logo", 30),
       limitBody<AuthEnv>(LOGO_BYTES),
       async (c) => {
@@ -117,7 +118,7 @@ export function orgLogoRoutes({
         });
       },
     )
-    .delete("/", perUser(limiter, "org-logo", 30), (c) =>
+    .delete("/", allow("session"), perUser(limiter, "org-logo", 30), (c) =>
       changing(c, async (trx, orgId) => {
         const { numDeletedRows } = await trx
           .deleteFrom("org_logos")

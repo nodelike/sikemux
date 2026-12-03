@@ -355,8 +355,8 @@ function VerifiedDomain({
           <b>These addresses are ours</b>
           <small>
             {domain.oursSince
-              ? `Since ${formatDay(domain.oursSince, "short")}, an address at ${domain.domain} can't sign up for its own Sikemux account or be added as a sign-in. People verify it under Work addresses instead. Accounts and sign-ins from before then stay.`
-              : `Turn this on to stop new Sikemux accounts and sign-ins at ${domain.domain}. People then sign in with their own account and verify their ${domain.domain} address under Work addresses. Accounts and sign-ins that already exist stay.`}
+              ? `Since ${formatDay(domain.oursSince, "short")}, an address at ${domain.domain} can't start a separate Sikemux account. People link their ${domain.domain} address to their Sikemux account instead, and it's removed automatically if their seat ends.`
+              : `Turn this on to stop separate Sikemux accounts at ${domain.domain}. People link their ${domain.domain} address to their Sikemux account instead, and it's removed automatically if their seat ends. Accounts from before then stay.`}
           </small>
         </span>
         {open && org.role === "owner" ? (

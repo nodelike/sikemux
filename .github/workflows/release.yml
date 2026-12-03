@@ -41,9 +41,11 @@ jobs:
     timeout-minutes: 120
     permissions:
       actions: write
+      checks: read
       contents: read
     outputs:
       passed: ${{ steps.wait.outputs.passed }}
+      runner_shortage: ${{ steps.shortage.outputs.shortage }}
       promotion_fast: ${{ steps.promotion.outputs.fast }}
     steps:
       - name: Wait for the CI run from pushing this commit
@@ -52,16 +54,34 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           runs="repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=push&head_sha=$RELEASE_SHA"
+          status=""
+          conclusion=""
+          run_id=""
+          run_attempt=""
+          workflow_path=""
+          head_sha=""
           while :; do
-            run="$(gh api "$runs" --jq '.workflow_runs | sort_by(.created_at) | last | "\(.status) \(.conclusion)"')"
-            case "$run" in
+            row="$(gh api "$runs" --jq '.workflow_runs | sort_by(.created_at) | last | if . == null then "" else "\(.status // "")|\(.conclusion // "")|\(.id // "")|\(.run_attempt // "")|\(.path // "")|\(.head_sha // "")" end')"
+            if [[ -z "$row" ]]; then
+              passed=false
+              break
+            fi
+            IFS='|' read -r status conclusion run_id run_attempt workflow_path head_sha <<<"$row"
+            case "$status $conclusion" in
               "completed success") passed=true; break ;;
-              completed* | "" | "null null") passed=false; break ;;
+              completed*) passed=false; break ;;
             esac
             sleep 30
           done
-          echo "passed=$passed" >>"$GITHUB_OUTPUT"
-          echo "CI from the push passed: $passed" >>"$GITHUB_STEP_SUMMARY"
+          {
+            echo "passed=$passed"
+            echo "conclusion=$conclusion"
+            echo "run_id=$run_id"
+            echo "run_attempt=$run_attempt"
+            echo "workflow_path=$workflow_path"
+            echo "head_sha=$head_sha"
+          } >>"$GITHUB_OUTPUT"
+          echo "CI from the push passed: $passed${conclusion:+ ($conclusion)}" >>"$GITHUB_STEP_SUMMARY"
 
       - name: Check whether this tag is a pure promotion of a green main commit
         id: promotion
@@ -111,9 +131,48 @@ jobs:
           fi
           echo "fast=$fast" >>"$GITHUB_OUTPUT"
 
-      # A nightly started by hand on a commit that failed CI has nothing to ship.
+      - name: Checkout
+        if: >-
+          github.event_name == 'workflow_dispatch' &&
+          steps.wait.outputs.passed != 'true' &&
+          (steps.wait.outputs.conclusion == 'failure' || steps.wait.outputs.conclusion == 'cancelled') &&
+          steps.wait.outputs.run_id != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check whether CI only lost runners
+        id: shortage
+        if: >-
+          github.event_name == 'workflow_dispatch' &&
+          steps.wait.outputs.passed != 'true' &&
+          (steps.wait.outputs.conclusion == 'failure' || steps.wait.outputs.conclusion == 'cancelled') &&
+          steps.wait.outputs.run_id != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          CI_CONCLUSION: ${{ steps.wait.outputs.conclusion }}
+          CI_RUN_ID: ${{ steps.wait.outputs.run_id }}
+          CI_RUN_ATTEMPT: ${{ steps.wait.outputs.run_attempt }}
+          CI_WORKFLOW_PATH: ${{ steps.wait.outputs.workflow_path }}
+          CI_HEAD_SHA: ${{ steps.wait.outputs.head_sha }}
+        run: |
+          if scripts/is-runner-shortage.sh "$CI_RUN_ID" "$CI_RUN_ATTEMPT" "$CI_WORKFLOW_PATH" "$CI_HEAD_SHA"; then
+            echo "shortage=true" >>"$GITHUB_OUTPUT"
+            msg="CI run $CI_RUN_ID (attempt $CI_RUN_ATTEMPT) ended $CI_CONCLUSION only from unacquired runners; letting Release's Checks job run instead of cancelling"
+            echo "$msg"
+            echo "$msg" >>"$GITHUB_STEP_SUMMARY"
+          else
+            echo "shortage=false" >>"$GITHUB_OUTPUT"
+          fi
+
+      # A nightly started by hand on a commit that failed CI has nothing to ship, unless CI only
+      # lost runners without any real failure.
       - name: Stop a nightly whose commit failed CI
-        if: github.event_name == 'workflow_dispatch' && steps.wait.outputs.passed != 'true'
+        if: >-
+          github.event_name == 'workflow_dispatch' &&
+          steps.wait.outputs.passed != 'true' &&
+          steps.shortage.outputs.shortage != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -154,13 +213,19 @@ jobs:
     name: Checks
     needs: [plan, pushed-checks]
     # Also when the wait above timed out, so a slow CI run costs time, never the release. A nightly
-    # from main has only CI's verdict: a red one ends it, and the next push gets its own build.
-    if: ${{ !cancelled() && github.event_name == 'push' && needs.plan.result == 'success' && needs.pushed-checks.outputs.passed != 'true' && needs.pushed-checks.outputs.promotion_fast != 'true' }}
+    # from main has only CI's verdict: a red one ends it, unless CI only lost runners, in which
+    # case Release runs Checks itself for that commit.
+    if: >-
+      ${{ !cancelled() && (github.event_name == 'push' || needs.pushed-checks.outputs.runner_shortage == 'true') &&
+      needs.plan.result == 'success' && needs.pushed-checks.outputs.passed != 'true' &&
+      needs.pushed-checks.outputs.promotion_fast != 'true' }}
     permissions:
       actions: write
       contents: read
       checks: read
     uses: ./.github/workflows/ci.yml
+    with:
+      ref: ${{ inputs.sha || github.sha }}
 
   plan:
     name: Plan the release

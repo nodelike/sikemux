@@ -18,6 +18,7 @@ import type { Services } from "../app.ts";
 import { audit } from "../audit.ts";
 import type { Person } from "../account/clerk.ts";
 import { dropSeatProofs } from "../account/proofs.ts";
+import { removeOrgSignIns } from "../account/sign-ins.ts";
 import { isStaff } from "../account/staff.ts";
 import { holdStanding, requireIdentity, type AuthEnv } from "../auth.ts";
 import { makeDueCalls } from "../billing/calls.ts";
@@ -169,6 +170,7 @@ export function orgRoutes({
   billing: { live, provider },
   txtRecords,
   inviteMail,
+  addressProofKey,
 }: Pick<
   Services,
   | "database"
@@ -179,6 +181,7 @@ export function orgRoutes({
   | "billing"
   | "txtRecords"
   | "inviteMail"
+  | "addressProofKey"
 >) {
   const people = peopleNamer(clerk);
 
@@ -312,7 +315,7 @@ export function orgRoutes({
     .delete("/:orgId", perUser(limiter, "delete-org", 10), async (c) => {
       const { userId } = c.get("identity");
       const orgId = orgIdOf(c);
-      await db.transaction().execute(async (trx) => {
+      const dropped = await db.transaction().execute(async (trx) => {
         const { role } = await membership(trx, orgId, userId, { lock: true });
         requireRole(role, ["owner"]);
         if (await hasOpenSubscriptions(trx, orgId))
@@ -320,7 +323,7 @@ export function orgRoutes({
             "The org still has a subscription that has not ended; cancel it first.",
           );
         const members = await membersOf(trx, orgId);
-        await dropSeatProofs(trx, orgId, members);
+        const droppedProofs = await dropSeatProofs(trx, orgId, members);
         await trx.deleteFrom("orgs").where("id", "=", orgId).execute();
         await audit(trx, {
           userId,
@@ -329,7 +332,16 @@ export function orgRoutes({
           subject: orgId,
         });
         await seatsChanged(trx, members);
+        return droppedProofs;
       });
+      if (clerk)
+        await removeOrgSignIns(
+          db,
+          clerk,
+          addressProofKey,
+          c.get("log"),
+          dropped,
+        );
       c.get("log").info({ orgId }, "deleted an org");
       await callProvider(c);
       return c.body(null, 204);
@@ -413,7 +425,7 @@ export function orgRoutes({
       async (c) => {
         const { userId } = c.get("identity");
         const orgId = orgIdOf(c);
-        await db.transaction().execute(async (trx) => {
+        const dropped = await db.transaction().execute(async (trx) => {
           const { role } = await membership(trx, orgId, userId, {
             lock: true,
           });
@@ -440,7 +452,7 @@ export function orgRoutes({
             .where("user_id", "=", target)
             .execute();
           await payerLeft(trx, orgId, target);
-          await dropSeatProofs(trx, orgId, [target]);
+          const droppedProofs = await dropSeatProofs(trx, orgId, [target]);
           await dropUnshared(trx, orgId);
           await audit(trx, {
             userId: target,
@@ -451,7 +463,16 @@ export function orgRoutes({
           });
           await seatsChanged(trx, [target]);
           await orgsChanged(trx, await membersOf(trx, orgId));
+          return droppedProofs;
         });
+        if (clerk)
+          await removeOrgSignIns(
+            db,
+            clerk,
+            addressProofKey,
+            c.get("log"),
+            dropped,
+          );
         await callProvider(c);
         c.get("log").info({ orgId }, "removed an org member");
         return c.body(null, 204);
@@ -460,7 +481,7 @@ export function orgRoutes({
     .post("/:orgId/leave", perUser(limiter, "leave-org", 10), async (c) => {
       const { userId } = c.get("identity");
       const orgId = orgIdOf(c);
-      await db.transaction().execute(async (trx) => {
+      const dropped = await db.transaction().execute(async (trx) => {
         const { role } = await membership(trx, orgId, userId, { lock: true });
         await keepAnOwner(
           trx,
@@ -474,7 +495,7 @@ export function orgRoutes({
           .where("user_id", "=", userId)
           .execute();
         await payerLeft(trx, orgId, userId);
-        await dropSeatProofs(trx, orgId, [userId]);
+        const droppedProofs = await dropSeatProofs(trx, orgId, [userId]);
         await dropUnshared(trx, orgId);
         await audit(trx, {
           userId,
@@ -485,7 +506,16 @@ export function orgRoutes({
         });
         await seatsChanged(trx, [userId]);
         await orgsChanged(trx, await membersOf(trx, orgId));
+        return droppedProofs;
       });
+      if (clerk)
+        await removeOrgSignIns(
+          db,
+          clerk,
+          addressProofKey,
+          c.get("log"),
+          dropped,
+        );
       await callProvider(c);
       c.get("log").info({ orgId }, "left an org");
       return c.body(null, 204);

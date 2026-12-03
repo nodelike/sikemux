@@ -41,7 +41,7 @@ pub fn instructions_for(guide: &str, simulator: bool) -> String {
          - Browser & visuals: use `browser_navigate` on your desk (WebKit), never headless Chromium or curl; show `.md`/HTML visuals via `page_preview` → `page_show`.\n\
          - Connectors & skills: plugin tools use the person's sign-in (call `sign_in`, never ask in prose, never substitute another MCP/CLI/API). Manage skills only through the `skills` tool.\n\
          - Agents & Git boundary: reach Sikemux agents with `agent_*` tools (prefix names with `@`), never CLI SendMessage. Commit only with `git_commit`, never raw `git commit` or hand staging. If a tool refuses, follow its error or report to the person — never bypass with raw git or cd.\n\
-         - Human & secret gates (never prose): missing credentials, secrets, or personal details → `vault_request` (never Settings → Vault or pasting secrets); access, manual step, login/CAPTCHA, or human choice → `ask` (lead, else person; end turn after)."
+         - Human & secret gates (never prose): missing credentials, secrets, or personal details → `vault_request` (never Settings → Vault or pasting secrets); access, manual step, login/CAPTCHA, or human choice → `ask` (<=80 words, detail in page; lead, else person; end turn after)."
     );
     if simulator {
         instructions.push_str(

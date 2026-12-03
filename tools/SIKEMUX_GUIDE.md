@@ -679,9 +679,10 @@ Calls run one at a time, about 50 seconds each.
 - A `sim swipe` starting within 10 points of an edge is a system gesture (home,
   back, Notification Center); start inside the content to scroll.
 - `sim touch2_path` points name both fingers (`x1`, `y1`, `x2`, `y2`).
-- `sim screenshot` accepts an optional `path` inside the project or temp folder
-  to save the image directly (PNG by default, JPEG for `.jpg`/`.jpeg`) as well
-  as showing it.
+- `sim screenshot` captures at 1x points/dp by default; pass `fullResolution: true`
+  for native pixels and an optional `path` inside the project or temp folder
+  (including `/tmp` on macOS) to save the image directly (PNG by default, JPEG
+  for `.jpg`/`.jpeg`) as well as showing it.
 
 To try an iOS app: build it as a process with `xcodebuild -sdk iphonesimulator`
 and a `-derivedDataPath` inside the project, `sim install` the `.app`, and `sim
@@ -734,8 +735,9 @@ already hold it. A database you add is read-only for agents.
 
 ## aws: AWS through the person's profiles
 
-The `aws` tool only reads. Leave `profile` out to get the one the person
-picked for agents; `aws profiles` lists them. Your shell already has
+Most `aws` actions are read-only; `aws route53_upsert` asks the person to
+approve each DNS change before it runs. Leave `profile` out to get the one the
+person picked for agents; `aws profiles` lists them. Your shell already has
 `AWS_PROFILE` set, so the `aws` CLI works without `--profile`.
 
 When the sign-in expired, call `sign_in`. When the CLI is missing or no profile
@@ -755,6 +757,11 @@ is set up, stop and tell the person to fix it from the AWS pane. Never run `aws 
 - `aws ec2` with `volumes: true` lists EBS volumes, largest first; `state:
   "available"` keeps unattached ones.
 - `aws cost` costs the account a cent per call, so ask once and read it all.
+- `aws route53_zones` lists hosted zones and `aws route53_records` lists a
+  zone's records (by domain or zone ID, filtered by `name` or `type`).
+  `aws route53_upsert` proposes a Route 53 `UPSERT` (replacing all values for
+  that name and type, so include existing TXT values you want to keep); end
+  your turn and wait for the person's approval.
 
 For anything else, run the `aws` CLI yourself, read-only.
 
@@ -1088,10 +1095,11 @@ agents it started, and only what follows reaches the person.
 - Ask the person only what is theirs: something irreversible or leaving this
   machine, spending money, a call of taste or product direction, or access only
   they have (`secret: true` goes straight to them). Write `question` so it makes
-  sense without your chat, on one read and in plain words: the question in one
-  line, then your pick with its reason and the strongest point against it, a line
-  each. What more supports it goes on a page the call links with `page`, the id
-  `page_show` gave, never left out. When the choices are looks, such as mockups
+  sense without your chat, on one read and in plain words: 3 short lines (~60
+  words: question, pick + why, strongest point against; hard cap 80 visible
+  words / 520 visible chars, ignoring markdown link URLs). Put background or
+  supporting detail in an artifact (`page_show`) linked with `page`, never left
+  out. When the choices are looks, such as mockups
   of a screen, give each a `picture`: the path of a screenshot or mockup of that
   choice, never one shared by all. Sikemux keeps a copy and draws the choices as
   tiles; a choice of what to do has none and shows as a list. For choices drawn

@@ -1,42 +1,26 @@
 package com.nodelike.sikemux.home
 
-import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.activity.compose.BackHandler
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import com.nodelike.sikemux.core.ActiveHostSelection
 import com.nodelike.sikemux.core.DeviceAccess
 import com.nodelike.sikemux.core.HostJoins
-import com.nodelike.sikemux.core.HostSnapshot
 import com.nodelike.sikemux.core.Hub
 import com.nodelike.sikemux.core.LastNewChatHostStore
 import com.nodelike.sikemux.core.LimitsStore
-import com.nodelike.sikemux.core.NewChatHostCandidate
-import com.nodelike.sikemux.core.PairedBackdrop
-import com.nodelike.sikemux.core.PairedDevice
-import com.nodelike.sikemux.core.ProjectInfo
-import com.nodelike.sikemux.core.resolveDefaultNewChatCore
-import com.nodelike.sikemux.core.summarizeHostStatus
-import com.nodelike.sikemux.design.PaneBackdrop
-import com.nodelike.sikemux.design.SikemuxPalette
-import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
-import com.nodelike.sikemux.updates.UpdatePill
+import com.nodelike.sikemux.haptics.LocalHaptics
 import com.nodelike.sikemux.updates.UpdateState
 
 @Composable
@@ -50,12 +34,14 @@ fun HomeScreen(
     updateState: UpdateState = UpdateState.Idle,
     dismissedUpdateVersionCode: Int = 0,
     initialTab: HomeTab = HomeTab.Agents,
+    onTabChange: (HomeTab) -> Unit = {},
+    artifactsCount: Int = 0,
     backEnabled: Boolean = true,
-    accountButton: (@Composable () -> Unit)? = null,
-    asksTabContent: (@Composable (hosts: List<UnifiedHostEntry>, singleCore: String?, scope: ProjectInfo?) -> Unit)? =
-        null,
+    asksTabContent: (
+        @Composable (hosts: List<UnifiedHostEntry>, singleCore: String?, scope: SidebarProject?) -> Unit
+    )? = null,
     artifactsTabContent: (
-        @Composable (hosts: List<UnifiedHostEntry>, singleCore: String?, scope: ProjectInfo?) -> Unit
+        @Composable (hosts: List<UnifiedHostEntry>, singleCore: String?, scope: SidebarProject?) -> Unit
     )? = null,
 ) {
     val context = LocalContext.current
@@ -84,14 +70,6 @@ fun HomeScreen(
             val pairedSet = devices.mapTo(HashSet()) { it.core }
             accountState.hosts.filter { it.key !in pairedSet }
         }
-    val renderAccountButton: @Composable () -> Unit =
-        accountButton ?: {
-            DefaultAvatarButton(
-                label = accountState.accountLabel,
-                imageUrl = accountState.accountImageUrl,
-                onClick = callbacks.onOpenAccount,
-            )
-        }
 
     if (hostEntries.isEmpty()) {
         EmptyHome(
@@ -104,7 +82,6 @@ fun HomeScreen(
             updateState = updateState,
             dismissedUpdateVersionCode = dismissedUpdateVersionCode,
             modifier = modifier,
-            accountButton = renderAccountButton,
         )
         return
     }
@@ -123,9 +100,10 @@ fun HomeScreen(
         updateState = updateState,
         dismissedUpdateVersionCode = dismissedUpdateVersionCode,
         initialTab = initialTab,
+        onTabChange = onTabChange,
+        artifactsCount = artifactsCount,
         backEnabled = backEnabled,
         callbacks = callbacks,
-        accountButton = renderAccountButton,
         asksTabContent = asksTabContent,
         artifactsTabContent = artifactsTabContent,
         modifier = modifier,
@@ -147,15 +125,17 @@ private fun HomePairedContent(
     updateState: UpdateState,
     dismissedUpdateVersionCode: Int,
     initialTab: HomeTab,
+    onTabChange: (HomeTab) -> Unit,
+    artifactsCount: Int,
     backEnabled: Boolean,
     callbacks: HomeCallbacks,
-    accountButton: @Composable () -> Unit,
-    asksTabContent: (@Composable (hosts: List<UnifiedHostEntry>, singleCore: String?, scope: ProjectInfo?) -> Unit)?,
+    asksTabContent: (@Composable (hosts: List<UnifiedHostEntry>, singleCore: String?, scope: SidebarProject?) -> Unit)?,
     artifactsTabContent: (
-        @Composable (hosts: List<UnifiedHostEntry>, singleCore: String?, scope: ProjectInfo?) -> Unit
+        @Composable (hosts: List<UnifiedHostEntry>, singleCore: String?, scope: SidebarProject?) -> Unit
     )?,
     modifier: Modifier = Modifier,
 ) {
+    val haptics = LocalHaptics.current
     val joinStates by (hostJoins?.states?.collectAsState() ?: remember { mutableStateOf(emptyMap()) })
     var selectedUnpairedKey by remember { mutableStateOf<String?>(null) }
     PromotePairedSelection(selectedUnpairedKey, hostEntries, hub) { selectedUnpairedKey = null }
@@ -165,6 +145,16 @@ private fun HomePairedContent(
     val selectedUnpaired = selectedCore?.let { key -> unpaired.firstOrNull { it.key == key } }
     val keptCores = rememberKeptCores(selectedCore, selectedUnpaired == null, hostEntries)
 
+    var activeTab by rememberSaveable { mutableStateOf(initialTab) }
+    LaunchedEffect(initialTab) { activeTab = initialTab }
+
+    fun selectTab(next: HomeTab) {
+        activeTab = next
+        onTabChange(next)
+    }
+
+    var drawerOpen by remember { mutableStateOf(false) }
+    var unifiedProjectKey by remember { mutableStateOf<String?>(null) }
     var searchingCore by remember { mutableStateOf<String?>(null) }
     var hostsSheetOpen by remember { mutableStateOf(false) }
     var limitsSheetOpen by remember { mutableStateOf(false) }
@@ -172,111 +162,108 @@ private fun HomePairedContent(
 
     val activeEntry = selectedCore?.let { c -> hostEntries.firstOrNull { it.core == c } }
     val activePalette = rememberActiveHostPalette(activeEntry)
-    val activeBackdrop = activeEntry?.device?.backdrop
-    val activeBackdropLook = remember(activeBackdrop?.look) { resolveBackdropLook(activeBackdrop?.look) }
     val fullAccessHosts = remember(hostEntries) { hostEntries.filter { it.device.access == DeviceAccess.FULL } }
+    val sidebarData =
+        rememberHomeSidebarData(
+            hostEntries = hostEntries,
+            activeEntry = activeEntry,
+            unpairedCount = unpaired.size,
+            unifiedProjectKey = unifiedProjectKey,
+            artifactsCount = artifactsCount,
+        )
+    val selectedProject = sidebarData.selectedProject
+    val pendingAsksCount = sidebarData.data.asksCount
+
+    val isSearching = searchingCore != null && searchingCore == selectedCore
+    val sheetsClosed = !hostsSheetOpen && !limitsSheetOpen
+    val contentBackEnabled = backEnabled && !drawerOpen && sheetsClosed
+    val onNewChat =
+        resolveNewChatAction(
+            activeEntry = activeEntry,
+            selectedUnpaired = selectedUnpaired,
+            fullAccessHosts = fullAccessHosts,
+            selectedProject = selectedProject,
+            lastHostStore = lastHostStore,
+            onOpenNewChat = callbacks.onOpenNewChat,
+        )
 
     fun selectHostCore(nextCore: String?) {
         searchingCore = null
         selectedUnpairedKey = applyHostSelection(nextCore, unpaired, hub)
     }
 
+    fun selectProject(nextKey: String?) {
+        val core = activeEntry?.core
+        if (core != null) hub.updateOptimistic(core) { it.copy(project = nextKey) } else unifiedProjectKey = nextKey
+    }
+
+    BackHandler(enabled = contentBackEnabled && !isSearching && activeTab != HomeTab.Agents) {
+        haptics.tabSwitch()
+        selectTab(HomeTab.Agents)
+    }
+
+    val cornerClearance = rememberHomeCornerClearance()
+
     SikemuxTheme(palette = activePalette) {
-        Box(modifier = modifier.fillMaxSize().background(SikemuxTheme.palette.ground)) {
-            if (shouldRenderBackdrop(activeEntry, activeBackdrop)) {
-                PaneBackdrop(imagePath = activeBackdrop?.image?.uri, look = activeBackdropLook)
-            }
-
-            Column(modifier = Modifier.fillMaxSize().statusBarsPadding()) {
-                HomeTopBar(
-                    singleHost = singleHost,
-                    activeEntry = activeEntry,
-                    searching = searchingCore != null && searchingCore == selectedCore,
-                    onSearch = { if (selectedCore != null) searchingCore = selectedCore },
-                    onOpenHosts = {
-                        manageHostCore = null
-                        hostsSheetOpen = true
-                    },
-                    limitsStore = limitsStore,
-                    onOpenLimits = { limitsSheetOpen = true },
-                    accountButton = accountButton,
-                )
-
-                if (!singleHost) {
-                    HostSwitcher(
-                        hosts = hostEntries,
-                        unpaired = unpaired,
-                        joinStates = joinStates,
-                        selectedCore = selectedCore,
-                        onSelect = ::selectHostCore,
-                        onOpenHosts = {
-                            manageHostCore = null
-                            hostsSheetOpen = true
-                        },
-                        onManageHost = { device ->
-                            manageHostCore = device.core
-                            hostsSheetOpen = true
-                        },
-                    )
-                }
-
-                UpdatePill(
-                    state = updateState,
-                    onAction = callbacks.onUpdateAction,
-                    dismissedVersionCode = dismissedUpdateVersionCode,
-                    onDismiss = callbacks.onUpdateDismiss,
-                    modifier =
-                        Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = SikemuxSpace.s4, vertical = SikemuxSpace.s1),
-                )
-
-                val onNewChatAll: (() -> Unit)? =
-                    if (fullAccessHosts.isNotEmpty()) {
-                        {
-                            val targetCore =
-                                resolveDefaultNewChatCore(
-                                    selectedCore = null,
-                                    lastUsedCore = lastHostStore.get(),
-                                    hosts =
-                                        fullAccessHosts.map {
-                                            NewChatHostCandidate(
-                                                core = it.core,
-                                                fullAccess = true,
-                                                online = it.showOnline,
-                                            )
-                                        },
-                                )
-                            if (targetCore != null) {
-                                callbacks.onOpenNewChat(targetCore, null)
-                            }
-                        }
-                    } else {
-                        null
-                    }
-
-                HomePanesContainer(
-                    hostEntries = hostEntries,
-                    selectedCore = selectedCore,
-                    selectedUnpaired = selectedUnpaired,
-                    keptCores = keptCores,
-                    unpaired = unpaired,
-                    joinStates = joinStates,
-                    searchingCore = searchingCore,
-                    hub = hub,
-                    hostJoins = hostJoins,
-                    foldedStore = foldedStore,
-                    toast = toast,
-                    initialTab = initialTab,
-                    backEnabled = backEnabled && !hostsSheetOpen && !limitsSheetOpen,
-                    callbacks = callbacks,
-                    onNewChatAll = onNewChatAll,
-                    onCloseSearch = { searchingCore = null },
-                    asksTabContent = asksTabContent,
-                    artifactsTabContent = artifactsTabContent,
-                    modifier = Modifier.weight(1f).fillMaxWidth(),
-                )
-            }
+        HomeSidebarOverlay(
+            open = drawerOpen,
+            activeTab = activeTab,
+            data = sidebarData.data,
+            gestureEnabled = !isSearching && sheetsClosed,
+            backEnabled = backEnabled && sheetsClosed,
+            onOpenChange = { drawerOpen = it },
+            onSelectTab = ::selectTab,
+            onSelectProject = ::selectProject,
+            onOpenHosts = {
+                manageHostCore = null
+                hostsSheetOpen = true
+            },
+            onOpenSettings = callbacks.onOpenAccount,
+            modifier = modifier,
+        ) {
+            HomeMainSurface(
+                hostEntries = hostEntries,
+                unpaired = unpaired,
+                joinStates = joinStates,
+                singleHost = singleHost,
+                selectedCore = selectedCore,
+                selectedUnpaired = selectedUnpaired,
+                keptCores = keptCores,
+                activeEntry = activeEntry,
+                activeTab = activeTab,
+                selectedProject = selectedProject,
+                pendingAsksCount = pendingAsksCount,
+                isSearching = isSearching,
+                searchingCore = searchingCore,
+                cornerClearance = cornerClearance,
+                hub = hub,
+                hostJoins = hostJoins,
+                limitsStore = limitsStore,
+                foldedStore = foldedStore,
+                toast = toast,
+                updateState = updateState,
+                dismissedUpdateVersionCode = dismissedUpdateVersionCode,
+                backEnabled = contentBackEnabled,
+                callbacks = callbacks,
+                onOpenSidebar = { drawerOpen = true },
+                onSelectHost = ::selectHostCore,
+                onSelectProject = ::selectProject,
+                onSelectTab = ::selectTab,
+                onStartSearch = { searchingCore = selectedCore },
+                onCloseSearch = { searchingCore = null },
+                onOpenHosts = {
+                    manageHostCore = null
+                    hostsSheetOpen = true
+                },
+                onManageHost = { device ->
+                    manageHostCore = device.core
+                    hostsSheetOpen = true
+                },
+                onOpenLimits = { limitsSheetOpen = true },
+                onNewChat = onNewChat,
+                asksTabContent = asksTabContent,
+                artifactsTabContent = artifactsTabContent,
+            )
         }
 
         HomePairedSheets(
@@ -298,99 +285,4 @@ private fun HomePairedContent(
             onDismissLimits = { limitsSheetOpen = false },
         )
     }
-}
-
-@Composable
-private fun PromotePairedSelection(
-    selectedUnpairedKey: String?,
-    hostEntries: List<UnifiedHostEntry>,
-    hub: Hub,
-    onClear: () -> Unit,
-) {
-    LaunchedEffect(selectedUnpairedKey, hostEntries) {
-        val pending = selectedUnpairedKey ?: return@LaunchedEffect
-        if (hostEntries.any { it.core == pending }) {
-            onClear()
-            hub.selectHost(ActiveHostSelection.Single(pending))
-        }
-    }
-}
-
-@Composable
-private fun rememberKeptCores(
-    selectedCore: String?,
-    isPaired: Boolean,
-    hostEntries: List<UnifiedHostEntry>,
-): List<String> {
-    val visited = remember { mutableStateListOf<String>() }
-    if (selectedCore != null && isPaired && selectedCore !in visited) visited.add(selectedCore)
-    return visited.filter { c -> hostEntries.any { it.core == c } }
-}
-
-@Composable
-private fun rememberActiveHostPalette(activeEntry: UnifiedHostEntry?): SikemuxPalette =
-    remember(activeEntry?.device?.palette, activeEntry?.view?.workspace?.palette) {
-        SikemuxPalette.fromPublished(activeEntry?.view?.workspace?.palette ?: activeEntry?.device?.palette)
-    }
-
-private fun applyHostSelection(
-    nextCore: String?,
-    unpaired: List<AccountHostInfo>,
-    hub: Hub,
-): String? =
-    when {
-        nextCore == null -> {
-            hub.selectHost(ActiveHostSelection.All)
-            null
-        }
-        unpaired.any { it.key == nextCore } -> nextCore
-        else -> {
-            hub.selectHost(ActiveHostSelection.Single(nextCore))
-            null
-        }
-    }
-
-private fun buildHostEntries(
-    devices: List<PairedDevice>,
-    snapshots: Map<String, HostSnapshot>,
-    accountHosts: List<AccountHostInfo>,
-): List<UnifiedHostEntry> {
-    val accountByKey = accountHosts.associateBy { it.key }
-    return devices.map { device ->
-        val snapshot = snapshots[device.core] ?: HostSnapshot(core = device.core)
-        val status = summarizeHostStatus(snapshot, device)
-        val showOnline = status.online || (status.stale && snapshot.quietReconnect)
-        val connecting = !showOnline && status.connecting && status.problem == null
-        val accountHost = accountByKey[device.core]
-        val name = accountHost?.name?.takeIf { it.isNotBlank() } ?: device.displayName
-        val hostKind =
-            resolveHostKind(
-                viewKind = snapshot.view?.hostKind,
-                infoKind = snapshot.hostInfo?.kind,
-                savedKind = device.hostKind,
-            )
-        UnifiedHostEntry(device.core, name, device, snapshot, status, showOnline, connecting, hostKind)
-    }
-}
-
-private fun resolveSelectedCore(
-    hostEntries: List<UnifiedHostEntry>,
-    unpaired: List<AccountHostInfo>,
-    selection: ActiveHostSelection,
-    selectedUnpairedKey: String?,
-): String? =
-    when {
-        hostEntries.size == 1 && unpaired.isEmpty() -> hostEntries.first().core
-        selectedUnpairedKey != null && unpaired.any { it.key == selectedUnpairedKey } -> selectedUnpairedKey
-        selection is ActiveHostSelection.Single ->
-            selection.core.takeIf { core -> hostEntries.any { it.core == core } }
-        else -> null
-    }
-
-private fun shouldRenderBackdrop(
-    activeEntry: UnifiedHostEntry?,
-    backdrop: PairedBackdrop?,
-): Boolean {
-    if (activeEntry == null) return false
-    return backdrop == null || backdrop.texture || backdrop.image != null
 }

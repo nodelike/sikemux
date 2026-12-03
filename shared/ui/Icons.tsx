@@ -111,6 +111,13 @@ export const IconMore = makeSvgIcon(
         <circle cx="5" cy="12" r="1" />
     </>,
 );
+export const IconMenu = makeSvgIcon(
+    <>
+        <path d="M4 6h16" />
+        <path d="M4 12h16" />
+        <path d="M4 18h16" />
+    </>,
+);
 export const IconDiscard = makeSvgIcon(
     <>
         <path d="M9 14 4 9l5-5" />

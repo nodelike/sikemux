@@ -235,8 +235,10 @@ impl TabEvents for TabListener {
         manager.announce();
     }
 
-    fn upload(&self) -> Option<Vec<PathBuf>> {
-        self.manager.upgrade()?.take_upload(&self.tab_id)
+    fn upload(&self, cross_origin_frame: bool) -> Option<Vec<PathBuf>> {
+        self.manager
+            .upgrade()?
+            .take_upload(&self.tab_id, cross_origin_frame)
     }
 
     fn document(&self, event: DocumentEvent) {

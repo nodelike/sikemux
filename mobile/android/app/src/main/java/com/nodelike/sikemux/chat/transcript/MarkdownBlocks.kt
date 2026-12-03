@@ -65,31 +65,40 @@ internal fun HeadingBlock(
             lineHeightSp = sizeSp * if (isLabel) 1.6f else 1.3f,
             color = if (isLabel) palette.inkDim else palette.ink,
         )
-    if (isLabel) {
-        Text(
-            text = FindText.words(MdElement.P(heading.c), separated = false).uppercase(),
-            style =
-                SikemuxTheme.typography.ui(sizeSp, FontWeight.SemiBold).copy(
-                    lineHeight = headingStyle.lineHeightSp.sp,
-                    letterSpacing = tracking,
-                ),
-            color = headingStyle.color,
-            modifier = Modifier.fillMaxWidth().padding(top = topPad),
-        )
-    } else {
-        RichProseText(
-            nodes = heading.c,
-            style = headingStyle,
-            crew = crew,
-            whyChips = whyChips,
-            marks = marks,
-            callbacks = callbacks,
-            fontWeight = FontWeight.SemiBold,
-            letterSpacingSp = tracking.value,
-            modifier = Modifier.padding(top = topPad),
-        )
-    }
+    RichProseText(
+        nodes = if (isLabel) capitals(heading.c, crew) else heading.c,
+        style = headingStyle,
+        crew = crew,
+        whyChips = whyChips,
+        marks = marks,
+        callbacks = callbacks,
+        fontWeight = FontWeight.SemiBold,
+        letterSpacingSp = tracking.value,
+        modifier = Modifier.padding(top = topPad),
+    )
 }
+
+/** A label's prose in capitals; code, paths, links and `@agent` names keep their case, as the Mac's do. */
+private fun capitals(
+    nodes: List<MdNode>,
+    crew: TranscriptCrew,
+): List<MdNode> =
+    nodes.map { node ->
+        when (node) {
+            is MdNode.Text -> {
+                val parts = crew.split(node.value)
+                MdNode.Text(parts.joinToString("") { if (it.agent == null) it.words.uppercase() else it.words })
+            }
+            is MdNode.Element ->
+                when (val el = node.value) {
+                    is MdElement.Strong -> MdNode.Element(el.copy(c = capitals(el.c, crew)))
+                    is MdElement.Em -> MdNode.Element(el.copy(c = capitals(el.c, crew)))
+                    is MdElement.Del -> MdNode.Element(el.copy(c = capitals(el.c, crew)))
+                    is MdElement.Faint -> MdNode.Element(el.copy(c = capitals(el.c, crew)))
+                    else -> node
+                }
+        }
+    }
 
 @Composable
 internal fun ListBlock(

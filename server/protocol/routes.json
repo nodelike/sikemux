@@ -982,7 +982,7 @@
       "path": "/v1/orgs/{orgId}/logo",
       "operationId": "getOrgLogo",
       "summary": "An org's logo, as anyone in it",
-      "auth": "session",
+      "auth": "sessionOrHost",
       "bytes": "response",
       "responses": {
         "200": {

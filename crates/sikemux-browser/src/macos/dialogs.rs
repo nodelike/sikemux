@@ -179,12 +179,13 @@ define_class!(
             &self,
             webview: &WKWebView,
             parameters: &WKOpenPanelParameters,
-            _frame: &WKFrameInfo,
+            frame: &WKFrameInfo,
             handler: &block2::DynBlock<
                 dyn Fn(*const objc2_foundation::NSArray<objc2_foundation::NSURL>),
             >,
         ) {
-            if let Some(mut paths) = self.ivars().events.upload() {
+            let cross_origin_frame = is_cross_origin_subframe(webview, frame);
+            if let Some(mut paths) = self.ivars().events.upload(cross_origin_frame) {
                 if !parameters.allowsMultipleSelection() {
                     paths.truncate(1);
                 }
@@ -535,5 +536,109 @@ pub(super) fn forget(tab_id: &str) {
             first.events.dialog(None);
         }
         drop(queue);
+    }
+}
+
+fn is_cross_origin_subframe(webview: &WKWebView, frame: &WKFrameInfo) -> bool {
+    // SAFETY: called on the main thread inside WebKit's open-panel delegate callback,
+    // which keeps `webview`, `frame`, and its security origin alive for the call.
+    let (main_url, protocol, host, port) = unsafe {
+        if frame.isMainFrame() {
+            return false;
+        }
+        let main_url = webview
+            .URL()
+            .and_then(|url| url.absoluteString())
+            .map(|url| url.to_string());
+        let origin = frame.securityOrigin();
+        (
+            main_url,
+            origin.protocol().to_string(),
+            origin.host().to_string(),
+            origin.port(),
+        )
+    };
+    let Some(main_url) = main_url else {
+        return true;
+    };
+    !same_origin(&main_url, &protocol, &host, port)
+}
+
+fn same_origin(main_url: &str, protocol: &str, host: &str, port: isize) -> bool {
+    if protocol.is_empty() || host.is_empty() {
+        return false;
+    }
+    let Ok(url) = url::Url::parse(main_url) else {
+        return false;
+    };
+    if !url.scheme().eq_ignore_ascii_case(protocol) {
+        return false;
+    }
+    if !url
+        .host_str()
+        .is_some_and(|main_host| main_host.eq_ignore_ascii_case(host))
+    {
+        return false;
+    }
+    let origin_port = if port > 0 {
+        u16::try_from(port).ok()
+    } else if protocol.eq_ignore_ascii_case("http") {
+        Some(80)
+    } else if protocol.eq_ignore_ascii_case("https") {
+        Some(443)
+    } else {
+        None
+    };
+    url.port_or_known_default() == origin_port
+}
+
+#[cfg(test)]
+mod tests {
+    use super::same_origin;
+
+    #[test]
+    fn same_origin_distinguishes_cross_origin_subframes() {
+        assert!(same_origin(
+            "https://play.google.com/console/developers",
+            "https",
+            "play.google.com",
+            0
+        ));
+        assert!(same_origin(
+            "https://play.google.com/console/developers",
+            "https",
+            "play.google.com",
+            443
+        ));
+        assert!(same_origin(
+            "http://127.0.0.1:8080/page",
+            "http",
+            "127.0.0.1",
+            8080
+        ));
+        assert!(!same_origin(
+            "https://play.google.com/console/developers",
+            "https",
+            "payments.google.com",
+            0
+        ));
+        assert!(!same_origin(
+            "http://127.0.0.1:8080/page",
+            "http",
+            "127.0.0.1",
+            9090
+        ));
+        assert!(!same_origin(
+            "https://play.google.com/console/developers",
+            "http",
+            "play.google.com",
+            0
+        ));
+        assert!(!same_origin(
+            "https://play.google.com/console/developers",
+            "",
+            "",
+            0
+        ));
     }
 }

@@ -12,7 +12,7 @@ const BATCH = 20;
 export async function sweepClerk(
   db: Kysely<Tables>,
   clerk: ClerkBackend,
-  proofKey: Buffer | null,
+  _proofKey: Buffer | null,
   log: Logger,
 ): Promise<void> {
   const users = await db
@@ -41,5 +41,5 @@ export async function sweepClerk(
   for (const id of await dueSignOuts(db, BATCH))
     await endSignOut(db, clerk, log, id);
 
-  await retryEndedSessions(db, clerk, proofKey, log, BATCH);
+  await retryEndedSessions(db, clerk, log, BATCH);
 }

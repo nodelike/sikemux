@@ -57,13 +57,21 @@ fun CallsTab(
     modifier: Modifier = Modifier,
     core: String? = null,
     projectPath: String? = null,
+    projectPaths: Set<String>? = null,
 ) {
     val pending by store.asks.collectAsStateWithLifecycle()
     val inScope = { ask: PendingAsk ->
-        (core == null || ask.core == core) && (projectPath == null || ask.call.project == projectPath)
+        val matchesCore = core == null || ask.core == core
+        val matchesProject =
+            when {
+                projectPaths != null -> ask.call.project in projectPaths
+                projectPath != null -> ask.call.project == projectPath
+                else -> true
+            }
+        matchesCore && matchesProject
     }
-    val shownAsks = remember(pending.asks, core, projectPath) { pending.asks.filter(inScope) }
-    val shownSnoozed = remember(pending.snoozed, core, projectPath) { pending.snoozed.filter(inScope) }
+    val shownAsks = remember(pending.asks, core, projectPath, projectPaths) { pending.asks.filter(inScope) }
+    val shownSnoozed = remember(pending.snoozed, core, projectPath, projectPaths) { pending.snoozed.filter(inScope) }
     var snoozedFolded by rememberSaveable { mutableStateOf(true) }
     DisposableEffect(store) {
         val watches = store.watchHosts()

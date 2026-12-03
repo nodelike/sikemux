@@ -2,17 +2,41 @@
 //! orgs.changed when they change, and the host reads them again then and each time its live
 //! connection comes back.
 
-use std::path::Path;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 
+use reqwest::Method;
 use sikemux_view::device::{AccountOrg, OrgRole};
 
-use super::{folder, kept};
-use crate::accounts::protocol::{self, OrgMemberships, OrgPlan, OrgRuleAdding};
+use super::api::host_send_any;
+use super::{folder, kept, profile};
+use crate::accounts::protocol::{self, OrgMembership, OrgMemberships, OrgPlan, OrgRuleAdding};
 use crate::server::remote_state::RemoteParts;
 use crate::server::Core;
 
 const FILE: &str = "orgs.json";
 const PATH: &str = "/v1/account/orgs";
+const LOGO_PREFIX: &str = "org-logo-";
+
+fn is_logo_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+}
+
+fn logo_path(dir: &Path, id: &str) -> PathBuf {
+    dir.join(format!("{LOGO_PREFIX}{id}"))
+}
+
+pub async fn logo(dir: &Path, id: &str) -> Option<(&'static str, Vec<u8>)> {
+    if !is_logo_id(id) {
+        return None;
+    }
+    let bytes = tokio::fs::read(logo_path(dir, id)).await.ok()?;
+    Some((profile::image_type(&bytes)?, bytes))
+}
 
 /// `user_id`'s orgs as clients are sent them; None while the account has not said.
 pub async fn read(dir: &Path, user_id: &str) -> Option<Vec<AccountOrg>> {
@@ -29,6 +53,9 @@ pub async fn read(dir: &Path, user_id: &str) -> Option<Vec<AccountOrg>> {
             active: org.plan == OrgPlan::Active && org.hidden != Some(true),
             preview: org.preview == Some(true),
             hidden: org.hidden == Some(true),
+            logo: org
+                .logo
+                .filter(|id| is_logo_id(id) && logo_path(dir, id).is_file()),
         })
         .collect();
     Some(orgs)
@@ -73,8 +100,71 @@ pub async fn policy(core: &Core, org_id: &str) -> OrgPolicy {
         })
 }
 
+async fn sync_logos(core: &Core, dir: &Path, orgs: &[OrgMembership]) -> bool {
+    let mut keep = HashSet::new();
+    let mut changed = false;
+    for org in orgs {
+        let Some(logo) = org.logo.as_deref().filter(|id| is_logo_id(id)) else {
+            continue;
+        };
+        let path = logo_path(dir, logo);
+        keep.insert(path.clone());
+        if tokio::fs::metadata(&path).await.is_ok() {
+            continue;
+        }
+        let Ok(response) = host_send_any(
+            core,
+            Method::GET,
+            &format!("/v1/orgs/{}/logo", org.id),
+            None,
+        )
+        .await
+        else {
+            continue;
+        };
+        if !response.status().is_success() {
+            continue;
+        }
+        let Ok(bytes) = response.bytes().await else {
+            continue;
+        };
+        if profile::image_type(&bytes).is_none() {
+            continue;
+        }
+        let bytes = bytes.to_vec();
+        let written = tokio::task::spawn_blocking(move || {
+            std::fs::create_dir_all(path.parent().unwrap_or(&path))?;
+            sikemux_process::files::write_atomic(&path, &bytes, true)
+        })
+        .await
+        .ok()
+        .is_some_and(|result| result.is_ok());
+        if written {
+            changed = true;
+        }
+    }
+    if let Ok(mut entries) = tokio::fs::read_dir(dir).await {
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let path = entry.path();
+            let is_logo = entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with(LOGO_PREFIX));
+            if is_logo && !keep.contains(&path) && tokio::fs::remove_file(path).await.is_ok() {
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
 /// Reads them again, then the vaults of the orgs they name.
 pub async fn refresh(core: &Core) {
-    kept::refresh::<OrgMemberships>(core, PATH, FILE).await;
+    let fresh = kept::refresh::<OrgMemberships>(core, PATH, FILE).await;
+    if let (Some(fresh), Some(dir)) = (fresh, folder(core)) {
+        if sync_logos(core, &dir, &fresh.orgs).await {
+            super::show(core).await;
+        }
+    }
     core.vault().orgs().wake();
 }

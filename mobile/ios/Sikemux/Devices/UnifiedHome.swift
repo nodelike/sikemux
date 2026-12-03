@@ -71,9 +71,9 @@ struct UnifiedHome: View {
     let devices: [PairedDevice]
     let accountHosts: [WireDevice]
     let unpaired: [WireDevice]
-    var onNewChat: (() -> Void)? = nil
+    let section: HomeSection
+    var selectedProject: SidebarProject? = nil
 
-    @State private var tab: Route.DeviceTab = .agents
     @State private var showAllRecent = false
     @State private var resuming: String?
     @State private var resumeNote: (text: String, failed: Bool)?
@@ -85,35 +85,31 @@ struct UnifiedHome: View {
 
     var body: some View {
         let hosts = buildHosts()
-        let openCallsTotal = hosts.reduce(0) { $0 + ($1.view?.calls ?? []).filter(\.waiting).count }
         let facesByCore = Dictionary(uniqueKeysWithValues: hosts.map { ($0.core, Faces($0.view)) })
         let crewByCore = Dictionary(uniqueKeysWithValues: hosts.map { ($0.core, Crew($0.view)) })
 
         MinuteClock { now in
-            HomeTabDeck(
-                tab: $tab,
-                openAsksCount: openCallsTotal,
-                onNewChat: onNewChat,
-                agents: { _ in
+            ZStack {
+                switch section {
+                case .agents:
                     tabScroll(hosts: hosts, isArtifacts: false) {
                         agentsTab(
                             hosts: hosts, now: now,
                             facesByCore: facesByCore, crewByCore: crewByCore)
                     }
-                },
-                calls: { _ in
+                case .asks:
                     tabScroll(hosts: hosts, isArtifacts: false) {
                         UnifiedCalls(
-                            hosts: hosts, now: now, facesByCore: facesByCore)
+                            hosts: hosts, selectedProject: selectedProject, now: now, facesByCore: facesByCore)
                     }
-                },
-                artifacts: { isArtifacts in
+                case .artifacts:
                     tabScroll(hosts: hosts, isArtifacts: true) {
                         UnifiedArtifacts(
-                            hosts: hosts, now: now, active: isArtifacts)
+                            hosts: hosts, selectedProject: selectedProject, now: now, active: true)
                     }
                 }
-            )
+            }
+            .animation(still ? nil : .easeOut(duration: 0.09), value: section)
         }
         .sheet(shown: Binding(get: { snoozing != nil }, set: { if !$0 { snoozing = nil } })) {
             if let target = snoozing,
@@ -160,7 +156,7 @@ struct UnifiedHome: View {
                 content()
             }
             .padding(.horizontal, 16)
-            .padding(.bottom, homeDockClearance)
+            .padding(.bottom, homeCornerClearance)
         }
         .scrollDismissesKeyboard(.interactively)
         .refreshable {
@@ -188,7 +184,8 @@ struct UnifiedHome: View {
         hosts: [HostData], now: Date,
         facesByCore: [String: Faces?], crewByCore: [String: Crew?]
     ) -> some View {
-        let data = collectAgents(hosts: hosts)
+        let rawData = collectAgents(hosts: hosts)
+        let data = filterAgents(rawData, selectedProject: selectedProject)
         let teams = keptStill(data.teams)
         let folded = Folded.shared.teams
         let away = AgentTree.tree(data.snoozed, id: \.id, lead: \.lead, root: 0, folded: [])
@@ -332,7 +329,10 @@ struct UnifiedHome: View {
                 .frame(maxWidth: .infinity)
                 .padding(.top, 120)
             } else {
-                EmptyState(icon: Icons.agentLine, text: String(localized: "No agents running."))
+                let emptyText =
+                    selectedProject.map { String(localized: "No agents in \($0.name).") }
+                    ?? String(localized: "No agents running.")
+                EmptyState(icon: Icons.agentLine, text: emptyText)
             }
         }
     }
@@ -698,6 +698,41 @@ struct UnifiedHome: View {
         return (teams, snoozed, names, needingAbove, recent, distinctProjects.count > 1)
     }
 
+    private func filterAgents(
+        _ data: (
+            teams: [UnifiedTeam], snoozed: [UnifiedItem], names: [String: String],
+            needingAbove: Set<String>, recent: [HostRecentItem], multiProject: Bool
+        ),
+        selectedProject: SidebarProject?
+    ) -> (
+        teams: [UnifiedTeam], snoozed: [UnifiedItem], names: [String: String],
+        needingAbove: Set<String>, recent: [HostRecentItem], multiProject: Bool
+    ) {
+        guard let selectedProject else { return data }
+        func matches(_ item: UnifiedItem) -> Bool {
+            if item.project == selectedProject.key { return true }
+            let allowed = selectedProject.projectIdsByCore[item.host.core] ?? []
+            let rawId = item.agent?.project ?? item.worker?.project
+            return rawId.map { allowed.contains($0) } == true
+        }
+        let filteredTeams: [UnifiedTeam] = data.teams.compactMap { team in
+            if team.id == selectedProject.key { return team }
+            if let project = team.project, let core = team.host?.core {
+                return selectedProject.projectIdsByCore[core]?.contains(project.id) == true ? team : nil
+            }
+            let kept = team.items.filter(matches)
+            return kept.isEmpty
+                ? nil
+                : UnifiedTeam(id: team.id, host: team.host, project: team.project, chief: team.chief, items: kept)
+        }
+        let filteredSnoozed = data.snoozed.filter(matches)
+        let filteredRecent = data.recent.filter { entry in
+            selectedProject.projectIdsByCore[entry.host.core]?.contains(entry.chat.project) == true
+        }
+        .map { HostRecentItem(host: $0.host, chat: $0.chat, projectName: nil) }
+        return (filteredTeams, filteredSnoozed, data.names, data.needingAbove, filteredRecent, false)
+    }
+
     private func resumeRecent(host: HostData, chat: RecentInfo) {
         let key = "\(host.core):\(chat.id)"
         guard resuming == nil else { return }
@@ -730,6 +765,7 @@ struct UnifiedHome: View {
 private struct UnifiedCalls: View {
     @Environment(\.palette) private var palette
     let hosts: [HostData]
+    let selectedProject: SidebarProject?
     let now: Date
     let facesByCore: [String: Faces?]
 
@@ -741,7 +777,14 @@ private struct UnifiedCalls: View {
 
     var body: some View {
         let open: [CallEntry] = hosts.flatMap { host in
-            HostCalls.of(host.core).open(in: nil).map { CallEntry(host: host, call: $0) }
+            let paths = selectedProject?.pathsByCore[host.core] ?? []
+            let ids = selectedProject?.projectIdsByCore[host.core] ?? []
+            return HostCalls.of(host.core)
+                .open(in: nil)
+                .filter { call in
+                    selectedProject == nil || paths.contains(call.project) || ids.contains(call.project)
+                }
+                .map { CallEntry(host: host, call: $0) }
         }
         .sorted { $0.call.raisedAt > $1.call.raisedAt }
 
@@ -775,6 +818,7 @@ private struct UnifiedCalls: View {
 private struct UnifiedArtifacts: View {
     @Environment(\.palette) private var palette
     let hosts: [HostData]
+    let selectedProject: SidebarProject?
     let now: Date
     let active: Bool
     @State private var query = ""
@@ -790,7 +834,14 @@ private struct UnifiedArtifacts: View {
         let words = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let terms = words.lowercased().split(whereSeparator: \.isWhitespace).map(String.init)
         let all: [Entry] = hosts.flatMap { host in
-            HostArtifacts.of(host.core).items.compactMap { item in
+            let allowedPaths = selectedProject?.pathsByCore[host.core]
+            return HostArtifacts.of(host.core).items.compactMap { item -> Entry? in
+                if let selectedProject {
+                    guard let paths = allowedPaths, let itemProject = item.project, paths.contains(itemProject) else {
+                        return nil
+                    }
+                    _ = selectedProject
+                }
                 if !terms.isEmpty {
                     let haystack = "\(item.title) \(item.agent ?? "") \(item.id) \(host.name)".lowercased()
                     guard terms.allSatisfy({ haystack.contains($0) }) else { return nil }
@@ -841,15 +892,17 @@ private struct UnifiedArtifacts: View {
                 }
             }
         }
-        .task(id: "\(openKey)|\(words)|\(active)") {
+        .task(id: "\(openKey)|\(selectedProject?.key ?? "")|\(words)|\(active)") {
             guard active else { return }
             if !words.isEmpty { try? await Task.sleep(for: .milliseconds(180)) }
             guard !Task.isCancelled else { return }
             await withTaskGroup(of: Void.self) { group in
                 for host in hosts where host.live.isOpen {
                     let core = host.core
+                    let projectPath = selectedProject?.pathsByCore[core]?.first
+                    if selectedProject != nil && projectPath == nil { continue }
                     let store = HostArtifacts.of(core)
-                    group.addTask { await store.load(project: nil, words: words, silent: store.hasLoaded) }
+                    group.addTask { await store.load(project: projectPath, words: words, silent: store.hasLoaded) }
                 }
             }
         }

@@ -335,6 +335,59 @@ impl AccountPicture {
     }
 }
 
+enum LogoState {
+    Loading,
+    Ready(Option<Arc<Image>>),
+}
+
+#[derive(Default)]
+pub struct OrgLogos {
+    wanted: HashMap<String, String>,
+    logos: HashMap<String, LogoState>,
+}
+
+impl Global for OrgLogos {}
+
+impl OrgLogos {
+    pub fn image(&self, org_id: &str) -> Option<Arc<Image>> {
+        let logo = self.wanted.get(org_id)?;
+        match self.logos.get(logo) {
+            Some(LogoState::Ready(image)) => image.clone(),
+            _ => None,
+        }
+    }
+
+    pub fn follow(&mut self, orgs: &[sikemux_view::device::AccountOrg]) -> Vec<String> {
+        let wanted: HashMap<String, String> = orgs
+            .iter()
+            .filter_map(|org| Some((org.id.clone(), org.logo.clone()?)))
+            .collect();
+        if wanted == self.wanted {
+            return Vec::new();
+        }
+        self.wanted = wanted;
+        self.logos
+            .retain(|logo, _| self.wanted.values().any(|wanted| wanted == logo));
+        let mut fetch = Vec::new();
+        for logo in self.wanted.values() {
+            if !self.logos.contains_key(logo) {
+                self.logos.insert(logo.clone(), LogoState::Loading);
+                fetch.push(logo.clone());
+            }
+        }
+        fetch
+    }
+
+    pub fn finish(&mut self, logo: &str, image: Option<Arc<Image>>) -> bool {
+        if !self.wanted.values().any(|wanted| wanted == logo) {
+            return false;
+        }
+        let loaded = image.is_some();
+        self.logos.insert(logo.to_owned(), LogoState::Ready(image));
+        loaded
+    }
+}
+
 /// A picture as its type and its bytes in base64.
 pub fn decode(mime: &str, base64: &str) -> Option<Arc<Image>> {
     let format = match mime {

@@ -251,6 +251,16 @@ impl Workbench {
         (self.folded().into_iter()).find(|folded| self.copy_in_front(folded).is_some())
     }
 
+    /// The project `project` on `place`, as the rail lists it.
+    pub fn folded_of(&self, place: &Place, project: &str) -> Option<Folded> {
+        (self.folded().into_iter()).find(|folded| {
+            folded
+                .copies
+                .iter()
+                .any(|copy| copy.place == *place && copy.project == project)
+        })
+    }
+
     /// Puts `copy` of the project known as `identity` in front: its host, then the project there.
     pub fn go_to_copy(&mut self, copy: &HostCopy, identity: Option<&str>, cx: &mut Context<Self>) {
         self.choose_host(copy.choice(), cx);

@@ -48,6 +48,8 @@ export interface AccountEvent {
   reason?: RevokeReason;
   /** The stash item the event is about. On stash events but stash.seen, which is about the whole stash. */
   stashId?: StashItemId;
+  /** The fold that finished, on orgs.changed. */
+  foldId?: string;
 }
 
 export type AccountEventType =
@@ -421,6 +423,8 @@ export interface FoldPreview {
   doneTitle: string;
   /** What the confirmation screen says once the fold is done. */
   doneWords: string;
+  /** True when the fold was started from the Sikemux app rather than the web app. */
+  fromApp?: boolean;
 }
 
 export interface FoldSecret {
@@ -1339,6 +1343,8 @@ export interface OrgMembership {
   preview?: boolean;
   /** Only true: the host keeps what it holds of the org and shows nothing of it. */
   hidden?: boolean;
+  /** Only when the org has a logo, which GET /v1/orgs/{orgId}/logo answers. */
+  logo?: OrgLogoId;
 }
 
 /** The orgs the account is in, oldest first. orgs.changed says when to read it again. */

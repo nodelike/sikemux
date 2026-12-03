@@ -89,6 +89,8 @@ const MAX_SECRETS_PER_AGENT: usize = 8;
 const MIN_HIDDEN_SECRET_CHARS: usize = 4;
 const HIDDEN: &str = "••••••••";
 const MAX_QUESTION_BYTES: usize = 8 * 1024;
+const MAX_QUESTION_VISIBLE_WORDS: usize = 80;
+const MAX_QUESTION_VISIBLE_CHARS: usize = 520;
 const MAX_CHOICES: usize = 9;
 const MAX_PAGES: usize = 6;
 const MAX_LABEL_CHARS: usize = 200;
@@ -109,6 +111,107 @@ const TAKEOVER_WINDOW_WAIT: Duration = Duration::from_secs(2);
 
 fn text_param(params: &Value, key: &str, max: usize) -> Result<Option<String>, String> {
     Ok(super::caller::text_param(params, key, max)?.map(|text| text.trim().to_owned()))
+}
+
+fn check_question_budget(text: &str) -> Result<(), String> {
+    let visible = visible_question_text(text);
+    let words = visible.split_whitespace().count();
+    let chars = visible.trim().chars().count();
+    if words <= MAX_QUESTION_VISIBLE_WORDS && chars <= MAX_QUESTION_VISIBLE_CHARS {
+        return Ok(());
+    }
+    Err(format!(
+        "question is too long for an ask card ({words} visible words / {chars} visible chars; max {MAX_QUESTION_VISIBLE_WORDS} words and {MAX_QUESTION_VISIBLE_CHARS} chars). Keep question to 3 short lines (~60 words: question, pick + why, strongest point against) and put background details in an artifact via page_show, linked with page."
+    ))
+}
+
+fn visible_question_text(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while let Some(rest) = text.get(i..) {
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        let open_bracket = match (ch, bytes.get(i + 1)) {
+            ('!', Some(b'[')) => Some(i + 1),
+            ('[', _) => Some(i),
+            _ => None,
+        };
+        if let Some(open_bracket) = open_bracket {
+            if let Some((label, after_link)) = parse_markdown_link(text, open_bracket) {
+                out.push_str(label);
+                i = after_link;
+                continue;
+            }
+        }
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn parse_markdown_link(text: &str, open_bracket: usize) -> Option<(&str, usize)> {
+    let bytes = text.as_bytes();
+    let mut j = open_bracket + 1;
+    let mut bracket_depth = 1usize;
+    while let Some(&byte) = bytes.get(j) {
+        match byte {
+            b'\\' if bytes.get(j + 1).is_some_and(u8::is_ascii) => j += 2,
+            b'[' => {
+                bracket_depth += 1;
+                j += 1;
+            }
+            b']' => {
+                bracket_depth -= 1;
+                if bracket_depth == 0 {
+                    break;
+                }
+                j += 1;
+            }
+            b'\n' if bytes.get(j + 1) == Some(&b'\n') => return None,
+            _ => j += 1,
+        }
+    }
+    if bracket_depth != 0 || bytes.get(j + 1) != Some(&b'(') {
+        return None;
+    }
+    let label = text.get(open_bracket + 1..j)?;
+    let mut k = j + 2;
+    if bytes.get(k) == Some(&b'<') {
+        k += 1;
+        while let Some(&byte) = bytes.get(k) {
+            match byte {
+                b'\\' if bytes.get(k + 1).is_some_and(u8::is_ascii) => k += 2,
+                b'>' => {
+                    k += 1;
+                    break;
+                }
+                b'\n' | b'\r' => return None,
+                _ => k += 1,
+            }
+        }
+    }
+    let mut paren_depth = 1usize;
+    while let Some(&byte) = bytes.get(k) {
+        match byte {
+            b'\\' if bytes.get(k + 1).is_some_and(u8::is_ascii) => k += 2,
+            b'(' => {
+                paren_depth += 1;
+                k += 1;
+            }
+            b')' => {
+                paren_depth -= 1;
+                k += 1;
+                if paren_depth == 0 {
+                    return Some((label, k));
+                }
+            }
+            b'\n' | b'\r' => return None,
+            _ => k += 1,
+        }
+    }
+    None
 }
 
 fn choices(value: Option<&Value>) -> Result<Vec<QuestionChoice>, String> {
@@ -414,6 +517,7 @@ pub(crate) async fn ask(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
     }
     let text = text_param(params, "question", MAX_QUESTION_BYTES)?
         .ok_or("question must be what you want to know, as nonempty text")?;
+    check_question_budget(&text)?;
     let mut choices = choices(params.get("choices"))?;
     let header = (text_param(params, "title", MAX_QUESTION_BYTES)?)
         .or(text_param(params, "header", MAX_QUESTION_BYTES)?)
@@ -543,6 +647,11 @@ async fn edit(
     let params = &request.params;
     let withdraw = matches!(params.get("withdraw"), Some(Value::Bool(true)));
     let text = text_param(params, "question", MAX_QUESTION_BYTES)?;
+    if !withdraw {
+        if let Some(text) = text.as_deref() {
+            check_question_budget(text)?;
+        }
+    }
     let header = (text_param(params, "title", MAX_QUESTION_BYTES)?)
         .map(|header| clipped_line(&header, MAX_HEADER_CHARS));
     let mut choices = match params.get("choices") {

@@ -71,6 +71,8 @@ pub enum Read {
     TaskList,
     /// Who the project in front's board is shared with.
     Sharing,
+    /// The project in front's rooms.
+    Rooms,
     Runs,
     ProjectConfig,
     Ports,
@@ -123,12 +125,13 @@ impl Read {
 
     /// What the core in front is watched for while its project is in front. A feed's `leave`
     /// lets go of what they answered.
-    pub const OF_THE_PROJECT_IN_FRONT: [Read; 11] = [
+    pub const OF_THE_PROJECT_IN_FRONT: [Read; 12] = [
         Read::Activity,
         Read::Mods,
         Read::Tasks,
         Read::TaskList,
         Read::Sharing,
+        Read::Rooms,
         Read::Runs,
         Read::Ports,
         Read::ProjectConfig,
@@ -177,6 +180,7 @@ impl Read {
                 call::ProjectSharing::METHOD,
                 &[Topic::Boards, Topic::Account],
             ),
+            Read::Rooms => (call::RoomList::METHOD, &[Topic::Rooms]),
             Read::Runs => (call::TaskRuns::METHOD, &[Topic::Runs]),
             Read::ProjectConfig => (call::ProjectConfig::METHOD, &[Topic::Tasks]),
             Read::Ports => (call::Ports::METHOD, &[Topic::Ports]),
@@ -595,7 +599,13 @@ impl Workbench {
                     return;
                 }
                 if let Some(drafts) = &feed.drafts {
-                    if crate::chat::draft::take(&mut self.chats, drafts, elsewhere, cx) {
+                    if crate::chat::draft::take(
+                        &mut self.chats,
+                        &mut self.rooms,
+                        drafts,
+                        elsewhere,
+                        cx,
+                    ) {
                         self.parts.redraw(&self.parts.stage, cx);
                     }
                 }
@@ -680,6 +690,13 @@ impl Workbench {
                     return;
                 }
                 self.parts.redraw_stage(cx);
+            }
+            Read::Rooms => {
+                if !keep_decoded(&mut self.feeds.at_mut(&place).rooms, value, "rooms") {
+                    return;
+                }
+                self.rooms_listed(&place, cx);
+                self.parts.redraw_set(PartSet::SIDE | PartSet::STAGE, cx);
             }
             Read::ProjectConfig => {
                 if let Some(config) = decoded(value, "project config") {

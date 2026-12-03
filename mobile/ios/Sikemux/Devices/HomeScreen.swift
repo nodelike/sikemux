@@ -8,12 +8,17 @@ struct HomeScreen: View {
     private let accountHosts = AccountHosts.shared
     @State private var selectedCore: String?
     @State private var visitedCores: [String] = []
+    @State private var section: HomeSection = .agents
+    @State private var drawerOpen = false
+    @State private var unifiedProjectKey: String?
+    @State private var searchingCore: String?
     @State private var hostsShown = false
     @State private var limitsShown = false
     @State private var manageHost: PairedDevice?
     @State private var accountShown = false
 
     private func selectCore(_ core: String?) {
+        searchingCore = nil
         selectedCore = core
         if let core, !visitedCores.contains(core) {
             visitedCores.append(core)
@@ -38,6 +43,7 @@ struct HomeScreen: View {
                     (devices.contains { $0.core == core } || unpaired.contains { $0.key == core }) ? core : nil
                 }
             let selectedUnpaired = activeCore.flatMap { core in unpaired.first { $0.key == core } }
+            let activePairedCore = selectedUnpaired == nil ? activeCore : nil
             let fullAccess = devices.filter { $0.access == .full }
             let validCores = Set(devices.map(\.core))
             let keptCores: [String] = {
@@ -48,61 +54,86 @@ struct HomeScreen: View {
                 return list
             }()
 
-            Group {
-                if singleHost, let onlyCore = activeCore {
-                    HostScoped(core: onlyCore) {
-                        ScopedHostHome(
-                            core: onlyCore, devices: devices, accountHosts: accountHosts.hosts,
-                            unpaired: unpaired, selectedCore: onlyCore,
-                            onSelect: selectCore,
-                            onOpenHosts: {
-                                manageHost = nil
-                                hostsShown = true
-                            },
-                            onManageHost: { device in
-                                manageHost = device
-                                hostsShown = true
-                            },
-                            onOpenLimits: { limitsShown = true },
-                            onOpenAccount: { accountShown = true })
-                    }
+            let activePalette: Palette =
+                if let core = activePairedCore {
+                    HostLook.palette(hub.live(core), hub.device(core))
                 } else {
-                    ZStack {
-                        let isAll = activeCore == nil
-                        allHostsView(devices: devices, unpaired: unpaired, fullAccess: fullAccess)
-                            .opacity(isAll ? 1 : 0)
-                            .allowsHitTesting(isAll)
-                            .accessibilityHidden(!isAll)
-                            .zIndex(isAll ? 1 : 0)
+                    .standard
+                }
+            let sidebarProjects = HomeSidebarBuilder.projects(devices: devices, activeCore: activePairedCore)
+            let selectedProjectKey: String? =
+                if let core = activePairedCore, let projectId = hub.device(core)?.project,
+                    sidebarProjects.contains(where: { $0.key == projectId })
+                {
+                    projectId
+                } else if activePairedCore == nil, let key = unifiedProjectKey,
+                    sidebarProjects.contains(where: { $0.key == key })
+                {
+                    key
+                } else {
+                    nil
+                }
+            let selectedProject = selectedProjectKey.flatMap { key in
+                sidebarProjects.first { $0.key == key }
+            }
+            let agentsCount = HomeSidebarBuilder.activeAgentsCount(
+                devices: devices, activeCore: activePairedCore, selectedProject: selectedProject)
+            let pendingAsks = HomeSidebarBuilder.pendingAsksCount(
+                devices: devices, activeCore: activePairedCore, selectedProject: selectedProject)
+            let artifactsCount = HomeSidebarBuilder.artifactsCount(devices: devices, activeCore: activePairedCore)
+            let hostsSummary = HomeSidebarBuilder.hostsSummary(devices: devices, unpairedCount: unpaired.count)
+            let sidebarData = HomeSidebarData(
+                agentsCount: agentsCount,
+                asksCount: pendingAsks,
+                artifactsCount: artifactsCount,
+                projects: sidebarProjects,
+                selectedProjectKey: selectedProjectKey,
+                hostsSummary: hostsSummary
+            )
+            let isSearching = searchingCore != nil && searchingCore == activeCore
+            let onNewChat = resolveNewChat(
+                activePairedCore: activePairedCore,
+                selectedUnpaired: selectedUnpaired,
+                fullAccess: fullAccess,
+                selectedProject: selectedProject
+            )
+            let showCorner = !isSearching && selectedUnpaired == nil && (pendingAsks > 0 || onNewChat != nil)
 
-                        ForEach(keptCores, id: \.self) { core in
-                            let isThis = activeCore == core
-                            HostScoped(core: core) {
-                                ScopedHostHome(
-                                    core: core, devices: devices, accountHosts: accountHosts.hosts,
-                                    unpaired: unpaired, selectedCore: activeCore,
-                                    onSelect: selectCore,
-                                    onOpenHosts: {
-                                        manageHost = nil
-                                        hostsShown = true
-                                    },
-                                    onManageHost: { device in
-                                        manageHost = device
-                                        hostsShown = true
-                                    },
-                                    onOpenLimits: { limitsShown = true },
-                                    onOpenAccount: { accountShown = true })
-                            }
-                            .opacity(isThis ? 1 : 0)
-                            .allowsHitTesting(isThis)
-                            .accessibilityHidden(!isThis)
-                            .zIndex(isThis ? 1 : 0)
-                        }
-
-                        if let selectedUnpaired {
-                            UnpairedHostHome(
-                                host: selectedUnpaired, devices: devices, accountHosts: accountHosts.hosts,
-                                unpaired: unpaired, selectedCore: activeCore,
+            HomeSidebarOverlay(
+                open: $drawerOpen,
+                section: section,
+                data: sidebarData,
+                gestureEnabled: !isSearching && !hostsShown && !limitsShown && !accountShown,
+                onSelectSection: { section = $0 },
+                onSelectProject: { key in
+                    if let core = activePairedCore {
+                        if let key { ShareExtension.noteOpenProject(core: core, project: key) }
+                        hub.updateOptimistic(core) { $0.project = key }
+                    } else {
+                        unifiedProjectKey = key
+                    }
+                },
+                onOpenHosts: {
+                    manageHost = nil
+                    hostsShown = true
+                },
+                onOpenSettings: { accountShown = true }
+            ) {
+                ZStack {
+                    if singleHost, let onlyCore = activeCore {
+                        HostScoped(core: onlyCore) {
+                            ScopedHostHome(
+                                core: onlyCore, devices: devices, accountHosts: accountHosts.hosts,
+                                unpaired: unpaired, selectedCore: onlyCore, section: section,
+                                selectedProject: selectedProject,
+                                searching: Binding(
+                                    get: { searchingCore == onlyCore },
+                                    set: { searchingCore = $0 ? onlyCore : nil }
+                                ),
+                                onOpenSidebar: { drawerOpen = true },
+                                onClearProject: {
+                                    hub.updateOptimistic(onlyCore) { $0.project = nil }
+                                },
                                 onSelect: selectCore,
                                 onOpenHosts: {
                                     manageHost = nil
@@ -112,14 +143,89 @@ struct HomeScreen: View {
                                     manageHost = device
                                     hostsShown = true
                                 },
-                                onOpenLimits: { limitsShown = true },
-                                onOpenAccount: { accountShown = true }
+                                onOpenLimits: { limitsShown = true }
                             )
-                            .zIndex(2)
                         }
+                    } else {
+                        ZStack {
+                            let isAll = activeCore == nil
+                            allHostsView(
+                                devices: devices, unpaired: unpaired,
+                                selectedProject: activeCore == nil ? selectedProject : nil
+                            )
+                            .opacity(isAll ? 1 : 0)
+                            .allowsHitTesting(isAll)
+                            .accessibilityHidden(!isAll)
+                            .zIndex(isAll ? 1 : 0)
+
+                            ForEach(keptCores, id: \.self) { core in
+                                let isThis = activeCore == core
+                                HostScoped(core: core) {
+                                    ScopedHostHome(
+                                        core: core, devices: devices, accountHosts: accountHosts.hosts,
+                                        unpaired: unpaired, selectedCore: activeCore, section: section,
+                                        selectedProject: isThis ? selectedProject : nil,
+                                        searching: Binding(
+                                            get: { searchingCore == core },
+                                            set: { searchingCore = $0 ? core : nil }
+                                        ),
+                                        onOpenSidebar: { drawerOpen = true },
+                                        onClearProject: {
+                                            hub.updateOptimistic(core) { $0.project = nil }
+                                        },
+                                        onSelect: selectCore,
+                                        onOpenHosts: {
+                                            manageHost = nil
+                                            hostsShown = true
+                                        },
+                                        onManageHost: { device in
+                                            manageHost = device
+                                            hostsShown = true
+                                        },
+                                        onOpenLimits: { limitsShown = true }
+                                    )
+                                }
+                                .opacity(isThis ? 1 : 0)
+                                .allowsHitTesting(isThis)
+                                .accessibilityHidden(!isThis)
+                                .zIndex(isThis ? 1 : 0)
+                            }
+
+                            if let selectedUnpaired {
+                                UnpairedHostHome(
+                                    host: selectedUnpaired, devices: devices, accountHosts: accountHosts.hosts,
+                                    unpaired: unpaired, selectedCore: activeCore, section: section,
+                                    onOpenSidebar: { drawerOpen = true },
+                                    onSelect: selectCore,
+                                    onOpenHosts: {
+                                        manageHost = nil
+                                        hostsShown = true
+                                    },
+                                    onManageHost: { device in
+                                        manageHost = device
+                                        hostsShown = true
+                                    },
+                                    onOpenLimits: { limitsShown = true }
+                                )
+                                .zIndex(2)
+                            }
+                        }
+                    }
+
+                    if showCorner {
+                        HomeCornerOverlay(
+                            pendingAsks: pendingAsks,
+                            onAsksTab: section == .asks,
+                            onToggleAsks: {
+                                section = section == .asks ? .agents : .asks
+                            },
+                            onNewChat: onNewChat
+                        )
+                        .zIndex(5)
                     }
                 }
             }
+            .environment(\.palette, activePalette)
             .watchingHosts(devices.map(\.core))
             .sheet(shown: $hostsShown) {
                 HostsSheet(
@@ -140,32 +246,18 @@ struct HomeScreen: View {
     }
 
     private func allHostsView(
-        devices: [PairedDevice], unpaired: [WireDevice], fullAccess: [PairedDevice]
+        devices: [PairedDevice], unpaired: [WireDevice], selectedProject: SidebarProject?
     ) -> some View {
         Screen {
-            HStack(spacing: 6) {
-                Text("Home")
-                    .font(Theme.ui(26, .semibold))
-                    .tracking(-0.7)
-                    .foregroundStyle(palette.ink)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .accessibilityAddTraits(.isHeader)
-                HStack(spacing: 0) {
-                    LimitsHeaderButton(coreFilter: nil) {
-                        limitsShown = true
-                    }
-                    Button {
-                        accountShown = true
-                    } label: {
-                        Avatar(size: 28).frame(width: 42, height: 44)
-                    }
-                    .buttonStyle(PressFade())
-                    .accessibilityLabel("Account")
-                }
-            }
-            .padding(.leading, 16)
-            .padding(.trailing, 8)
-            .frame(height: 48)
+            HomeTopBar(
+                title: section.title,
+                offlineDot: nil,
+                showSearch: false,
+                limitsCoreFilter: nil,
+                onOpenSidebar: { drawerOpen = true },
+                onSearch: {},
+                onOpenLimits: { limitsShown = true }
+            )
 
             HostSwitcher(
                 devices: devices, accountHosts: accountHosts.hosts, unpaired: unpaired, selectedCore: nil,
@@ -179,16 +271,100 @@ struct HomeScreen: View {
                     hostsShown = true
                 })
 
+            if let selectedProject {
+                ActiveProjectScopeBar(
+                    project: selectedProject,
+                    onOpenSidebar: { drawerOpen = true },
+                    onClear: { unifiedProjectKey = nil }
+                )
+            }
+
             UnifiedHome(
-                devices: devices, accountHosts: accountHosts.hosts, unpaired: unpaired,
-                onNewChat: fullAccess.isEmpty ? nil : { startNewChatInAll(fullAccess) })
+                devices: devices,
+                accountHosts: accountHosts.hosts,
+                unpaired: unpaired,
+                section: section,
+                selectedProject: selectedProject
+            )
         }
     }
 
-    private func startNewChatInAll(_ fullAccess: [PairedDevice]) {
-        if let target = LastNewChatHost.resolve(selectedCore: nil, devices: fullAccess) {
-            Router.shared.push(.newChat(core: target))
+    private func resolveNewChat(
+        activePairedCore: String?,
+        selectedUnpaired: WireDevice?,
+        fullAccess: [PairedDevice],
+        selectedProject: SidebarProject?
+    ) -> (() -> Void)? {
+        guard selectedUnpaired == nil else { return nil }
+        if let core = activePairedCore {
+            let live = hub.live(core)
+            let device = hub.device(core)
+            let status = HostStatus(live, device: device)
+            guard device?.access == .full, !status.unpaired, live.view != nil else { return nil }
+            let projectId = device?.project
+            return { Router.shared.push(.newChat(core: core, project: projectId)) }
         }
+        guard !fullAccess.isEmpty else { return nil }
+        return {
+            if let target = LastNewChatHost.resolve(selectedCore: nil, devices: fullAccess) {
+                let projectId = selectedProject?.projectIdsByCore[target]?.first
+                Router.shared.push(.newChat(core: target, project: projectId))
+            }
+        }
+    }
+}
+
+private struct HomeTopBar: View {
+    @Environment(\.palette) private var palette
+    let title: String
+    let offlineDot: (online: Bool, connecting: Bool)?
+    let showSearch: Bool
+    let limitsCoreFilter: String?
+    let onOpenSidebar: () -> Void
+    let onSearch: () -> Void
+    let onOpenLimits: () -> Void
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Button {
+                Haptics.tap()
+                onOpenSidebar()
+            } label: {
+                IconView(icon: Icons.menu, size: 21)
+                    .foregroundStyle(palette.secondary)
+                    .frame(width: 40, height: 40)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(PressFade())
+            .accessibilityLabel("Open sidebar")
+
+            HStack(spacing: 8) {
+                Text(title)
+                    .font(Theme.ui(24, .semibold))
+                    .tracking(-0.7)
+                    .foregroundStyle(palette.ink)
+                    .lineLimit(1)
+                    .accessibilityAddTraits(.isHeader)
+                if let offlineDot, !offlineDot.online {
+                    OnlineDot(online: false, connecting: offlineDot.connecting)
+                }
+            }
+            .padding(.leading, 2)
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            HStack(spacing: 0) {
+                if showSearch {
+                    IconButton(icon: Icons.search, label: "Search chats") {
+                        Haptics.tap()
+                        onSearch()
+                    }
+                }
+                LimitsHeaderButton(coreFilter: limitsCoreFilter, action: onOpenLimits)
+            }
+        }
+        .padding(.leading, 6)
+        .padding(.trailing, 8)
+        .frame(height: 48)
     }
 }
 
@@ -199,76 +375,35 @@ private struct ScopedHostHome: View {
     let accountHosts: [WireDevice]
     let unpaired: [WireDevice]
     let selectedCore: String?
+    let section: HomeSection
+    let selectedProject: SidebarProject?
+    @Binding var searching: Bool
+    let onOpenSidebar: () -> Void
+    let onClearProject: () -> Void
     let onSelect: (String?) -> Void
     let onOpenHosts: () -> Void
     let onManageHost: (PairedDevice) -> Void
     let onOpenLimits: () -> Void
-    let onOpenAccount: () -> Void
-
-    @State private var searching = false
-    @State private var picking = false
-    @State private var tab: Route.DeviceTab = .agents
-    @State private var scrolled: CGFloat = 0
-    @State private var headHeight: CGFloat = 0
 
     var body: some View {
         let live = Hub.shared.live(core)
         let device = devices.first { $0.core == core }
-        let onAccount = accountHosts.first { $0.key == core }
         let status = HostStatus(live, device: device)
         let showOnline = status.online || (status.stale && live.quietReconnect)
         let connecting = !showOnline && status.connecting && status.problem == nil
         let view = live.view
-        let hostName =
-            onAccount.map(\.name).flatMap { $0.isEmpty ? nil : $0 } ?? device?.displayName ?? String(localized: "Host")
         let many = devices.count + unpaired.count > 1
 
         Screen {
-            HStack(spacing: 6) {
-                if many {
-                    Text("Home")
-                        .font(Theme.ui(26, .semibold))
-                        .tracking(-0.7)
-                        .foregroundStyle(palette.ink)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .accessibilityAddTraits(.isHeader)
-                } else {
-                    HStack(spacing: 8) {
-                        Text(hostName)
-                            .font(Theme.ui(24, .semibold))
-                            .tracking(-0.6)
-                            .foregroundStyle(palette.ink)
-                            .lineLimit(1)
-                            .accessibilityAddTraits(.isHeader)
-                        OnlineDot(online: showOnline, connecting: connecting)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
-
-                HStack(spacing: 0) {
-                    if view != nil && status.online && !searching && tab != .artifacts {
-                        IconButton(icon: Icons.search, label: "Search chats") {
-                            Haptics.tap()
-                            searching = true
-                        }
-                    }
-                    if !many {
-                        IconButton(icon: Icons.more, label: "Manage hosts") {
-                            Haptics.tap()
-                            onOpenHosts()
-                        }
-                    }
-                    LimitsHeaderButton(coreFilter: core, action: onOpenLimits)
-                    Button(action: onOpenAccount) {
-                        Avatar(size: 28).frame(width: 42, height: 44)
-                    }
-                    .buttonStyle(PressFade())
-                    .accessibilityLabel("Account")
-                }
-            }
-            .padding(.leading, 16)
-            .padding(.trailing, 8)
-            .frame(height: 48)
+            HomeTopBar(
+                title: section.title,
+                offlineDot: many ? nil : (online: showOnline, connecting: connecting),
+                showSearch: view != nil && status.online && !searching && section != .artifacts,
+                limitsCoreFilter: core,
+                onOpenSidebar: onOpenSidebar,
+                onSearch: { searching = true },
+                onOpenLimits: onOpenLimits
+            )
 
             if many {
                 HostSwitcher(
@@ -276,16 +411,19 @@ private struct ScopedHostHome: View {
                     onSelect: onSelect, onOpenHosts: onOpenHosts, onManageHost: onManageHost)
             }
 
-            DeviceBody(
-                core: core, searching: $searching, picking: $picking, tab: $tab, scrolled: $scrolled,
-                headHeight: $headHeight
-            )
-            .id(core)
+            if let selectedProject, !searching {
+                ActiveProjectScopeBar(
+                    project: selectedProject,
+                    onOpenSidebar: onOpenSidebar,
+                    onClear: onClearProject
+                )
+            }
+
+            DeviceBody(core: core, searching: $searching, section: section)
+                .id(core)
         }
         .onChange(of: core) {
             searching = false
-            picking = false
-            scrolled = 0
         }
     }
 }
@@ -297,11 +435,12 @@ private struct UnpairedHostHome: View {
     let accountHosts: [WireDevice]
     let unpaired: [WireDevice]
     let selectedCore: String?
+    let section: HomeSection
+    let onOpenSidebar: () -> Void
     let onSelect: (String?) -> Void
     let onOpenHosts: () -> Void
     let onManageHost: (PairedDevice) -> Void
     let onOpenLimits: () -> Void
-    let onOpenAccount: () -> Void
     @State private var asking = false
 
     var body: some View {
@@ -314,25 +453,15 @@ private struct UnpairedHostHome: View {
             if case .stopped(let error) = state { error } else { nil }
 
         Screen {
-            HStack(spacing: 6) {
-                Text("Home")
-                    .font(Theme.ui(26, .semibold))
-                    .tracking(-0.7)
-                    .foregroundStyle(palette.ink)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .accessibilityAddTraits(.isHeader)
-                HStack(spacing: 0) {
-                    LimitsHeaderButton(coreFilter: nil, action: onOpenLimits)
-                    Button(action: onOpenAccount) {
-                        Avatar(size: 28).frame(width: 42, height: 44)
-                    }
-                    .buttonStyle(PressFade())
-                    .accessibilityLabel("Account")
-                }
-            }
-            .padding(.leading, 16)
-            .padding(.trailing, 8)
-            .frame(height: 48)
+            HomeTopBar(
+                title: section.title,
+                offlineDot: nil,
+                showSearch: false,
+                limitsCoreFilter: nil,
+                onOpenSidebar: onOpenSidebar,
+                onSearch: {},
+                onOpenLimits: onOpenLimits
+            )
 
             HostSwitcher(
                 devices: devices, accountHosts: accountHosts, unpaired: unpaired, selectedCore: selectedCore,
@@ -402,13 +531,10 @@ private struct EmptyHome: View {
                         addingAt = unpaired.count
                     }
                 }
-                Button {
+                IconButton(icon: Icons.settings, label: "Settings") {
+                    Haptics.tap()
                     accountShown = true
-                } label: {
-                    Avatar(size: 28).frame(width: 44, height: 44)
                 }
-                .buttonStyle(PressFade())
-                .accessibilityLabel("Account")
             }
             .padding(.leading, 16)
             .padding(.trailing, 8)

@@ -9,6 +9,7 @@ use std::time::Instant;
 
 use gpui::{Context, Render};
 use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
     div, px, relative, AnyElement, App, ClipboardItem, Div, ElementId, FontWeight, HighlightStyle,
     Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement, ScrollHandle, SharedString,
@@ -372,6 +373,7 @@ pub fn run(
         1 => t!("1 tool call").to_owned(),
         count => t!("{count} tool calls", count = count),
     };
+    let aria = SharedString::from(calls_said.clone());
     let label = match (&said, current.is_some()) {
         (Some(said), _) => div()
             .min_w_0()
@@ -398,6 +400,9 @@ pub fn run(
     let (reader, hover, ink) = (looks.reader.clone(), looks.hover, looks.ink);
     let sum = div()
         .id(SharedString::from(format!("run:{key}")))
+        .role(gpui::Role::Button)
+        .aria_label(aria)
+        .test_support()
         .h(px(22.))
         .ml(px(-6.))
         .px(SPACE_1H)
@@ -790,15 +795,29 @@ fn target(
                 }),
             ))
         }
-        None => web_link(text).map(|range| {
-            let url = text.get(range.clone()).unwrap_or_default().to_owned();
-            let open: Opens = std::rc::Rc::new(move |press, window, cx| {
-                if !matches!(press, FilePress::Menu(_)) {
-                    super::link::open(&url, &agent, &bench, window, cx)
-                }
-            });
-            (range, open)
-        }),
+        None => {
+            if let Some(range) = web_link(text) {
+                let url = text.get(range.clone()).unwrap_or_default().to_owned();
+                let open: Opens = std::rc::Rc::new(move |press, window, cx| {
+                    if !matches!(press, FilePress::Menu(_)) {
+                        super::link::open(&url, &agent, &bench, window, cx)
+                    }
+                });
+                Some((range, open))
+            } else if let Some(range) = room_link(row, text) {
+                let topic = text.get(range.clone()).unwrap_or_default().to_owned();
+                let open: Opens = std::rc::Rc::new(move |press, _, cx| {
+                    if !matches!(press, FilePress::Menu(_)) {
+                        let _ = bench.update(cx, |bench, cx| {
+                            bench.open_room_for_agent(&agent, &topic, cx)
+                        });
+                    }
+                });
+                Some((range, open))
+            } else {
+                None
+            }
+        }
     };
     let named = row
         .path
@@ -858,6 +877,23 @@ fn target(
 }
 
 type Opens = std::rc::Rc<dyn Fn(FilePress, &mut gpui_kit::Window, &mut App)>;
+
+/// Where a `#room` topic sits in a room tool row's target, so clicking opens the room pane.
+fn room_link(row: &ToolRow, text: &str) -> Option<std::ops::Range<usize>> {
+    let is_room_verb = matches!(
+        row.verb.as_deref(),
+        Some("posted" | "shared" | "read" | "follow" | "room" | "search")
+    );
+    if !is_room_verb {
+        return None;
+    }
+    let start = text.find('#')?;
+    let rest = text.get(start + 1..)?;
+    let len = rest
+        .find(|ch: char| !ch.is_ascii_alphanumeric() && !matches!(ch, '-' | '_' | ':' | '.'))
+        .unwrap_or(rest.len());
+    (len > 0).then_some(start..start + 1 + len)
+}
 
 /// Where a web address starts and ends in a row's target, its closing punctuation left out.
 fn web_link(text: &str) -> Option<std::ops::Range<usize>> {

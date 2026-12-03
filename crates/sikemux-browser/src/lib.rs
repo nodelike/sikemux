@@ -421,7 +421,7 @@ pub trait TabEvents: Send + Sync + 'static {
     fn download_finished(&self, url: String, saved: bool);
     fn dialog(&self, dialog: Option<PageDialog>);
     /// Files an agent picked for the page's next file chooser.
-    fn upload(&self) -> Option<Vec<PathBuf>>;
+    fn upload(&self, cross_origin_frame: bool) -> Option<Vec<PathBuf>>;
     fn document(&self, event: DocumentEvent);
     fn health(&self, stall: Option<TabStall>);
     /// Whether this tab surfaces HTTP Basic/Digest auth challenges instead of cancelling them.

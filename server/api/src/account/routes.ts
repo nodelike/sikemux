@@ -8,7 +8,7 @@ import { Hono } from "hono";
 
 import type { AuthEnv } from "../auth.ts";
 import { isWeb, requireIdentity, requireRecentSignIn } from "../auth.ts";
-import { conflict, notFound, readBody, readOptionalBody } from "../http.ts";
+import { notFound, readBody, readOptionalBody } from "../http.ts";
 import { perUser } from "../limits.ts";
 import { planOf } from "../billing/allowance.ts";
 import { makeDueCalls } from "../billing/calls.ts";
@@ -16,12 +16,7 @@ import { endDeletedBilling } from "../billing/deleted.ts";
 import { teamAccess } from "../billing/team.ts";
 import { revokeAppleSignIn } from "./apple.ts";
 import { markDeleted, PURGE_AFTER_DAYS, restoreAccount } from "./deletion.ts";
-import {
-  addressRefusal,
-  signInRefusalWords,
-  stripWorkSignIns,
-  takeRemovals,
-} from "./sign-ins.ts";
+import { takeRemovals } from "./sign-ins.ts";
 import { isStaff } from "./staff.ts";
 
 export function accountRoutes({
@@ -33,7 +28,6 @@ export function accountRoutes({
   appleSignIn: apple,
   push: { app },
   billing: { provider, live },
-  addressProofKey,
   stash,
 }: Pick<
   Services,
@@ -45,7 +39,6 @@ export function accountRoutes({
   | "appleSignIn"
   | "push"
   | "billing"
-  | "addressProofKey"
   | "stash"
 >) {
   const admitted = requireIdentity(verifier, db, { allowDeleted: true });
@@ -109,14 +102,7 @@ export function accountRoutes({
       "/sign-ins/check",
       perUser(limiter, "check-sign-in", 10),
       async (c) => {
-        const { email } = await readBody(c, "SignInAddressCheck");
-        const refusal = await addressRefusal(
-          db,
-          addressProofKey,
-          c.get("identity").userId,
-          email,
-        );
-        if (refusal) throw conflict(signInRefusalWords(refusal));
+        await readBody(c, "SignInAddressCheck");
         return c.body(null, 204);
       },
     )
@@ -125,14 +111,6 @@ export function accountRoutes({
       perUser(limiter, "tidy-sign-ins", 30),
       async (c) => {
         const { userId } = c.get("identity");
-        if (clerk)
-          await stripWorkSignIns(
-            db,
-            clerk,
-            addressProofKey,
-            c.get("log"),
-            userId,
-          );
         const body: SignInsTidied = { removed: await takeRemovals(db, userId) };
         return c.json(body);
       },

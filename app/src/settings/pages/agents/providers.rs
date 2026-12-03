@@ -1363,7 +1363,7 @@ fn let_in_screen(
     };
     let screen = sign_in::Screen::new(
         "org-let-in",
-        ui::org_mark(&vault.name, &vault.org, 26.).into_any_element(),
+        ui::org_mark(&vault.name, &vault.org, 26., cx).into_any_element(),
         t!("Add a host to {org}'s vault", org = vault.name),
     )
     .lede(lede)
@@ -1405,7 +1405,7 @@ fn key_add_screen(
         .map(|(_, message)| sign_in::error(message.clone(), cx));
     let empty = fields.key.read(cx).value().trim().is_empty() || adding.offered.is_empty();
     let mark = crate::icons::Icon::named(&adding.picked).map_or_else(
-        || ui::org_mark(&vault.name, &vault.org, 26.).into_any_element(),
+        || ui::org_mark(&vault.name, &vault.org, 26., cx).into_any_element(),
         |icon| ui::picture(icon, 26., t.text_primary).into_any_element(),
     );
     let screen = sign_in::Screen::new(
