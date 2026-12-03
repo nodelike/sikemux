@@ -356,20 +356,49 @@ private struct HeadingBlock: View {
             size: size, lineHeight: scale.map { _ in size * (label ? 1.6 : 1.3) } ?? style.lineHeight,
             color: label ? palette.inkDim : palette.ink)
         let tracking: CGFloat = level == 1 ? -0.33 : level == 2 ? -0.18 : label ? 1.67 : 0
-        let words =
-            label
-            ? AttributedString(visibleText(heading.c).uppercased())
-            : Inline(
-                palette: palette, style: set, marks: marks, cursor: marks.map { FindCursor($0.base) }, why: why,
-                crew: crew
-            )
-            .string(heading.c).fading(fading, color: set.color)
-        Prose(
-            text: words.settingAttributes(AttributeContainer().font(Theme.ui(size, .semibold)).tracking(tracking)),
-            style: set
+        let words = Inline(
+            palette: palette, style: set, marks: marks, cursor: marks.map { FindCursor($0.base) }, why: why,
+            crew: crew
         )
-        .padding(.top, first ? 0 : style.size * (headingRoom[safe: level - 1] ?? 0.4))
-        .accessibilityAddTraits(.isHeader)
+        .string(label ? capitals(heading.c) : heading.c).fading(fading, color: set.color)
+        Prose(text: Self.set(words, font: Theme.ui(size, .semibold), tracking: tracking), style: set)
+            .padding(.top, first ? 0 : style.size * (headingRoom[safe: level - 1] ?? 0.4))
+            .accessibilityAddTraits(.isHeader)
+    }
+
+    /// The heading's face and spacing on its prose; code and agent chips keep their own, and links their spacing.
+    private static func set(_ words: AttributedString, font: Font, tracking: CGFloat) -> AttributedString {
+        var out = words
+        for run in words.runs where run[PillSpan.self] == nil && run.font != Theme.mono(12.5) {
+            out[run.range].font = font
+            if run.link == nil { out[run.range].tracking = tracking }
+        }
+        return out
+    }
+
+    /// A label's prose in capitals; code, paths, links and `@agent` names keep their case, as the Mac's do.
+    private func capitals(_ nodes: [MdNode]) -> [MdNode] {
+        nodes.map { node in
+            switch node {
+            case .text(let text):
+                let parts = crew?.split(text) ?? [(text, nil)]
+                return .text(parts.map { $0.agent == nil ? $0.words.uppercased() : $0.words }.joined())
+            case .element(.strong(var run)):
+                run.c = capitals(run.c)
+                return .element(.strong(run))
+            case .element(.em(var run)):
+                run.c = capitals(run.c)
+                return .element(.em(run))
+            case .element(.del(var run)):
+                run.c = capitals(run.c)
+                return .element(.del(run))
+            case .element(.faint(var run)):
+                run.c = capitals(run.c)
+                return .element(.faint(run))
+            default:
+                return node
+            }
+        }
     }
 }
 

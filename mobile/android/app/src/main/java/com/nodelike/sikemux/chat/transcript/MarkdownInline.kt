@@ -183,7 +183,10 @@ internal class InlineMarkdownBuilder(
         addStyle(
             SpanStyle(
                 fontFamily = JetBrainsMonoFamily,
+                fontWeight = FontWeight.Normal,
+                fontStyle = FontStyle.Normal,
                 fontSize = 12.5.sp,
+                letterSpacing = 0.sp,
                 color = palette.accent,
                 background = palette.accentSoft,
             ),
@@ -206,7 +209,10 @@ internal class InlineMarkdownBuilder(
         pushLink(
             LinkAnnotation.Clickable(
                 tag = url,
-                styles = TextLinkStyles(SpanStyle(color = linkInk, textDecoration = TextDecoration.Underline)),
+                styles =
+                    TextLinkStyles(
+                        SpanStyle(color = linkInk, textDecoration = TextDecoration.Underline, letterSpacing = 0.sp),
+                    ),
             ) { callbacks.onOpenUrl(url) },
         )
         content()
@@ -307,7 +313,7 @@ internal class InlineMarkdownBuilder(
         } else if (el.code == true) {
             appendCodeChip(plainCode())
         } else {
-            appendNodes(el.c, false)
+            withSpan(SpanStyle(letterSpacing = 0.sp)) { appendNodes(el.c, false) }
         }
     }
 
