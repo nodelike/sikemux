@@ -1,6 +1,6 @@
 ---
 title: What Sikemux remembers
-description: "Rules, knowledge and decisions you say once, which the agents started in the project are handed."
+description: "Keep rules, project knowledge, and decisions once so every coding agent in Sikemux receives them automatically with git-diff staleness checks."
 ---
 
 Sikemux keeps what you would otherwise repeat in every chat, so you say it once and the agents started in the project are handed it. It keeps three kinds of thing, each at one level:
@@ -56,4 +56,4 @@ Knowledge that failed its test, or that someone said no longer holds, is left ou
 
 ## File-backed project memory tree
 
-A project can also keep durable Markdown notes inside `.sikemux/space/memory/` with an `index.md` under 200 lines. When that folder exists, Sikemux runs a deterministic linter—flagging a missing or oversized `index.md`, broken relative links, or possible secrets—and points agents to it in their brief and in `memory_list`.
+A project can also keep durable Markdown notes inside `.sikemux/space/memory/` with an `index.md` under 200 lines. When that folder exists, Sikemux runs a deterministic linter (flagging a missing or oversized `index.md`, broken relative links, or possible secrets) and points agents to it in their brief and in `memory_list`.

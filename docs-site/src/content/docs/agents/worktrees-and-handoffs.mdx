@@ -1,6 +1,6 @@
 ---
-title: Parallel worktrees and cross-harness handoffs
-description: "Isolate parallel agents in copy-on-write git worktrees with per-checkout ports and atomic linear landing, and hand live chats across Claude Code, Codex, Antigravity, OpenCode, and more without losing context."
+title: Parallel worktrees and handoffs
+description: "Run parallel coding agents in copy-on-write git worktrees with dedicated ports, linear landing, and live Claude Code to Codex harness handoffs."
 ---
 
 Running multiple coding agents on the same repository usually breaks in three places: agents clobber each other's working tree and git index, their dev servers fight over the same ports, and switching models mid-task forces you to copy-paste context into a blank chat.
@@ -66,7 +66,7 @@ Agents never run raw `git add .` or `git commit`. Instead, every agent commits t
 
 ### Line-level edit ownership
 
-As chat agents edit files, `sikemux-core` records every changed file and line range per agent turn into a per-project journal under `edits/`. When an agent calls `git_commit`, the core constructs an isolated git index containing **only the lines that agent wrote** (or the paths it explicitly names), leaving other agents' and your own uncommitted edits untouched—even in a shared checkout.
+As chat agents edit files, `sikemux-core` records every changed file and line range per agent turn into a per-project journal under `edits/`. When an agent calls `git_commit`, the core constructs an isolated git index containing **only the lines that agent wrote** (or the paths it explicitly names), leaving other agents' and your own uncommitted edits untouched, even in a shared checkout.
 
 ### Atomic landing queue (`land: true`)
 
@@ -89,20 +89,22 @@ Worker B (worktree) --+---> [ Linear Landing Queue ]
 
 Key guarantees enforced by `git_commit`:
 
-- **Linear history:** Commits are replayed onto the target branch tip in queue order—no merge commits or race conditions between concurrent workers.
-- **Targeted batch verification with automatic bisection:** The queue checks the stacked batch once—running `rustfmt` and targeted `cargo check` for touched Rust crates (or matching `landChecks` defined in `sikemux.json`). If a batch fails, Sikemux bisects the stack to isolate the exact breaking piece and sends only that piece back to its owner with the compiler output.
+- **Linear history:** Commits are replayed onto the target branch tip in queue order, with no merge commits or race conditions between concurrent workers.
+- **Targeted batch verification with automatic bisection:** The queue checks the stacked batch once, running `rustfmt` and targeted `cargo check` for touched Rust crates (or matching `landChecks` defined in `sikemux.json`). If a batch fails, Sikemux bisects the stack to isolate the exact breaking piece and sends only that piece back to its owner with the compiler output.
 - **Protected branches:** `force: true` is rejected on `main` and `release/*` branches. A checkout on a `release/*` branch cannot land back onto `main`; it must be pushed directly with `push: true` and no `land`.
-- **Uncommitted user safety:** If you have uncommitted edits in the main checkout, Sikemux merges the landed diff cleanly into them—or aborts with a clash error before moving `HEAD` if your lines conflict.
+- **Uncommitted user safety:** If you have uncommitted edits in the main checkout, Sikemux merges the landed diff cleanly into them, or aborts with a clash error before moving `HEAD` if your lines conflict.
 
 ## Live cross-harness handoffs
 
 Because `sikemux-core` folds every agent's output into one canonical transcript (`sikemux-fold`), a conversation is never locked to the CLI that started it.
 
-At any idle point in a chat, open the model picker under the composer and switch to another harness—for example, moving a research session from [Claude Code](/each-agent/claude-code/) to [Codex](/each-agent/codex/), [Antigravity](/each-agent/antigravity/), [OpenCode](/each-agent/opencode/), [Hermes](/each-agent/hermes/), [Pi](/each-agent/pi/), [OMP](/each-agent/omp/), [Grok](/each-agent/grok/), or [Muse](/each-agent/muse/).
+At any idle point in a chat, open the model picker under the composer and switch to another harness, moving a live session across [Claude Code](/each-agent/claude-code/), [Codex](/each-agent/codex/), [Antigravity](/each-agent/antigravity/), [OpenCode](/each-agent/opencode/), [Hermes](/each-agent/hermes/), [Pi](/each-agent/pi/), [OMP](/each-agent/omp/), [Grok](/each-agent/grok/), or [Muse](/each-agent/muse/).
+
+<AgentGrid caption="Hand a live chat to any of these" />
 
 ### Deterministic selection, not an LLM summary
 
-When you switch harnesses, the chat stays one continuous thread in the UI while the new harness starts a fresh vendor session. On your next message, the core builds a **deterministic handoff payload** directly from the transcript—no LLM summarization step is run:
+When you switch harnesses, the chat stays one continuous thread in the UI while the new harness starts a fresh vendor session. On your next message, the core builds a **deterministic handoff payload** directly from the transcript, with no LLM summarization step:
 
 | Included in handoff | Limit / rule |
 | --- | --- |
@@ -128,7 +130,7 @@ The handoff payload scales automatically to the target model's effective context
 
 Cross-harness mobility pairs with two host-side continuity features:
 
-- **Multi-account failover:** When you sign in multiple accounts for Claude Code, Codex, or Antigravity (see [Accounts](/agents/accounts/)), Sikemux routes around quota exhaustion or account lockouts without losing the chat transcript—offering one-click moves to the account with the most headroom.
+- **Multi-account failover:** When you sign in multiple accounts for Claude Code, Codex, or Antigravity (see [Accounts](/agents/accounts/)), Sikemux routes around quota exhaustion or account lockouts without losing the chat transcript, offering one-click moves to the account with the most headroom.
 - **Idle cache-boundary compaction:** When a chat sits idle near a provider's prompt-cache expiry window (for example, 50 minutes idle inside Claude's 60-minute cache window, or 4 minutes idle inside Antigravity's 5-minute window), Sikemux tracks warm compaction thresholds so returning to a long thread does not trigger an unnecessary full-context cold miss.
 
 <Cards>

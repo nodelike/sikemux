@@ -1,9 +1,9 @@
 ---
-title: Blind-fill Vault, taint guards, and simulator automation
-description: "Keep credentials out of LLM context with host-side Vault blind-fill, enforce Lethal-Trifecta egress taint and MCP manifest pinning, drive WebKit tabs in parallel with browser_drive, and automate iOS and Android simulators with sim."
+title: Blind-fill Vault and automation
+description: "Keep passwords out of LLM context with host-side Vault blind-fill, Lethal-Trifecta taint guards, MCP pinning, browser_drive, and iOS/Android sim."
 ---
 
-Prompt instructions like *"never leak passwords or exfiltrate user data"* fail as soon as an agent reads an untrusted web page or a compromised tool schema. Sikemux enforces credential isolation, egress taint, and tool-schema integrity inside `sikemux-core`—outside every model's context window—while giving agents full native automation over WebKit tabs, desktop apps, and mobile simulators.
+Prompt instructions like *"never leak passwords or exfiltrate user data"* fail as soon as an agent reads an untrusted web page or a compromised tool schema. Sikemux enforces credential isolation, egress taint, and tool-schema integrity inside `sikemux-core`, outside every model's context window, while giving agents full native automation over WebKit tabs, desktop apps, and mobile simulators.
 
 ## Blind-fill Vault (`vault_list`, `vault_request`, `vault_fill`)
 
@@ -29,7 +29,7 @@ Agent context (zero plaintext)              sikemux-core (host)              Tar
 
 Key guarantees of the Vault pipeline:
 
-- **Discovery without disclosure:** `vault_list` returns entry IDs, titles, categories, field names, and domain hints—never field contents.
+- **Discovery without disclosure:** `vault_list` returns entry IDs, titles, categories, field names, and domain hints, never field contents.
 - **Host-rendered intake (`vault_request`):** When an entry does not exist yet, `vault_request` opens a native card directly in the chat (blocking up to `waitMs`, default **50,000 ms**, max **55,000 ms**; `waitMs: 0` returns `status: "pending"` without cancelling). Agents may prefill non-sensitive metadata (`email`, `username`, `url`, `document_number`) or suggest a host `filePath` for a document; prefill is rejected outright for `payments` and sensitive fields.
 - **Direct reference injection:** Pass `vault:<id>.<field>` to `vault_fill`, `browser_type`, `browser_drive` (`tab.fill` / `tab.type`), or `desktop_drive`. Pass bare `vault:<id>` to `browser_upload` / `tab.upload` to blind-upload an encrypted document, or to `vault_fill` / `browser_dialog` to answer an HTTP Basic or Digest auth challenge against the challenge's host.
 - **On-host 2FA and approval gates:** TOTP 2FA codes are generated inside the host at fill time. Payment cards (whose CVC is never persisted) and first-time domain secrets require explicit Touch ID or host approval before injection.
@@ -37,7 +37,7 @@ Key guarantees of the Vault pipeline:
 
 ## Lethal-Trifecta egress taint and Write-Promotion Gate
 
-Prompt injection becomes dangerous when three capabilities intersect in a single session—the **Lethal Trifecta**:
+Prompt injection becomes dangerous when three capabilities intersect in a single session (the **Lethal Trifecta**):
 
 1. **Private data access** (`read_private`)
 2. **Untrusted external input** (`read_untrusted`)
@@ -75,7 +75,7 @@ Remote MCP servers can silently mutate tool descriptions after installation to i
 
 ## Parallel WebKit automation (`browser_drive`)
 
-Individual `browser_*` tools handle single clicks, waits, and inspections (see [How agents use pages](/browser/agents-and-pages/) and [WebKit](/browser/webkit/)). For multi-step flows, branching, loops, or parallel multi-tab work, agents use **`browser_drive`**—a sandboxed async JavaScript runtime on the host (`script` up to **40,000 characters**; `timeoutMs` default **45,000 ms**, max **115,000 ms**).
+Individual `browser_*` tools handle single clicks, waits, and inspections (see [How agents use pages](/browser/agents-and-pages/) and [WebKit](/browser/webkit/)). For multi-step flows, branching, loops, or parallel multi-tab work, agents use **`browser_drive`**, a sandboxed async JavaScript runtime on the host (`script` up to **40,000 characters**; `timeoutMs` default **45,000 ms**, max **115,000 ms**).
 
 Every SDK call routes through Sikemux's real OS input primitives on the agent's live WebKit desk tabs without stealing your focus or keyboard, and returns only the compact JSON object your script returns.
 
@@ -109,7 +109,7 @@ return { heading, llmsLines: llms };
 
 ## Live mobile simulator automation (`sim`)
 
-Agents build, install, inspect, and drive **iOS Simulators** (via the `sikemux-sim` Swift helper on macOS) and **Android emulators** (`platform: "android"`) directly on their desk using the `sim` tool—never launching `Simulator.app` over your screen or colliding over `adb`.
+Agents build, install, inspect, and drive **iOS Simulators** (via the `sikemux-sim` Swift helper on macOS) and **Android emulators** (`platform: "android"`) directly on their desk using the `sim` tool, never launching `Simulator.app` over your screen or colliding over `adb`.
 
 ### Exclusive device ownership and lifecycle
 

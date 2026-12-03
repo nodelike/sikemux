@@ -1,6 +1,6 @@
 ---
 title: Linked hosts
-description: "Agents that start workers on your other hosts, and the sign-ins they use there."
+description: "Spawn and coordinate coding agent workers across linked Mac and Linux hosts over encrypted iroh relays with shared repos and account vault sign-ins."
 ---
 
 Every host signed in to your account links with every other on its own, so an agent on one starts workers on another. A host that turned on **Require approval for new devices** asks you first; if you turn a link down there, the other host stops asking. A host that can't be reached or is busy is tried again on its own, more slowly each time, up to every five minutes, while the rest link. **Settings → Account → Your hosts** lists them with when each was last seen, and **Add host** to set up another. Removing a host from your account unlinks it everywhere. A host that was off when it was removed learns of it the next time it reaches another, and lets the link and its teams go.

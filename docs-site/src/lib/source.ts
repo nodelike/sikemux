@@ -4,6 +4,7 @@ import { relative, resolve } from "node:path";
 import { getCollection, type CollectionEntry } from "astro:content";
 import type { Node } from "fumadocs-core/page-tree";
 import { loader, type StaticSource } from "fumadocs-core/source";
+import { AGENTS, CONNECTOR_GROUPS, PAGE_FAQS, REMOTE_MCP_SERVERS, navInfoForUrl, normalizeUrl } from "./catalog";
 
 const contentDir = "src/content/docs";
 
@@ -47,9 +48,20 @@ export interface DocSection {
   pages: DocPage[];
 }
 
-export const DOCS_OG_IMAGE = "https://sikemux.com/og/docs.jpg";
+export const SITE_ORIGIN = "https://docs.sikemux.com";
+
+export function canonicalUrl(pathname: string, site: URL | undefined): string {
+  const normalized = normalizeUrl(pathname);
+  return new URL(normalized, site ?? SITE_ORIGIN).href;
+}
 
 export const markdownUrl = (slugs: string[]) => `/${slugs.length > 0 ? slugs.join("/") : "index"}.md`;
+
+export const ogSlugForSlugs = (slugs: string[]) => (slugs.length > 0 ? slugs.join("/") : "index");
+
+export function ogImageUrlForSlugs(slugs: string[], site: URL | undefined): string {
+  return new URL(`/og/${ogSlugForSlugs(slugs)}.png`, site ?? SITE_ORIGIN).href;
+}
 
 export function localeForSlugs(slugs: string[]): DocLocale {
   if (slugs[0] === "zh") {
@@ -61,12 +73,13 @@ export function localeForSlugs(slugs: string[]): DocLocale {
 const LOCALIZED_URL_PAIRS: [string, string][] = [["/agents/providers", "/zh/model-plans"]];
 
 export function alternatesForPage(page: DocPage, site: URL | undefined): AlternateLink[] {
-  const urls = new Set(source.getPages().map((candidate) => candidate.url));
+  const urls = new Set(source.getPages().map((candidate) => normalizeUrl(candidate.url)));
+  const current = normalizeUrl(page.url);
   let enUrl: string | undefined;
   let zhUrl: string | undefined;
 
   for (const [en, zh] of LOCALIZED_URL_PAIRS) {
-    if (page.url === en || page.url === zh) {
+    if (current === en || current === zh) {
       enUrl = en;
       zhUrl = zh;
       break;
@@ -78,12 +91,12 @@ export function alternatesForPage(page: DocPage, site: URL | undefined): Alterna
       const candidate = page.slugs.length > 1 ? `/${page.slugs.slice(1).join("/")}` : "/";
       if (urls.has(candidate)) {
         enUrl = candidate;
-        zhUrl = page.url;
+        zhUrl = current;
       }
     } else {
       const candidate = page.slugs.length > 0 ? `/zh/${page.slugs.join("/")}` : "/zh";
       if (urls.has(candidate)) {
-        enUrl = page.url;
+        enUrl = current;
         zhUrl = candidate;
       }
     }
@@ -92,15 +105,37 @@ export function alternatesForPage(page: DocPage, site: URL | undefined): Alterna
   if (!enUrl || !zhUrl || !urls.has(enUrl) || !urls.has(zhUrl)) return [];
 
   return [
-    { hreflang: "en", href: new URL(enUrl, site).href, ogLocale: "en_US" },
-    { hreflang: "zh-Hans", href: new URL(zhUrl, site).href, ogLocale: "zh_CN" },
-    { hreflang: "x-default", href: new URL(enUrl, site).href },
+    { hreflang: "en", href: canonicalUrl(enUrl, site), ogLocale: "en_US" },
+    { hreflang: "zh-Hans", href: canonicalUrl(zhUrl, site), ogLocale: "zh_CN" },
+    { hreflang: "x-default", href: canonicalUrl(enUrl, site) },
   ];
 }
 
-export function cleanMarkdownBody(body: string): string {
+export function cleanMarkdownBody(body: string, pageUrl?: string): string {
+  const agentsMarkdown = AGENTS.map((a) => `- [${a.name}](${a.url}) (${a.maker}): runs \`${a.runs}\``).join("\n");
+  const connectorsMarkdown = CONNECTOR_GROUPS.map(
+    (g) => `- **${g.category}:** ${g.items.map((i) => i.name).join(", ")}`,
+  ).join("\n");
+  const mcpMarkdown = REMOTE_MCP_SERVERS.map((s) => s.name).join(", ");
+  const pageFaqs = pageUrl ? PAGE_FAQS[normalizeUrl(pageUrl)] : undefined;
+  const faqMarkdown = pageFaqs
+    ? `## Frequently asked questions\n\n${pageFaqs.map((f) => `### ${f.question}\n\n${f.answer}`).join("\n\n")}`
+    : "";
+
   return body
+    .replace(/^import\s+.+;\s*$/gm, "")
     .replace(/\{\/\*[\s\S]*?\*\/\}\n*/g, "")
+    .replace(/<AgentGrid[^>]*\/>/g, agentsMarkdown)
+    .replace(/<ConnectorGrid[^>]*\/>/g, connectorsMarkdown)
+    .replace(/<RemoteMcpWall[^>]*\/>/g, `Remote MCP services: ${mcpMarkdown}.`)
+    .replace(/<FaqList[^>]*\/>/g, faqMarkdown)
+    .replace(/<Callout(?:\s+[^>]*)?>\s*([\s\S]*?)\s*<\/Callout>/g, (_, inner: string) =>
+      inner
+        .trim()
+        .split("\n")
+        .map((line) => `> ${line}`)
+        .join("\n"),
+    )
     .replace(/<Cards>\s*([\s\S]*?)\s*<\/Cards>/g, (_, inner: string) =>
       inner
         .replace(
@@ -111,13 +146,29 @@ export function cleanMarkdownBody(body: string): string {
         .replace(/^\s+/gm, "")
         .trim(),
     )
+    .replace(/\n{3,}/g, "\n\n")
     .trim();
 }
 
-export function formatPageMarkdown(title: string, body: string, sourceUrl?: string): string {
-  const text = cleanMarkdownBody(body);
+export function formatPageMarkdown(title: string, body: string, sourceUrl?: string, pageUrl?: string): string {
+  const text = cleanMarkdownBody(body, pageUrl);
   const header = sourceUrl ? `# ${title}\n\nSource: ${sourceUrl}` : `# ${title}`;
   return `${header}\n\n${text}\n`;
+}
+
+export function readingTimeMinutes(body: string): number {
+  const plain = cleanMarkdownBody(body)
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/[#*_`[\]()>|]/g, " ");
+  const words = plain.split(/\s+/).filter(Boolean).length;
+  return Math.max(1, Math.round(words / 220));
+}
+
+export function formatUpdatedDate(iso: string | undefined): string | undefined {
+  if (!iso) return undefined;
+  const date = new Date(iso);
+  if (Number.isNaN(date.valueOf())) return undefined;
+  return date.toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" });
 }
 
 function collectPages(node: Node, seen: Set<string>): DocPage[] {
@@ -178,15 +229,19 @@ export function orderedDocSections(): DocSection[] {
 
 export function sectionForPage(page: DocPage): { name: string; url: string } | undefined {
   if (page.slugs.length === 0) return undefined;
+  const nav = navInfoForUrl(page.url);
+  if (nav) {
+    return { name: nav.sectionTitle, url: nav.sectionUrl };
+  }
   for (const node of source.getPageTree().children) {
     if (node.type !== "folder") continue;
     const pages = collectPages(node, new Set());
     if (pages.some((candidate) => candidate.url === page.url)) {
-      return { name: String(node.name), url: pages[0].url };
+      return { name: String(node.name), url: normalizeUrl(pages[0].url) };
     }
   }
   if (page.slugs[0] === "zh") {
-    return { name: "中文", url: page.url };
+    return { name: "中文", url: normalizeUrl(page.url) };
   }
   return undefined;
 }

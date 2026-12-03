@@ -1,9 +1,9 @@
 import type { APIRoute } from "astro";
-import { alternatesForPage, lastModifiedForPage, source } from "@/lib/source";
+import { alternatesForPage, canonicalUrl, lastModifiedForPage, source } from "@/lib/source";
 
 export const GET: APIRoute = ({ site }) => {
   const urls = source.getPages().map((page) => {
-    const loc = new URL(page.url, site).href;
+    const loc = canonicalUrl(page.url, site);
     const lastmod = lastModifiedForPage(page);
     const alternates = alternatesForPage(page, site);
     const lines = [`    <loc>${loc}</loc>`];

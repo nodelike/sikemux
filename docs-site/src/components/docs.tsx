@@ -1,27 +1,43 @@
 import { navigate } from "astro:transitions/client";
-import type { Folder, Node, Root } from "fumadocs-core/page-tree";
 import type { AstroProviderProps } from "fumadocs-core/framework/astro";
-import { TOCItem, type TOCItemType } from "fumadocs-core/toc";
-import { TOCScrollArea, useTOCItems } from "fumadocs-ui/components/toc";
-import { DocsLayout } from "fumadocs-ui/layouts/notebook";
-import {
-  DocsBody,
-  DocsDescription,
-  DocsPage,
-  DocsTitle,
-  EditOnGitHub,
-  MarkdownCopyButton,
-} from "fumadocs-ui/layouts/notebook/page";
-import { TOCPopover, TOCProvider } from "fumadocs-ui/layouts/notebook/page/slots/toc";
+import type { TOCItemType } from "fumadocs-core/toc";
+import { useSearchContext } from "fumadocs-ui/contexts/search";
 import { RootProvider } from "fumadocs-ui/provider/astro";
-import { useMemo, type ReactNode } from "react";
-import { AgentMark, agentOf } from "./agent-mark";
-import { Hero } from "./hero";
-import { DiscordIcon, Wordmark } from "./logo";
+import {
+  ArrowLeft,
+  ArrowUp,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  ExternalLink,
+  FileText,
+  Menu,
+  Search as SearchIcon,
+  X,
+} from "lucide-react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import {
+  NAV_SECTIONS,
+  navInfoForUrl,
+  neighborsForUrl,
+  normalizeUrl,
+  sectionPageCount,
+} from "@/lib/catalog";
+import { BrandMark, PageGlyph, agentBrandOf } from "./brand-mark";
+import { LedgerHome } from "./ledger-home";
 import Search from "./search";
 
-export function Docs(props: {
-  tree: Root;
+const TOP_LINKS = [
+  { label: "Features", href: "https://sikemux.com/#features" },
+  { label: "Agents", href: "https://sikemux.com/#agents" },
+  { label: "Docs", href: "/", current: true },
+  { label: "Compare", href: "https://sikemux.com/compare" },
+  { label: "Changelog", href: "https://sikemux.com/changelog" },
+  { label: "Blog", href: "https://sikemux.com/blog" },
+];
+
+export interface DocsProps {
   pathname: string;
   params: AstroProviderProps["params"];
   title: string;
@@ -29,11 +45,14 @@ export function Docs(props: {
   toc: TOCItemType[];
   markdownUrl: string;
   editUrl: string;
+  readingMinutes?: number;
+  updatedLabel?: string;
+  section?: { name: string; url: string };
   kind: "landing" | "page" | "missing";
   children?: ReactNode;
-}) {
-  const tree = useMemo(() => withIntroduction({ ...props.tree, children: props.tree.children.map(withAgentMarks) }), [props.tree]);
-  const agent = agentOf(props.pathname);
+}
+
+export function Docs(props: DocsProps) {
   return (
     <RootProvider
       pathname={props.pathname}
@@ -42,120 +61,443 @@ export function Docs(props: {
       theme={{ enabled: false }}
       search={{ SearchDialog: Search }}
     >
-      <DocsLayout
-        tree={tree}
-        themeSwitch={{ enabled: false }}
-        sidebar={{ collapsible: false, components: { Folder: NavGroup } }}
-        githubUrl="https://github.com/nodelike/sikemux"
-        nav={{ mode: "top", title: <Wordmark /> }}
-        links={[
-          { text: "sikemux.com", url: "https://sikemux.com/", external: true },
-          { text: "Changelog", url: "https://sikemux.com/changelog", external: true },
-          {
-            type: "icon",
-            text: "Discord",
-            label: "Discord",
-            url: "https://discord.gg/UKfmHpF9kX",
-            icon: <DiscordIcon />,
-            external: true,
-          },
-        ]}
-      >
-        {props.kind === "missing" ? (
-          <DocsPage
-            className="missing"
-            breadcrumb={{ enabled: false }}
-            footer={{ enabled: false }}
-            tableOfContent={{ enabled: false }}
-            tableOfContentPopover={{ enabled: false }}
-          >
-            <p className="hero-label">404</p>
-            <DocsTitle>{props.title}</DocsTitle>
-            <DocsDescription>{props.description}</DocsDescription>
-            <div className="hero-actions">
-              <a className="hero-btn hero-btn-primary" href="/">
-                Docs home
-              </a>
-              <a className="hero-btn hero-btn-quiet" href="/getting-started/install">
-                Install
-              </a>
-            </div>
-          </DocsPage>
-        ) : props.kind === "landing" ? (
-          <DocsPage
-            className="landing"
-            breadcrumb={{ enabled: false }}
-            footer={{ enabled: false }}
-            tableOfContent={{ enabled: false }}
-            tableOfContentPopover={{ enabled: false }}
-          >
-            <Hero title={props.title} description={props.description} />
-            <DocsBody>{props.children}</DocsBody>
-          </DocsPage>
-        ) : (
-          <DocsPage
-            toc={props.toc}
-            tableOfContent={{ single: true }}
-            slots={{ toc: { provider: TOCProvider, main: Toc, popover: TOCPopover } }}
-          >
-            <DocsTitle className={agent ? "agent-title" : undefined}>
-              {agent && <AgentMark agent={agent} size={28} />}
-              {props.title}
-            </DocsTitle>
-            <DocsDescription>{props.description}</DocsDescription>
-            <div className="page-actions">
-              <MarkdownCopyButton markdownUrl={props.markdownUrl} />
-              <EditOnGitHub href={props.editUrl} />
-            </div>
-            <DocsBody>{props.children}</DocsBody>
-          </DocsPage>
-        )}
-      </DocsLayout>
+      <LedgerShell {...props} />
     </RootProvider>
   );
 }
 
-function withIntroduction(tree: Root): Root {
-  const [first, ...rest] = tree.children;
-  if (first?.type !== "folder") return tree;
-  const introduction: Node = { type: "page", name: "Introduction", url: "/" };
-  return { ...tree, children: [{ ...first, children: [introduction, ...first.children] }, ...rest] };
-}
+function LedgerShell(props: DocsProps) {
+  const { setOpenSearch } = useSearchContext();
+  const [closed, setClosed] = useState<Record<string, boolean>>({});
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const currentUrl = normalizeUrl(props.pathname);
+  const navInfo = navInfoForUrl(currentUrl);
+  const neighbors = neighborsForUrl(currentUrl);
+  const agentBrand = agentBrandOf(currentUrl);
+  const isHome = props.kind === "landing";
+  const isMissing = props.kind === "missing";
 
-function withAgentMarks(node: Node): Node {
-  if (node.type === "folder") return { ...node, children: node.children.map(withAgentMarks) };
-  if (node.type !== "page") return node;
-  const agent = agentOf(node.url);
-  return agent ? { ...node, icon: <AgentMark agent={agent} /> } : node;
-}
+  useEffect(() => {
+    setMobileNavOpen(false);
+  }, [currentUrl]);
 
-function NavGroup({ item, children }: { item: Folder; children: ReactNode }) {
+  useEffect(() => {
+    if (typeof window !== "undefined" && new URLSearchParams(window.location.search).get("q")) {
+      setOpenSearch(true);
+    }
+  }, [setOpenSearch]);
+
+  useEffect(() => {
+    const onClick = (event: MouseEvent) => {
+      const target = event.target instanceof Element ? event.target.closest<HTMLButtonElement>("[data-code-copy]") : null;
+      if (!target) return;
+      const text = target.closest("figure.code")?.querySelector("pre")?.textContent ?? "";
+      if (!text) return;
+      navigator.clipboard?.writeText(text).catch(() => {});
+      const label = target.querySelector("span");
+      target.classList.add("is-copied");
+      if (label) label.textContent = "Copied";
+      window.setTimeout(() => {
+        target.classList.remove("is-copied");
+        if (label) label.textContent = "Copy";
+      }, 1400);
+    };
+    document.addEventListener("click", onClick);
+    return () => document.removeEventListener("click", onClick);
+  }, []);
+
+  useEffect(() => {
+    if (!mobileNavOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setMobileNavOpen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [mobileNavOpen]);
+
+  const toggleSection = (id: string) => {
+    setClosed((prev) => ({ ...prev, [id]: !prev[id] }));
+  };
+
   return (
-    <section className="nav-group">
-      <p className="nav-group-title">{item.name}</p>
-      <div className="tree">{children}</div>
-    </section>
+    <div className={`d-a a${isHome ? " v-home" : " v-article"}`}>
+      <header className="a-nav">
+        <div className="a-nav-in">
+          <button
+            type="button"
+            className="a-mob-btn"
+            aria-label={mobileNavOpen ? "Close navigation" : "Open navigation"}
+            aria-expanded={mobileNavOpen}
+            onClick={() => setMobileNavOpen((v) => !v)}
+          >
+            {mobileNavOpen ? <X size={18} aria-hidden={true} /> : <Menu size={18} aria-hidden={true} />}
+          </button>
+          <a className="a-logo" href="/" aria-label="Sikemux Docs home">
+            <img src="/brand/lockup-white.svg" alt="Sikemux" width="92" height="19" decoding="async" />
+          </a>
+          <nav className="a-links" aria-label="Site">
+            {TOP_LINKS.map((link) => (
+              <a
+                key={link.label}
+                href={link.href}
+                aria-current={link.current ? "page" : undefined}
+              >
+                {link.label}
+              </a>
+            ))}
+          </nav>
+          <div className="a-right">
+            <button
+              type="button"
+              className="a-search"
+              onClick={() => setOpenSearch(true)}
+              aria-label="Search docs"
+            >
+              <SearchIcon className="ic" size={14} aria-hidden={true} />
+              <span>Search docs</span>
+              <span className="keys">
+                <kbd>⌘</kbd>
+                <kbd>K</kbd>
+              </span>
+            </button>
+            <a className="a-gh" href="https://github.com/nodelike/sikemux" rel="noopener noreferrer">
+              <BrandMark name="github" size={16} />
+              <span>GitHub</span>
+            </a>
+            <a className="btn btn-ink btn-sm" href="https://sikemux.com/#download">
+              Download
+            </a>
+          </div>
+        </div>
+      </header>
+
+      {mobileNavOpen && (
+        <div className="a-drawer-backdrop" onClick={() => setMobileNavOpen(false)}>
+          <nav
+            className="a-drawer"
+            aria-label="Documentation navigation"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="a-drawer-head">
+              <span>Documentation</span>
+              <button type="button" onClick={() => setMobileNavOpen(false)} aria-label="Close navigation">
+                <X size={16} aria-hidden={true} />
+              </button>
+            </div>
+            <SidebarContent currentUrl={currentUrl} closed={closed} onToggle={toggleSection} />
+          </nav>
+        </div>
+      )}
+
+      <div className={`a-frame${isHome || isMissing ? " is-home" : ""}`}>
+        <aside className="a-side" aria-label="Documentation sections">
+          <div className="a-side-in">
+            <SidebarContent currentUrl={currentUrl} closed={closed} onToggle={toggleSection} />
+          </div>
+        </aside>
+
+        <main className="a-main" id="top">
+          {isHome ? (
+            <LedgerHome />
+          ) : isMissing ? (
+            <section className="a-missing">
+              <p className="a-missing-code">404</p>
+              <h1>{props.title}</h1>
+              <p className="lede">{props.description}</p>
+              <div className="a-cta">
+                <a className="btn btn-ink" href="/">
+                  Docs home
+                </a>
+                <a className="btn btn-quiet" href="/getting-started/install">
+                  Install Sikemux
+                </a>
+              </div>
+            </section>
+          ) : (
+            <>
+              <header className="a-head rule-b">
+                <nav className="crumbs" aria-label="Breadcrumb">
+                  <a href="/">Docs</a>
+                  {props.section && (
+                    <>
+                      <i aria-hidden="true">/</i>
+                      <a href={props.section.url}>{props.section.name}</a>
+                    </>
+                  )}
+                  <i aria-hidden="true">/</i>
+                  <span>{navInfo?.title ?? props.title}</span>
+                </nav>
+                <h1 className={agentBrand ? "agent-title" : undefined}>
+                  {agentBrand && <BrandMark name={agentBrand} size={32} />}
+                  {props.title}
+                </h1>
+                <p className="lede">{props.description}</p>
+                <div className="a-meta">
+                  {props.readingMinutes ? <span>{props.readingMinutes} min read</span> : null}
+                  {props.updatedLabel ? <span>Updated {props.updatedLabel}</span> : null}
+                  <span>Sikemux 0.6</span>
+                </div>
+                <ArticleActions markdownUrl={props.markdownUrl} editUrl={props.editUrl} />
+              </header>
+              <article className="prose">
+                {props.children}
+                {(neighbors.prev || neighbors.next) && (
+                  <nav className="pager" aria-label="Adjacent pages">
+                    {neighbors.prev ? (
+                      <a href={neighbors.prev.url}>
+                        <small>Previous</small>
+                        <span>
+                          <ArrowLeft className="ic" size={14} aria-hidden={true} />
+                          {neighbors.prev.title}
+                        </span>
+                      </a>
+                    ) : (
+                      <span className="pager-empty" aria-hidden="true" />
+                    )}
+                    {neighbors.next ? (
+                      <a href={neighbors.next.url} className="pager-n">
+                        <small>Next</small>
+                        <span>
+                          {neighbors.next.title}
+                          <ChevronRight className="ic" size={14} aria-hidden={true} />
+                        </span>
+                      </a>
+                    ) : (
+                      <span className="pager-empty" aria-hidden="true" />
+                    )}
+                  </nav>
+                )}
+              </article>
+            </>
+          )}
+        </main>
+
+        {!isHome && !isMissing && <LedgerToc items={props.toc} markdownUrl={props.markdownUrl} />}
+      </div>
+
+      <footer className="a-foot rule">
+        <div className="a-foot-grid">
+          <div className="a-foot-brand">
+            <img src="/brand/lockup-white.svg" alt="Sikemux" width="102" height="21" decoding="async" />
+            <p>Own your software factory. Agents build and ship. You make the calls.</p>
+          </div>
+          <div>
+            <h4>Docs</h4>
+            <a href="/getting-started/install">Getting started</a>
+            <a href="/agents/supported">Agents</a>
+            <a href="/browser/desk-tabs">Browser</a>
+            <a href="/reference/keyboard-shortcuts">Reference</a>
+          </div>
+          <div>
+            <h4>Product</h4>
+            <a href="https://sikemux.com/#agents">Agents</a>
+            <a href="https://sikemux.com/#themes">Themes</a>
+            <a href="https://sikemux.com/changelog">Changelog</a>
+            <a href="/getting-started/phone">Phone</a>
+          </div>
+          <div>
+            <h4>Help</h4>
+            <a href="https://sikemux.com/blog">Blog</a>
+            <a href="https://discord.gg/UKfmHpF9kX" rel="noopener noreferrer">
+              Discord
+            </a>
+            <a href="https://github.com/nodelike/sikemux" rel="noopener noreferrer">
+              GitHub
+            </a>
+            <a href="/llms.txt">llms.txt</a>
+          </div>
+        </div>
+        <div className="a-foot-bar">
+          <span>Docs for Sikemux 0.6</span>
+          <span>© Nodelike</span>
+        </div>
+        <div className="a-foot-word" aria-hidden="true">
+          <img src="/brand/wordmark-white.svg" alt="" width="1240" height="173" decoding="async" />
+        </div>
+      </footer>
+    </div>
   );
 }
 
-function Toc() {
-  const items = useTOCItems();
-  if (items.length === 0) return <div id="nd-toc-placeholder" className="hidden xl:layout:[--fd-toc-width:268px]" />;
+function SidebarContent({
+  currentUrl,
+  closed,
+  onToggle,
+}: {
+  currentUrl: string;
+  closed: Record<string, boolean>;
+  onToggle: (id: string) => void;
+}) {
   return (
-    <div
-      id="nd-toc"
-      className="sticky top-(--fd-docs-row-3) [grid-area:toc] h-[calc(var(--fd-docs-height)-var(--fd-docs-row-3))] flex flex-col w-(--fd-toc-width) pt-12 pe-4 pb-2 xl:layout:[--fd-toc-width:268px] max-xl:hidden"
-    >
-      <p className="toc-title">On this page</p>
-      <TOCScrollArea>
-        <div className="tree">
-          {items.map((item) => (
-            <TOCItem key={item.url} href={item.url} data-depth={item.depth}>
-              {item.title}
-            </TOCItem>
-          ))}
-        </div>
-      </TOCScrollArea>
+    <>
+      {NAV_SECTIONS.map((section) => {
+        const isClosed = Boolean(closed[section.id]);
+        return (
+          <section key={section.id} className={`a-sec-nav${isClosed ? " is-closed" : ""}`}>
+            <button
+              type="button"
+              className="a-sec-h"
+              aria-expanded={!isClosed}
+              onClick={() => onToggle(section.id)}
+            >
+              <i>{section.number}</i>
+              <span>{section.title}</span>
+              <em>{sectionPageCount(section)}</em>
+              <ChevronDown className="ic" size={13} aria-hidden={true} />
+            </button>
+            {!isClosed &&
+              (section.grid ? (
+                <div className="a-agents">
+                  {section.groups[0].items.map((item) => {
+                    const active = normalizeUrl(item.url) === currentUrl;
+                    return (
+                      <a
+                        key={item.url}
+                        href={item.url}
+                        className={`a-agent${active ? " is-cur" : ""}`}
+                        aria-current={active ? "page" : undefined}
+                      >
+                        <PageGlyph icon={item.icon} size={20} />
+                        <span>{item.title}</span>
+                      </a>
+                    );
+                  })}
+                </div>
+              ) : (
+                section.groups.map((group, idx) => (
+                  <div key={group.label ?? idx} className="nav-sub">
+                    {group.items.map((item) => {
+                      const active = normalizeUrl(item.url) === currentUrl;
+                      return (
+                        <a
+                          key={item.url}
+                          href={item.url}
+                          className={`nav-row${active ? " is-cur" : ""}`}
+                          aria-current={active ? "page" : undefined}
+                        >
+                          <PageGlyph icon={item.icon} size={15} />
+                          <span className="nav-t">{item.title}</span>
+                          {item.marks && (
+                            <span className="nav-marks">
+                              {item.marks.map((mark) => (
+                                <BrandMark key={mark} name={mark} size={12} />
+                              ))}
+                            </span>
+                          )}
+                        </a>
+                      );
+                    })}
+                  </div>
+                ))
+              ))}
+          </section>
+        );
+      })}
+    </>
+  );
+}
+
+function ArticleActions({ markdownUrl, editUrl }: { markdownUrl: string; editUrl: string }) {
+  const [copied, setCopied] = useState(false);
+  const cacheRef = useRef<string | null>(null);
+
+  const onCopyMarkdown = async () => {
+    try {
+      if (!cacheRef.current) {
+        const res = await fetch(markdownUrl);
+        if (res.ok) cacheRef.current = await res.text();
+      }
+      if (cacheRef.current) {
+        await navigator.clipboard.writeText(cacheRef.current);
+        setCopied(true);
+        setTimeout(() => setCopied(false), 1500);
+      }
+    } catch {
+      // Ignore clipboard failures in restricted contexts.
+    }
+  };
+
+  return (
+    <div className="actions">
+      <button type="button" className={copied ? "is-copied" : undefined} onClick={onCopyMarkdown}>
+        {copied ? (
+          <Check className="ic ic-copied" size={14} aria-hidden={true} />
+        ) : (
+          <Copy className="ic" size={14} aria-hidden={true} />
+        )}
+        <span>{copied ? "Copied" : "Copy Markdown"}</span>
+      </button>
+      <a href={markdownUrl}>
+        <FileText className="ic" size={14} aria-hidden={true} />
+        <span>View as Markdown</span>
+      </a>
+      <a href={editUrl} rel="noopener noreferrer">
+        <BrandMark name="github" size={14} />
+        <span>Edit on GitHub</span>
+      </a>
     </div>
+  );
+}
+
+function LedgerToc({ items, markdownUrl }: { items: TOCItemType[]; markdownUrl: string }) {
+  const filtered = items.filter((item) => item.depth >= 2 && item.depth <= 3);
+  const [activeId, setActiveId] = useState<string>(filtered[0]?.url.slice(1) ?? "");
+
+  useEffect(() => {
+    setActiveId(filtered[0]?.url.slice(1) ?? "");
+    if (filtered.length === 0) return;
+
+    const ids = filtered.map((item) => item.url.slice(1));
+    const onScroll = () => {
+      let current = ids[0];
+      for (const id of ids) {
+        const el = document.getElementById(id);
+        if (el && el.getBoundingClientRect().top < 150) {
+          current = id;
+        }
+      }
+      setActiveId(current);
+    };
+    onScroll();
+    window.addEventListener("scroll", onScroll, { passive: true });
+    return () => window.removeEventListener("scroll", onScroll);
+  }, [filtered.map((i) => i.url).join("|")]);
+
+  return (
+    <aside className="a-toc" aria-label="On this page">
+      <div className="a-toc-in">
+        {filtered.length > 0 && (
+          <>
+            <p className="toc-h">On this page</p>
+            <nav className="toc">
+              {filtered.map((item) => {
+                const id = item.url.slice(1);
+                return (
+                  <a
+                    key={item.url}
+                    href={item.url}
+                    className={`toc-${item.depth}${activeId === id ? " is-on" : ""}`}
+                  >
+                    {item.title}
+                  </a>
+                );
+              })}
+            </nav>
+          </>
+        )}
+        <div className="a-toc-foot">
+          <a href="#top">
+            <ArrowUp className="ic" size={13} aria-hidden={true} />
+            Back to top
+          </a>
+          {markdownUrl && (
+            <a href={markdownUrl}>
+              <ExternalLink className="ic" size={13} aria-hidden={true} />
+              Open as Markdown
+            </a>
+          )}
+        </div>
+      </div>
+    </aside>
   );
 }

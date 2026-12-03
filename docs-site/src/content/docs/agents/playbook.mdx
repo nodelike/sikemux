@@ -1,6 +1,6 @@
 ---
 title: Project Home
-description: "A project at a glance, what you decided once that every later agent goes by, and what runs there with nobody asking."
+description: "View active agents, rules, knowledge, architectural decisions, processes, worktree landing rules, and scheduled triggers in one Project Home."
 ---
 
 Each project has a Home: open it from **Home** at the end of the project's tree in the side rail, **Project Home** in the project's menu, or `⌘⌥6`. It shows how the project stands and holds what you decided once that every later agent goes by. Nothing on it has to be set before work starts: agents fill it in as you talk to them, and Sikemux reads the rest from the repository.
@@ -25,7 +25,7 @@ Point at a rule for its actions, which float over the row; a long line of tags u
 
 **Knowledge** lists what agents noticed while working, and the knowledge Sikemux keeps of how things are. It guides agents, and never widens what they may do. **Remove** drops a note. [What Sikemux remembers](/agents/memory/) says how agents are handed both.
 
-A note tied to files in the repository gets a **Stale** pill once those anchored paths change in Git; **Check now** re-checks the note against the repository and **Still stands** clears the pill. Durable project notes can also live as plain Markdown in `.sikemux/space/memory/` with an `index.md` under 200 lines: Sikemux runs a deterministic linter over that tree—checking for a missing or oversized `index.md`, broken relative links and possible secrets—and reports any issues to agents. Your own rules are never touched.
+A note tied to files in the repository gets a **Stale** pill once those anchored paths change in Git; **Check now** re-checks the note against the repository and **Still stands** clears the pill. Durable project notes can also live as plain Markdown in `.sikemux/space/memory/` with an `index.md` under 200 lines: Sikemux runs a deterministic linter over that tree (checking for a missing or oversized `index.md`, broken relative links and possible secrets) and reports any issues to agents. Your own rules are never touched.
 
 ## Decisions
 

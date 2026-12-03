@@ -1,9 +1,13 @@
 ---
 title: Supported agents
-description: "The coding agent CLIs Sikemux runs, and what each one can do here."
+description: "Run Claude Code, Codex, OpenCode, Hermes, Pi, OMP, Grok, Antigravity, Muse, or custom ACP coding agents in Sikemux with unified chats and limits."
 ---
 
+import { AGENTS_FAQS } from "@/lib/catalog";
+
 Sikemux runs the coding agent CLIs you already use. It finds them on your `PATH` and in the folders their own installers use.
+
+<AgentGrid caption="Each agent" />
 
 | Agent | Chat in Sikemux | YOLO | Auto | Effort levels | Several accounts | Plan limits |
 |---|---|---|---|---|---|---|
@@ -69,3 +73,14 @@ An agent that isn't installed shows **Not installed** on the welcome screen and 
 **Update to** the newest release, in the row's **⋯** menu, runs the agent's own updater, such as `claude update`, `opencode upgrade` or `grok update`; Codex has none, so its installer runs again. While it runs, the row shows the last line the updater printed, and a toast says when it is done. A failed update says why and offers **Retry**. **Update all** updates every agent with a newer release out, one at a time. When an update brings models, a chat's model menu says so too, such as **Update Claude to use Fable 5.2**, and choosing it updates Claude on the chat's host; new chats start on the new release.
 
 Each host linked to your account gets its own section, so you can update the agents there from here. When more than one host is behind, **Update every host** updates them all at once.
+
+<FaqList items={AGENTS_FAQS} heading="Frequently asked questions" />
+
+<Cards>
+  <Card icon="git" title="Parallel worktrees and handoffs" href="/agents/worktrees-and-handoffs">
+    Isolate concurrent agents in copy-on-write git worktrees and hand live chats across harnesses.
+  </Card>
+  <Card icon="cube" title="The Agent Kernel" href="/agents/agent-kernel">
+    How sikemux-core owns state, leases, rooms, and verified receipts beneath every harness.
+  </Card>
+</Cards>

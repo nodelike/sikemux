@@ -1,11 +1,11 @@
 ---
 title: The Agent Kernel
-description: "How Sikemux separates a deterministic Rust kernel (sikemux-core + sikemux-wire) from model-owned work: Shared Space, Signed Rooms, Spec and Verifier ledgers, editable skills, and 27 canonical syscalls."
+description: "How sikemux-core separates a deterministic Rust kernel from model-owned work with Shared Space, Signed Rooms, Spec ledgers, and 27 MCP syscalls."
 ---
 
 Sikemux treats coding-agent infrastructure as a thin, deterministic operating-system kernel rather than a stack of LLM orchestration pipelines.
 
-As models improve, scaffolding built on heuristics—background memory summarizers, LLM routers, and hardcoded prompt pipelines—decays into liability. What models still cannot invent inside a context window are **process isolation**, **cryptographic provenance**, **deterministic storage**, and **enforced security boundaries**. Sikemux puts those guarantees in a long-lived Rust daemon (`sikemux-core`) and leaves planning, writing, and judgment to whichever agent harness you run on top.
+As models improve, scaffolding built on heuristics (background memory summarizers, LLM routers, and hardcoded prompt pipelines) decays into liability. What models still cannot invent inside a context window are **process isolation**, **cryptographic provenance**, **deterministic storage**, and **enforced security boundaries**. Sikemux puts those guarantees in a long-lived Rust daemon (`sikemux-core`) and leaves planning, writing, and judgment to whichever agent harness you run on top.
 
 ## Process and wire architecture
 
@@ -59,15 +59,15 @@ Background LLM "dreamers" and automatic LLM goal summarizers are intentionally a
 
 Agents share structured state through the `space` tool across three scopes:
 
-- `personal` — your cross-project state, synced end-to-end encrypted across your hosts.
-- `project` — repository-scoped state shared by every checkout and agent working in that repo.
-- `org` — organization-scoped state (used by multi-host Team sync on the Nightly channel).
+- `personal`: your cross-project state, synced end-to-end encrypted across your hosts.
+- `project`: repository-scoped state shared by every checkout and agent working in that repo.
+- `org`: organization-scoped state (used by multi-host Team sync on the Nightly channel).
 
 Inside `sikemux-core`, `SharedSpace` provides three deterministic mechanisms:
 
 - **Structured entries & blobs (`BlobPool`):** Inline values are capped at **256 KB**. Larger artifacts are stored in a content-addressed SHA-256 blob pool (`blob_put` / `blob_get`) up to **25 MB** per blob.
 - **Fencing leases (`LeaseStore`):** Coordinated writers acquire time-bounded leases (`lease_acquire`, `lease_renew`, `lease_release`) with a default TTL of **60 seconds** (clamped between **5 seconds** and **15 minutes**). Each acquisition increments a monotonic `fencing_token: u64`; writes carrying a stale `leaseToken` are rejected deterministically.
-- **File-backed memory tree + zero-LLM linter:** Projects can keep plain Markdown notes under `.sikemux/space/memory/` with an `index.md` capped at **200 lines** (scanning up to 500 files). Running `space(action: "lint")`—or opening a project with that directory—deterministically checks for:
+- **File-backed memory tree + zero-LLM linter:** Projects can keep plain Markdown notes under `.sikemux/space/memory/` with an `index.md` capped at **200 lines** (scanning up to 500 files). Running `space(action: "lint")`, or opening a project with that directory, deterministically checks for:
   1. a missing or oversized `index.md`,
   2. broken relative links or wikilinks,
   3. leaked secret patterns, and
@@ -97,12 +97,12 @@ When agents claim "tests pass" in prose, nothing binds that claim to the reposit
 
 The kernel enforces isolation and egress boundaries outside the prompt window:
 
-- Isolated git worktrees, copy-on-write warm clones, line-owned commits, and linear landing — covered in [Parallel worktrees and cross-harness handoffs](/agents/worktrees-and-handoffs/).
-- Host-side Vault blind-fill, Lethal-Trifecta egress taint, Write-Promotion Gate, and remote MCP SHA-256 manifest pinning — covered in [Blind-fill Vault, taint guards, and simulator automation](/browser/vault-and-automation/).
+- Isolated git worktrees, copy-on-write warm clones, line-owned commits, and linear landing: covered in [Parallel worktrees and handoffs](/agents/worktrees-and-handoffs/).
+- Host-side Vault blind-fill, Lethal-Trifecta egress taint, Write-Promotion Gate, and remote MCP SHA-256 manifest pinning: covered in [Blind-fill Vault and automation](/browser/vault-and-automation/).
 
 ## 27 canonical syscalls
 
-Every connected agent harness—whether [Claude Code](/each-agent/claude-code/), [Codex](/each-agent/codex/), [Antigravity](/each-agent/antigravity/), [OpenCode](/each-agent/opencode/), or another [supported agent](/agents/supported/)—talks to the kernel over one compact MCP surface (`sikemux-host --tools-mcp`). Internal operations are folded into **11 tool families** plus **16 standalone tools** (**27 canonical syscalls** total, or 26 on platforms without `sim`):
+Every connected agent harness (whether [Claude Code](/each-agent/claude-code/), [Codex](/each-agent/codex/), [Antigravity](/each-agent/antigravity/), [OpenCode](/each-agent/opencode/), or another [supported agent](/agents/supported/)) talks to the kernel over one compact MCP surface (`sikemux-host --tools-mcp`). Internal operations are folded into **11 tool families** plus **16 standalone tools** (**27 canonical syscalls** total, or 26 on platforms without `sim`):
 
 | Group | Tools |
 | --- | --- |
@@ -115,8 +115,8 @@ Keeping the syscall surface narrow preserves context budget across every harness
 
 Orchestration behavior does not live in hardcoded Rust strings. On first launch, Sikemux seeds editable Markdown skills into its data directory (`<data_dir>/skills/`), including:
 
-- `sikemux-chief/SKILL.md` — delegation discipline, checking existing workers before spawning duplicates, framing clear done criteria, and routing human decisions through `ask`.
-- `sikemux-workflows/SKILL.md` — durable task habits, worktree hygiene, and verification checks.
+- `sikemux-chief/SKILL.md`: delegation discipline, checking existing workers before spawning duplicates, framing clear done criteria, and routing human decisions through `ask`.
+- `sikemux-workflows/SKILL.md`: durable task habits, worktree hygiene, and verification checks.
 
 Because these files are seeded once and never overwritten on upgrade, you can edit them directly or manage shared skills with the `skills` tool (`list`, `create`, `install`, `remove`) to reshape how your agents coordinate without modifying the kernel.
 
