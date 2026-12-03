@@ -27,7 +27,7 @@ use super::crypto::{
 };
 use super::store::StoredEntry;
 
-const ONE_TIME_GRANT_TTL_MS: u64 = 120_000;
+const ONE_TIME_GRANT_TTL_MS: u64 = 600_000;
 const APPROVAL_WAIT: Duration = Duration::from_secs(50);
 
 #[derive(Clone, Debug)]
@@ -284,7 +284,7 @@ pub(crate) async fn submit_request(
             keys,
             summary.id
         );
-        let _ = crate::server::messages::from_sikemux(core, open.view.agent_id, note).await;
+        let _ = crate::server::messages::for_person_waiting(core, open.view.agent_id, note).await;
     }
     Ok(summary)
 }
@@ -317,7 +317,7 @@ pub(crate) async fn cancel_request(
             "The person declined the Vault request for '{}'{why}. Nothing was saved.",
             open.view.title
         );
-        let _ = crate::server::messages::from_sikemux(core, open.view.agent_id, note).await;
+        let _ = crate::server::messages::for_person_waiting(core, open.view.agent_id, note).await;
     }
     Ok(())
 }
@@ -409,7 +409,7 @@ pub(crate) async fn answer_approval(
                 open.view.entry_title, open.view.domain
             )
         };
-        let _ = crate::server::messages::from_sikemux(core, open.view.agent_id, note).await;
+        let _ = crate::server::messages::for_person_waiting(core, open.view.agent_id, note).await;
     }
     Ok(())
 }
@@ -951,8 +951,8 @@ async fn gate_fill(
         return Ok(BTreeMap::new());
     };
 
-    // Consume an existing one-time grant if the person approved earlier after a timeout.
-    {
+    let (tx, mut rx) = oneshot::channel();
+    let id = {
         let mut flows = core.agent_vault().flows.locked();
         let now = epoch_ms();
         flows.one_time_grants.retain(|grant| grant.expires_at > now);
@@ -962,42 +962,68 @@ async fn gate_fill(
             let grant = flows.one_time_grants.remove(pos);
             return Ok(grant.ephemeral_values);
         }
-    }
-
-    let id = format!("vap_{}", uuid::Uuid::new_v4().simple());
-    let (tx, rx) = oneshot::channel();
-    let pending = VaultPendingApproval {
-        id: id.clone(),
-        agent_id: agent_id.to_owned(),
-        agent_name: actor.to_owned(),
-        entry_id: entry.id.clone(),
-        entry_title: entry.title.clone(),
-        category: entry.category,
-        field_keys,
-        domain: norm_domain.to_owned(),
-        masked_summary: entry.subtitle.clone(),
-        requires_biometric,
-        reason: reason.clone(),
-        created_at: epoch_ms(),
-        shown_in: Vec::new(),
+        if let Some((existing_id, open)) = flows.approvals.iter_mut().find(|(_, open)| {
+            open.view.agent_id == agent_id
+                && open.view.entry_id == entry.id
+                && open.view.domain == norm_domain
+                && open.view.field_keys == field_keys
+                && open.waiter.as_ref().is_none_or(|tx| tx.is_closed())
+        }) {
+            open.waiter = Some(tx);
+            existing_id.clone()
+        } else {
+            let id = format!("vap_{}", uuid::Uuid::new_v4().simple());
+            let pending = VaultPendingApproval {
+                id: id.clone(),
+                agent_id: agent_id.to_owned(),
+                agent_name: actor.to_owned(),
+                entry_id: entry.id.clone(),
+                entry_title: entry.title.clone(),
+                category: entry.category,
+                field_keys,
+                domain: norm_domain.to_owned(),
+                masked_summary: entry.subtitle.clone(),
+                requires_biometric,
+                reason: reason.clone(),
+                created_at: now,
+                shown_in: Vec::new(),
+            };
+            flows.approvals.insert(
+                id.clone(),
+                OpenApproval {
+                    view: pending,
+                    waiter: Some(tx),
+                },
+            );
+            id
+        }
     };
-    {
-        let mut flows = core.agent_vault().flows.locked();
-        flows.approvals.insert(
-            id.clone(),
-            OpenApproval {
-                view: pending,
-                waiter: Some(tx),
-            },
-        );
-    }
     core.note_activity(agent_id, Activity::NeedsYou);
     core.changed(What::Read(Topic::Vault));
     notify_wait_changed(core);
 
-    match tokio::time::timeout(APPROVAL_WAIT, rx).await {
-        Ok(Ok(resolution)) if resolution.approved => Ok(resolution.ephemeral_values),
-        Ok(Ok(_)) => Err(CoreError::from(format!(
+    let resolved = match tokio::time::timeout(APPROVAL_WAIT, &mut rx).await {
+        Ok(res) => Some(res),
+        Err(_) => {
+            let still_open = {
+                let mut flows = core.agent_vault().flows.locked();
+                if let Some(open) = flows.approvals.get_mut(&id) {
+                    open.waiter = None;
+                    true
+                } else {
+                    false
+                }
+            };
+            if still_open {
+                None
+            } else {
+                Some(rx.await)
+            }
+        }
+    };
+    match resolved {
+        Some(Ok(resolution)) if resolution.approved => Ok(resolution.ephemeral_values),
+        Some(Ok(_)) => Err(CoreError::from(format!(
             "The person declined filling '{}' on {}.",
             entry.title,
             if norm_domain.is_empty() {
@@ -1006,21 +1032,15 @@ async fn gate_fill(
                 norm_domain
             }
         ))),
-        Ok(Err(_)) => Err(CoreError::from("vault approval was cancelled")),
-        Err(_) => {
-            let mut flows = core.agent_vault().flows.locked();
-            if let Some(open) = flows.approvals.get_mut(&id) {
-                open.waiter = None;
+        Some(Err(_)) => Err(CoreError::from("vault approval was cancelled")),
+        None => Err(CoreError::from(format!(
+            "Waits for the person to approve filling '{}' on {} (approvalId: {id}). Stop here and wait for their decision.",
+            entry.title,
+            if norm_domain.is_empty() {
+                "this page"
+            } else {
+                norm_domain
             }
-            Err(CoreError::from(format!(
-                "Waits for the person to approve filling '{}' on {} (approvalId: {id}). Stop here and wait for their decision.",
-                entry.title,
-                if norm_domain.is_empty() {
-                    "this page"
-                } else {
-                    norm_domain
-                }
-            )))
-        }
+        ))),
     }
 }

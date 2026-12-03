@@ -223,7 +223,7 @@ pub(crate) async fn tool_request(
     core.changed(What::Read(Topic::Vault));
     super::flow::notify_wait_changed(core);
 
-    let Some(rx) = rx else {
+    let Some(mut rx) = rx else {
         return Ok(json!({
             "status": "pending",
             "requestId": id,
@@ -231,8 +231,27 @@ pub(crate) async fn tool_request(
         }));
     };
 
-    match tokio::time::timeout(Duration::from_millis(wait_ms), rx).await {
-        Ok(Ok(RequestResolution::Submitted {
+    let resolved = match tokio::time::timeout(Duration::from_millis(wait_ms), &mut rx).await {
+        Ok(res) => Some(res),
+        Err(_) => {
+            let still_open = {
+                let mut flows = core.agent_vault().flows.locked();
+                if let Some(open) = flows.requests.get_mut(&id) {
+                    open.waiter = None;
+                    true
+                } else {
+                    false
+                }
+            };
+            if still_open {
+                None
+            } else {
+                Some(rx.await)
+            }
+        }
+    };
+    match resolved {
+        Some(Ok(RequestResolution::Submitted {
             entry_id,
             title,
             category,
@@ -248,27 +267,21 @@ pub(crate) async fn tool_request(
             "fields": fields,
             "note": "Saved directly to Vault by the host. Use vault:<id>.<field> with vault_fill or browser_type; entered values are never exposed."
         })),
-        Ok(Ok(RequestResolution::Cancelled { reason })) => Ok(json!({
+        Some(Ok(RequestResolution::Cancelled { reason })) => Ok(json!({
             "status": "declined",
             "requestId": id,
             "reason": reason,
             "note": "The person declined to save this item to Vault."
         })),
-        Ok(Err(_)) => Ok(json!({
+        Some(Err(_)) => Ok(json!({
             "status": "declined",
             "requestId": id,
         })),
-        Err(_) => {
-            let mut flows = core.agent_vault().flows.locked();
-            if let Some(open) = flows.requests.get_mut(&id) {
-                open.waiter = None;
-            }
-            Ok(json!({
-                "status": "pending",
-                "requestId": id,
-                "note": "Native Vault card is still open for the person. Stop here and end your turn: Sikemux keeps you open and will message you with the vault:<id> reference once saved."
-            }))
-        }
+        None => Ok(json!({
+            "status": "pending",
+            "requestId": id,
+            "note": "Native Vault card is still open for the person. Stop here and end your turn: Sikemux keeps you open and will message you with the vault:<id> reference once saved."
+        })),
     }
 }
 

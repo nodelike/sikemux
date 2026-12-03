@@ -153,11 +153,11 @@ fn signalled(kind: InboxKind) -> bool {
 }
 
 /// Stops an agent until the person acts, so it goes before the older items that need them.
-fn pressing(kind: InboxKind) -> bool {
+fn pressing(item: &InboxItem) -> bool {
     matches!(
-        kind,
+        item.kind,
         InboxKind::Permission | InboxKind::Question | InboxKind::Input | InboxKind::SignIn
-    )
+    ) || (item.kind == InboxKind::Vault && item.agent_id.is_some())
 }
 
 fn agent_shown(agent_id: String, cli: String, title: String, status: AgentStatus) -> AgentShown {
@@ -1076,7 +1076,7 @@ fn rank(item: &InboxItem) -> (InboxTier, bool, i128, &str) {
     } else {
         -at
     };
-    (item.tier, !pressing(item.kind), at, &item.id)
+    (item.tier, !pressing(item), at, &item.id)
 }
 
 /// Fills in who an item is about.
