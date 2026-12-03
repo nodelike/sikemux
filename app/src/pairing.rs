@@ -913,6 +913,7 @@ mod add_account_tests {
             active: true,
             preview: false,
             hidden: false,
+            logo: None,
         }
     }
 
