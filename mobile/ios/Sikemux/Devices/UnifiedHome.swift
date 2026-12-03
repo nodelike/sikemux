@@ -395,11 +395,12 @@ struct UnifiedHome: View {
                         }
                     }
                 }
-                .modifier(TreeLines(depth: placed.depth, lines: placed.lines, open: placed.open))
-                .opacity(item.host.stale ? 0.55 : 1)
                 .environment(\.faces, facesByCore[item.host.core] ?? nil)
                 .environment(\.crew, crewByCore[item.host.core] ?? nil)
-            })
+            }
+        )
+        .modifier(TreeLines(depth: placed.depth, lines: placed.lines, open: placed.open))
+        .opacity(item.host.stale ? 0.55 : 1)
     }
 
     private func buildHosts() -> [HostData] {

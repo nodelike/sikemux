@@ -329,8 +329,9 @@ struct DeviceAgents: View {
                         }
                     }
                 }
-                .modifier(TreeLines(depth: placed.depth, lines: placed.lines, open: placed.open))
-            })
+            }
+        )
+        .modifier(TreeLines(depth: placed.depth, lines: placed.lines, open: placed.open))
     }
 }
 

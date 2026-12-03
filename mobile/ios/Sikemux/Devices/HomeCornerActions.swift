@@ -14,21 +14,21 @@ struct HomeCornerOverlay: View {
 
     var body: some View {
         ZStack(alignment: .bottomTrailing) {
-            VStack {
-                Spacer()
+            VStack(spacing: 0) {
+                Spacer(minLength: 0)
                 LinearGradient(
                     stops: [
                         .init(color: palette.ground.opacity(0), location: 0),
-                        .init(color: palette.ground.opacity(0.72), location: 0.55),
-                        .init(color: palette.ground, location: 0.88),
+                        .init(color: palette.ground.opacity(0.72), location: 0.52),
+                        .init(color: palette.ground, location: 0.84),
                         .init(color: palette.ground, location: 1),
                     ],
                     startPoint: .top,
                     endPoint: .bottom
                 )
-                .frame(height: 112)
-                .ignoresSafeArea(edges: .bottom)
+                .frame(height: 124)
             }
+            .ignoresSafeArea(edges: .bottom)
             .allowsHitTesting(false)
 
             HStack(spacing: 10) {

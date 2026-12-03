@@ -41,7 +41,7 @@ struct Rows<Content: View>: View {
     @ViewBuilder var content: Content
 
     var body: some View {
-        VStack(spacing: 2) { content }
+        VStack(spacing: 0) { content }
     }
 }
 
@@ -196,8 +196,8 @@ struct Row<Mark: View, End: View, After: View>: View {
             }
         }
         .padding(.horizontal, 8)
-        .padding(.vertical, 6)
-        .frame(minHeight: oneLine ? 40 : 48)
+        .padding(.vertical, 5)
+        .frame(minHeight: oneLine ? 36 : 48)
         .contentShape(Rectangle())
     }
 }

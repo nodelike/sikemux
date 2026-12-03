@@ -64,23 +64,45 @@ private fun DecisionLineLayout(
 ) {
     val palette = SikemuxTheme.palette
     val typography = SikemuxTheme.typography
+    var expanded by remember(head, quote, why) { mutableStateOf(false) }
+    val nonEmptyQuote = quote?.takeIf { it.isNotEmpty() }
+    val nonEmptyWhy = why?.takeIf { it.isNotEmpty() }
+    val summary = nonEmptyQuote?.let(ChiefNoticeWords::quoted) ?: nonEmptyWhy
+
     Column(
         verticalArrangement = Arrangement.spacedBy(4.dp),
-        modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .then(if (summary != null) Modifier.clickable { expanded = !expanded } else Modifier)
+                .padding(vertical = 6.dp),
     ) {
         Row(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.fillMaxWidth(),
         ) {
             BrandMark(vector = icon, size = 12.dp, tint = palette.tertiary)
-            Text(text = head, style = typography.ui(13f), color = palette.tertiary)
-            Spacer(modifier = Modifier.weight(1f))
+            Text(text = head, style = typography.ui(13f), color = palette.tertiary, maxLines = 1)
+            if (expanded) {
+                Spacer(modifier = Modifier.weight(1f))
+            } else if (summary != null) {
+                Text(
+                    text = "· $summary",
+                    style = typography.ui(13f),
+                    color = if (nonEmptyQuote != null) palette.ink else palette.tertiary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+            }
             if (action != null) {
+                if (!expanded) Text(text = "·", style = typography.ui(13f), color = palette.tertiary)
                 Text(
                     text = action,
                     style = typography.ui(13f, FontWeight.Medium),
                     color = palette.ink,
+                    maxLines = 1,
                     modifier =
                         Modifier
                             .alpha(if (sending) 0.5f else 1f)
@@ -88,11 +110,11 @@ private fun DecisionLineLayout(
                 )
             }
         }
-        if (!quote.isNullOrEmpty()) {
-            Text(text = ChiefNoticeWords.quoted(quote), style = typography.ui(14f), color = palette.ink)
+        if (expanded && nonEmptyQuote != null) {
+            Text(text = ChiefNoticeWords.quoted(nonEmptyQuote), style = typography.ui(13.5f), color = palette.ink)
         }
-        if (!why.isNullOrEmpty()) {
-            Text(text = why, style = typography.ui(12.5f), color = palette.tertiary)
+        if (expanded && nonEmptyWhy != null) {
+            Text(text = nonEmptyWhy, style = typography.ui(12.5f), color = palette.tertiary)
         }
         if (!refused.isNullOrEmpty()) {
             Text(text = refused, style = typography.ui(12.5f), color = palette.danger)

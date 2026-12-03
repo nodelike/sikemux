@@ -27,8 +27,11 @@ The root `AGENTS.md` applies here too.
   root `pnpm check` and `Mobile CI`.
 - Phone builds need rustup's Rust first on `PATH` as well; Homebrew's has no phone
   targets.
-- Teammates do not boot simulators. The lead runs the app on one simulator after merging
-  their work, always through `sim attach`, never `simctl boot` or Xcode.
+- Any iOS UI change (including daily phone ports) must build and visually inspect rendered
+  iOS Simulator screenshots before landing — never verify Android-only or compile-only.
+  Always drive simulators through `sim attach`, never `simctl boot`, `Simulator.app`, or Xcode;
+  when multiple teammates work in parallel, one owns the simulator session (or the lead runs
+  the check after merging) so simulators are never booted concurrently.
 - The bindings UniFFI generates are build output; do not commit or hand-edit them.
 - A new phone screen is mocked up in `mobile/design/screens.src.html` before it is built; run
   `node mobile/design/build.mjs --serve` to view it. Once a screen is built, its showcase
