@@ -1,0 +1,263 @@
+package com.nodelike.sikemux.home
+
+import com.nodelike.sikemux.core.AgentGroup
+import com.nodelike.sikemux.core.AgentShown
+import com.nodelike.sikemux.core.DeviceView
+import com.nodelike.sikemux.core.ProjectInfo
+import com.nodelike.sikemux.core.ProjectStanding
+import com.nodelike.sikemux.core.SharedOrg
+import com.nodelike.sikemux.core.TurnPhase
+import com.nodelike.sikemux.design.PhoneIcons
+import java.util.Locale
+
+private const val MAX_CREW_MARKS = 3
+
+fun buildSidebarProjects(
+    hostEntries: List<UnifiedHostEntry>,
+    activeEntry: UnifiedHostEntry?,
+    artifactRefs: List<SidebarArtifactRef>,
+): List<SidebarProject> {
+    if (activeEntry != null) {
+        return singleHostSidebarProjects(activeEntry, artifactRefs)
+    }
+    return unifiedSidebarProjects(hostEntries, artifactRefs)
+}
+
+private fun singleHostSidebarProjects(
+    entry: UnifiedHostEntry,
+    artifactRefs: List<SidebarArtifactRef>,
+): List<SidebarProject> {
+    val view = entry.view ?: return emptyList()
+    val hostArtifacts = artifactRefs.filter { it.core == entry.core }
+    val calls = openCallsOf(view)
+    return view.workspace.projects.map { project ->
+        val openAgents = view.inbox.agents.filter { isOpenWorkerAgent(it) && it.project == project.id }
+        val count = maxOf(openAgents.size, project.agents?.toInt()?.coerceAtLeast(0) ?: 0)
+        val asksCount =
+            project.calls?.toInt()
+                ?: calls.count { it.project == project.path || it.project == project.id }
+        val artifactsCount =
+            hostArtifacts.count { item ->
+                val proj = item.project
+                proj != null && (proj == project.path || proj == project.id)
+            }
+        SidebarProject(
+            key = project.id,
+            name = project.name,
+            shared = project.shared,
+            agentCount = count,
+            asksCount = asksCount,
+            artifactsCount = artifactsCount,
+            crew = distinctCrewMarks(openAgents),
+            standing = resolveProjectStanding(project.standing, asksCount, openAgents),
+            pathsByCore = mapOf(entry.core to setOf(project.path)),
+            projectIdsByCore = mapOf(entry.core to setOf(project.id)),
+            primaryProject = project,
+        )
+    }
+}
+
+private data class FoldedSidebarGroup(
+    val key: String,
+    var name: String,
+    var shared: SharedOrg?,
+    var primaryRank: Int,
+    var primaryChiefCount: Long,
+    var hasPrimaryOwner: Boolean,
+    var primaryProject: ProjectInfo,
+    val firstHostIndex: Int,
+    val firstProjectIndex: Int,
+    val pathsByCore: MutableMap<String, MutableSet<String>>,
+    val projectIdsByCore: MutableMap<String, MutableSet<String>>,
+    val openAgentIds: MutableSet<String>,
+    val openAgents: MutableList<AgentShown>,
+    var fallbackAgentCount: Int,
+    var hasNeedsYou: Boolean,
+    var hasWorking: Boolean,
+)
+
+private fun unifiedSidebarProjects(
+    hosts: List<UnifiedHostEntry>,
+    artifactRefs: List<SidebarArtifactRef>,
+): List<SidebarProject> {
+    val groups = mutableListOf<FoldedSidebarGroup>()
+    val byIdentity = HashMap<String, FoldedSidebarGroup>()
+
+    hosts.forEachIndexed { hostIndex, host ->
+        val view = host.view ?: return@forEachIndexed
+        val openByProject = openAgentsByProject(view)
+        view.workspace.projects.forEachIndexed { projectIndex, project ->
+            val projectAgents = openByProject[project.id].orEmpty()
+            mergeUnifiedProject(
+                groups = groups,
+                byIdentity = byIdentity,
+                hostCore = host.core,
+                hostIndex = hostIndex,
+                projectIndex = projectIndex,
+                project = project,
+                projectAgents = projectAgents,
+            )
+        }
+    }
+
+    groups.sortWith(compareBy<FoldedSidebarGroup>({ it.primaryRank }, { it.firstHostIndex }, { it.firstProjectIndex }))
+    return groups.map { group -> buildUnifiedSidebarProject(group, hosts, artifactRefs) }
+}
+
+private fun mergeUnifiedProject(
+    groups: MutableList<FoldedSidebarGroup>,
+    byIdentity: HashMap<String, FoldedSidebarGroup>,
+    hostCore: String,
+    hostIndex: Int,
+    projectIndex: Int,
+    project: ProjectInfo,
+    projectAgents: List<AgentShown>,
+) {
+    val identity = project.identity?.takeIf { it.isNotEmpty() }
+    val existing = identity?.let(byIdentity::get)
+    val projectRank = projectStandingRank(project)
+    val isOwner = project.chief != null && project.chiefHome == null
+    val chiefCount = project.chiefCount ?: 0L
+    val needsYou = project.standing == ProjectStanding.NEEDS_YOU
+    val working = project.standing == ProjectStanding.AT_WORK
+
+    if (existing != null) {
+        if (projectRank < existing.primaryRank) existing.primaryRank = projectRank
+        if (isOwner && (!existing.hasPrimaryOwner || chiefCount > existing.primaryChiefCount)) {
+            existing.name = project.name
+            existing.shared = project.shared ?: existing.shared
+            existing.primaryProject = project
+            existing.primaryChiefCount = chiefCount
+            existing.hasPrimaryOwner = true
+        } else if (existing.shared == null && project.shared != null) {
+            existing.shared = project.shared
+        }
+        existing.pathsByCore.getOrPut(hostCore) { LinkedHashSet() }.add(project.path)
+        existing.projectIdsByCore.getOrPut(hostCore) { LinkedHashSet() }.add(project.id)
+        existing.openAgentIds.addAll(projectAgents.map { it.agentId })
+        existing.openAgents.addAll(projectAgents)
+        existing.fallbackAgentCount = maxOf(existing.fallbackAgentCount, project.agents?.toInt() ?: 0)
+        existing.hasNeedsYou = existing.hasNeedsYou || needsYou
+        existing.hasWorking = existing.hasWorking || working
+    } else {
+        val key = if (identity != null) "id:$identity" else "$hostCore:${project.id}"
+        val group =
+            FoldedSidebarGroup(
+                key = key,
+                name = project.name,
+                shared = project.shared,
+                primaryRank = projectRank,
+                primaryChiefCount = chiefCount,
+                hasPrimaryOwner = isOwner,
+                primaryProject = project,
+                firstHostIndex = hostIndex,
+                firstProjectIndex = projectIndex,
+                pathsByCore = mutableMapOf(hostCore to linkedSetOf(project.path)),
+                projectIdsByCore = mutableMapOf(hostCore to linkedSetOf(project.id)),
+                openAgentIds = projectAgents.mapTo(LinkedHashSet()) { it.agentId },
+                openAgents = projectAgents.toMutableList(),
+                fallbackAgentCount = project.agents?.toInt() ?: 0,
+                hasNeedsYou = needsYou,
+                hasWorking = working,
+            )
+        groups.add(group)
+        if (identity != null) byIdentity[identity] = group
+    }
+}
+
+private fun buildUnifiedSidebarProject(
+    group: FoldedSidebarGroup,
+    hosts: List<UnifiedHostEntry>,
+    artifactRefs: List<SidebarArtifactRef>,
+): SidebarProject {
+    val asksCount =
+        hosts.sumOf { host ->
+            val paths = group.pathsByCore[host.core].orEmpty()
+            val ids = group.projectIdsByCore[host.core].orEmpty()
+            if (paths.isEmpty() && ids.isEmpty()) {
+                0
+            } else {
+                openCallsOf(host.view).count { it.project in paths || it.project in ids }
+            }
+        }
+    val artifactKeys = HashSet<String>()
+    for (ref in artifactRefs) {
+        val proj = ref.project ?: continue
+        val paths = group.pathsByCore[ref.core].orEmpty()
+        val ids = group.projectIdsByCore[ref.core].orEmpty()
+        if (proj in paths || proj in ids) {
+            artifactKeys.add("${ref.core}:${ref.id}")
+        }
+    }
+    val combinedStanding =
+        when {
+            group.hasNeedsYou -> ProjectStanding.NEEDS_YOU
+            group.hasWorking -> ProjectStanding.AT_WORK
+            else -> null
+        }
+    return SidebarProject(
+        key = group.key,
+        name = group.name,
+        shared = group.shared,
+        agentCount = maxOf(group.openAgentIds.size, group.fallbackAgentCount).coerceAtLeast(0),
+        asksCount = asksCount,
+        artifactsCount = artifactKeys.size,
+        crew = distinctCrewMarks(group.openAgents),
+        standing = resolveProjectStanding(combinedStanding, asksCount, group.openAgents),
+        pathsByCore = group.pathsByCore.mapValues { (_, paths) -> paths.toSet() },
+        projectIdsByCore = group.projectIdsByCore.mapValues { (_, ids) -> ids.toSet() },
+        primaryProject = group.primaryProject,
+    )
+}
+
+private fun openAgentsByProject(view: DeviceView): Map<String, MutableList<AgentShown>> {
+    val map = HashMap<String, MutableList<AgentShown>>()
+    for (agent in view.inbox.agents) {
+        val projectId = agent.project
+        if (isOpenWorkerAgent(agent) && projectId != null) {
+            map.getOrPut(projectId) { mutableListOf() }.add(agent)
+        }
+    }
+    return map
+}
+
+private fun distinctCrewMarks(agents: List<AgentShown>): List<String> {
+    val seen = HashSet<String>()
+    return agents
+        .asSequence()
+        .filter { agent ->
+            val key = agent.cli.trim().lowercase(Locale.US)
+            key.isNotEmpty() && PhoneIcons.agentMark(key) != null && seen.add(key)
+        }
+        .map { it.cli }
+        .take(MAX_CREW_MARKS)
+        .toList()
+}
+
+private fun resolveProjectStanding(
+    projectStanding: ProjectStanding?,
+    asksCount: Int,
+    agents: List<AgentShown>,
+): ProjectSidebarStanding {
+    val hasBlocked =
+        asksCount > 0 || projectStanding == ProjectStanding.NEEDS_YOU ||
+            agents.any { it.group == AgentGroup.BLOCKED || it.turn?.state == TurnPhase.NEEDS_YOU }
+    if (hasBlocked) return ProjectSidebarStanding.NeedsYou(maxOf(asksCount, 1))
+
+    val isWorking =
+        projectStanding == ProjectStanding.AT_WORK ||
+            agents.any {
+                it.group == AgentGroup.WORKING ||
+                    it.turn?.state == TurnPhase.WORKING ||
+                    it.turn?.state == TurnPhase.WAITING
+            }
+    if (isWorking) return ProjectSidebarStanding.Working
+
+    val hasDone =
+        agents.any {
+            it.group == AgentGroup.DONE ||
+                (it.turn?.state == TurnPhase.DONE && it.turn.seen != true) ||
+                it.unread
+        }
+    return if (hasDone) ProjectSidebarStanding.Done else ProjectSidebarStanding.Quiet
+}

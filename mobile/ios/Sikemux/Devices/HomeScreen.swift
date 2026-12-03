@@ -76,19 +76,29 @@ struct HomeScreen: View {
             let selectedProject = selectedProjectKey.flatMap { key in
                 sidebarProjects.first { $0.key == key }
             }
-            let agentsCount = HomeSidebarBuilder.activeAgentsCount(
-                devices: devices, activeCore: activePairedCore, selectedProject: selectedProject)
+            let allAgentsCount = HomeSidebarBuilder.activeAgentsCount(
+                devices: devices, activeCore: activePairedCore, selectedProject: nil)
+            let allAsksCount = HomeSidebarBuilder.pendingAsksCount(
+                devices: devices, activeCore: activePairedCore, selectedProject: nil)
             let pendingAsks = HomeSidebarBuilder.pendingAsksCount(
                 devices: devices, activeCore: activePairedCore, selectedProject: selectedProject)
-            let artifactsCount = HomeSidebarBuilder.artifactsCount(devices: devices, activeCore: activePairedCore)
-            let hostsSummary = HomeSidebarBuilder.hostsSummary(devices: devices, unpairedCount: unpaired.count)
+            let allArtifactsCount = HomeSidebarBuilder.artifactsCount(devices: devices, activeCore: activePairedCore)
+            let sidebarHosts = HomeSidebarBuilder.hosts(
+                devices: devices, accountHosts: accountHosts.hosts, unpaired: unpaired, selectedCore: activeCore)
+            let searchAgents = HomeSidebarBuilder.searchAgents(devices: devices, activeCore: activePairedCore)
+            let searchRecents = HomeSidebarBuilder.searchRecents(
+                devices: devices, accountHosts: accountHosts.hosts, activeCore: activePairedCore)
             let sidebarData = HomeSidebarData(
-                agentsCount: agentsCount,
-                asksCount: pendingAsks,
-                artifactsCount: artifactsCount,
+                allAgentsCount: allAgentsCount,
+                allAsksCount: allAsksCount,
+                allArtifactsCount: allArtifactsCount,
+                totalAsksCount: allAsksCount,
                 projects: sidebarProjects,
                 selectedProjectKey: selectedProjectKey,
-                hostsSummary: hostsSummary
+                hosts: sidebarHosts,
+                singleHost: singleHost,
+                searchAgents: searchAgents,
+                searchRecents: searchRecents
             )
             let isSearching = searchingCore != nil && searchingCore == activeCore
             let onNewChat = resolveNewChat(
@@ -113,6 +123,8 @@ struct HomeScreen: View {
                         unifiedProjectKey = key
                     }
                 },
+                onSelectHost: selectCore,
+                onNewChat: onNewChat,
                 onOpenHosts: {
                     manageHost = nil
                     hostsShown = true

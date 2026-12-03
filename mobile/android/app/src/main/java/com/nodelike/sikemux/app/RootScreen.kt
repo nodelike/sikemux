@@ -34,6 +34,7 @@ import com.nodelike.sikemux.home.AccountHostsState
 import com.nodelike.sikemux.home.HomeCallbacks
 import com.nodelike.sikemux.home.HomeScreen
 import com.nodelike.sikemux.home.HomeTab
+import com.nodelike.sikemux.home.SidebarArtifactRef
 import com.nodelike.sikemux.lock.LockCover
 import com.nodelike.sikemux.notify.NotifySettingsSheet
 import com.nodelike.sikemux.settings.AccountSheet
@@ -310,14 +311,14 @@ private fun HomeRoute(
             )
         }
     val artifactLists by container.artifactStore.lists.collectAsState()
-    val artifactsCount =
+    val artifactRefs =
         remember(artifactLists) {
             artifactLists.values
                 .asSequence()
                 .flatMap { it.items.asSequence() }
-                .map { it.key }
-                .distinct()
-                .count()
+                .distinctBy { it.key }
+                .map { SidebarArtifactRef(core = it.core, id = it.id, project = it.project) }
+                .toList()
         }
     HomeScreen(
         hub = container.hub,
@@ -329,7 +330,7 @@ private fun HomeRoute(
         dismissedUpdateVersionCode = dismissedUpdateVersionCode,
         initialTab = activeTab,
         onTabChange = container.router::selectTab,
-        artifactsCount = artifactsCount,
+        artifactRefs = artifactRefs,
         backEnabled = backEnabled,
         asksTabContent = { _, singleCore, project ->
             CallsTab(

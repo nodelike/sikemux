@@ -39,17 +39,24 @@ import com.nodelike.sikemux.updates.UpdateState
 internal data class ResolvedSidebarState(
     val data: HomeSidebarData,
     val selectedProject: SidebarProject?,
+    val pendingAsksCount: Int,
 )
 
 @Composable
 internal fun rememberHomeSidebarData(
     hostEntries: List<UnifiedHostEntry>,
     activeEntry: UnifiedHostEntry?,
-    unpairedCount: Int,
+    unpaired: List<AccountHostInfo>,
+    joinStates: Map<String, HostJoinState>,
+    selectedCore: String?,
+    singleHost: Boolean,
     unifiedProjectKey: String?,
-    artifactsCount: Int,
+    artifactRefs: List<SidebarArtifactRef>,
 ): ResolvedSidebarState {
-    val projects = remember(hostEntries, activeEntry) { buildSidebarProjects(hostEntries, activeEntry) }
+    val projects =
+        remember(hostEntries, activeEntry, artifactRefs) {
+            buildSidebarProjects(hostEntries, activeEntry, artifactRefs)
+        }
     val selectedProjectKey =
         if (activeEntry != null) {
             activeEntry.device.project?.takeIf { id -> projects.any { it.key == id } }
@@ -60,27 +67,64 @@ internal fun rememberHomeSidebarData(
         remember(projects, selectedProjectKey) {
             selectedProjectKey?.let { key -> projects.firstOrNull { it.key == key } }
         }
-    val agentsCount =
-        remember(hostEntries, activeEntry, selectedProject) {
-            countActiveAgents(hostEntries, activeEntry, selectedProject)
+    val allAgentsCount =
+        remember(hostEntries, activeEntry) {
+            countActiveAgents(hostEntries, activeEntry, null)
         }
-    val asksCount =
+    val allAsksCount =
+        remember(hostEntries, activeEntry) {
+            countPendingAsks(hostEntries, activeEntry, null)
+        }
+    val pendingAsksCount =
         remember(hostEntries, activeEntry, selectedProject) {
             countPendingAsks(hostEntries, activeEntry, selectedProject)
         }
-    val hostsSummary = remember(hostEntries, unpairedCount) { buildHostsOnlineSummary(hostEntries, unpairedCount) }
+    val allArtifactsCount =
+        remember(hostEntries, activeEntry, artifactRefs) {
+            countSidebarArtifacts(hostEntries, activeEntry, artifactRefs)
+        }
+    val hosts =
+        remember(hostEntries, unpaired, joinStates, selectedCore) {
+            buildSidebarHosts(hostEntries, unpaired, joinStates, selectedCore)
+        }
+    val searchAgents =
+        remember(hostEntries, activeEntry) {
+            buildSidebarSearchAgents(hostEntries, activeEntry)
+        }
+    val searchRecents =
+        remember(hostEntries, activeEntry) {
+            buildSidebarSearchRecents(hostEntries, activeEntry)
+        }
     val data =
-        remember(agentsCount, asksCount, artifactsCount, projects, selectedProjectKey, hostsSummary) {
+        remember(
+            allAgentsCount,
+            allAsksCount,
+            allArtifactsCount,
+            projects,
+            selectedProjectKey,
+            hosts,
+            singleHost,
+            searchAgents,
+            searchRecents,
+        ) {
             HomeSidebarData(
-                agentsCount = agentsCount,
-                asksCount = asksCount,
-                artifactsCount = artifactsCount,
+                allAgentsCount = allAgentsCount,
+                allAsksCount = allAsksCount,
+                allArtifactsCount = allArtifactsCount,
+                totalAsksCount = allAsksCount,
                 projects = projects,
                 selectedProjectKey = selectedProjectKey,
-                hostsSummary = hostsSummary,
+                hosts = hosts,
+                singleHost = singleHost,
+                searchAgents = searchAgents,
+                searchRecents = searchRecents,
             )
         }
-    return ResolvedSidebarState(data = data, selectedProject = selectedProject)
+    return ResolvedSidebarState(
+        data = data,
+        selectedProject = selectedProject,
+        pendingAsksCount = pendingAsksCount,
+    )
 }
 
 @Composable

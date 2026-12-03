@@ -197,6 +197,9 @@ final class Hub {
             edit(&changed)
             return changed
         }
+        #if DEBUG
+            if Showcase.current != nil { return }
+        #endif
         Task {
             await PairedStore.shared.update(core, edit)
             await reloadDevices()
