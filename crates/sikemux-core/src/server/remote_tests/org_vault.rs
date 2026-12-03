@@ -29,6 +29,7 @@ struct Kept {
     hosts: BTreeMap<String, String>,
     /// The hosts in the order it lists them.
     linked: Vec<String>,
+    pq_keys: BTreeMap<String, (String, String)>,
     wraps: BTreeMap<String, String>,
     vouches: Vec<Value>,
     entries: Vec<Value>,
@@ -59,7 +60,16 @@ impl Kept {
         let hosts: Vec<Value> = (self.linked.iter())
             .filter_map(|host| Some((host, self.hosts.get(host)?)))
             .map(|(host, member)| {
-                json!({ "hostKey": host, "member": member, "computer": format!("{member}'s Mac") })
+                let mut row = json!({
+                    "hostKey": host,
+                    "member": member,
+                    "computer": format!("{member}'s Mac")
+                });
+                if let Some((pq_key, sig)) = self.pq_keys.get(host) {
+                    row["pqKey"] = json!(pq_key);
+                    row["pqKeySignature"] = json!(sig);
+                }
+                row
             })
             .collect();
         let vouches: Vec<Value> = (self.vouches.iter())
@@ -90,6 +100,14 @@ impl Kept {
     fn keep(&mut self, request: &str, asker: &str, body: &Value) -> u16 {
         if let Some((_, status)) = self.refuses.filter(|(end, _)| request.ends_with(end)) {
             return status;
+        }
+        if request.ends_with("/pq-key") {
+            if let (Some(pq_key), Some(sig)) = (body["pqKey"].as_str(), body["signature"].as_str())
+            {
+                self.pq_keys
+                    .insert(asker.to_owned(), (pq_key.to_owned(), sig.to_owned()));
+            }
+            return 204;
         }
         if let Some(key) = body["key"].as_str() {
             self.generation = 1;
@@ -133,9 +151,13 @@ impl Kept {
             }
         }
         for key in body["keys"].as_array().into_iter().flatten() {
-            self.wraps
-                .entry(text(key, "hostKey").to_owned())
-                .or_insert_with(|| text(key, "wrapped").to_owned());
+            let host_key = text(key, "hostKey").to_owned();
+            let wrapped = text(key, "wrapped").to_owned();
+            if host_key == asker && self.wraps.contains_key(&host_key) {
+                self.wraps.insert(host_key, wrapped);
+            } else {
+                self.wraps.entry(host_key).or_insert(wrapped);
+            }
         }
         200
     }
@@ -882,4 +904,99 @@ async fn a_computer_past_fifty_of_its_account_hands_nothing_on() {
     second.read().await;
     assert!(second.open());
     founder.let_in(&code).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn upgraded_org_hosts_use_v3_and_rotate_v2_wraps_automatically() {
+    let kept = server();
+    let founder = Host::founder(&kept).await;
+    assert!(
+        keys::is_v3_wrap(&kept.locked().wraps[&founder.me()]),
+        "a newly created org vault wraps generation 1 under Envelope v3"
+    );
+
+    // Waiting host publishes its ML-KEM-768 key before being let in, so both its
+    // introduction and initial wrap use Envelope v3 immediately.
+    let member = Host::new(&kept, MEMBER, OrgRole::User).await;
+    let member_code = member.code().await;
+    assert!(kept.locked().pq_keys.contains_key(&member.me()));
+    founder.let_in(&member_code).await.unwrap();
+    assert!(
+        keys::is_v3_wrap(&kept.locked().wraps[&member.me()]),
+        "letting in a host with a published PQ key emits an Envelope v3 wrap"
+    );
+    member.read().await;
+    assert!(member.open());
+
+    // Simulate a legacy v2 wrap on the founder (e.g., upgraded from an older build)
+    // alongside a legacy member host that has not published a PQ key yet.
+    let legacy_member = Host::new(&kept, MEMBER, OrgRole::User).await;
+    let legacy_code = legacy_member.code().await;
+    kept.locked().pq_keys.remove(&legacy_member.me());
+    founder.let_in(&legacy_code).await.unwrap();
+    assert!(
+        !keys::is_v3_wrap(&kept.locked().wraps[&legacy_member.me()]),
+        "a host without a PQ key falls back to an Envelope v2 wrap"
+    );
+
+    let (_, key) = crate::server::vault::org::held_key(&founder.core, &founder.org.id).unwrap();
+    let entry_id = "0123456789abcdef0123456789abcdef";
+    let sealed = keys::org_entry(
+        &key,
+        &founder.org.id,
+        (entry_id, "model-key"),
+        (1, 1),
+        &json!({ "provider": "anthropic", "key": "sk-ant-test" }),
+    )
+    .unwrap();
+    {
+        let mut kept = kept.locked();
+        let org_id = kept.org.clone();
+        kept.generation = 1;
+        kept.put((entry_id, "model-key"), 1, sealed);
+        kept.wraps.insert(
+            founder.me(),
+            keys::org_wrap(&key, &founder.secret, &founder.me(), &org_id, 1),
+        );
+        kept.wraps.insert(
+            member.me(),
+            keys::org_wrap(&key, &founder.secret, &member.me(), &org_id, 1),
+        );
+        kept.wraps.insert(
+            legacy_member.me(),
+            keys::org_wrap(&key, &founder.secret, &legacy_member.me(), &org_id, 1),
+        );
+    }
+    founder.read().await;
+    assert_eq!(
+        kept.locked().generation,
+        2,
+        "an upgraded manager with a v2 wrap automatically rotates the vault key to v3"
+    );
+    assert!(keys::is_v3_wrap(&kept.locked().wraps[&founder.me()]));
+    assert!(keys::is_v3_wrap(&kept.locked().wraps[&member.me()]));
+    assert!(
+        !keys::is_v3_wrap(&kept.locked().wraps[&legacy_member.me()]),
+        "legacy host without PQ key keeps receiving v2 wrap on rotation"
+    );
+
+    // Subsequent reads converge with zero extra rotations.
+    founder.read().await;
+    assert_eq!(kept.locked().generation, 2);
+    member.read().await;
+    assert!(member.open());
+    assert_eq!(
+        member.entries().get(entry_id).map(|(rev, _)| *rev),
+        Some(2),
+        "entries resealed during automatic v2 -> v3 rotation open cleanly"
+    );
+
+    // Legacy member now upgrades (publishes PQ key) and self-rewraps its v2 wrap to v3.
+    legacy_member.read().await;
+    assert!(legacy_member.open());
+    assert!(
+        keys::is_v3_wrap(&kept.locked().wraps[&legacy_member.me()]),
+        "a plain member upgrades its own v2 wrap to v3 automatically once it publishes a PQ key"
+    );
+    assert_eq!(kept.locked().generation, 2);
 }

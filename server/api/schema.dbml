@@ -45,11 +45,15 @@ Table devices {
   mac_signed_in_at timestamptz
   followed_channel text [note: 'followed_channel = ANY (ARRAY[\'stable\', \'nightly\', \'staff\'])']
   followed_at timestamptz
+  vault_pq_key text [note: '(vault_pq_key IS NULL) OR ((vault_pq_key ~ \'^[A-Za-z0-9_-]+$\') AND (length(vault_pq_key) = 1579))']
+  vault_pq_key_signature text [note: '(vault_pq_key_signature IS NULL) OR ((vault_pq_key_signature ~ \'^[A-Za-z0-9_-]+$\') AND (length(vault_pq_key_signature) = 86))']
 
   indexes {
     (user_id, created_at) [name: 'devices_by_user', note: 'created_at desc']
     sign_in_session [name: 'devices_sign_in_session', note: 'where (sign_in_session IS NOT NULL)']
   }
+
+  Note: '(vault_pq_key IS NULL) = (vault_pq_key_signature IS NULL)'
 }
 
 Table challenges {
@@ -661,7 +665,7 @@ Table org_vault_keys {
   org_id uuid [not null]
   host_key text [not null, note: 'host_key ~ \'^[0-9a-f]{64}$\'']
   generation integer [not null, note: 'generation >= 1']
-  wrapped text [not null, note: '(wrapped ~ \'^[A-Za-z0-9_-]+$\') AND (length(wrapped) <= 256)']
+  wrapped text [not null, note: '(wrapped ~ \'^[A-Za-z0-9_-]+$\') AND (length(wrapped) <= 4096)']
   wrapped_by text [not null]
   created_at timestamptz [not null, default: `now()`]
 

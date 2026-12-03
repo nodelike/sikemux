@@ -35,6 +35,7 @@ export type AuditAction =
   | "vault.created"
   | "vault.rotated"
   | "vault.key_added"
+  | "vault.pq_key_set"
   | "vault.entry_written"
   | "vault.entry_removed"
   | "org_vault.created"

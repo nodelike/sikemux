@@ -2,7 +2,7 @@
 //! a code, and those they vouch for. All of it is checked here, since the accounts server only
 //! passes it along.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -12,21 +12,28 @@ use sha2::{Digest, Sha256};
 
 use crate::accounts::orgvault::{OrgVault, OrgVaultVouch, OrgVaultVouchPut};
 
-use super::seal::{self, Key};
+use super::seal::{self, Key, PqKeyPair, PqPublicKey};
 
 /// This host, as its key signs and opens.
 pub struct Me {
     pub key: String,
     pub secret: Key,
-    host: iroh::SecretKey,
+    pub host: iroh::SecretKey,
+    pub pq: Option<PqKeyPair>,
 }
 
 impl Me {
+    #[cfg(test)]
     pub fn of(host: &iroh::SecretKey) -> Me {
+        Self::with_pq(host, None)
+    }
+
+    pub fn with_pq(host: &iroh::SecretKey, pq: Option<PqKeyPair>) -> Me {
         Me {
             key: host.public().to_string(),
             secret: seal::host_secret(host),
             host: host.clone(),
+            pq,
         }
     }
 }
@@ -35,6 +42,33 @@ impl Me {
 /// hosts nobody let in, so no key sealed under that is taken.
 pub fn wrap_context(org: &str, generation: i64, holder: &str) -> String {
     format!("sikemux-org-vault-key|v2|{org}|{generation}|{holder}")
+}
+
+pub fn wrap_context_v3(org: &str, generation: i64, holder: &str) -> String {
+    format!("sikemux-org-vault-key|v3|{org}|{generation}|{holder}")
+}
+
+pub fn pq_keys(vault: &OrgVault) -> HashMap<String, PqPublicKey> {
+    vault
+        .hosts
+        .iter()
+        .flatten()
+        .filter_map(|host| {
+            let pq_key = host.pq_key.as_deref()?;
+            let sig = host.pq_key_signature.as_deref()?;
+            let verified = seal::verify_pq_key(&host.host_key, pq_key, sig)?;
+            Some((host.host_key.clone(), verified))
+        })
+        .collect()
+}
+
+pub fn advertised_pq<'a>(vault: &'a OrgVault, host_key: &str) -> Option<(&'a str, &'a str)> {
+    let host = vault
+        .hosts
+        .iter()
+        .flatten()
+        .find(|h| h.host_key == host_key)?;
+    Some((host.pq_key.as_deref()?, host.pq_key_signature.as_deref()?))
 }
 
 /// Every host the org's vault lists, with its account's membership in the org.
@@ -472,6 +506,23 @@ fn introduction_context(
     ])
 }
 
+fn introduction_context_v3(
+    org: &str,
+    by: (&str, &str),
+    host: (&str, &str),
+    secret: &Secret,
+) -> String {
+    bound(&[
+        "sikemux-org-vault-introduction-v3",
+        org,
+        by.0,
+        by.1,
+        host.0,
+        host.1,
+        &hex::encode(secret),
+    ])
+}
+
 /// This host's vouch for `host`, let in at `at` by the code with `secret`. An introduction comes
 /// with it: the hosts this one trusts, itself among them, sealed for that host alone. It stays good
 /// whichever key the vault has by the time it is read.
@@ -495,13 +546,19 @@ pub fn introduce(
         floor: pins.floor,
     };
     told.pin(&me.key, mine, at);
-    let context = introduction_context(org, (&me.key, mine), (host, member), secret);
-    let sealed = seal::seal_from(
-        &serde_json::to_vec(&told).ok()?,
-        &me.secret,
-        &seal::host_public(host)?,
-        &context,
-    )?;
+    let plain = serde_json::to_vec(&told).ok()?;
+    let to_public = seal::host_public(host)?;
+    let to_pq = pq_keys(vault).remove(host);
+    let sealed = match to_pq {
+        Some(to_pq) => {
+            let context = introduction_context_v3(org, (&me.key, mine), (host, member), secret);
+            seal::seal_from_v3(&plain, &me.secret, &to_public, &to_pq, &context)?
+        }
+        None => {
+            let context = introduction_context(org, (&me.key, mine), (host, member), secret);
+            seal::seal_from(&plain, &me.secret, &to_public, &context)?
+        }
+    };
     Some(OrgVaultVouchPut {
         introduction: Some(sealed),
         ..vouch(org, (me, mine), (host, member), at)?
@@ -516,8 +573,14 @@ fn open_introduction(
     secret: &Secret,
 ) -> Option<Pins> {
     let by = (vouch.by.as_str(), vouch.by_member.as_str());
-    let context = introduction_context(org, by, (&me.key, &vouch.member), secret);
-    let (plain, sender) = seal::open_from(sealed, &me.secret, &context)?;
+    let (plain, sender) = if seal::is_v3_envelope(sealed) {
+        let pq = me.pq.as_ref()?;
+        let context = introduction_context_v3(org, by, (&me.key, &vouch.member), secret);
+        seal::open_from_v3(sealed, &me.secret, pq, &context)?
+    } else {
+        let context = introduction_context(org, by, (&me.key, &vouch.member), secret);
+        seal::open_from(sealed, &me.secret, &context)?
+    };
     if seal::host_public(&vouch.by) != Some(sender) {
         return None;
     }

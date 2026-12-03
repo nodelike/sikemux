@@ -215,6 +215,16 @@ export interface Tables {
       Date | null | undefined,
       Date | null
     >;
+    vault_pq_key: ColumnType<
+      string | null,
+      string | null | undefined,
+      string | null
+    >;
+    vault_pq_key_signature: ColumnType<
+      string | null,
+      string | null | undefined,
+      string | null
+    >;
   };
   challenges: {
     nonce: string;

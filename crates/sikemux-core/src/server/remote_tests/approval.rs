@@ -298,3 +298,191 @@ async fn an_unlocked_host_seals_the_vault_key_for_every_host_on_the_account() {
     assert_eq!(handed, sorted(&[&new]));
     assert_eq!(replaced, sorted(&[&me, &new, &held]));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn account_vault_automatically_rotates_v2_wrap_to_v3_and_converges() {
+    use std::collections::BTreeMap;
+
+    #[derive(Default)]
+    struct MockVault {
+        generation: i64,
+        recovery_key: String,
+        recovery_wrap: String,
+        wraps: BTreeMap<String, String>,
+        pq_keys: BTreeMap<String, (String, String)>,
+        hosts: Vec<String>,
+    }
+
+    let me_secret = SecretKey::generate();
+    let legacy_secret = SecretKey::generate();
+    let me_key = me_secret.public().to_string();
+    let legacy_key = legacy_secret.public().to_string();
+    let initial_key = random_key().unwrap();
+    let recovery = random_key().unwrap();
+    let recovery_key = hex::encode(recovery);
+    let initial_v2 = keys::account_wrap_v2(&initial_key, &me_secret, &me_key, ACCOUNT, 1);
+    let legacy_v2 = keys::account_wrap_v2(&initial_key, &me_secret, &legacy_key, ACCOUNT, 1);
+    assert!(!keys::is_v3_wrap(&initial_v2));
+
+    let state = Arc::new(Mutex::new(MockVault {
+        generation: 1,
+        recovery_key,
+        recovery_wrap: "cmVjb3Zlcnk".into(),
+        wraps: BTreeMap::from([
+            (me_key.clone(), initial_v2),
+            (legacy_key.clone(), legacy_v2),
+        ]),
+        pq_keys: BTreeMap::new(),
+        hosts: vec![me_key.clone(), legacy_key.clone()],
+    }));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let serving = state.clone();
+    let asker = me_key.clone();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let (serving, asker) = (serving.clone(), asker.clone());
+            tokio::spawn(async move {
+                let mut stream = BufReader::new(stream);
+                let mut first = String::new();
+                stream.read_line(&mut first).await.unwrap();
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    stream.read_line(&mut line).await.unwrap();
+                    let line = line.trim().to_lowercase();
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some(value) = line.strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                stream.read_exact(&mut body).await.unwrap();
+                let request = first.rsplit_once(' ').unwrap().0.to_owned();
+                let parsed: Value = serde_json::from_slice(&body).unwrap_or_default();
+                let (status, answer) = {
+                    let mut vault = serving.locked();
+                    match request.as_str() {
+                        "GET /v1/devices?role=host" => {
+                            let devices: Vec<Value> = vault
+                                .hosts
+                                .iter()
+                                .map(|key| {
+                                    json!({
+                                        "key": key,
+                                        "role": "host",
+                                        "name": "Mac",
+                                        "platform": "macos",
+                                        "createdAt": "2026-11-25T00:00:00Z",
+                                        "lastSeenAt": null
+                                    })
+                                })
+                                .collect();
+                            ("200 OK", json!({ "devices": devices }).to_string())
+                        }
+                        "PUT /v1/vault/pq-key" => {
+                            let pq = parsed["pqKey"].as_str().unwrap().to_owned();
+                            let sig = parsed["signature"].as_str().unwrap().to_owned();
+                            vault.pq_keys.insert(asker.clone(), (pq, sig));
+                            ("204 No Content", String::new())
+                        }
+                        "POST /v1/vault/rotate" => {
+                            assert_eq!(parsed["from"].as_i64(), Some(vault.generation));
+                            vault.generation += 1;
+                            vault.recovery_wrap =
+                                parsed["recoveryWrap"].as_str().unwrap().to_owned();
+                            vault.wraps.clear();
+                            for item in parsed["keys"].as_array().unwrap() {
+                                vault.wraps.insert(
+                                    item["hostKey"].as_str().unwrap().to_owned(),
+                                    item["wrapped"].as_str().unwrap().to_owned(),
+                                );
+                            }
+                            ("200 OK", "{}".into())
+                        }
+                        "GET /v1/vault" => {
+                            let holders: Vec<&String> = vault.wraps.keys().collect();
+                            let waiting: Vec<&String> = vault
+                                .hosts
+                                .iter()
+                                .filter(|h| !vault.wraps.contains_key(*h))
+                                .collect();
+                            let host_pq_keys: Vec<Value> = vault
+                                .pq_keys
+                                .iter()
+                                .map(|(host_key, (pq_key, sig))| {
+                                    json!({
+                                        "hostKey": host_key,
+                                        "pqKey": pq_key,
+                                        "signature": sig
+                                    })
+                                })
+                                .collect();
+                            (
+                                "200 OK",
+                                json!({
+                                    "vault": {
+                                        "generation": vault.generation,
+                                        "recoveryKey": vault.recovery_key,
+                                        "recoveryWrap": vault.recovery_wrap,
+                                        "key": vault.wraps.get(&asker),
+                                        "holders": holders,
+                                        "waiting": waiting,
+                                        "rotate": false,
+                                        "entries": [],
+                                        "hostPqKeys": host_pq_keys
+                                    }
+                                })
+                                .to_string(),
+                            )
+                        }
+                        _ => ("200 OK", "{}".into()),
+                    }
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}",
+                    answer.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            });
+        }
+    });
+
+    let core = Core::new(BuildIdentity::default(), None).unwrap();
+    core.remote().stand_in(me_secret, Some(ACCOUNT), Vec::new());
+    core.remote().set_accounts_api(&base);
+
+    // First round: host publishes ML-KEM-768 key, opens legacy v2 wrap, and triggers
+    // automatic rotation 1 -> 2 (returning None so the next round reads generation 2).
+    let first = keys::open_account_vault(&core, ACCOUNT).await.unwrap();
+    assert!(first.is_none());
+    {
+        let vault = state.locked();
+        assert_eq!(vault.generation, 2);
+        assert!(vault.pq_keys.contains_key(&me_key));
+        assert!(
+            keys::is_v3_wrap(&vault.wraps[&me_key]),
+            "upgraded host receives Envelope v3 wrap after automatic rotation"
+        );
+        assert!(
+            !keys::is_v3_wrap(&vault.wraps[&legacy_key]),
+            "legacy host without PQ key keeps receiving Envelope v2 wrap"
+        );
+    }
+
+    // Second round: opens generation 2's fresh DEK under Envelope v3 and does NOT rotate again.
+    let second = keys::open_account_vault(&core, ACCOUNT).await.unwrap();
+    let rotated_key = second.expect("vault should open on generation 2");
+    assert_ne!(
+        rotated_key, initial_key,
+        "automatic PQ upgrade must rotate to a fresh vault DEK"
+    );
+    assert_eq!(
+        state.locked().generation,
+        2,
+        "already-v3 vault must converge without extra rotations"
+    );
+}

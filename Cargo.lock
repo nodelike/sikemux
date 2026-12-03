@@ -10805,6 +10805,7 @@ dependencies = [
 name = "sikemux-remote"
 version = "0.6.2"
 dependencies = [
+ "aws-lc-rs",
  "base64 0.22.1",
  "block2 0.6.2",
  "curve25519-dalek",

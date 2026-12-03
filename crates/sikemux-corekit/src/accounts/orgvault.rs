@@ -134,6 +134,12 @@ pub struct OrgVaultHost {
     /// The computer's name, as its account named it. Only for the asking host's own account's, and for every host to an owner's or admin's.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub computer: Option<String>,
+    /// The host's ML-KEM-768 encapsulation key for Envelope v3 wrapping, when published.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pq_key: Option<VaultPqKey>,
+    /// The host's Ed25519 signature binding pqKey to hostKey.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pq_key_signature: Option<VaultPqKeySignature>,
 }
 
 /// The hosts the signing host trusts, sealed for the host it lets in and bound to the code that host showed, in URL-safe base64.

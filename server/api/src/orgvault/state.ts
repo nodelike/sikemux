@@ -125,6 +125,8 @@ export function memberHosts(db: Kysely<Tables>, orgId: string) {
       "org_users.id as member",
       "devices.last_seen_at",
       "org_users.role",
+      "devices.vault_pq_key",
+      "devices.vault_pq_key_signature",
     ])
     .where("org_users.org_id", "=", orgId)
     .where("devices.role", "=", "host")
@@ -287,6 +289,11 @@ export async function orgVaultState(
       ...((role !== "user" || host.user_id === userId) && {
         computer: host.name,
       }),
+      ...(host.vault_pq_key &&
+        host.vault_pq_key_signature && {
+          pqKey: host.vault_pq_key,
+          pqKeySignature: host.vault_pq_key_signature,
+        }),
     })),
     vouches: vouches
       .filter((vouch) => members.get(vouch.host_key) === vouch.member)

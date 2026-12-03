@@ -5133,6 +5133,33 @@
         }
       }
     },
+    "/v1/vault/pq-key": {
+      "put": {
+        "operationId": "setVaultPqKey",
+        "summary": "Publish this host's ML-KEM-768 encapsulation key for hybrid post-quantum vault key wraps",
+        "security": [{ "host": [] }],
+        "description": "Only a request signed by a host on the account.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/VaultPqKeyPut" }
+            }
+          }
+        },
+        "responses": {
+          "204": { "description": "The host's ML-KEM-768 key is stored." },
+          "default": {
+            "description": "Something went wrong.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/vault/keys": {
       "put": {
         "operationId": "addVaultKeys",
@@ -10910,6 +10937,14 @@
           "computer": {
             "description": "The computer's name, as its account named it. Only for the asking host's own account's, and for every host to an owner's or admin's.",
             "type": "string"
+          },
+          "pqKey": {
+            "description": "The host's ML-KEM-768 encapsulation key for Envelope v3 wrapping, when published.",
+            "$ref": "#/components/schemas/VaultPqKey"
+          },
+          "pqKeySignature": {
+            "description": "The host's Ed25519 signature binding pqKey to hostKey.",
+            "$ref": "#/components/schemas/VaultPqKeySignature"
           }
         },
         "required": ["hostKey", "member"],
@@ -11093,7 +11128,7 @@
         "description": "The org's key sealed for one host, in URL-safe base64.",
         "type": "string",
         "pattern": "^[A-Za-z0-9_-]+$",
-        "maxLength": 256
+        "maxLength": 4096
       },
       "OrgWrappedKey": {
         "description": "The org's key, sealed for one member's host.",
@@ -12462,6 +12497,11 @@
             "description": "Entries removed from the vault, each at its last revision. A removed entry's id never comes back: the server refuses a write to it and a host takes no entry under it. Absent means none.",
             "type": "array",
             "items": { "$ref": "#/components/schemas/VaultEnded" }
+          },
+          "hostPqKeys": {
+            "description": "The account's hosts that have published an ML-KEM-768 encapsulation key for Envelope v3 wrapping.",
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/VaultHostPqKey" }
           }
         },
         "required": [
@@ -12568,6 +12608,17 @@
         "minimum": 1,
         "maximum": 999999999
       },
+      "VaultHostPqKey": {
+        "description": "One host's published ML-KEM-768 encapsulation key and its Ed25519 binding signature.",
+        "type": "object",
+        "properties": {
+          "hostKey": { "$ref": "#/components/schemas/DeviceKey" },
+          "pqKey": { "$ref": "#/components/schemas/VaultPqKey" },
+          "signature": { "$ref": "#/components/schemas/VaultPqKeySignature" }
+        },
+        "required": ["hostKey", "pqKey", "signature"],
+        "additionalProperties": false
+      },
       "VaultKeysAdd": {
         "description": "A host holding the key at the current generation seals it for other hosts on the account. A host without it, restoring the vault from the recovery key, may seal it only for itself.",
         "type": "object",
@@ -12582,6 +12633,26 @@
         },
         "required": ["generation", "keys"],
         "additionalProperties": false
+      },
+      "VaultPqKey": {
+        "description": "A host's ML-KEM-768 encapsulation key (1184 bytes), in unpadded base64url.",
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_-]{1579}$"
+      },
+      "VaultPqKeyPut": {
+        "description": "A host publishes its ML-KEM-768 encapsulation key for hybrid post-quantum vault key wraps.",
+        "type": "object",
+        "properties": {
+          "pqKey": { "$ref": "#/components/schemas/VaultPqKey" },
+          "signature": { "$ref": "#/components/schemas/VaultPqKeySignature" }
+        },
+        "required": ["pqKey", "signature"],
+        "additionalProperties": false
+      },
+      "VaultPqKeySignature": {
+        "description": "The host's Ed25519 signature, in unpadded base64url, over `sikemux-vault-pq-key|v1|<hostKey>|<pqKey>`.",
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_-]{86}$"
       },
       "VaultRevision": {
         "description": "How many times an entry was written. It starts at 1 and goes up by one each write.",

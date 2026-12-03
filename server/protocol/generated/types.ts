@@ -1600,6 +1600,10 @@ export interface OrgVaultHost {
   member: OrgMemberId;
   /** The computer's name, as its account named it. Only for the asking host's own account's, and for every host to an owner's or admin's. */
   computer?: string;
+  /** The host's ML-KEM-768 encapsulation key for Envelope v3 wrapping, when published. */
+  pqKey?: VaultPqKey;
+  /** The host's Ed25519 signature binding pqKey to hostKey. */
+  pqKeySignature?: VaultPqKeySignature;
 }
 
 /** The hosts the signing host trusts, sealed for the host it lets in and bound to the code that host showed, in URL-safe base64. */
@@ -2493,6 +2497,8 @@ export interface Vault {
   entries: VaultEntry[];
   /** Entries removed from the vault, each at its last revision. A removed entry's id never comes back: the server refuses a write to it and a host takes no entry under it. Absent means none. */
   ended?: VaultEnded[];
+  /** The account's hosts that have published an ML-KEM-768 encapsulation key for Envelope v3 wrapping. */
+  hostPqKeys?: VaultHostPqKey[];
 }
 
 /** A host makes the account's vault, holding its key at generation 1. */
@@ -2544,11 +2550,30 @@ export interface VaultEntryReseal {
 /** Which vault key is current. It starts at 1 and goes up by one each time a host replaces the key. */
 export type VaultGeneration = number;
 
+/** One host's published ML-KEM-768 encapsulation key and its Ed25519 binding signature. */
+export interface VaultHostPqKey {
+  hostKey: DeviceKey;
+  pqKey: VaultPqKey;
+  signature: VaultPqKeySignature;
+}
+
 /** A host holding the key at the current generation seals it for other hosts on the account. A host without it, restoring the vault from the recovery key, may seal it only for itself. */
 export interface VaultKeysAdd {
   generation: VaultGeneration;
   keys: WrappedKey[];
 }
+
+/** A host's ML-KEM-768 encapsulation key (1184 bytes), in unpadded base64url. */
+export type VaultPqKey = string;
+
+/** A host publishes its ML-KEM-768 encapsulation key for hybrid post-quantum vault key wraps. */
+export interface VaultPqKeyPut {
+  pqKey: VaultPqKey;
+  signature: VaultPqKeySignature;
+}
+
+/** The host's Ed25519 signature, in unpadded base64url, over `sikemux-vault-pq-key|v1|<hostKey>|<pqKey>`. */
+export type VaultPqKeySignature = string;
 
 /** How many times an entry was written. It starts at 1 and goes up by one each write. */
 export type VaultRevision = number;
@@ -2979,7 +3004,11 @@ export interface Definitions {
   VaultEntryPut: VaultEntryPut;
   VaultEntryReseal: VaultEntryReseal;
   VaultGeneration: VaultGeneration;
+  VaultHostPqKey: VaultHostPqKey;
   VaultKeysAdd: VaultKeysAdd;
+  VaultPqKey: VaultPqKey;
+  VaultPqKeyPut: VaultPqKeyPut;
+  VaultPqKeySignature: VaultPqKeySignature;
   VaultRevision: VaultRevision;
   VaultRevisionParam: VaultRevisionParam;
   VaultRotate: VaultRotate;

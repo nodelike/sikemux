@@ -125,6 +125,7 @@ import type {
   VaultEntryId,
   VaultEntryPut,
   VaultKeysAdd,
+  VaultPqKeyPut,
   VaultRevisionParam,
   VaultRotate,
   VaultState,
@@ -530,6 +531,9 @@ export function apiClient(send: Send) {
     /** Make the account's vault, with its key sealed for this host and for the recovery key. */
     createVault: (body: VaultCreate) =>
       send<VaultState>("POST", `/v1/vault`, body),
+    /** Publish this host's ML-KEM-768 encapsulation key for hybrid post-quantum vault key wraps. */
+    setVaultPqKey: (body: VaultPqKeyPut) =>
+      send<void>("PUT", `/v1/vault/pq-key`, body),
     /** Seal the vault key for hosts on the account: a holder for any of them, a host restoring the vault from its recovery key only for itself. */
     addVaultKeys: (body: VaultKeysAdd) =>
       send<VaultState>("PUT", `/v1/vault/keys`, body),

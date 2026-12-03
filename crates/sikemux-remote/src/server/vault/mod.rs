@@ -6,6 +6,7 @@
 
 use crate::server::changed::ChangedCore;
 use crate::server::remote_state::RemoteParts;
+use crate::server::workspace_state::WorkspaceParts;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -182,6 +183,7 @@ pub struct Vault {
     orgs: org::OrgVaults,
     /// Who waits for the next round to end, each told why when it failed.
     awaiting: Mutex<Vec<oneshot::Sender<Result<(), &'static str>>>>,
+    pq_keys: Mutex<HashMap<String, seal::PqKeyPair>>,
 }
 
 impl Vault {
@@ -213,6 +215,65 @@ impl Vault {
     pub fn touched(&self) {
         self.state.locked().dirty = true;
         self.wake();
+    }
+}
+
+pub(super) async fn ensure_host_pq_key(
+    core: &Core,
+    host: &iroh::SecretKey,
+) -> Option<seal::PqKeyPair> {
+    let host_key = host.public().to_string();
+    if let Some(pair) = core.vault().pq_keys.locked().get(&host_key).cloned() {
+        return Some(pair);
+    }
+    let data_dir = core.data_dir().clone();
+    let loaded = if data_dir.is_some() {
+        let key_name = host_key.clone();
+        match super::connection::blocking(move || {
+            local::host_pq_key(data_dir.as_deref(), &key_name).map_err(super::CoreError::from)
+        })
+        .await
+        {
+            Ok(pair) => pair,
+            Err(error) => {
+                eprintln!("sikemux core: could not persist ML-KEM-768 vault key: {error}");
+                None
+            }
+        }
+    } else {
+        seal::PqKeyPair::generate()
+    };
+    if let Some(pair) = loaded {
+        let mut map = core.vault().pq_keys.locked();
+        return Some(map.entry(host_key).or_insert(pair).clone());
+    }
+    None
+}
+
+pub(super) async fn publish_pq_key(
+    core: &Core,
+    host: &iroh::SecretKey,
+    pq: &seal::PqKeyPair,
+    advertised: Option<(&str, &str)>,
+) -> bool {
+    let (pq_key, signature) = seal::sign_pq_key(host, pq.public());
+    if advertised == Some((pq_key.as_str(), signature.as_str())) {
+        return true;
+    }
+    let body = serde_json::json!(crate::accounts::vault::VaultPqKeyPut { pq_key, signature });
+    match super::account::api::host_request(
+        core,
+        reqwest::Method::PUT,
+        "/v1/vault/pq-key",
+        Some(body),
+    )
+    .await
+    {
+        Ok(_) => true,
+        Err(error) => {
+            eprintln!("sikemux core: could not publish ML-KEM-768 vault key: {error}");
+            false
+        }
     }
 }
 
@@ -377,7 +438,8 @@ pub mod keys {
             .host_key()
             .ok_or_else(|| CoreError::from("no host key"))?;
         let secret = seal::host_secret(&host);
-        sync::add_keys(core, account, &secret, vault, key).await
+        let pq_keys = sync::verified_pq_keys(vault);
+        sync::add_keys(core, account, &secret, vault, key, &pq_keys).await
     }
 
     pub async fn replace(
@@ -392,11 +454,23 @@ pub mod keys {
             .host_key()
             .ok_or_else(|| CoreError::from("no host key"))?;
         let secret = seal::host_secret(&host);
-        sync::rotate(core, account, me, &secret, vault, key, Default::default()).await
+        let pq_keys = sync::verified_pq_keys(vault);
+        sync::rotate(
+            core,
+            account,
+            me,
+            &secret,
+            vault,
+            key,
+            &pq_keys,
+            Default::default(),
+        )
+        .await
     }
 
     pub async fn read_org(core: &Core, org: &AccountOrg, host: &iroh::SecretKey) -> CoreResult<()> {
-        org::sync_org(core, org, &Me::of(host)).await
+        let pq = super::ensure_host_pq_key(core, host).await;
+        org::sync_org(core, org, &Me::with_pq(host, pq)).await
     }
 
     pub fn org_full(core: &Core, org: &str) -> Option<String> {
@@ -404,7 +478,8 @@ pub mod keys {
     }
 
     pub async fn make_org(core: &Core, org: &str, host: &iroh::SecretKey) -> CoreResult<()> {
-        org::make_vault(core, org, &Me::of(host)).await
+        let pq = super::ensure_host_pq_key(core, host).await;
+        org::make_vault(core, org, &Me::with_pq(host, pq)).await
     }
 
     /// Reads the vaults of orgs this host holds that the account's list, `orgs`, leaves out.
@@ -418,7 +493,35 @@ pub mod keys {
         host: &iroh::SecretKey,
         code: &str,
     ) -> CoreResult<OrgLetInAnswer> {
-        org::let_in_to(core, org, &Me::of(host), code).await
+        let pq = super::ensure_host_pq_key(core, host).await;
+        org::let_in_to(core, org, &Me::with_pq(host, pq), code).await
+    }
+
+    pub fn is_v3_wrap(wrapped: &str) -> bool {
+        seal::is_v3_envelope(wrapped)
+    }
+
+    pub async fn open_account_vault(core: &Arc<Core>, account: &str) -> CoreResult<Option<Key>> {
+        let host = core
+            .remote()
+            .host_key()
+            .ok_or_else(|| CoreError::from("no host key"))?;
+        let me = host.public().to_string();
+        let secret = seal::host_secret(&host);
+        Ok(sync::open(core, account, &me, &host, &secret)
+            .await?
+            .map(|(key, _)| key))
+    }
+
+    pub fn account_wrap_v2(
+        key: &Key,
+        from: &iroh::SecretKey,
+        to: &str,
+        account: &str,
+        generation: i64,
+    ) -> String {
+        let context = seal::host_wrap_context(account, generation, to);
+        sealed(key, from, to, &context)
     }
 
     /// An org's entry that holds `body`, as a host puts it at `revision`.

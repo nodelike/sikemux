@@ -2234,6 +2234,19 @@
     },
     {
       "method": "put",
+      "path": "/v1/vault/pq-key",
+      "operationId": "setVaultPqKey",
+      "summary": "Publish this host's ML-KEM-768 encapsulation key for hybrid post-quantum vault key wraps",
+      "auth": "host",
+      "request": "VaultPqKeyPut",
+      "responses": {
+        "204": {
+          "description": "The host's ML-KEM-768 key is stored."
+        }
+      }
+    },
+    {
+      "method": "put",
       "path": "/v1/vault/keys",
       "operationId": "addVaultKeys",
       "summary": "Seal the vault key for hosts on the account: a holder for any of them, a host restoring the vault from its recovery key only for itself",

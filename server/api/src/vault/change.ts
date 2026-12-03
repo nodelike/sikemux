@@ -3,6 +3,7 @@ import type {
   VaultEntry,
   VaultEntryPut,
   VaultKeysAdd,
+  VaultPqKeyPut,
   VaultRotate,
   VaultUsesAdd,
   WrappedKey,
@@ -11,8 +12,10 @@ import { sql, type Kysely, type Transaction } from "kysely";
 
 import { audit } from "../audit.ts";
 import type { Tables } from "../db.ts";
+import { signedByBase64Url, vaultPqKeyMessage } from "../devices/signature.ts";
 import { appendEvent } from "../events/log.ts";
 import { ApiFailure, badRequest, notFound } from "../http.ts";
+import { vaultChanged } from "../orgvault/change.ts";
 import { ENTRY_COLUMNS, toEntry } from "./state.ts";
 
 const MAX_ENTRIES = 500;
@@ -129,6 +132,55 @@ export async function createVault(
       userId,
       actor: `device:${hostKey}`,
       action: "vault.created",
+    });
+  });
+}
+
+export async function setVaultPqKey(
+  db: Kysely<Tables>,
+  { userId, hostKey }: Asker,
+  { pqKey, signature }: VaultPqKeyPut,
+): Promise<void> {
+  if (!signedByBase64Url(hostKey, vaultPqKeyMessage(hostKey, pqKey), signature))
+    throw badRequest("The ML-KEM-768 key signature does not match this host.");
+  await db.transaction().execute(async (trx) => {
+    const host = await trx
+      .selectFrom("devices")
+      .select(["vault_pq_key", "vault_pq_key_signature"])
+      .where("key", "=", hostKey)
+      .where("user_id", "=", userId)
+      .where("role", "=", "host")
+      .forUpdate()
+      .executeTakeFirst();
+    if (!host) throw notFound("This host is not on the account.");
+    if (
+      host.vault_pq_key === pqKey &&
+      host.vault_pq_key_signature === signature
+    )
+      return;
+    await trx
+      .updateTable("devices")
+      .set({
+        vault_pq_key: pqKey,
+        vault_pq_key_signature: signature,
+        updated_at: sql<Date>`now()`,
+      })
+      .where("key", "=", hostKey)
+      .where("user_id", "=", userId)
+      .execute();
+    await appendEvent(trx, { userId, type: "vault.changed" });
+    const orgVaults = await trx
+      .selectFrom("org_users")
+      .innerJoin("org_vaults", "org_vaults.org_id", "org_users.org_id")
+      .select("org_users.org_id")
+      .where("org_users.user_id", "=", userId)
+      .execute();
+    for (const { org_id } of orgVaults) await vaultChanged(trx, org_id);
+    await audit(trx, {
+      userId,
+      actor: `device:${hostKey}`,
+      action: "vault.pq_key_set",
+      subject: hostKey,
     });
   });
 }

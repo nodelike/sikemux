@@ -4,7 +4,7 @@
 
 use crate::server::remote_state::RemoteParts;
 use crate::server::workspace_state::WorkspaceParts;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -27,7 +27,7 @@ use super::super::account::api::{as_host, host_request};
 use super::super::{connection::blocking, Core, CoreError, CoreResult};
 use super::floor::{self, Floor};
 use super::local::{self, Applied, Local, Mark, Marks};
-use super::seal::{self, Key};
+use super::seal::{self, Key, PqKeyPair, PqPublicKey};
 use super::{announce, Body, Entry, State, Status, Tally};
 
 /// How often the vault is read again with nothing to wake it, its uses sent and the access
@@ -157,7 +157,7 @@ async fn round(core: &Arc<Core>) -> CoreResult<()> {
         };
     }
     let secret = seal::host_secret(&host);
-    let Some(key) = open(core, &account, &me, &secret).await? else {
+    let Some(key) = open(core, &account, &me, &host, &secret).await? else {
         return Ok(());
     };
     reconcile(core, &account, &me, key).await?;
@@ -166,23 +166,57 @@ async fn round(core: &Arc<Core>) -> CoreResult<()> {
     Ok(())
 }
 
+pub(super) fn verified_pq_keys(vault: &Remote) -> HashMap<String, PqPublicKey> {
+    vault
+        .host_pq_keys
+        .iter()
+        .flatten()
+        .filter_map(|entry| {
+            let pq = seal::verify_pq_key(&entry.host_key, &entry.pq_key, &entry.signature)?;
+            Some((entry.host_key.clone(), pq))
+        })
+        .collect()
+}
+
+fn advertised_pq<'a>(vault: &'a Remote, host_key: &str) -> Option<(&'a str, &'a str)> {
+    let entry = vault
+        .host_pq_keys
+        .iter()
+        .flatten()
+        .find(|entry| entry.host_key == host_key)?;
+    Some((entry.pq_key.as_str(), entry.signature.as_str()))
+}
+
 /// Reads the vault and opens its key, making the vault first when the account has none.
 /// None while this host holds no key, or after it replaced the key, which the next round reads.
-async fn open(
+pub(super) async fn open(
     core: &Arc<Core>,
     account: &str,
     me: &str,
+    host: &iroh::SecretKey,
     secret: &Key,
 ) -> CoreResult<Option<(Key, Remote)>> {
+    let pq = super::ensure_host_pq_key(core, host).await;
     let read: VaultState = as_host(core, Method::GET, "/v1/vault", None).await?;
     let vault = match read.vault {
         Some(vault) => vault,
         None => {
-            create(core, account, me, secret).await?;
+            create(core, account, me, host, secret, pq.as_ref()).await?;
             let read: VaultState = as_host(core, Method::GET, "/v1/vault", None).await?;
             read.vault
                 .ok_or_else(|| CoreError::from("the account has no vault after making one"))?
         }
+    };
+    let mut pq_keys = verified_pq_keys(&vault);
+    let pq_ready = if let Some(pq) = pq.as_ref() {
+        let advertised = advertised_pq(&vault, me);
+        let ok = super::publish_pq_key(core, host, pq, advertised).await;
+        if ok {
+            pq_keys.insert(me.to_owned(), pq.public().clone());
+        }
+        ok
+    } else {
+        false
     };
     check_recovery_key(core, account, &vault.recovery_key).await?;
     let (mut floor, pinned, authenticated_wraps) = check_floor(core, account, &vault).await?;
@@ -194,9 +228,15 @@ async fn open(
     let held = held_key(core, account, &vault.recovery_key, vault.generation).await;
     let opened = match (vault.key.as_deref(), held) {
         (Some(_), Some(key)) => Some(OpenedWrap::Kept(key)),
-        (Some(wrapped), None) => {
-            open_wrap(wrapped, secret, account, &vault, me, !authenticated_wraps)
-        }
+        (Some(wrapped), None) => open_wrap(
+            wrapped,
+            secret,
+            pq.as_ref(),
+            account,
+            &vault,
+            me,
+            !authenticated_wraps,
+        ),
         (None, _) => None,
     };
     let key = opened.map(OpenedWrap::key);
@@ -237,9 +277,6 @@ async fn open(
         announce(core);
     }
     let Some(key) = key else { return Ok(None) };
-    if matches!(opened, Some(OpenedWrap::LegacyV1(_))) {
-        upgrade_own_wrap(core, account, secret, vault.generation, me, &key).await?;
-    }
     if !matches!(opened, Some(OpenedWrap::Kept(_))) {
         keep_key(core, account, &vault.recovery_key, vault.generation, &key).await;
         if !authenticated_wraps {
@@ -247,12 +284,31 @@ async fn open(
             save_authenticated_wraps(core, account, &vault.recovery_key).await?;
         }
     }
-    if vault.rotate && rotate(core, account, me, secret, &vault, &key, floor).await? {
+    let needs_pq_rotation = pq_ready
+        && vault
+            .key
+            .as_deref()
+            .is_some_and(|w| !seal::is_v3_envelope(w));
+    if (vault.rotate || needs_pq_rotation)
+        && rotate(core, account, me, secret, &vault, &key, &pq_keys, floor).await?
+    {
         core.vault().wake();
         return Ok(None);
     }
+    if matches!(opened, Some(OpenedWrap::LegacyV1(_))) {
+        upgrade_own_wrap(
+            core,
+            account,
+            secret,
+            vault.generation,
+            me,
+            &key,
+            pq_keys.get(me),
+        )
+        .await?;
+    }
     if !vault.waiting.is_empty() {
-        add_keys(core, account, secret, &vault, &key).await?;
+        add_keys(core, account, secret, &vault, &key, &pq_keys).await?;
     }
     Ok(Some((key, vault)))
 }
@@ -323,6 +379,7 @@ async fn check_floor(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OpenedWrap {
     Kept(Key),
+    V3(Key),
     V2(Key),
     LegacyV1(Key),
 }
@@ -330,22 +387,30 @@ enum OpenedWrap {
 impl OpenedWrap {
     fn key(self) -> Key {
         match self {
-            Self::Kept(key) | Self::V2(key) | Self::LegacyV1(key) => key,
+            Self::Kept(key) | Self::V3(key) | Self::V2(key) | Self::LegacyV1(key) => key,
         }
     }
 }
 
-/// Opens the key wrapped for this host. A v2 wrap naming its sealer is taken only from this host
-/// or one the vault lists as holding the key. Unauthenticated v1 wraps are accepted only while
+/// Opens the key wrapped for this host. A v3 or v2 wrap naming its sealer is taken only from this
+/// host or one the vault lists as holding the key. Unauthenticated v1 wraps are accepted only while
 /// migrating an existing pre-v2 vault (`allow_v1 = true`).
 fn open_wrap(
     wrapped: &str,
     secret: &Key,
+    pq: Option<&PqKeyPair>,
     account: &str,
     vault: &Remote,
     me: &str,
     allow_v1: bool,
 ) -> Option<OpenedWrap> {
+    if seal::is_v3_envelope(wrapped) {
+        let pq = pq?;
+        let context = seal::host_wrap_context_v3(account, vault.generation, me);
+        let holders = std::iter::once(me).chain(vault.holders.iter().map(String::as_str));
+        return seal::unwrap_from_holder_v3(wrapped, secret, pq, &context, holders)
+            .map(OpenedWrap::V3);
+    }
     let context = seal::host_wrap_context(account, vault.generation, me);
     let holders = std::iter::once(me).chain(vault.holders.iter().map(String::as_str));
     if let Some(key) = seal::unwrap_from_holder(wrapped, secret, &context, holders) {
@@ -421,8 +486,9 @@ async fn upgrade_own_wrap(
     generation: i64,
     me: &str,
     key: &Key,
+    my_pq: Option<&PqPublicKey>,
 ) -> CoreResult<()> {
-    let mine = wrap_for(key, secret, account, generation, me)
+    let mine = wrap_for(key, secret, account, generation, me, my_pq)
         .ok_or_else(|| CoreError::from("the vault's key could not be wrapped for this host"))?;
     let add = VaultKeysAdd {
         generation,
@@ -446,7 +512,14 @@ async fn save_floor(core: &Core, account: &str, vault: &str, floor: Floor) -> Co
 
 /// Makes the account's vault, unless this host already read one for it, since a server that
 /// answers it has none would otherwise have the kept recovery key written over.
-async fn create(core: &Arc<Core>, account: &str, me: &str, secret: &Key) -> CoreResult<()> {
+async fn create(
+    core: &Arc<Core>,
+    account: &str,
+    me: &str,
+    host: &iroh::SecretKey,
+    secret: &Key,
+    pq: Option<&PqKeyPair>,
+) -> CoreResult<()> {
     let data_dir = core.data_dir().clone();
     let pinned = blocking(move || Ok(local::read(data_dir.as_deref())))
         .await?
@@ -456,11 +529,31 @@ async fn create(core: &Arc<Core>, account: &str, me: &str, secret: &Key) -> Core
             "the accounts server says the account has no vault, but this host read one, so it does not make another",
         ));
     }
+    let pq_ready = match pq {
+        Some(pq) => super::publish_pq_key(core, host, pq, None).await,
+        None => false,
+    };
     let no_random = || CoreError::from("no randomness for the vault's keys");
     let key = seal::random_key().ok_or_else(no_random)?;
     let recovery = seal::random_key().ok_or_else(no_random)?;
     let recovery_public = seal::public_of(&recovery);
     let wrap_failed = || CoreError::from("the vault's key could not be wrapped");
+    let own_wrap = match pq.filter(|_| pq_ready) {
+        Some(pq) => seal::wrap_from_v3(
+            &key,
+            secret,
+            &seal::public_of(secret),
+            pq.public(),
+            &seal::host_wrap_context_v3(account, 1, me),
+        ),
+        None => seal::wrap_from(
+            &key,
+            secret,
+            &seal::public_of(secret),
+            &seal::host_wrap_context(account, 1, me),
+        ),
+    }
+    .ok_or_else(wrap_failed)?;
     let create = VaultCreate {
         recovery_key: hex::encode(recovery_public.as_bytes()),
         recovery_wrap: seal::wrap(
@@ -469,13 +562,7 @@ async fn create(core: &Arc<Core>, account: &str, me: &str, secret: &Key) -> Core
             &seal::wrap_context(account, 1, RECOVERY_HOLDER),
         )
         .ok_or_else(wrap_failed)?,
-        key: seal::wrap_from(
-            &key,
-            secret,
-            &seal::public_of(secret),
-            &seal::host_wrap_context(account, 1, me),
-        )
-        .ok_or_else(wrap_failed)?,
+        key: own_wrap,
     };
     let text = seal::recovery_text(&recovery);
     let keeping = (account.to_owned(), text.clone());
@@ -492,16 +579,27 @@ fn wrap_for(
     account: &str,
     generation: i64,
     host: &str,
+    recipient_pq: Option<&PqPublicKey>,
 ) -> Option<WrappedKey> {
     let public = seal::host_public(host)?;
-    Some(WrappedKey {
-        host_key: host.to_owned(),
-        wrapped: seal::wrap_from(
+    let wrapped = match recipient_pq {
+        Some(pq) => seal::wrap_from_v3(
+            key,
+            from,
+            &public,
+            pq,
+            &seal::host_wrap_context_v3(account, generation, host),
+        )?,
+        None => seal::wrap_from(
             key,
             from,
             &public,
             &seal::host_wrap_context(account, generation, host),
         )?,
+    };
+    Some(WrappedKey {
+        host_key: host.to_owned(),
+        wrapped,
     })
 }
 
@@ -514,12 +612,22 @@ pub(super) async fn add_keys(
     secret: &Key,
     vault: &Remote,
     key: &Key,
+    pq_keys: &HashMap<String, PqPublicKey>,
 ) -> CoreResult<()> {
     let keys: Vec<WrappedKey> = vault
         .waiting
         .iter()
         .filter(|host| core.remote().vault_open_to(host))
-        .filter_map(|host| wrap_for(key, secret, account, vault.generation, host))
+        .filter_map(|host| {
+            wrap_for(
+                key,
+                secret,
+                account,
+                vault.generation,
+                host,
+                pq_keys.get(host.as_str()),
+            )
+        })
         .collect();
     if keys.is_empty() {
         return Ok(());
@@ -533,9 +641,10 @@ pub(super) async fn add_keys(
     Ok(())
 }
 
-/// A host left, so the key it held is replaced. The entries it refreshed pass to this host.
-/// Not while the vault hands back an entry older than this host's copy, since its reseal would
-/// carry that copy past every floor.
+/// A host left, or this host upgraded to hybrid PQ envelopes, so the key is replaced. The entries
+/// a departed host refreshed pass to this host. Not while the vault hands back an entry older than
+/// this host's copy, since its reseal would carry that copy past every floor.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn rotate(
     core: &Arc<Core>,
     account: &str,
@@ -543,6 +652,7 @@ pub(super) async fn rotate(
     secret: &Key,
     vault: &Remote,
     key: &Key,
+    pq_keys: &HashMap<String, PqPublicKey>,
     mut floor: Floor,
 ) -> CoreResult<bool> {
     let stale = (vault.entries.iter()).find(|entry| !floor.takes_entry(&entry.id, entry.revision));
@@ -566,7 +676,16 @@ pub(super) async fn rotate(
         .collect();
     let keys = hosts
         .iter()
-        .filter_map(|host| wrap_for(&next, secret, account, generation, host))
+        .filter_map(|host| {
+            wrap_for(
+                &next,
+                secret,
+                account,
+                generation,
+                host,
+                pq_keys.get(host.as_str()),
+            )
+        })
         .collect();
     let recovery = seal::recovery_public(&vault.recovery_key)
         .and_then(|public| {
@@ -1470,7 +1589,12 @@ pub async fn recover(core: &Arc<Core>, typed: &str) -> CoreResult<()> {
         .host_key()
         .ok_or_else(|| CoreError::from("this host has no key"))?;
     let host_secret = seal::host_secret(&host);
-    let mine = wrap_for(&key, &host_secret, &account, generation, &me)
+    let pq = super::ensure_host_pq_key(core, &host).await;
+    let my_pq = match pq.as_ref() {
+        Some(pq) if super::publish_pq_key(core, &host, pq, None).await => Some(pq.public()),
+        _ => None,
+    };
+    let mine = wrap_for(&key, &host_secret, &account, generation, &me, my_pq)
         .ok_or_else(|| CoreError::from("the vault's key could not be wrapped for this host"))?;
     let add = VaultKeysAdd {
         generation,
@@ -1513,11 +1637,13 @@ mod tests {
         let account = "user_s10";
         let vault = vault_with_holders(2, &[&holder_key, &recipient_key]);
 
-        let wrapped = wrap_for(&vault_key, &holder_secret, account, 2, &recipient_key).unwrap();
+        let wrapped =
+            wrap_for(&vault_key, &holder_secret, account, 2, &recipient_key, None).unwrap();
         assert_eq!(
             open_wrap(
                 &wrapped.wrapped,
                 &recipient_secret,
+                None,
                 account,
                 &vault,
                 &recipient_key,
@@ -1527,11 +1653,13 @@ mod tests {
             "v2 wrap from a listed holder must open with v1 disabled"
         );
 
-        let from_rogue = wrap_for(&vault_key, &rogue_secret, account, 2, &recipient_key).unwrap();
+        let from_rogue =
+            wrap_for(&vault_key, &rogue_secret, account, 2, &recipient_key, None).unwrap();
         assert_eq!(
             open_wrap(
                 &from_rogue.wrapped,
                 &recipient_secret,
+                None,
                 account,
                 &vault,
                 &recipient_key,
@@ -1551,6 +1679,7 @@ mod tests {
             open_wrap(
                 &v1_downgrade,
                 &recipient_secret,
+                None,
                 account,
                 &vault,
                 &recipient_key,
@@ -1563,6 +1692,7 @@ mod tests {
             open_wrap(
                 &v1_downgrade,
                 &recipient_secret,
+                None,
                 account,
                 &vault,
                 &recipient_key,
@@ -1570,6 +1700,107 @@ mod tests {
             ),
             Some(OpenedWrap::LegacyV1(vault_key)),
             "pre-v2 vaults still open as LegacyV1 for one-time self-upgrade"
+        );
+    }
+
+    #[test]
+    fn wrap_for_uses_v3_when_pq_key_published_and_falls_back_to_v2_for_legacy_hosts() {
+        let holder = iroh::SecretKey::generate();
+        let upgraded = iroh::SecretKey::generate();
+        let legacy = iroh::SecretKey::generate();
+        let holder_key = holder.public().to_string();
+        let upgraded_key = upgraded.public().to_string();
+        let legacy_key = legacy.public().to_string();
+        let holder_secret = seal::host_secret(&holder);
+        let upgraded_secret = seal::host_secret(&upgraded);
+        let legacy_secret = seal::host_secret(&legacy);
+        let upgraded_pq = PqKeyPair::generate().unwrap();
+        let (pq_b64, pq_sig) = seal::sign_pq_key(&upgraded, upgraded_pq.public());
+        let (forged_pq_b64, _) = seal::sign_pq_key(&legacy, upgraded_pq.public());
+        let vault_key = seal::random_key().unwrap();
+        let account = "user_pq_interop";
+
+        let vault: Remote = serde_json::from_value(json!({
+            "generation": 2,
+            "recoveryKey": "00".repeat(32),
+            "recoveryWrap": "",
+            "key": null,
+            "holders": [holder_key, upgraded_key, legacy_key],
+            "waiting": [],
+            "rotate": false,
+            "entries": [],
+            "hostPqKeys": [
+                { "hostKey": upgraded_key, "pqKey": pq_b64, "signature": pq_sig },
+                { "hostKey": legacy_key, "pqKey": forged_pq_b64, "signature": pq_sig }
+            ]
+        }))
+        .unwrap();
+
+        let pq_keys = verified_pq_keys(&vault);
+        assert!(pq_keys.contains_key(&upgraded_key));
+        assert!(
+            !pq_keys.contains_key(&legacy_key),
+            "forged PQ key signature must be ignored"
+        );
+
+        let v3_wrap = wrap_for(
+            &vault_key,
+            &holder_secret,
+            account,
+            2,
+            &upgraded_key,
+            pq_keys.get(&upgraded_key),
+        )
+        .unwrap();
+        assert!(seal::is_v3_envelope(&v3_wrap.wrapped));
+        assert_eq!(
+            open_wrap(
+                &v3_wrap.wrapped,
+                &upgraded_secret,
+                Some(&upgraded_pq),
+                account,
+                &vault,
+                &upgraded_key,
+                false,
+            ),
+            Some(OpenedWrap::V3(vault_key))
+        );
+        assert_eq!(
+            open_wrap(
+                &v3_wrap.wrapped,
+                &upgraded_secret,
+                None,
+                account,
+                &vault,
+                &upgraded_key,
+                false,
+            ),
+            None,
+            "v3 wrap must not open without host ML-KEM-768 decapsulation key"
+        );
+
+        let v2_fallback = wrap_for(
+            &vault_key,
+            &holder_secret,
+            account,
+            2,
+            &legacy_key,
+            pq_keys.get(&legacy_key),
+        )
+        .unwrap();
+        assert!(!seal::is_v3_envelope(&v2_fallback.wrapped));
+        assert_eq!(
+            open_wrap(
+                &v2_fallback.wrapped,
+                &legacy_secret,
+                None,
+                account,
+                &vault,
+                &legacy_key,
+                false,
+            ),
+            Some(OpenedWrap::V2(vault_key)),
+            "legacy host without PQ key still receives and opens v2 wrap"
         );
     }
 }

@@ -2953,6 +2953,15 @@ export const schema = {
             "The computer's name, as its account named it. Only for the asking host's own account's, and for every host to an owner's or admin's.",
           type: "string",
         },
+        pqKey: {
+          description:
+            "The host's ML-KEM-768 encapsulation key for Envelope v3 wrapping, when published.",
+          $ref: "#/$defs/VaultPqKey",
+        },
+        pqKeySignature: {
+          description: "The host's Ed25519 signature binding pqKey to hostKey.",
+          $ref: "#/$defs/VaultPqKeySignature",
+        },
       },
       required: ["hostKey", "member"],
       additionalProperties: false,
@@ -3143,7 +3152,7 @@ export const schema = {
       description: "The org's key sealed for one host, in URL-safe base64.",
       type: "string",
       pattern: "^[A-Za-z0-9_-]+$",
-      maxLength: 256,
+      maxLength: 4096,
     },
     OrgWrappedKey: {
       description: "The org's key, sealed for one member's host.",
@@ -4576,6 +4585,12 @@ export const schema = {
           type: "array",
           items: { $ref: "#/$defs/VaultEnded" },
         },
+        hostPqKeys: {
+          description:
+            "The account's hosts that have published an ML-KEM-768 encapsulation key for Envelope v3 wrapping.",
+          type: "array",
+          items: { $ref: "#/$defs/VaultHostPqKey" },
+        },
       },
       required: [
         "generation",
@@ -4688,6 +4703,18 @@ export const schema = {
       minimum: 1,
       maximum: 999999999,
     },
+    VaultHostPqKey: {
+      description:
+        "One host's published ML-KEM-768 encapsulation key and its Ed25519 binding signature.",
+      type: "object",
+      properties: {
+        hostKey: { $ref: "#/$defs/DeviceKey" },
+        pqKey: { $ref: "#/$defs/VaultPqKey" },
+        signature: { $ref: "#/$defs/VaultPqKeySignature" },
+      },
+      required: ["hostKey", "pqKey", "signature"],
+      additionalProperties: false,
+    },
     VaultKeysAdd: {
       description:
         "A host holding the key at the current generation seals it for other hosts on the account. A host without it, restoring the vault from the recovery key, may seal it only for itself.",
@@ -4703,6 +4730,29 @@ export const schema = {
       },
       required: ["generation", "keys"],
       additionalProperties: false,
+    },
+    VaultPqKey: {
+      description:
+        "A host's ML-KEM-768 encapsulation key (1184 bytes), in unpadded base64url.",
+      type: "string",
+      pattern: "^[A-Za-z0-9_-]{1579}$",
+    },
+    VaultPqKeyPut: {
+      description:
+        "A host publishes its ML-KEM-768 encapsulation key for hybrid post-quantum vault key wraps.",
+      type: "object",
+      properties: {
+        pqKey: { $ref: "#/$defs/VaultPqKey" },
+        signature: { $ref: "#/$defs/VaultPqKeySignature" },
+      },
+      required: ["pqKey", "signature"],
+      additionalProperties: false,
+    },
+    VaultPqKeySignature: {
+      description:
+        "The host's Ed25519 signature, in unpadded base64url, over `sikemux-vault-pq-key|v1|<hostKey>|<pqKey>`.",
+      type: "string",
+      pattern: "^[A-Za-z0-9_-]{86}$",
     },
     VaultRevision: {
       description:
