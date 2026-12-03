@@ -1089,10 +1089,11 @@ agents it started, and only what follows reaches the person.
 - Ask the person only what is theirs: something irreversible or leaving this
   machine, spending money, a call of taste or product direction, or access only
   they have (`secret: true` goes straight to them). Write `question` so it makes
-  sense without your chat, on one read and in plain words: the question in one
-  line, then your pick with its reason and the strongest point against it, a line
-  each. What more supports it goes on a page the call links with `page`, the id
-  `page_show` gave, never left out. When the choices are looks, such as mockups
+  sense without your chat, on one read and in plain words: 3 short lines (~60
+  words: question, pick + why, strongest point against; hard cap 80 visible
+  words / 520 visible chars, ignoring markdown link URLs). Put background or
+  supporting detail in an artifact (`page_show`) linked with `page`, never left
+  out. When the choices are looks, such as mockups
   of a screen, give each a `picture`: the path of a screenshot or mockup of that
   choice, never one shared by all. Sikemux keeps a copy and draws the choices as
   tiles; a choice of what to do has none and shows as a list. For choices drawn

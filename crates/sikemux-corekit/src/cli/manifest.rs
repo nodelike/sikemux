@@ -49,7 +49,7 @@ pub fn instructions_for(guide: &str, simulator: bool) -> String {
          - Request fits >1 place in code: ask which first.\n\
          - who_wrote before git log/gh/CI API: who broke or wrote something.\n\
          - Tool refuses: follow its error or tell the person; never bypass with raw git or cd.\n\
-         - User blockers (never prose): missing creds/secrets/details → vault_request (never Settings → Vault or pasting secrets); access, manual step, login/CAPTCHA or choice → ask (lead, else person; end turn after). Chat answers leave a call open: withdraw with ask edit + withdraw: true.\n\
+         - User blockers (never prose): missing creds/secrets/details → vault_request (never Settings → Vault or pasting secrets); access, manual step, login/CAPTCHA or choice → ask (<=80 words, detail in page; lead, else person; end turn after). Chat answers leave a call open: withdraw with ask edit + withdraw: true.\n\
          - Commit only with git_commit, never git commit or hand staging."
     );
     if simulator {

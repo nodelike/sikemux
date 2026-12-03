@@ -2164,7 +2164,7 @@
       "method": "agent.ask",
       "description": "Ask lead/person; no prose.",
       "properties": {
-        "question": {"type": "string", "minLength": 1, "maxLength": 8192},
+        "question": {"description": "Short card (<=80 visible words / 520 chars; 3 lines, detail in page)", "type": "string", "minLength": 1, "maxLength": 8192},
         "choices": {
           "type": "array",
           "maxItems": 9,
