@@ -17,6 +17,8 @@ pub(crate) struct TaintState {
     pub(crate) read_untrusted: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) untrusted_sources: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) allowed_origins: Vec<String>,
     #[serde(default)]
     pub(crate) updated_at: u64,
 }
@@ -73,6 +75,40 @@ impl TaintRegistry {
         self.sessions.locked().remove(agent_id);
     }
 
+    pub(crate) fn record_clean_origin(&self, agent_id: &str, url: &str) {
+        if agent_id.is_empty() {
+            return;
+        }
+        let Some(origin) = external_origin(url) else {
+            return;
+        };
+        let mut sessions = self.sessions.locked();
+        let entry = sessions.entry(agent_id.to_owned()).or_default();
+        if entry.read_untrusted {
+            return;
+        }
+        push_unique(&mut entry.allowed_origins, &origin);
+        entry.updated_at = epoch_ms();
+    }
+
+    pub(crate) fn check_navigate(&self, agent_id: &str, url: &str) -> Result<(), String> {
+        let Some(origin) = external_origin(url) else {
+            return Ok(());
+        };
+        let state = self.state(agent_id);
+        if !state.is_lethal_trifecta() {
+            return Ok(());
+        }
+        if state
+            .allowed_origins
+            .iter()
+            .any(|allowed| allowed == &origin)
+        {
+            return Ok(());
+        }
+        self.check_egress(agent_id, &format!("external URL `{url}`"))
+    }
+
     pub(crate) fn check_egress(&self, agent_id: &str, target: &str) -> Result<(), String> {
         let state = self.state(agent_id);
         if state.is_lethal_trifecta() {
@@ -119,4 +155,19 @@ fn push_unique(list: &mut Vec<String>, source: &str) {
         list.remove(0);
     }
     list.push(trimmed.to_owned());
+}
+
+pub(crate) fn external_origin(raw: &str) -> Option<String> {
+    let url = url::Url::parse(raw.trim()).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    if matches!(
+        url.host_str(),
+        None | Some("localhost" | "127.0.0.1" | "::1" | "[::1]")
+    ) {
+        return None;
+    }
+    let origin = url.origin().ascii_serialization();
+    (origin != "null").then_some(origin)
 }

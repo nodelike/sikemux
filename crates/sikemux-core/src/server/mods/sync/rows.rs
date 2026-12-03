@@ -11,7 +11,7 @@ use super::super::data::{
     counts_of, failed, forget, keep_version, merge, save_clock, save_counts, shown, Clock, Counts,
     Document, Stamp, Store,
 };
-use super::{sid_of, FUTURE_MS, NAMING_ID};
+use super::{is_personal_sync_module, sid_of, FUTURE_MS, NAMING_ID};
 use crate::accounts::vault::ModStored;
 
 /// One document as the account keeps it, sealed.
@@ -487,7 +487,7 @@ impl Store {
             |module: &str, sid: &str| listed.contains(&(module.to_owned(), sid.to_owned()));
         self.changing(|transaction, _| {
             for module in naming_keys(transaction)?.into_keys() {
-                if !on_account(&module, NAMING_ID) {
+                if is_personal_sync_module(&module) && !on_account(&module, NAMING_ID) {
                     unnamed(transaction, &module)?;
                 }
             }
@@ -502,7 +502,9 @@ impl Store {
                 rows.collect::<rusqlite::Result<Vec<(String, String)>>>()
                     .map_err(failed)?
                     .into_iter()
-                    .filter(|(module, sid)| !on_account(module, sid))
+                    .filter(|(module, sid)| {
+                        is_personal_sync_module(module) && !on_account(module, sid)
+                    })
                     .collect()
             };
             for (module, sid) in unlisted {
@@ -512,7 +514,8 @@ impl Store {
                 let mut statement = transaction
                     .prepare_cached(
                         "SELECT mod, collection, id, dirty, value IS NOT NULL, LENGTH(stamped)
-                         FROM documents",
+                         FROM documents
+                         WHERE mod NOT GLOB 'space-o-*' AND mod NOT GLOB 'space-op-*'",
                     )
                     .map_err(failed)?;
                 let rows = statement
@@ -584,7 +587,7 @@ impl Store {
                 rows.collect::<rusqlite::Result<Vec<(String, String)>>>()
                     .map_err(failed)?
                     .into_iter()
-                    .filter(|copy| !listed.contains(copy))
+                    .filter(|copy| is_personal_sync_module(&copy.0) && !listed.contains(copy))
                     .collect()
             };
             for (module, sid) in unlisted {
@@ -592,8 +595,10 @@ impl Store {
             }
             transaction
                 .execute_batch(
-                    "UPDATE namings SET revision = 0, generation = 0;
-                     UPDATE documents SET revision = 0, generation = 0, dirty = 1;",
+                    "UPDATE namings SET revision = 0, generation = 0
+                     WHERE mod NOT GLOB 'space-o-*' AND mod NOT GLOB 'space-op-*';
+                     UPDATE documents SET revision = 0, generation = 0, dirty = 1
+                     WHERE mod NOT GLOB 'space-o-*' AND mod NOT GLOB 'space-op-*';",
                 )
                 .map_err(failed)
         })
@@ -605,7 +610,9 @@ impl Store {
             let mut statement = open
                 .connection
                 .prepare_cached(
-                    "SELECT mod, sid, revision, sealed FROM unopened WHERE generation = ?1",
+                    "SELECT mod, sid, revision, sealed FROM unopened
+                     WHERE generation = ?1
+                     AND mod NOT GLOB 'space-o-*' AND mod NOT GLOB 'space-op-*'",
                 )
                 .map_err(failed)?;
             let rows = statement
@@ -631,7 +638,9 @@ impl Store {
                     .prepare_cached(
                         "SELECT mod, SUM(CASE WHEN collection LIKE '.%' THEN 0 ELSE LENGTH(stamped) END)
                          FROM documents
-                         WHERE value IS NULL AND dirty = 0 AND ms < ?1 GROUP BY mod",
+                         WHERE value IS NULL AND dirty = 0 AND ms < ?1
+                         AND mod NOT GLOB 'space-o-*' AND mod NOT GLOB 'space-op-*'
+                         GROUP BY mod",
                     )
                     .map_err(failed)?;
                 let rows = statement
@@ -644,7 +653,9 @@ impl Store {
             }
             transaction
                 .execute(
-                    "DELETE FROM documents WHERE value IS NULL AND dirty = 0 AND ms < ?1",
+                    "DELETE FROM documents
+                     WHERE value IS NULL AND dirty = 0 AND ms < ?1
+                     AND mod NOT GLOB 'space-o-*' AND mod NOT GLOB 'space-op-*'",
                     params![before as i64],
                 )
                 .map_err(failed)?;
@@ -661,7 +672,10 @@ impl Store {
         self.with(|open| {
             let mut statement = open
                 .connection
-                .prepare_cached("SELECT mod FROM purging")
+                .prepare_cached(
+                    "SELECT mod FROM purging
+                     WHERE mod NOT GLOB 'space-o-*' AND mod NOT GLOB 'space-op-*'",
+                )
                 .map_err(failed)?;
             let rows = statement.query_map([], |row| row.get(0)).map_err(failed)?;
             rows.collect::<rusqlite::Result<_>>().map_err(failed)
@@ -684,6 +698,7 @@ impl Store {
                 .connection
                 .prepare_cached(
                     "SELECT DISTINCT mod FROM documents WHERE dirty = 1
+                     AND mod NOT GLOB 'space-o-*' AND mod NOT GLOB 'space-op-*'
                      AND mod NOT IN (SELECT mod FROM namings)
                      AND mod NOT IN (SELECT mod FROM purging)
                      AND mod NOT IN (SELECT mod FROM unopened WHERE sid = ?1)",
@@ -705,6 +720,7 @@ impl Store {
                 .prepare_cached(
                     "SELECT mod, key, revision FROM namings
                      WHERE (revision = 0 OR generation < ?1)
+                     AND mod NOT GLOB 'space-o-*' AND mod NOT GLOB 'space-op-*'
                      AND mod NOT IN (SELECT mod FROM purging)",
                 )
                 .map_err(failed)?;
@@ -727,11 +743,14 @@ impl Store {
                 .prepare_cached(
                     "SELECT d.mod, d.collection, d.id, d.stamped, d.revision, d.changed, n.key
                      FROM documents d JOIN namings n ON n.mod = d.mod AND n.revision > 0
-                     WHERE d.dirty = 1 AND d.mod NOT IN (SELECT mod FROM purging)
+                     WHERE d.dirty = 1
+                     AND d.mod NOT GLOB 'space-o-*' AND d.mod NOT GLOB 'space-op-*'
+                     AND d.mod NOT IN (SELECT mod FROM purging)
                      UNION ALL
                      SELECT d.mod, d.collection, d.id, d.stamped, d.revision, d.changed, n.key
                      FROM documents d JOIN namings n ON n.mod = d.mod AND n.revision > 0
                      WHERE d.dirty = 0 AND d.revision > 0 AND d.generation < ?1
+                     AND d.mod NOT GLOB 'space-o-*' AND d.mod NOT GLOB 'space-op-*'
                      AND d.mod NOT IN (SELECT mod FROM purging)
                      LIMIT ?2",
                 )
@@ -756,6 +775,9 @@ impl Store {
             for row in rows {
                 let (module, collection, id, stamped, revision, changed, key) =
                     row.map_err(failed)?;
+                if !is_personal_sync_module(&module) {
+                    continue;
+                }
                 let Ok(key) = hex::decode(key) else { continue };
                 let sid = sid_of(&key, &module, &collection, &id);
                 if waiting.exists(params![module, sid]).map_err(failed)? {

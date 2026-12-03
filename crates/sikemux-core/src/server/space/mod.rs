@@ -62,6 +62,10 @@ impl Scope {
         !matches!(self, Self::Personal)
     }
 
+    pub(crate) fn uses_personal_sync(&self) -> bool {
+        !matches!(self, Self::Org { .. })
+    }
+
     pub(crate) fn label(&self) -> &'static str {
         match self {
             Self::Personal => "personal",
@@ -103,6 +107,10 @@ impl super::part::Part for SharedSpace {}
 
 pub(crate) fn is_space_namespace(id: &str) -> bool {
     id.starts_with("space-")
+}
+
+pub(crate) fn is_org_space_namespace(id: &str) -> bool {
+    id.starts_with("space-o-") || id.starts_with("space-op-")
 }
 
 pub(crate) fn repo_key_for_project(core: &Core, project: &str) -> String {
@@ -312,6 +320,7 @@ pub(crate) async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
                 if !data::is_name(&collection) {
                     return Err("invalid collection name".into());
                 }
+                let collection_for_taint = collection.clone();
                 let docs = blocking(move || {
                     worker.mods().data().list(
                         &ns,
@@ -323,6 +332,14 @@ pub(crate) async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
                 })
                 .await
                 .map_err(|error| error.to_string())?;
+                if matches!(scope, Scope::Personal) && !docs.is_empty() {
+                    if let Some(agent_id) = caller_id.as_deref() {
+                        core.space().taint().mark_private(
+                            agent_id,
+                            &format!("space:personal/{collection_for_taint}"),
+                        );
+                    }
+                }
                 let items: Vec<Value> = docs
                     .into_iter()
                     .map(|entry| {
@@ -419,7 +436,9 @@ pub(crate) async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
             })
             .await
             .map_err(|error| error.to_string())?;
-            core.mods().personal_changed();
+            if scope.uses_personal_sync() {
+                core.mods().personal_changed();
+            }
             Ok(json!({
                 "ok": true,
                 "scope": scope.label(),
@@ -454,7 +473,9 @@ pub(crate) async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
             })
             .await
             .map_err(|error| error.to_string())?;
-            core.mods().personal_changed();
+            if scope.uses_personal_sync() {
+                core.mods().personal_changed();
+            }
             Ok(json!({
                 "removed": removed.into_iter().next().flatten().is_some(),
                 "scope": scope.label(),

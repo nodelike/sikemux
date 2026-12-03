@@ -428,6 +428,17 @@ fn writes(core: &Core, tool: &str) -> bool {
         })
 }
 
+pub(crate) fn is_read_only_tool(core: &Core, tool: &str) -> bool {
+    manifests(core)
+        .into_iter()
+        .flat_map(|manifest| &manifest.tools)
+        .find(|each| each.name == tool)
+        .is_some_and(|tool| {
+            let kind = tool.row.as_ref().and_then(|row| row.get("kind"));
+            matches!(kind.and_then(Value::as_str), Some("read" | "search"))
+        })
+}
+
 fn credits_claude(value: &Value) -> bool {
     match value {
         Value::String(text) => super::edits::footer::credits_claude(text),
