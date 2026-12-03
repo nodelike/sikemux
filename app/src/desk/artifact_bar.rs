@@ -102,11 +102,9 @@ pub(super) fn populate(
         .as_deref()
         .map(|tab_id| export_menu(&input.owner, tab_id, &input.title, cx));
 
-    let asked = input.asked_call_id.map(|call_id| {
-        div()
-            .flex_none()
-            .child(super::back_to_ask(call_id, agent, cx))
-    });
+    let back_to_ask = input
+        .asked_call_id
+        .map(|call_id| back_to_ask_button(call_id, agent, cx));
     let share = share_button(bench, &input.id, &input.title, cx);
 
     let hairline = |t: &Tokens| {
@@ -136,9 +134,9 @@ pub(super) fn populate(
 
     bar.relative()
         .child(width_watch)
+        .children(back_to_ask)
         .child(title_cluster)
         .children(quiet_pill)
-        .children(asked)
         .child(review_controls)
         .when(export_control.is_some() || share.is_some(), |row| {
             row.child(hairline(&t))
@@ -686,6 +684,17 @@ fn quiet_update_pill(
                 })),
         )
         .into_any_element()
+}
+
+fn back_to_ask_button(id: String, agent: &str, cx: &Context<Workbench>) -> IconButton {
+    let agent_id = agent.to_owned();
+    IconButton::new(
+        SharedString::from(format!("page-ask-{agent}")),
+        Icon::ArrowLeft,
+        t!("Back to Ask"),
+    )
+    .glyph(13.)
+    .on_click(cx.listener(move |bench, _, _, cx| bench.open_in_asks(&id, &agent_id, cx)))
 }
 
 fn share_button(

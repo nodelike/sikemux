@@ -4903,15 +4903,6 @@ fn profile_pill(
         )
 }
 
-/// The way from the artifact in front back to the ask linking it.
-fn back_to_ask(id: String, agent: &str, cx: &Context<Workbench>) -> impl IntoElement {
-    let agent = agent.to_owned();
-    ui::Button::new("page-ask", t!("Open in Asks"), ui::Variant::Ghost)
-        .icon(Icon::Bell)
-        .sized(24., 8., 12.)
-        .on_click(cx.listener(move |bench, _, _, cx| bench.open_in_asks(&id, &agent, cx)))
-}
-
 /// The composer over the artifacts of `agent`'s desk, made the first time an artifact shows on it.
 fn page_foot(
     bench: &Workbench,
