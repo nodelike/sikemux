@@ -520,7 +520,7 @@ fn push_once(
         .as_deref()
         .map_or_else(|| head.clone(), |fork| format!("{fork}..{head}"));
     let merges = git(top, &["rev-list", "--merges", "--count", &range])?.trim() != "0";
-    if merges && protected(top, remote, branch) {
+    if merges && default_branch(top, remote, branch) {
         return Err(Attempt::Failed(MERGES_STAY_OFF.into()));
     }
     let unpushed = unpushed(top, fork.as_deref(), base.as_deref(), &head, whose)?;
@@ -1172,6 +1172,11 @@ fn protected(top: &Path, remote: &str, branch: &str) -> bool {
 /// Whether `branch` is a line of the project's own: `remote`'s default branch, `main` or
 /// `master`, or a release line.
 pub(in crate::server) fn shared(top: &Path, remote: &str, branch: &str) -> bool {
+    branch.starts_with(RELEASE_LINE) || default_branch(top, remote, branch)
+}
+
+/// Whether `branch` is `remote`'s default branch, `main`, or `master`.
+fn default_branch(top: &Path, remote: &str, branch: &str) -> bool {
     let default = git(
         top,
         &[
@@ -1183,9 +1188,7 @@ pub(in crate::server) fn shared(top: &Path, remote: &str, branch: &str) -> bool 
     )
     .ok()
     .and_then(|head| Some(line(head).strip_prefix(&format!("{remote}/"))?.to_owned()));
-    branch.starts_with(RELEASE_LINE)
-        || ["main", "master"].contains(&branch)
-        || default.as_deref() == Some(branch)
+    ["main", "master"].contains(&branch) || default.as_deref() == Some(branch)
 }
 
 pub(super) fn on_release_line(dir: &Path) -> bool {
@@ -1476,5 +1479,60 @@ mod tests {
         assert_eq!(pushed.blocked.len(), 1);
         assert_eq!(pushed.blocked[0].subject, "clashes");
         assert_eq!(pushed.blocked[0].files, ["x.txt"]);
+    }
+
+    /// On 2026-11-20 `git_commit` refused a release merge commit on `release/0.6` with
+    /// `MERGES_STAY_OFF`, while `main` must stay linear and `release/*` must still refuse force.
+    #[test]
+    fn release_lines_allow_merge_commits_while_main_stays_linear_and_protected() {
+        let root = tempfile::tempdir().unwrap();
+        let root = sikemux_process::files::real_path(root.path()).unwrap();
+        let remote = root.join("remote.git");
+        let work = root.join("work");
+        git_in(&root, &["init", "-q", "--bare", "-b", "main", "remote.git"]);
+        git_in(&root, &["clone", "-q", &remote.to_string_lossy(), "work"]);
+        git_in(&work, &["checkout", "-q", "-b", "main"]);
+        commit(&work, "base.txt", "base\n", "base");
+        git_in(&work, &["push", "-q", "-u", "origin", "main"]);
+        git_in(&work, &["checkout", "-q", "-b", "release/0.6"]);
+        commit(&work, "rel.txt", "0.6\n", "cut 0.6");
+        git_in(&work, &["push", "-q", "-u", "origin", "release/0.6"]);
+
+        git_in(&work, &["checkout", "-q", "main"]);
+        commit(&work, "nightly.txt", "nightly\n", "nightly change");
+        git_in(&work, &["push", "-q", "origin", "main"]);
+
+        git_in(&work, &["checkout", "-q", "release/0.6"]);
+        git_in(
+            &work,
+            &["merge", "-q", "--no-ff", "main", "-m", "promote nightly"],
+        );
+        let signing = Signing {
+            key: None,
+            hosts: Vec::new(),
+        };
+        let whose = |_: &str| Ok((true, "someone".to_owned()));
+        let pushed = push_as(&work, "origin", whose, &signing).unwrap();
+        assert_eq!(pushed.branch, "release/0.6");
+        assert_eq!(
+            git_in(&remote, &["rev-parse", "release/0.6"]),
+            git_in(&work, &["rev-parse", "release/0.6"])
+        );
+        assert!(protected(&work, "origin", "release/0.6"));
+        assert!(!default_branch(&work, "origin", "release/0.6"));
+
+        git_in(&work, &["checkout", "-q", "-b", "side", "main"]);
+        commit(&work, "side.txt", "side\n", "side work");
+        git_in(&work, &["checkout", "-q", "main"]);
+        git_in(
+            &work,
+            &["merge", "-q", "--no-ff", "side", "-m", "merge side"],
+        );
+        let Err(why) = push_as(&work, "origin", whose, &signing) else {
+            panic!("main must refuse merge commits");
+        };
+        assert_eq!(why, MERGES_STAY_OFF);
+        assert!(protected(&work, "origin", "main"));
+        assert!(default_branch(&work, "origin", "main"));
     }
 }

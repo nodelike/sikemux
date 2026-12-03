@@ -225,10 +225,10 @@ fn refused(
     }
 }
 
-/// Why an agent's `git push` of a branch from a project's own checkout may
-/// not run: git_commit's push runs the land check first, and a raw push would
-/// skip it. Pushing tags stays allowed, as does a push from a clone outside
-/// every project, which git_commit cannot reach.
+/// Why an agent's `git push` targeting the default branch from a project's own
+/// checkout may not run: git_commit's push runs the land check first, and a raw
+/// push would skip it. Non-default branches, tags, branch deletes off the
+/// default branch, linked worktrees, and outside clones stay allowed.
 fn pushes_shared_branch(
     subcommand: &[String],
     args: &[String],
@@ -236,81 +236,267 @@ fn pushes_shared_branch(
     in_project: &InProject,
 ) -> Option<String> {
     let (sub, rest) = subcommand.split_first()?;
-    if sub != "push" || rest.iter().any(|arg| arg == "--tags") {
+    if sub != "push" {
         return None;
     }
     let options = args
         .get(..args.len() - subcommand.len())
         .unwrap_or_default();
     let checkout = checkout(git(), options)?;
-    if checkout.linked
-        || in_project(&checkout.dir) == Some(false)
-        || pushes_to_git_dependency(rest, options, git)
-    {
+    if checkout.linked {
         return None;
     }
-    let refspecs: Vec<&str> = (rest.iter())
-        .filter(|arg| !arg.starts_with('-'))
-        .skip(1)
-        .map(|spec| {
-            spec.trim_start_matches('+')
-                .split(':')
-                .next()
-                .unwrap_or_default()
-        })
-        .collect();
-    let is_tag = |name: &str| {
-        name.starts_with("refs/tags/") || {
-            let mut git = git();
-            git.args(options)
-                .args([
-                    "rev-parse",
-                    "--verify",
-                    "--quiet",
-                    &format!("refs/tags/{name}"),
-                ])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            git.status().is_ok_and(|status| status.success())
-        }
+    let push = parse_push_args(rest);
+    let current = std::cell::OnceCell::new();
+    let current_branch = || {
+        current
+            .get_or_init(|| git_output(git(), options, &["symbolic-ref", "--short", "-q", "HEAD"]))
+            .as_deref()
     };
-    if !refspecs.is_empty() && refspecs.into_iter().all(is_tag) {
+    let remote = match push.remote {
+        Some(remote) => remote.to_owned(),
+        None => resolve_remote(current_branch(), options, git),
+    };
+    if !targets_default_branch(&push, &remote, &current_branch, options, git) {
+        return None;
+    }
+    if in_project(&checkout.dir) == Some(false) || pushes_to_git_dependency(&remote, options, git) {
         return None;
     }
     Some(format!(
-        "Sikemux refused `git {}`: from the project's own checkout a branch is pushed with the git_commit tool and `push: true`, which runs the land check on what it sends first.",
+        "Sikemux refused `git {}`: default-branch pushes from the main checkout must go through the git_commit tool with `push: true`, which runs the land check on what it sends first.",
         subcommand.join(" ")
     ))
 }
 
-/// Whether `git push` with `rest` goes to a GitHub repository the agent's checkout builds from as
-/// a git dependency in its Cargo.lock, such as the project's fork of a crate. git_commit acts only
-/// in the project, so a raw push is the one way to reach it.
-fn pushes_to_git_dependency(
-    rest: &[String],
+struct PushArgs<'a> {
+    remote: Option<&'a str>,
+    refspecs: Vec<&'a str>,
+    all: bool,
+    mirror: bool,
+    tags: bool,
+    delete: bool,
+}
+
+fn parse_push_args(rest: &[String]) -> PushArgs<'_> {
+    let mut all = false;
+    let mut mirror = false;
+    let mut tags = false;
+    let mut delete = false;
+    let mut repo_flag = None;
+    let mut positionals = Vec::new();
+    let mut words = rest.iter();
+    while let Some(word) = words.next() {
+        let arg = word.as_str();
+        if arg == "--" {
+            positionals.extend(words.by_ref().map(String::as_str));
+            break;
+        }
+        match arg {
+            "--all" | "--branches" => all = true,
+            "--no-all" | "--no-branches" => all = false,
+            "--mirror" => mirror = true,
+            "--no-mirror" => mirror = false,
+            "--tags" => tags = true,
+            "--no-tags" => tags = false,
+            "--delete" => delete = true,
+            "--no-delete" => delete = false,
+            "--repo" => repo_flag = words.next().map(String::as_str),
+            "--push-option" | "--receive-pack" | "--exec" | "--recurse-submodules" => {
+                words.next();
+            }
+            arg if arg.starts_with("--repo=") => {
+                repo_flag = arg.strip_prefix("--repo=");
+            }
+            arg if arg.starts_with("--") => {}
+            _ => match arg.strip_prefix('-').filter(|short| !short.is_empty()) {
+                Some(short) => {
+                    for (at, letter) in short.char_indices() {
+                        match letter {
+                            'd' => delete = true,
+                            'o' => {
+                                if at + 1 == short.len() {
+                                    words.next();
+                                }
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                None => positionals.push(arg),
+            },
+        }
+    }
+    let remote = positionals.first().copied().or(repo_flag);
+    let refspecs = positionals.get(1..).unwrap_or_default().to_vec();
+    PushArgs {
+        remote,
+        refspecs,
+        all,
+        mirror,
+        tags,
+        delete,
+    }
+}
+
+fn targets_default_branch<'a>(
+    push: &PushArgs<'_>,
+    remote: &str,
+    current_branch: &impl Fn() -> Option<&'a str>,
     options: &[String],
     git: &dyn Fn() -> Command,
 ) -> bool {
+    if push.all || push.mirror {
+        return true;
+    }
+    if push.refspecs.is_empty() {
+        if push.tags {
+            return false;
+        }
+        let default = remote_default_branch(remote, options, git);
+        if let Some(branch) = current_branch() {
+            if is_default_name(branch, default.as_deref()) {
+                return true;
+            }
+            match git_output(git(), options, &["config", "--get", "push.default"]).as_deref() {
+                Some("matching") => return true,
+                Some("upstream" | "tracking") => {
+                    let key = format!("branch.{branch}.merge");
+                    if let Some(merge) = git_output(git(), options, &["config", "--get", &key]) {
+                        return matches_default_branch(&merge, default.as_deref(), Some(branch));
+                    }
+                }
+                _ => {}
+            }
+            return false;
+        }
+        return git_output(git(), options, &["config", "--get", "push.default"]).as_deref()
+            == Some("matching");
+    }
+    let default = remote_default_branch(remote, options, git);
+    let mut specs = push.refspecs.iter().copied();
+    while let Some(raw) = specs.next() {
+        if !push.delete && raw == "tag" && specs.next().is_some() {
+            continue;
+        }
+        let spec = raw.strip_prefix('+').unwrap_or(raw);
+        let dst = if push.delete {
+            spec
+        } else if let Some((src, dst)) = spec.split_once(':') {
+            if dst.is_empty() {
+                if src.is_empty() {
+                    return true;
+                }
+                src
+            } else {
+                dst
+            }
+        } else {
+            spec
+        };
+        let current = matches!(dst, "HEAD" | "@").then(current_branch).flatten();
+        if matches_default_branch(dst, default.as_deref(), current) {
+            return true;
+        }
+    }
+    false
+}
+
+fn matches_default_branch(dst: &str, default: Option<&str>, current: Option<&str>) -> bool {
+    if matches!(dst, "HEAD" | "@") {
+        return current.is_some_and(|branch| is_default_name(branch, default));
+    }
+    if let Some((prefix, suffix)) = dst.split_once('*') {
+        let candidates: &[&str] = match default {
+            Some(branch) => &[branch],
+            None => &["main", "master"],
+        };
+        return candidates.iter().any(|branch| {
+            let candidate = if dst.starts_with("refs/") {
+                Cow::Owned(format!("refs/heads/{branch}"))
+            } else if dst.starts_with("heads/") {
+                Cow::Owned(format!("heads/{branch}"))
+            } else {
+                Cow::Borrowed(*branch)
+            };
+            candidate.starts_with(prefix)
+                && candidate.ends_with(suffix)
+                && candidate.len() >= prefix.len() + suffix.len()
+        });
+    }
+    if let Some(branch) = dst.strip_prefix("refs/heads/") {
+        return is_default_name(branch, default);
+    }
+    if dst.starts_with("refs/") {
+        return false;
+    }
+    let branch = dst.strip_prefix("heads/").unwrap_or(dst);
+    is_default_name(branch, default)
+}
+
+fn is_default_name(branch: &str, default: Option<&str>) -> bool {
+    match default {
+        Some(default) => branch == default,
+        None => matches!(branch, "main" | "master"),
+    }
+}
+
+fn resolve_remote(branch: Option<&str>, options: &[String], git: &dyn Fn() -> Command) -> String {
+    if let Some(branch) = branch {
+        let key = format!("branch.{branch}.pushRemote");
+        if let Some(remote) = git_output(git(), options, &["config", "--get", &key]) {
+            return remote;
+        }
+    }
+    if let Some(remote) = git_output(git(), options, &["config", "--get", "remote.pushDefault"]) {
+        return remote;
+    }
+    if let Some(branch) = branch {
+        let key = format!("branch.{branch}.remote");
+        if let Some(remote) = git_output(git(), options, &["config", "--get", &key]) {
+            return remote;
+        }
+    }
+    "origin".to_owned()
+}
+
+fn remote_default_branch(
+    remote: &str,
+    options: &[String],
+    git: &dyn Fn() -> Command,
+) -> Option<String> {
+    let symref = format!("refs/remotes/{remote}/HEAD");
+    let prefix = format!("refs/remotes/{remote}/");
+    git_output(git(), options, &["symbolic-ref", "--quiet", &symref])
+        .and_then(|target| target.strip_prefix(&prefix).map(str::to_owned))
+}
+
+fn git_output(mut git: Command, options: &[String], args: &[&str]) -> Option<String> {
+    let output = git
+        .args(options)
+        .args(args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|output| output.status.success())?;
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    (!text.is_empty()).then_some(text)
+}
+
+/// Whether `git push` to `remote` goes to a GitHub repository the agent's checkout builds from as
+/// a git dependency in its Cargo.lock, such as the project's fork of a crate. git_commit acts only
+/// in the project, so a raw push is the one way to reach it.
+fn pushes_to_git_dependency(remote: &str, options: &[String], git: &dyn Fn() -> Command) -> bool {
     let Some(root) = std::env::var_os(sikemux_corekit::tasks::checkout::ROOT_VAR) else {
         return false;
     };
     let Ok(lock) = std::fs::read_to_string(Path::new(&root).join("Cargo.lock")) else {
         return false;
     };
-    let remote = (rest.iter().find(|arg| !arg.starts_with('-'))).map_or("origin", String::as_str);
-    let url = {
-        let mut git = git();
-        git.args(options)
-            .args(["remote", "get-url", "--push", remote])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null());
-        git.output()
-            .ok()
-            .filter(|output| output.status.success())
-            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
-            .unwrap_or_else(|| remote.to_owned())
-    };
+    let url = git_output(git(), options, &["remote", "get-url", "--push", remote])
+        .unwrap_or_else(|| remote.to_owned());
     let Some(target) = github_repository(&url) else {
         return false;
     };
@@ -1462,25 +1648,131 @@ mod tests {
             git.args(["-c", "user.name=t", "-c", "user.email=t@t"]);
             assert!(git.args(args).current_dir(dir).status().unwrap().success());
         };
-        git(top.path(), &["init", "-q", "--bare", "upstream"]);
+        git(
+            top.path(),
+            &["init", "-q", "--bare", "-b", "main", "upstream"],
+        );
         git(top.path(), &["clone", "-q", "upstream", "clone"]);
-        git(&clone, &["checkout", "-qb", "add-sikemux"]);
+        git(&clone, &["checkout", "-qb", "main"]);
         git(
             &clone,
             &["commit", "-q", "--allow-empty", "-m", "add Sikemux"],
         );
         let others = |_: &Path, _: &[String]| Some(Vec::new());
-        let push = "git push -u origin add-sikemux";
+        let push = "git push -u origin main";
 
         let outside = |_: &Path| Some(false);
         assert_eq!(refusal(push, &clone, &others, &outside), None);
-        git(&clone, &["push", "-q", "-u", "origin", "add-sikemux"]);
-        git(&upstream, &["rev-parse", "--verify", "-q", "add-sikemux"]);
+        git(&clone, &["push", "-q", "-u", "origin", "main"]);
+        git(&upstream, &["rev-parse", "--verify", "-q", "main"]);
 
         let project = |_: &Path| Some(true);
         let unsure = |_: &Path| None;
         assert!(refusal(push, &clone, &others, &project).is_some());
         assert!(refusal(push, &clone, &others, &unsure).is_some());
+    }
+
+    #[test]
+    fn push_guard_only_refuses_default_branch_from_main_checkout() {
+        let top = tempfile::tempdir().unwrap();
+        let clone = top.path().join("clone");
+        let git = |dir: &Path, args: &[&str]| {
+            let mut git = sikemux_process::user_environment::command("git");
+            git.args(["-c", "user.name=t", "-c", "user.email=t@t"]);
+            let output = git.args(args).current_dir(dir).output().unwrap();
+            assert!(
+                output.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        };
+        git(
+            top.path(),
+            &["init", "-q", "--bare", "-b", "main", "upstream"],
+        );
+        git(top.path(), &["clone", "-q", "upstream", "clone"]);
+        git(&clone, &["checkout", "-qb", "main"]);
+        git(&clone, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        git(&clone, &["push", "-q", "-u", "origin", "main"]);
+        git(&clone, &["remote", "set-head", "origin", "main"]);
+        let sha = git(&clone, &["rev-parse", "HEAD"]);
+
+        let others = |_: &Path, _: &[String]| Some(Vec::new());
+        let project = |_: &Path| Some(true);
+        let unsure = |_: &Path| None;
+
+        let allowed = [
+            format!("git push --atomic origin {sha}:refs/heads/release/0.6 {sha}:refs/tags/v0.6.4"),
+            format!("git push origin {sha}:refs/tags/v0.6.4"),
+            "git push origin --delete feat/ci-run".to_owned(),
+            "git push -d origin feat/ci-run".to_owned(),
+            "git push origin :feat/ci-run".to_owned(),
+            "git push origin feat/pr-branch".to_owned(),
+            "git push origin main:feat/x".to_owned(),
+            "git push --tags origin".to_owned(),
+        ];
+        for command in &allowed {
+            assert_eq!(
+                refusal(command, &clone, &others, &project),
+                None,
+                "expected allowed: {command}"
+            );
+            assert_eq!(
+                refusal(command, &clone, &others, &unsure),
+                None,
+                "expected allowed when core busy: {command}"
+            );
+        }
+
+        let refused_on_main = [
+            "git push",
+            "git push origin",
+            "git push origin main",
+            "git push -o ci.skip origin main",
+            "git push -o=ci.skip origin main",
+            "git push --push-option ci.skip origin main",
+            "git push --force-with-lease origin main",
+            "git push -- origin main",
+            "git push origin --delete main",
+            "git push -d origin main",
+            "git push origin :main",
+            "git push origin :refs/heads/main",
+            "git push origin HEAD:refs/heads/main",
+            "git push origin +HEAD:refs/heads/main",
+            "git push origin HEAD",
+            "git push origin HEAD:",
+            "git push --all origin",
+            "git push --mirror origin",
+            "git push --tags origin main",
+        ];
+        for command in refused_on_main {
+            assert!(
+                refusal(command, &clone, &others, &project).is_some(),
+                "expected refused on main: {command}"
+            );
+        }
+
+        git(&clone, &["checkout", "-qb", "feat/x"]);
+        for command in [
+            "git push",
+            "git push origin",
+            "git push origin HEAD",
+            "git push origin HEAD:",
+        ] {
+            assert_eq!(
+                refusal(command, &clone, &others, &project),
+                None,
+                "expected allowed on feat/x: {command}"
+            );
+        }
+        assert!(refusal(
+            "git push origin HEAD:refs/heads/main",
+            &clone,
+            &others,
+            &project
+        )
+        .is_some());
     }
 
     #[test]
