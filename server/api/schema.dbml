@@ -410,11 +410,13 @@ Table org_users {
   invited_by text
   joined_at timestamptz [not null, default: `now()`]
   id uuid [not null, unique, default: `gen_random_uuid()`]
+  seat_email text [note: '(seat_email IS NULL) OR ((seat_email = lower(seat_email)) AND ((length(seat_email) >= 3) AND (length(seat_email) <= 320)) AND (POSITION((\'@\') IN (seat_email)) > 1))']
 
   indexes {
     (org_id, user_id) [pk]
     (id, user_id) [unique]
     user_id [name: 'org_users_by_user']
+    org_id [name: 'org_users_org_seat_email_key', unique, note: 'where (seat_email IS NOT NULL)']
   }
 }
 
@@ -767,6 +769,7 @@ Table work_address_sittings {
   created_at timestamptz [not null, default: `now()`]
   proven_at timestamptz
   joined_at timestamptz
+  email text [note: '(email IS NULL) OR ((email = lower(email)) AND ((length(email) >= 3) AND (length(email) <= 320)) AND (POSITION((\'@\') IN (email)) > 1))']
 
   indexes {
     user_id [name: 'work_address_sittings_by_user']

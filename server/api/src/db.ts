@@ -108,6 +108,7 @@ export interface Tables {
     nonce: string;
     verifier: string;
     address_hash: Buffer | null;
+    email: ColumnType<string | null, string | null | undefined, string | null>;
     created_at: CreatedAt;
     proven_at: Date | null;
     joined_at: Date | null;
@@ -548,6 +549,11 @@ export interface Tables {
     user_id: string;
     role: OrgRole;
     invited_by: string | null;
+    seat_email: ColumnType<
+      string | null,
+      string | null | undefined,
+      string | null
+    >;
     joined_at: CreatedAt;
   };
   org_shares: {

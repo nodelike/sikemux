@@ -15,7 +15,7 @@ import type { Tables } from "../db.ts";
 import { ApiFailure, conflict, notFound, readBody } from "../http.ts";
 import { perUser } from "../limits.ts";
 import { offersFor } from "../orgs/domains.ts";
-import { isUuid } from "../orgs/shared.ts";
+import { isUuid, normalizeSeatEmail } from "../orgs/shared.ts";
 import { addressHash, domainOf } from "./proofs.ts";
 
 /** Where Google sends the person back to: the web app, which finishes on their own session. */
@@ -62,7 +62,6 @@ export function workAddressRoutes({
   database: { db },
   verifier,
   limiter,
-  clerk,
   appOrigin,
   addressProofKey,
   workGoogle,
@@ -71,7 +70,6 @@ export function workAddressRoutes({
   | "database"
   | "verifier"
   | "limiter"
-  | "clerk"
   | "appOrigin"
   | "addressProofKey"
   | "workGoogle"
@@ -170,7 +168,11 @@ export function workAddressRoutes({
             );
           const marked = await trx
             .updateTable("work_address_sittings")
-            .set({ proven_at: new Date(), address_hash: hash })
+            .set({
+              proven_at: new Date(),
+              address_hash: hash,
+              email: normalizeSeatEmail(email),
+            })
             .where("id", "=", sitting.id)
             .where("proven_at", "is", null)
             .executeTakeFirst();
@@ -187,16 +189,6 @@ export function workAddressRoutes({
           { domain, orgId: proven.id },
           "proved a work address",
         );
-        if (clerk) {
-          await clerk
-            .addVerifiedEmail(userId, email)
-            .catch((error: unknown) => {
-              c.get("log").warn(
-                { err: error, domain },
-                "attaching verified work address in Clerk failed",
-              );
-            });
-        }
         const [workAddress] = await proofsOf(db, userId, hash);
         if (!workAddress) throw notFound(NO_SITTING);
         const offers = await offersFor(db, userId, [domain]);

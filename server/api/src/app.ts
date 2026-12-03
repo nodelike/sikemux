@@ -72,8 +72,6 @@ export interface Services {
   /** The API's own public origin, which webhook addresses start with. */
   apiOrigin: string;
   verifier: Verifier;
-  /** Clerk's sign-ins before the sign-up check, for the routes that fold a refused account away. */
-  signInVerifier: Verifier;
   /** The key proven work addresses are hashed with, or null when ADDRESS_PROOF_KEY is not set. */
   addressProofKey: Buffer | null;
   /** Google, for proving a work address; null when its client is not set up. */

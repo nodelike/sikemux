@@ -22,7 +22,6 @@ import { isStaff } from "./staff.ts";
 export function accountRoutes({
   database: { db },
   verifier,
-  signInVerifier,
   limiter,
   clerk,
   appleSignIn: apple,
@@ -33,7 +32,6 @@ export function accountRoutes({
   Services,
   | "database"
   | "verifier"
-  | "signInVerifier"
   | "limiter"
   | "clerk"
   | "appleSignIn"
@@ -41,16 +39,8 @@ export function accountRoutes({
   | "billing"
   | "stash"
 >) {
-  const admitted = requireIdentity(verifier, db, { allowDeleted: true });
-  const anyAccount = requireIdentity(signInVerifier, db, {
-    allowDeleted: true,
-  });
   return new Hono<AuthEnv>()
-    .use((c, next) =>
-      c.req.method === "DELETE" || c.req.path.endsWith("/restore")
-        ? anyAccount(c, next)
-        : admitted(c, next),
-    )
+    .use(requireIdentity(verifier, db, { allowDeleted: true }))
     .get("/", async (c) => {
       const { userId } = c.get("identity");
       const user = await db

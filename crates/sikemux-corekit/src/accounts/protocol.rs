@@ -1452,6 +1452,9 @@ pub struct OrgMember {
     pub id: OrgMemberId,
     pub role: OrgRole,
     pub name: Option<String>,
+    /// The verified work or invite address bound to this org seat; shown to org owners and admins, and to the member on their own row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seat_email: Option<String>,
     pub image_url: Option<String>,
     /// What their picture is drawn from when they have no imageUrl: a short hash of their account, the same in every org and for everyone who sees them.
     pub avatar_seed: String,

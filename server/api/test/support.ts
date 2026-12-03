@@ -103,7 +103,6 @@ export function testApp(
     appOrigin: APP_ORIGIN,
     apiOrigin: "https://api.sikemux.com",
     verifier,
-    signInVerifier: verifier,
     addressProofKey: null,
     workGoogle: null,
     limiter,

@@ -1363,6 +1363,8 @@ export interface OrgMember {
   id: OrgMemberId;
   role: OrgRole;
   name: string | null;
+  /** The verified work or invite address bound to this org seat; shown to org owners and admins, and to the member on their own row. */
+  seatEmail?: string;
   imageUrl: string | null;
   /** What their picture is drawn from when they have no imageUrl: a short hash of their account, the same in every org and for everyone who sees them. */
   avatarSeed: string;

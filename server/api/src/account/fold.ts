@@ -29,9 +29,12 @@ import {
   seatsHeld,
   seatsHeldByOrg,
 } from "../billing/seats.ts";
-import { inviteTokenHash, seatsChanged } from "../orgs/shared.ts";
+import {
+  inviteTokenHash,
+  normalizeSeatEmail,
+  seatsChanged,
+} from "../orgs/shared.ts";
 import { dropUnshared } from "../orgvault/projects.ts";
-import { refusalOf, type SignUpRefusal } from "./admission.ts";
 import type { ClerkBackend, SignUp } from "./clerk.ts";
 import { deleteInClerk } from "./deletion.ts";
 import { catchWords, previewWords, waitingWords } from "./fold-words.ts";
@@ -117,17 +120,6 @@ async function orgName(db: Kysely<Tables>, orgId: string | null) {
   return org?.name ?? null;
 }
 
-/** The org a proven address was proven for, by the account that holds the proof. */
-async function proofOrg(db: Kysely<Tables>, key: Buffer, address: string) {
-  const proof = await db
-    .selectFrom("address_proofs")
-    .leftJoin("orgs", "orgs.id", "address_proofs.org_id")
-    .select(["orgs.id", "orgs.name"])
-    .where("address_hash", "=", addressHash(key, address))
-    .executeTakeFirst();
-  return proof?.id && proof.name ? { id: proof.id, name: proof.name } : null;
-}
-
 async function signUpOf(clerk: ClerkBackend | null, userId: string) {
   const signUp = clerk ? await clerk.signUp(userId) : null;
   if (!signUp)
@@ -137,15 +129,6 @@ async function signUpOf(clerk: ClerkBackend | null, userId: string) {
       "Sign-ins can't be read right now.",
     );
   return signUp;
-}
-
-/** A refused address is brought over, and so proven, only once Clerk has verified it. */
-function provableAddress(found: SignUpRefusal): string {
-  if (!found.verified)
-    throw conflict(
-      "This address isn't verified, so it can't be brought over. Delete this account, then sign in with your own Google or Apple.",
-    );
-  return found.address;
 }
 
 function verifiedAddress(signUp: SignUp): string {
@@ -211,7 +194,7 @@ async function fold(
     if (locked.expires_at <= new Date()) throw notFound(NO_FOLD);
     await trx
       .insertInto("users")
-      .values({ id: caller })
+      .values([{ id: side.from }, { id: side.into }])
       .onConflict((oc) => oc.column("id").doNothing())
       .execute();
     const users = await trx
@@ -455,14 +438,14 @@ async function moveSeats(
       .execute();
     const seat = await trx
       .selectFrom("org_users")
-      .select(["id", "org_id", "role", "joined_at"])
+      .select(["id", "org_id", "role", "seat_email", "joined_at"])
       .where("org_id", "=", org_id)
       .where("user_id", "=", from)
       .executeTakeFirst();
     const invites = inviteEmail
       ? await trx
           .selectFrom("org_invites")
-          .select(["id", "role", "invited_by", "created_at"])
+          .select(["id", "role", "invited_by", "email", "created_at"])
           .where("org_id", "=", org_id)
           .where("email", "=", inviteEmail)
           .where("accepted_at", "is", null)
@@ -475,10 +458,27 @@ async function moveSeats(
 
     const kept = await trx
       .selectFrom("org_users")
-      .select(["id", "role"])
+      .select(["id", "role", "seat_email"])
       .where("org_id", "=", org_id)
       .where("user_id", "=", into)
       .executeTakeFirst();
+
+    const freeSeatEmail = async (
+      candidate: string | null | undefined,
+      ignoringMemberIds: string[],
+    ): Promise<string | null> => {
+      const normalized = normalizeSeatEmail(candidate);
+      if (!normalized) return null;
+      let query = trx
+        .selectFrom("org_users")
+        .select("id")
+        .where("org_id", "=", org_id)
+        .where("seat_email", "=", normalized);
+      if (ignoringMemberIds.length > 0)
+        query = query.where("id", "not in", ignoringMemberIds);
+      const taken = await query.executeTakeFirst();
+      return taken ? null : normalized;
+    };
 
     const acceptInvites = async () => {
       if (invites.length === 0) return;
@@ -499,6 +499,8 @@ async function moveSeats(
         ...(kept ? [kept.role] : []),
         ...invites.map((invite) => invite.role),
       ]);
+      const candidateEmail =
+        seat.seat_email ?? invites[0]?.email ?? inviteEmail;
       if (!kept) {
         const doubled = await trx
           .deleteFrom("org_shares")
@@ -511,23 +513,27 @@ async function moveSeats(
           )
           .executeTakeFirst();
         if (doubled.numDeletedRows > 0n) await dropUnshared(trx, seat.org_id);
+        const nextEmail =
+          seat.seat_email ?? (await freeSeatEmail(candidateEmail, [seat.id]));
         await trx
           .updateTable("org_users")
-          .set({ user_id: into, role })
+          .set({ user_id: into, role, seat_email: nextEmail })
           .where("id", "=", seat.id)
           .execute();
       } else {
-        if (role !== kept.role)
-          await trx
-            .updateTable("org_users")
-            .set({ role })
-            .where("id", "=", kept.id)
-            .execute();
         await sql`
           insert into org_team_members (team_id, member_id)
           select team_id, ${kept.id} from org_team_members where member_id = ${seat.id}
           on conflict do nothing`.execute(trx);
         await trx.deleteFrom("org_users").where("id", "=", seat.id).execute();
+        const nextEmail =
+          kept.seat_email ?? (await freeSeatEmail(candidateEmail, [kept.id]));
+        if (role !== kept.role || nextEmail !== kept.seat_email)
+          await trx
+            .updateTable("org_users")
+            .set({ role, seat_email: nextEmail })
+            .where("id", "=", kept.id)
+            .execute();
       }
       await acceptInvites();
       seats.push(seat);
@@ -550,10 +556,13 @@ async function moveSeats(
     if (kept) {
       await acceptInvites();
       const role = highestRole([kept.role, best.role]);
-      if (role !== kept.role)
+      const nextEmail =
+        kept.seat_email ??
+        (await freeSeatEmail(best.email ?? inviteEmail, [kept.id]));
+      if (role !== kept.role || nextEmail !== kept.seat_email)
         await trx
           .updateTable("org_users")
-          .set({ role })
+          .set({ role, seat_email: nextEmail })
           .where("id", "=", kept.id)
           .execute();
       seats.push({ org_id, joined_at: earliest });
@@ -575,6 +584,7 @@ async function moveSeats(
       continue;
     }
     await acceptInvites();
+    const seatEmail = await freeSeatEmail(best.email ?? inviteEmail, []);
     await trx
       .insertInto("org_users")
       .values({
@@ -582,6 +592,7 @@ async function moveSeats(
         user_id: into,
         role: best.role,
         invited_by: best.invited_by,
+        seat_email: seatEmail,
       })
       .execute();
     seats.push({ org_id, joined_at: earliest });
@@ -668,42 +679,15 @@ function sideOf(intent: IntentRow, caller: string): Side {
 
 export function foldRoutes({
   database: { db },
-  signInVerifier,
+  verifier,
   limiter,
   clerk,
   addressProofKey: proofKey,
   billing: { provider },
 }: Pick<
   Services,
-  | "database"
-  | "signInVerifier"
-  | "limiter"
-  | "clerk"
-  | "addressProofKey"
-  | "billing"
+  "database" | "verifier" | "limiter" | "clerk" | "addressProofKey" | "billing"
 >) {
-  const refusal = async (userId: string, signUp: SignUp) => {
-    const user = await db
-      .selectFrom("users")
-      .select("admitted_at")
-      .where("id", "=", userId)
-      .executeTakeFirst();
-    return user?.admitted_at ? null : refusalOf(db, proofKey, userId, signUp);
-  };
-
-  const refusalOrg = async (found: SignUpRefusal) =>
-    found.why === "domain"
-      ? { id: found.orgId, name: found.orgName }
-      : proofKey
-        ? await proofOrg(db, proofKey, found.address)
-        : null;
-
-  /** The address a fold brings over: the refused one, else the main one. */
-  const foldAddress = async (userId: string, signUp: SignUp) => {
-    const found = await refusal(userId, signUp);
-    return found ? provableAddress(found) : verifiedAddress(signUp);
-  };
-
   const requireProofKey = () => {
     if (!proofKey)
       throw new ApiFailure(
@@ -714,13 +698,13 @@ export function foldRoutes({
     return proofKey;
   };
 
-  const requireAdmitted = async (userId: string) => {
+  const requireStanding = async (userId: string) => {
     const user = await db
       .selectFrom("users")
-      .select(["admitted_at", "deleted_at"])
+      .select("deleted_at")
       .where("id", "=", userId)
       .executeTakeFirst();
-    if (!user?.admitted_at || user.deleted_at)
+    if (user?.deleted_at)
       throw forbidden(
         "The account that stays has to be one you already sign in to.",
       );
@@ -729,11 +713,8 @@ export function foldRoutes({
   const recentSignIn = requireRecentSignIn();
 
   return new Hono<AuthEnv>()
-    .use(
-      "/fold/catch",
-      requireIdentity(signInVerifier, db, { allowDeleted: true }),
-    )
-    .use("/fold/keep-new", requireIdentity(signInVerifier, db))
+    .use("/fold/catch", requireIdentity(verifier, db, { allowDeleted: true }))
+    .use("/fold/keep-new", requireIdentity(verifier, db))
     .use("/fold/catch", perUser(limiter, "fold", 60))
     .use("/fold/keep-new", perUser(limiter, "fold", 60))
     .post("/fold/catch", async (c) => {
@@ -748,27 +729,6 @@ export function foldRoutes({
         .where("id", "=", userId)
         .where("deleted_at", "is not", null)
         .executeTakeFirst();
-      const found = await refusal(userId, signUp);
-      if (found) {
-        const org = await refusalOrg(found);
-        const body: FoldCatch = {
-          ask: true,
-          mustFold: true,
-          why: found.why,
-          address: found.address,
-          ...(org ? { orgName: org.name } : {}),
-          ...(deletion?.purge_after
-            ? { deletesAt: deletion.purge_after.toISOString() }
-            : {}),
-          ...catchWords({
-            mustFold: true,
-            why: found.why,
-            address: found.address,
-            orgName: org?.name,
-          }),
-        };
-        return c.json(body);
-      }
       if (deletion || !hint || !signUp.email) return c.json(quiet);
       if (Date.now() - signUp.createdAt.getTime() > NEW_MINUTES * 60_000)
         return c.json(quiet);
@@ -792,9 +752,7 @@ export function foldRoutes({
         address: signUp.email,
         ...(org ? { orgName: org.name } : {}),
         ...catchWords({
-          mustFold: false,
           why: hint,
-          address: signUp.email,
           orgName: org?.name,
         }),
       };
@@ -802,11 +760,6 @@ export function foldRoutes({
     })
     .post("/fold/keep-new", async (c) => {
       const { userId } = c.get("identity");
-      const signUp = clerk ? await clerk.signUp(userId) : null;
-      if (signUp && (await refusal(userId, signUp)))
-        throw conflict(
-          "This address can't have an account of its own. Sign in with your own Google, Apple or email, and bring the address there.",
-        );
       await sql`
         insert into users (id, new_kept_at) values (${userId}, now())
         on conflict (id) do update set new_kept_at = coalesce(users.new_kept_at, now())`.execute(
@@ -816,7 +769,7 @@ export function foldRoutes({
     })
     .post(
       "/folds",
-      requireIdentity(signInVerifier, db, { accept: ["session", "host"] }),
+      requireIdentity(verifier, db, { accept: ["session", "host"] }),
       perUser(limiter, "fold", 60),
       async (c, next) => {
         if (c.get("identity").via === "session") return recentSignIn(c, next);
@@ -837,7 +790,7 @@ export function foldRoutes({
         };
         let row;
         if (why === "seat") {
-          await requireAdmitted(userId);
+          await requireStanding(userId);
           row = await db
             .insertInto("account_folds")
             .values({ ...base, into_user: userId, org_id: null })
@@ -847,19 +800,9 @@ export function foldRoutes({
           const held = await holdings(db, userId);
           if (held.length) throw holdsTooMuch(held);
           const signUp = await signUpOf(clerk, userId);
-          const found = await refusal(userId, signUp);
-          if ((why === "domain" || why === "address") && found?.why !== why)
-            throw conflict(
-              "This account's address is not verified for an org.",
-            );
-          const address = found
-            ? provableAddress(found)
-            : verifiedAddress(signUp);
-          const org = found
-            ? await refusalOrg(found)
-            : why === "invite"
-              ? await inviteOrg(db, inviteToken)
-              : null;
+          const address = verifiedAddress(signUp);
+          const org =
+            why === "invite" ? await inviteOrg(db, inviteToken) : null;
           await sql`insert into users (id) values (${userId}) on conflict do nothing`.execute(
             db,
           );
@@ -887,7 +830,7 @@ export function foldRoutes({
     )
     .post(
       "/folds/:foldId/preview",
-      requireIdentity(signInVerifier, db),
+      requireIdentity(verifier, db),
       perUser(limiter, "fold", 60),
       async (c) => {
         const { userId } = c.get("identity");
@@ -900,13 +843,10 @@ export function foldRoutes({
         );
         const side = sideOf(intent, userId);
         if (side.into !== intent.into_user || intent.from_user !== null)
-          await requireAdmitted(side.into);
+          await requireStanding(side.into);
         const held = await holdings(db, side.from);
         if (held.length) throw holdsTooMuch(held);
-        const address = await foldAddress(
-          side.from,
-          await signUpOf(clerk, side.from),
-        );
+        const address = verifiedAddress(await signUpOf(clerk, side.from));
         const kept = clerk ? await clerk.profile(side.into) : null;
         const { names: seatNames, blockedInvite } = await previewSeatNames(
           db,
@@ -938,7 +878,7 @@ export function foldRoutes({
     )
     .post(
       "/folds/:foldId/confirm",
-      requireIdentity(signInVerifier, db),
+      requireIdentity(verifier, db),
       perUser(limiter, "fold", 60),
       recentSignIn,
       async (c) => {
@@ -951,26 +891,14 @@ export function foldRoutes({
           caller: userId,
           proofKey: key,
           address: async (sides) => {
-            if (sides.into === userId) await requireAdmitted(userId);
-            return foldAddress(sides.from, await signUpOf(clerk, sides.from));
+            if (sides.into === userId) await requireStanding(userId);
+            return verifiedAddress(await signUpOf(clerk, sides.from));
           },
         });
         const log = c.get("log");
         if (provider) await makeDueCalls(db, provider, log);
         log.info({ folded: side.from }, "folded an account");
-        const deleted = side.from
-          ? await deleteInClerk(db, clerk, log, side.from)
-          : false;
-        if (deleted && clerk && side.into && side.email) {
-          await clerk
-            .addVerifiedEmail(side.into, side.email)
-            .catch((error: unknown) => {
-              log.warn(
-                { err: error, into: side.into },
-                "attaching folded work address in Clerk failed",
-              );
-            });
-        }
+        if (side.from) await deleteInClerk(db, clerk, log, side.from);
         return c.body(null, 204);
       },
     );

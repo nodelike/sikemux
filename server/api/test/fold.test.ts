@@ -369,8 +369,8 @@ describe("seat fold with pending email invites", () => {
     expect(previewResponse.status).toBe(200);
     const preview = await body(previewResponse, "FoldPreview");
     expect(preview.fromApp).toBe(true);
-    expect(preview.doneTitle).toBe("Seat linked");
-    expect(preview.doneWords).toContain("return to Sikemux");
+    expect(preview.doneTitle).toBe("Seat brought over");
+    expect(preview.doneWords).toContain("Return to Sikemux");
     expect(preview.doneWords.toLowerCase()).not.toContain("deleted");
     expect(preview.words.toLowerCase()).not.toContain("deleted");
 
@@ -411,11 +411,11 @@ describe("seat fold with pending email invites", () => {
     expect(previewResponse.status).toBe(200);
     const preview = await body(previewResponse, "FoldPreview");
     expect(preview.fromApp).toBeUndefined();
-    expect(preview.doneWords).toContain("sign in with either address");
+    expect(preview.doneWords).not.toContain("sign in with either address");
     expect(preview.doneWords.toLowerCase()).not.toContain("deleted");
   });
 
-  it("attaches the folded work email onto the kept Clerk user after deleting the source user", async () => {
+  it("records seat_email on org_users without attaching the work email onto the personal Clerk account", async () => {
     await admitUser(PERSONAL);
     const orgId = await createOrgWithPlan(OTHER_OWNER, "SwishX", 4);
     const workEmail = "founder@swishx.example";
@@ -431,16 +431,17 @@ describe("seat fold with pending email invites", () => {
     );
     expect(confirmResponse.status).toBe(204);
     expect(clerk.deleted).toContain(WORK);
-    expect(clerk.addedEmails).toContainEqual({
-      userId: PERSONAL,
-      email: workEmail,
-    });
+    const membership = await database.db
+      .selectFrom("org_users")
+      .select("seat_email")
+      .where("org_id", "=", orgId)
+      .where("user_id", "=", PERSONAL)
+      .executeTakeFirstOrThrow();
+    expect(membership.seat_email).toBe(workEmail);
     expect(
       clerk.signUps
         .get(PERSONAL)
-        ?.addresses.some(
-          (entry) => entry.email === workEmail && entry.verified,
-        ),
-    ).toBe(true);
+        ?.addresses.some((entry) => entry.email === workEmail),
+    ).toBe(false);
   });
 });

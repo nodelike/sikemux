@@ -26,8 +26,6 @@ export interface ClerkBackend {
   /** Every address and connected account on the user, for the API's own checks; null once the user is gone. Never log what it holds. */
   signIns(userId: string): Promise<SignIns | null>;
   setPrimaryAddress(userId: string, addressId: string): Promise<void>;
-  /** Attaches a verified secondary email address to the user in Clerk. */
-  addVerifiedEmail(userId: string, email: string): Promise<void>;
   removeAddress(addressId: string): Promise<void>;
   /** Takes the eac_ id; a 404 counts as done only once the user no longer lists the account. */
   removeExternalAccount(userId: string, accountId: string): Promise<void>;
@@ -501,40 +499,6 @@ export function clerkBackend(
       call("PATCH", `/v1/users/${checked(userId, "user")}`, {
         primary_email_address_id: checked(addressId, "idn"),
       }),
-    addVerifiedEmail: async (userId, email) => {
-      const normalized = email.trim().toLowerCase();
-      const response = await request(
-        "POST",
-        "/v1/email_addresses",
-        {
-          user_id: checked(userId, "user"),
-          email_address: normalized,
-          verified: true,
-          primary: false,
-        },
-        [422],
-      );
-      if (response) {
-        await response.body?.cancel();
-        return;
-      }
-      const { user } = await primaryEmail(userId);
-      const existing = user?.email_addresses?.find(
-        (address) => address.email_address?.trim().toLowerCase() === normalized,
-      );
-      if (existing?.verification?.status === "verified") return;
-      if (existing?.id) {
-        await call(
-          "PATCH",
-          `/v1/email_addresses/${checked(existing.id, "idn")}`,
-          {
-            verified: true,
-          },
-        );
-        return;
-      }
-      throw new ClerkRefusal("Clerk answered 422 to POST /v1/email_addresses");
-    },
     removeAddress: async (addressId) =>
       call("DELETE", `/v1/email_addresses/${checked(addressId, "idn")}`),
     removeExternalAccount: async (userId, accountId) => {

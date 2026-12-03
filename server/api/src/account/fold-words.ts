@@ -3,32 +3,17 @@ import type { FoldWhy } from "@sikemux/protocol";
 /** What the web app and both phones say about a fold, so the three never word it apart. */
 
 export function catchWords({
-  mustFold,
   why,
-  address,
   orgName,
 }: {
-  mustFold: boolean;
   why: FoldWhy;
-  address: string;
   orgName: string | undefined;
 }): { title: string; words: string } {
-  if (mustFold && why === "domain")
-    return {
-      title: `This is an ${orgName ?? "org"} address`,
-      words: `Addresses at ${address.split("@")[1] ?? "this domain"} belong to ${orgName ?? "your org"}, so one can't start a separate Sikemux account. Sign in to your Sikemux account to link this work address and join ${orgName ?? "the org"}. Once linked, it can sign you in too.`,
-    };
-  if (mustFold)
-    return {
-      title: "This address is already on Sikemux",
-      words:
-        "This address is already linked to a Sikemux account, so it can't start a separate one. Sign in to that account to finish linking it.",
-    };
   return {
     title: "Already on Sikemux?",
     words: `You just made a new account with this address${
       why === "invite" && orgName ? ` to join ${orgName}` : ""
-    }. If you already have a Sikemux account, sign in with it and bring the address over, so you keep one account.`,
+    }. If you already have a Sikemux account, sign in with it to bring the org seat over, or keep this as a standalone work account.`,
   };
 }
 
@@ -36,7 +21,7 @@ export function catchWords({
 export function waitingWords(why: FoldWhy): string {
   return why === "seat"
     ? "Sign in with the account that holds the seat, to bring it to your own."
-    : "Sign in with your own account to bring over the address you just used.";
+    : "Sign in with your own account to bring over the org seat you just started.";
 }
 
 export function previewWords({
@@ -63,27 +48,27 @@ export function previewWords({
   if (seatComing) {
     const seatPhrase =
       seatOrgs.length > 0
-        ? `Your ${plural ? "seats" : "seat"} in ${seatList} and this work address`
-        : "Your seat and this work address";
+        ? `Your ${plural ? "seats" : "seat"} in ${seatList}`
+        : "Your org seat";
     return {
-      title: `Link ${plural ? "these seats" : "this seat"} to ${kept}?`,
-      words: `${seatPhrase} will be linked to ${kept}, so you keep one account and can sign in with either address.`,
-      doneTitle: plural ? "Seats linked" : "Seat linked",
+      title: `Bring ${plural ? "these seats" : "this seat"} to ${kept}?`,
+      words: `${seatPhrase} will move to ${kept}. Your personal sign-in stays separate from your work email.`,
+      doneTitle: plural ? "Seats brought over" : "Seat brought over",
       doneWords: fromApp
-        ? `${seatPhrase} are now on ${kept}. You can sign in with this work address too — return to Sikemux to keep working.`
-        : `${seatPhrase} are now on ${kept}. You can sign in with either address from here on.`,
+        ? `${seatPhrase} ${plural ? "are" : "is"} now on ${kept}. Return to Sikemux to keep working.`
+        : `${seatPhrase} ${plural ? "are" : "is"} now on ${kept}. Sign in to that account to keep working.`,
     };
   }
   return {
-    title: "Link this address to this account?",
+    title: "Bring this seat to this account?",
     words: [
       seats,
-      `The address will be linked${orgName ? ` for ${orgName}` : ""} to this account, so you can sign in with it too.`,
+      `Your work address is recorded for ${orgName ?? "the org"} without changing your personal sign-in.`,
     ]
       .filter(Boolean)
       .join(" "),
-    doneTitle: "Address linked",
+    doneTitle: "Seat brought over",
     doneWords:
-      "This work address is linked to your account now, and any seat it held is here. You can sign in with it too.",
+      "Your org seat is on this account now. Your personal sign-in stays separate from your work email.",
   };
 }

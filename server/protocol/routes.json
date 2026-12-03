@@ -904,7 +904,7 @@
       "path": "/v1/orgs/join",
       "operationId": "joinOrg",
       "summary": "Accept an invite and join its org",
-      "auth": "session",
+      "auth": "sessionOrHost",
       "request": "OrgJoin",
       "responses": {
         "200": {

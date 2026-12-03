@@ -1972,8 +1972,8 @@
       "post": {
         "operationId": "joinOrg",
         "summary": "Accept an invite and join its org",
-        "security": [{ "session": [] }],
-        "description": "Only the phone's and the web app's sign-ins.",
+        "security": [{ "session": [] }, { "host": [] }],
+        "description": "The phone's or the web app's sign-in, or a request signed by a host on the account.",
         "requestBody": {
           "required": true,
           "content": {
@@ -10422,6 +10422,12 @@
           "id": { "$ref": "#/components/schemas/OrgMemberId" },
           "role": { "$ref": "#/components/schemas/OrgRole" },
           "name": { "type": ["string", "null"], "maxLength": 256 },
+          "seatEmail": {
+            "description": "The verified work or invite address bound to this org seat; shown to org owners and admins, and to the member on their own row.",
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 320
+          },
           "imageUrl": {
             "type": ["string", "null"],
             "format": "uri",

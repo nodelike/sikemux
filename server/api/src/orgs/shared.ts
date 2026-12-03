@@ -184,6 +184,16 @@ export async function seatsChanged(
   );
 }
 
+export function normalizeSeatEmail(
+  raw: string | null | undefined,
+): string | null {
+  if (!raw) return null;
+  const email = raw.trim().toLowerCase();
+  if (email.length < 3 || email.length > 320 || email.indexOf("@") < 1)
+    return null;
+  return email;
+}
+
 /**
  * Puts `userId` in the org on a free seat. Refuses when they are in it already or no seat is
  * free, which is also so while the org has no live Team plan: joining never adds a seat.
@@ -195,12 +205,14 @@ export async function admit(
     userId,
     role,
     invitedBy,
+    seatEmail = null,
     detail,
   }: {
     orgId: string;
     userId: string;
     role: OrgRole;
     invitedBy: string | null;
+    seatEmail?: string | null;
     detail: Record<string, unknown>;
   },
 ) {
@@ -220,13 +232,32 @@ export async function admit(
       .executeTakeFirst()
   )
     throw conflict("You are already in this org.");
+  const normalizedEmail = normalizeSeatEmail(seatEmail);
+  if (normalizedEmail !== null) {
+    const taken = await trx
+      .selectFrom("org_users")
+      .select("id")
+      .where("org_id", "=", org.id)
+      .where("seat_email", "=", normalizedEmail)
+      .executeTakeFirst();
+    if (taken)
+      throw conflict(
+        "Someone in this org already holds a seat with that email address.",
+      );
+  }
   if ((await seatsHeld(trx, org.id)) >= (await seatLimit(trx, org.id)))
     throw conflict(
       "The org has no free seat: its Team plan lapsed or its seats were cut.",
     );
   await trx
     .insertInto("org_users")
-    .values({ org_id: org.id, user_id: userId, role, invited_by: invitedBy })
+    .values({
+      org_id: org.id,
+      user_id: userId,
+      role,
+      invited_by: invitedBy,
+      seat_email: normalizedEmail,
+    })
     .execute();
   await audit(trx, {
     userId,

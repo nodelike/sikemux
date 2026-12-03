@@ -1,15 +1,13 @@
-import {
-  ClerkRefusal,
-  type ClerkBackend,
-  type DemoAccount,
-  type SignIns,
-  type SignUp,
+import type {
+  ClerkBackend,
+  DemoAccount,
+  SignIns,
+  SignUp,
 } from "../src/account/clerk.ts";
 
 /** Clerk's Backend API as the tests want it to answer: done, or failing until told otherwise. */
 export class FakeClerk implements ClerkBackend {
   readonly deleted: string[] = [];
-  readonly addedEmails: { userId: string; email: string }[] = [];
   readonly revoked: string[] = [];
   readonly appleTokens = new Map<string, string[]>();
   readonly signUps = new Map<string, SignUp>();
@@ -95,66 +93,6 @@ export class FakeClerk implements ClerkBackend {
   async setPrimaryAddress(userId: string, addressId: string) {
     const user = this.users.get(userId);
     if (user) user.primaryAddressId = addressId;
-  }
-
-  async addVerifiedEmail(userId: string, email: string) {
-    if (this.failing) throw new Error("Clerk answered 500");
-    const normalized = email.trim().toLowerCase();
-    for (const [otherId, other] of this.users) {
-      if (
-        otherId !== userId &&
-        other.addresses.some(
-          (address) => address.email.trim().toLowerCase() === normalized,
-        )
-      )
-        throw new ClerkRefusal(
-          "Clerk answered 422 to POST /v1/email_addresses",
-        );
-    }
-    for (const [otherId, signUp] of this.signUps) {
-      if (
-        otherId !== userId &&
-        signUp.addresses.some(
-          (address) => address.email.trim().toLowerCase() === normalized,
-        )
-      )
-        throw new ClerkRefusal(
-          "Clerk answered 422 to POST /v1/email_addresses",
-        );
-    }
-    this.addedEmails.push({ userId, email: normalized });
-    const now = new Date();
-    const user = this.users.get(userId);
-    if (user) {
-      const existing = user.addresses.find(
-        (address) => address.email.trim().toLowerCase() === normalized,
-      );
-      if (existing) {
-        existing.verified = true;
-        existing.signsIn = true;
-      } else {
-        user.addresses.push({
-          id: `idn_added_${user.addresses.length + 1}`,
-          email: normalized,
-          signsIn: true,
-          verified: true,
-          addedAt: now,
-        });
-      }
-    }
-    const signUp = this.signUps.get(userId);
-    if (signUp) {
-      const existing = signUp.addresses.find(
-        (address) => address.email.trim().toLowerCase() === normalized,
-      );
-      if (existing) existing.verified = true;
-      else
-        signUp.addresses.push({
-          email: normalized,
-          verified: true,
-          addedAt: now,
-        });
-    }
   }
 
   async removeAddress(addressId: string) {

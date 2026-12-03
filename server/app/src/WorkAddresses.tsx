@@ -121,8 +121,8 @@ export function WorkAddressesCard({ team }: { team: TeamAccess }) {
         }
         foot={
           addresses.length > 0
-            ? "Linked work addresses can sign you in and are removed automatically if your org seat ends."
-            : "Verify a work Google account to join orgs at your work domain and sign in with it too."
+            ? "Verified work addresses let you join orgs at your work domain. Your personal sign-in stays separate."
+            : "Verify a work Google account to join orgs at your work domain without changing your personal sign-in."
         }
       >
         {addresses.length === 0 ? (

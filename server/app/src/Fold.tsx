@@ -456,7 +456,7 @@ function ConfirmFold({
         title="Nothing was brought over"
         lede={
           read.sameAccount && seatComing
-            ? "You're signed into the destination account here — switch to your work browser space or sign in with the account holding the seat."
+            ? "You're signed into the destination account here. Switch to your work browser space or sign in with the account holding the seat."
             : read.problem
         }
         mark={read.sameAccount ? iconMark("mail") : iconMark("link")}
@@ -600,7 +600,7 @@ function ConfirmFold({
       <Problem>{problem}</Problem>
       <GateActions>
         <Btn busy={busy} onClick={() => void bring()}>
-          {seatComing ? "Link seat" : "Bring it here"}
+          {seatComing ? "Bring seat" : "Bring it here"}
         </Btn>
         <Btn quiet disabled={busy} onClick={onCancel}>
           Cancel

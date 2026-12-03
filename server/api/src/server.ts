@@ -7,7 +7,6 @@ import type { Duplex } from "node:stream";
 import { appleSignIn } from "./account/apple.ts";
 import { clerkMacSignIn } from "./devices/mac-sign-in.ts";
 import { workGoogle } from "./account/work-google.ts";
-import { admittingVerifier } from "./account/admission.ts";
 import { clerkBackend } from "./account/clerk.ts";
 import { sweepClerk } from "./account/clerk-sweeper.ts";
 import { ReviewAccount } from "./account/review-sign-in.ts";
@@ -49,7 +48,7 @@ const SWEEP_MS = 60_000;
 
 export async function startServer(config: Config, log: Logger) {
   const database = openDatabase(config.databaseUrl, log);
-  const signInVerifier = clerkVerifier({
+  const verifier = clerkVerifier({
     issuer: config.clerkIssuer,
     macClientId: config.macClientId,
     authorizedParties: [config.appOrigin],
@@ -62,13 +61,6 @@ export async function startServer(config: Config, log: Logger) {
     log.warn(
       "CLERK_SECRET_KEY is not set: deleted accounts and removed phones' sessions wait to be deleted in Clerk",
     );
-  const verifier = admittingVerifier(
-    signInVerifier,
-    database.db,
-    clerk,
-    config.addressProofKey,
-    log,
-  );
   const review =
     config.reviewAccountUserId && clerk
       ? new ReviewAccount(config.reviewAccountUserId)
@@ -196,7 +188,6 @@ export async function startServer(config: Config, log: Logger) {
     appOrigin: config.appOrigin,
     apiOrigin: config.apiOrigin,
     verifier,
-    signInVerifier,
     addressProofKey: config.addressProofKey,
     workGoogle: config.workGoogle ? workGoogle(config.workGoogle) : null,
     oauthBroker,

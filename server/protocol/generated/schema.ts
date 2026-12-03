@@ -2456,6 +2456,13 @@ export const schema = {
         id: { $ref: "#/$defs/OrgMemberId" },
         role: { $ref: "#/$defs/OrgRole" },
         name: { type: ["string", "null"], maxLength: 256 },
+        seatEmail: {
+          description:
+            "The verified work or invite address bound to this org seat; shown to org owners and admins, and to the member on their own row.",
+          type: "string",
+          minLength: 3,
+          maxLength: 320,
+        },
         imageUrl: { type: ["string", "null"], format: "uri", maxLength: 2048 },
         avatarSeed: {
           description:
