@@ -735,8 +735,9 @@ already hold it. A database you add is read-only for agents.
 
 ## aws: AWS through the person's profiles
 
-The `aws` tool only reads. Leave `profile` out to get the one the person
-picked for agents; `aws profiles` lists them. Your shell already has
+Most `aws` actions are read-only; `aws route53_upsert` asks the person to
+approve each DNS change before it runs. Leave `profile` out to get the one the
+person picked for agents; `aws profiles` lists them. Your shell already has
 `AWS_PROFILE` set, so the `aws` CLI works without `--profile`.
 
 When the sign-in expired, call `sign_in`. When the CLI is missing or no profile
@@ -756,6 +757,11 @@ is set up, stop and tell the person to fix it from the AWS pane. Never run `aws 
 - `aws ec2` with `volumes: true` lists EBS volumes, largest first; `state:
   "available"` keeps unattached ones.
 - `aws cost` costs the account a cent per call, so ask once and read it all.
+- `aws route53_zones` lists hosted zones and `aws route53_records` lists a
+  zone's records (by domain or zone ID, filtered by `name` or `type`).
+  `aws route53_upsert` proposes a Route 53 `UPSERT` (replacing all values for
+  that name and type, so include existing TXT values you want to keep); end
+  your turn and wait for the person's approval.
 
 For anything else, run the `aws` CLI yourself, read-only.
 

@@ -1,4 +1,4 @@
-// AWS: a read-only aws tool for agents, on the profiles in ~/.aws/config.
+// AWS: an aws tool for agents, on the profiles in ~/.aws/config.
 // Every API call shells out to the `aws` CLI so the heavy SDK crates stay out
 // of the binary; the CLI reuses the user's existing SSO token cache and
 // ~/.aws/config resolution rules (sso_session refs, source_profile chains,
@@ -15,6 +15,7 @@ mod elb;
 mod error;
 mod logs;
 mod metrics;
+mod route53;
 
 use std::collections::BTreeMap;
 use std::path::Path;
