@@ -189,6 +189,7 @@ impl Question {
             snoozed_until: None,
             answer: None,
             outcome: None,
+            proof: None,
         }
     }
 

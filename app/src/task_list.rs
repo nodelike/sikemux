@@ -129,6 +129,7 @@ fn words(section: TaskSection) -> &'static str {
         TaskSection::Moving => t!("Moving"),
         TaskSection::Queued => t!("Queued"),
         TaskSection::Dropped => t!("Dropped"),
+        TaskSection::Verified => t!("Verified"),
         TaskSection::Opened => t!("Opened"),
     }
 }
@@ -282,12 +283,14 @@ pub(crate) fn body(bench: &Workbench, agent: &str, cx: &mut Context<Workbench>) 
     let mut blocks: Vec<Div> = (sections.into_iter())
         .map(|(section, rows)| {
             let open = unfolded.contains(&section);
+            let starts_shut = matches!(section, TaskSection::Verified | TaskSection::Opened);
             div()
                 .child(match section {
+                    TaskSection::Verified if !open => verified_shut(agent, rows.len(), &handle, cx),
                     TaskSection::Opened if !open => opened_shut(agent, rows.len(), &handle, cx),
                     _ => cap(words(section), rows.len(), &t, cx),
                 })
-                .when(section != TaskSection::Opened || open, |it| {
+                .when(!starts_shut || open, |it| {
                     it.child(rows_of(bench, agent, section, &rows, open, &handle, cx))
                 })
         })
@@ -728,6 +731,35 @@ fn more(key: &str, count: usize, t: &Tokens) -> gpui_kit::Stateful<Div> {
         .child(t!("{count} more", count = count))
 }
 
+/// Verified while shut: one line that opens green-landed history.
+fn verified_shut(agent: &str, count: usize, handle: &WeakEntity<Workbench>, cx: &App) -> Div {
+    let t = Tokens::get(cx);
+    div().child(
+        div()
+            .id("tasks-verified")
+            .h(px(22.))
+            .flex()
+            .items_center()
+            .gap(SPACE_2)
+            .cursor_pointer()
+            .child(ui::icon(Icon::Chevron, 10.).text_color(t.text_disabled))
+            .child(ui::icon(Icon::ShieldCheck, 11.).text_color(t.live))
+            .child(ui::caps(words(TaskSection::Verified), cx))
+            .child(
+                ui::caps(&count.to_string(), cx)
+                    .text_color(t.text_disabled)
+                    .font_features(theme::tabular()),
+            )
+            .child(
+                div()
+                    .text_size(theme::ui_text(theme::TEXT_XS))
+                    .text_color(t.text_tertiary)
+                    .child(t!("green-landed with proof")),
+            )
+            .clicks(unfold(handle, agent, TaskSection::Verified)),
+    )
+}
+
 /// Opened while shut: one line that opens it.
 fn opened_shut(agent: &str, count: usize, handle: &WeakEntity<Workbench>, cx: &App) -> Div {
     let t = Tokens::get(cx);
@@ -944,10 +976,12 @@ fn row_of(
             let _ = handle.update(cx, |bench, cx| open(bench, &agent, &row, cx));
         }
     };
+    let proof = row.proof.as_ref().map(|badge| ui::proof_badge(badge, cx));
     row_line(row, &t, cx)
         .id(SharedString::from(key))
         .cursor_pointer()
         .hover(|it| it.bg(t.surface_hover))
+        .children(proof)
         .children(holder)
         .children(undo)
         .child(age(row, &t))
@@ -1015,12 +1049,14 @@ fn teammates_row(bench: &Workbench, person: &Teammate, row: &TaskRow, cx: &App) 
             holder.cli.as_deref().unwrap_or_default(),
         )
     });
+    let proof = row.proof.as_ref().map(|badge| ui::proof_badge(badge, cx));
     row_line(row, &t, cx)
         .id(SharedString::from(format!(
             "{}-{}",
             person.member,
             row_key(row)
         )))
+        .children(proof)
         .child(teammate_pill(person, agent, bench, cx))
         .child(age(row, &t))
         .into_any_element()
@@ -1121,7 +1157,7 @@ fn open(bench: &mut Workbench, agent: &str, row: &TaskRow, cx: &mut Context<Work
         TaskOf::Call { id } => return bench.open_in_asks(id, agent, cx),
         TaskOf::Task { id } => *id,
     };
-    if row.section == TaskSection::Finished {
+    if matches!(row.section, TaskSection::Finished | TaskSection::Verified) {
         if let Some(project) = folder(bench) {
             (bench.target()).call_typed::<call::BoardUpdate>(BoardUpdateParams {
                 opened: true,

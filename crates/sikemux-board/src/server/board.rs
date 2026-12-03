@@ -219,6 +219,8 @@ pub struct Board {
     /// When its drift audits run and those that ran.
     #[serde(default, skip_serializing_if = "audit::Audits::is_none")]
     audits: audit::Audits,
+    #[serde(default, skip_serializing_if = "verifier::ProjectReceipts::is_empty")]
+    pub(super) receipts: verifier::ProjectReceipts,
     /// Its cards are already part of the record its project's hosts share, so it never sends
     /// them to another home to fold in.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -269,6 +271,7 @@ impl Board {
             settings,
             decided,
             audits,
+            receipts,
             shared,
             mirrored,
             ci_failing: _,
@@ -282,6 +285,7 @@ impl Board {
             settings: settings.clone(),
             decided: decided.clone(),
             audits: audits.clone(),
+            receipts: receipts.clone(),
             shared: *shared,
             mirrored: *mirrored,
             ..Self::default()

@@ -261,6 +261,7 @@ fn row_of(turn: &TurnState) -> Option<(NowGroup, NowFact, u64)> {
             let checks = (turn.done.as_ref()).map_or(ChecksStand::NotChecked, |done| done.checks);
             let group = match at {
                 FixAt::Uncommitted | FixAt::Committed => NowGroup::NotSure,
+                _ if checks == ChecksStand::Failed => NowGroup::NotSure,
                 _ if turn.seen => return None,
                 _ => NowGroup::ReadyToLook,
             };

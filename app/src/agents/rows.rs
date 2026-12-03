@@ -682,6 +682,7 @@ mod tests {
             snoozed_until: None,
             settled_at: None,
             tags: Vec::new(),
+            proof: None,
         }
     }
 
@@ -739,6 +740,7 @@ mod tests {
                 snoozed_until: None,
                 answer: None,
                 outcome: None,
+                proof: None,
             },
             sikemux_view::calls::PersonCall {
                 id: "call-2".into(),
@@ -779,6 +781,7 @@ mod tests {
                 snoozed_until: None,
                 answer: None,
                 outcome: None,
+                proof: None,
             },
         ];
 

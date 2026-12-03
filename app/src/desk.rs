@@ -5941,6 +5941,7 @@ mod tests {
             snoozed_until: None,
             settled_at: None,
             tags: Vec::new(),
+            proof: None,
         };
         let waiting_turn = Some(sikemux_view::turn::TurnState {
             state: TurnPhase::Waiting,

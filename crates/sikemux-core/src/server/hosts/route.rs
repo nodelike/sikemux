@@ -1398,6 +1398,17 @@ mod tests {
             snoozed_until: Some(15),
             settled_at: Some(16),
             tags: vec!["urgent".into()],
+            proof: Some(sikemux_view::proof::ProofBadge {
+                state: sikemux_view::proof::ProofState::Verified,
+                tier: sikemux_view::proof::RiskTier::Standard,
+                kind: sikemux_view::proof::ProofKind::RustCheck,
+                label: "cargo check".into(),
+                passed: 1,
+                failed: 0,
+                ran_at: 18,
+                commit: Some("abc1234".into()),
+                receipt_id: Some(1),
+            }),
         }
     }
 

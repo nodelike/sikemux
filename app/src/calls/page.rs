@@ -323,6 +323,7 @@ fn detail_header(
         .child(ui::icon(Icon::ArrowLeft, 13.))
         .child(t!("Asks"));
 
+    let proof = call.proof.as_ref().map(|badge| ui::proof_badge(badge, cx));
     let crumb = div()
         .flex()
         .items_center()
@@ -339,7 +340,8 @@ fn detail_header(
                 .text_size(theme::ui_text(12.5))
                 .text_color(t.text_tertiary)
                 .child(prose::plain_name(call)),
-        );
+        )
+        .children(proof);
 
     let right: AnyElement = match nav {
         Some((pos, total, prev, next)) => {

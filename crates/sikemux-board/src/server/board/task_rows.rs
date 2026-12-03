@@ -1,5 +1,6 @@
 //! The board's tasks as rows of the person's one list of tasks.
 
+use sikemux_view::proof::{ProofBadge, ProofState};
 use sikemux_view::task_list::{TaskDropped, TaskFact, TaskHolder, TaskOf, TaskRow, TaskSection};
 use sikemux_view::workspace::PullChecks;
 
@@ -18,7 +19,8 @@ pub fn task_rows(core: &Core, folder: &str) -> Vec<TaskRow> {
 }
 
 fn row(core: &Core, board: &Board, card: &Card) -> TaskRow {
-    let section = section(core, card);
+    let proof = verifier::badge_for_card(board, card);
+    let section = section(core, card, proof.as_ref());
     let asked = card.asked.as_ref();
     let title = (asked.and_then(|asked| asked.name.clone()))
         .or_else(|| display_title(core, board, card))
@@ -44,16 +46,30 @@ fn row(core: &Core, board: &Board, card: &Card) -> TaskRow {
                 .map(|card| card.title.clone()),
         }),
         asked: asked.is_some(),
+        proof,
     }
 }
 
-fn section(core: &Core, card: &Card) -> TaskSection {
+fn is_verified_foldable(card: &Card, proof: Option<&ProofBadge>) -> bool {
+    if !card.ci.is_empty() {
+        return false;
+    }
+    match proof {
+        Some(badge) => badge.state == ProofState::Verified,
+        None => card.checked.is_some(),
+    }
+}
+
+fn section(core: &Core, card: &Card, proof: Option<&ProofBadge>) -> TaskSection {
     if card.dropped.is_some() {
         TaskSection::Dropped
     } else if card.status == CardStatus::Done {
-        match card.opened_at {
-            Some(_) => TaskSection::Opened,
-            None => TaskSection::Finished,
+        if card.opened_at.is_some() {
+            TaskSection::Opened
+        } else if is_verified_foldable(card, proof) {
+            TaskSection::Verified
+        } else {
+            TaskSection::Finished
         }
     } else if card.status == CardStatus::Progress || holder(core, card).is_some() {
         TaskSection::Moving
@@ -73,7 +89,10 @@ fn since(card: &Card, section: TaskSection) -> u64 {
         TaskSection::Dropped => card.ended_at(),
         TaskSection::Moving => card.acted_at.max(card.at),
         TaskSection::Queued => nobody_since(card),
-        TaskSection::ForYou | TaskSection::Finished | TaskSection::Opened => card.updated_at,
+        TaskSection::ForYou
+        | TaskSection::Finished
+        | TaskSection::Verified
+        | TaskSection::Opened => card.updated_at,
     }
 }
 

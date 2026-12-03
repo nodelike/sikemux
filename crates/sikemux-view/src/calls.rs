@@ -354,6 +354,8 @@ pub struct PersonCall {
     pub answer: Option<CallAnswer>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<CallOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof: Option<crate::proof::ProofBadge>,
 }
 
 impl PersonCall {

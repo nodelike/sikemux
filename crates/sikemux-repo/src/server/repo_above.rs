@@ -13,6 +13,7 @@ use sikemux_calls::board::{BoardSettingsParams, Landing, ProjectBoard};
 use sikemux_calls::questions::{AnswerParams, AnswersParams};
 use sikemux_plugin_api::vault::Caller;
 use sikemux_view::host_stats::HostEventKind;
+use sikemux_view::proof::{ProofKind, RiskTier};
 use sikemux_view::turn::Landed;
 use sikemux_wire::protocol::AgentStatus;
 
@@ -31,6 +32,19 @@ use sikemux_view::calls::PersonCall;
 pub struct NewHook {
     pub id: String,
     pub url: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct ReceiptInput {
+    pub kind: ProofKind,
+    pub tier: RiskTier,
+    pub command: String,
+    pub exit_code: i32,
+    pub tree_hash: String,
+    pub commit: Option<String>,
+    pub agents: Vec<String>,
+    pub duration_ms: u64,
+    pub output_excerpt: Option<String>,
 }
 
 type Doing<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -135,6 +149,8 @@ pub struct RepoAbove {
     pub board_ci_card: fn(&Core, &str) -> Option<CiCard>,
     /// The project's check passed on `commit`, on its branch, which holds these agents' commits.
     pub board_check_passed: fn(&Arc<Core>, &str, &[String], &str),
+    /// Records a typed verifier receipt on the project's board and any matching goal cards.
+    pub board_record_receipt: fn(&Core, &str, ReceiptInput),
     /// The agent made these commits, each a sha and subject, oldest first, and whether they are
     /// on the project's branch.
     pub board_committed: Committed,

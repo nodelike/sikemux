@@ -527,6 +527,40 @@ pub fn dot(tone: Tone, cx: &App) -> Div {
     }
 }
 
+pub fn proof_badge(badge: &sikemux_view::proof::ProofBadge, cx: &App) -> Div {
+    let t = Tokens::get(cx);
+    let (glyph, icon_color, text_color) = match badge.state {
+        sikemux_view::proof::ProofState::Verified => (Icon::ShieldCheck, t.live, t.text_secondary),
+        sikemux_view::proof::ProofState::Failed => (Icon::AlertCircle, t.danger, t.danger),
+        sikemux_view::proof::ProofState::Unverified | sikemux_view::proof::ProofState::Unknown => {
+            (Icon::Warning, t.warn, t.warn)
+        }
+    };
+    let text = match (badge.state, badge.passed) {
+        (sikemux_view::proof::ProofState::Verified, count) if count > 1 => {
+            format!("{} ({count})", badge.label)
+        }
+        _ => badge.label.clone(),
+    };
+    div()
+        .flex_none()
+        .h(px(19.))
+        .px(px(6.))
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .rounded(theme::radius_2())
+        .bg(t.surface_raised)
+        .border(theme::border())
+        .border_color(t.border)
+        .text_size(theme::ui_text(theme::TEXT_2XS_H))
+        .font_features(theme::tabular())
+        .text_color(text_color)
+        .whitespace_nowrap()
+        .child(icon(glyph, 11.).text_color(icon_color))
+        .child(text)
+}
+
 /// The spinner a row of running work ends on.
 pub fn working(size: f32, tint: Hsla) -> AnyElement {
     use gpui_kit::component::Sizable;

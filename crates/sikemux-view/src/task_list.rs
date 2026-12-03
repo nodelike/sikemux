@@ -101,12 +101,14 @@ pub struct TeammateAsk {
 pub enum TaskSection {
     /// The calls open for the person.
     ForYou,
-    /// Done, and not yet opened by the person.
+    /// Done, and unverified or failed, so it needs attention.
     Finished,
     Moving,
     /// Nobody is on it.
     Queued,
     Dropped,
+    /// Done, landed green with passing verification proof.
+    Verified,
     /// Done, and the person opened it.
     Opened,
 }
@@ -136,6 +138,8 @@ pub struct TaskRow {
     /// The person asked for it, so it opens what they asked.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub asked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof: Option<crate::proof::ProofBadge>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

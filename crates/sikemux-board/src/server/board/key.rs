@@ -92,6 +92,7 @@ impl Board {
         }
         self.next = self.next.max(other.next + offset);
         self.decided.fold(other.decided, card);
+        self.receipts.fold(other.receipts, card);
         self.places.take();
     }
 
@@ -126,6 +127,7 @@ impl Board {
             }
         }
         self.decided.merge(other.decided, card);
+        self.receipts.merge(other.receipts, card);
         self.places.take();
     }
 }

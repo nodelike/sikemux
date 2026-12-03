@@ -560,16 +560,28 @@ fn failed(core: &Core, agent_id: &str, ended: &Ended) -> Option<TurnFailed> {
 }
 
 /// Where the chat's work is, as git last said, and what can be done with it.
-fn done(core: &Core, _agent_id: &str, _ended: &Ended, work: &Work) -> TurnDone {
+fn done(core: &Core, agent_id: &str, _ended: &Ended, work: &Work) -> TurnDone {
     let changes = work.changes;
+    let proof = (work.changes != WorkAt::Uncommitted)
+        .then(|| {
+            super::board::verifier::badge_for_agent(
+                core,
+                &work.project,
+                agent_id,
+                work.head.as_deref(),
+            )
+        })
+        .flatten();
     let verdict = (work.changes != WorkAt::Uncommitted)
         .then_some(work.head.as_deref())
         .flatten()
         .and_then(|head| core.checks().passed_on(&work.project, head));
-    let checks = match verdict {
-        Some(true) => ChecksStand::Pass,
-        Some(false) => ChecksStand::Failed,
-        None => ChecksStand::NotChecked,
+    let checks = match (verdict, proof.as_ref().map(|badge| badge.state)) {
+        (Some(false), _) | (_, Some(sikemux_view::proof::ProofState::Failed)) => {
+            ChecksStand::Failed
+        }
+        (Some(true), _) | (_, Some(sikemux_view::proof::ProofState::Verified)) => ChecksStand::Pass,
+        _ => ChecksStand::NotChecked,
     };
     let mut next = next_steps(changes);
     if work.can_try && changes != WorkAt::None {
@@ -590,6 +602,7 @@ fn done(core: &Core, _agent_id: &str, _ended: &Ended, work: &Work) -> TurnDone {
         tests: None,
         healthy: None,
         next,
+        proof,
     }
 }
 
@@ -1195,6 +1208,7 @@ mod tests {
                 tests: None,
                 healthy: None,
                 next: Vec::new(),
+                proof: None,
             }),
             wait: None,
             call: None,

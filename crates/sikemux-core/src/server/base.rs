@@ -521,6 +521,26 @@ pub(super) fn repo_above() -> RepoAbove {
         board_ci_ruled: board::ci_ruled,
         board_ci_card: board::ci_card,
         board_check_passed: board::check_passed,
+        board_record_receipt: |core, project, input| {
+            let host_key = core.remote().host_key().map(|key| key.public().to_string());
+            board::verifier::record(
+                core,
+                project,
+                board::verifier::NewReceipt {
+                    kind: input.kind,
+                    tier: input.tier,
+                    command: input.command,
+                    exit_code: input.exit_code,
+                    tree_hash: input.tree_hash,
+                    commit: input.commit,
+                    agents: input.agents,
+                    card_id: None,
+                    host_key,
+                    duration_ms: input.duration_ms,
+                    output_excerpt: input.output_excerpt,
+                },
+            );
+        },
         board_committed: board::committed,
         harness_note_repository: |core, project, kind| {
             core.harness().note_repository(project, kind)
@@ -615,14 +635,150 @@ pub(super) fn access_of(method: &str) -> Rule {
 }
 
 fn task_ended(core: &Core, id: SessionId, code: Option<u32>, signal: Option<String>) {
-    let run = core.harness().run_on(id).map(|run| run.execution_id);
-    if let Some(failed) = core.harness().session_exited(id, code, signal) {
+    let run = core.harness().run_on(id);
+    let was_active = run.as_ref().is_some_and(|run| {
+        !matches!(
+            run.status,
+            sikemux_agents::harness::runs::RunStatus::Stopped
+                | sikemux_agents::harness::runs::RunStatus::Stopping
+        )
+    });
+    if let Some(failed) = core.harness().session_exited(id, code, signal.clone()) {
         harness::tell_agent_run_failed(core, failed);
     }
     tasks::ended(core, id);
-    if let Some(execution_id) = run {
-        core.line().run_ended(core, &execution_id);
+    if let Some(run) = run {
+        core.line().run_ended(core, &run.execution_id);
+        if was_active {
+            record_process_verification_receipt(core, &run, code, signal.as_deref());
+        }
     }
+}
+
+fn is_verification_command(command: Option<&str>, label: Option<&str>) -> bool {
+    let label_lc = label.unwrap_or_default().to_ascii_lowercase();
+    if [
+        "test",
+        "check",
+        "lint",
+        "clippy",
+        "verify",
+        "typecheck",
+        "build",
+    ]
+    .iter()
+    .any(|word| label_lc.contains(word))
+    {
+        return true;
+    }
+    let cmd = command.unwrap_or_default().to_ascii_lowercase();
+    [
+        "cargo test",
+        "cargo clippy",
+        "cargo check",
+        "cargo nextest",
+        "pnpm check",
+        "pnpm test",
+        "pnpm lint",
+        "pnpm typecheck",
+        "npm test",
+        "npm run check",
+        "npm run lint",
+        "vitest",
+        "jest",
+        "pytest",
+        "go test",
+        "tsc ",
+        "eslint",
+        "swift test",
+        "gradle test",
+        "./gradlew test",
+        "make check",
+        "make test",
+    ]
+    .iter()
+    .any(|needle| cmd.contains(needle))
+}
+
+fn record_process_verification_receipt(
+    core: &Core,
+    run: &sikemux_agents::harness::runs::Run,
+    code: Option<u32>,
+    signal: Option<&str>,
+) {
+    let Some(agent_id) = run.agent_id.clone() else {
+        return;
+    };
+    if !is_verification_command(run.command.as_deref(), run.label.as_deref()) {
+        return;
+    }
+    let Some(core_arc) = core.arc() else {
+        return;
+    };
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let exit_code = code.map(|c| c as i32).unwrap_or(1);
+    let duration_ms = run.started_at.map_or(0, |started| {
+        sikemux_process::clock::epoch_ms().saturating_sub(started)
+    });
+    let command = run
+        .command
+        .clone()
+        .or_else(|| run.label.clone())
+        .unwrap_or_else(|| run.task_id.clone());
+    let project = run.project.clone();
+    let cwd = run
+        .cwd
+        .as_deref()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(&project));
+    let excerpt = match (exit_code, signal) {
+        (0, _) => None,
+        (_, Some(sig)) => Some(format!("exited from signal {sig}")),
+        (code, None) => Some(format!("exited with code {code}")),
+    };
+    runtime.spawn_blocking(move || {
+        let sha = crate::git::Git::quick(&cwd)
+            .output(&["rev-parse", "HEAD"])
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let tree_hash = sha
+            .as_deref()
+            .and_then(|sha| {
+                crate::git::Git::quick(&cwd)
+                    .output(&["rev-parse", &format!("{sha}^{{tree}}")])
+                    .ok()
+                    .filter(|out| out.status.success())
+                    .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| sha.clone())
+            .unwrap_or_else(|| "working-tree".to_owned());
+        let host_key = core_arc
+            .remote()
+            .host_key()
+            .map(|key| key.public().to_string());
+        board::verifier::record(
+            &core_arc,
+            &project,
+            board::verifier::NewReceipt {
+                kind: sikemux_view::proof::ProofKind::ProcessCheck,
+                tier: sikemux_view::proof::RiskTier::Standard,
+                command,
+                exit_code,
+                tree_hash,
+                commit: sha,
+                agents: vec![agent_id],
+                card_id: None,
+                host_key,
+                duration_ms,
+                output_excerpt: excerpt,
+            },
+        );
+    });
 }
 
 fn agent_exited(

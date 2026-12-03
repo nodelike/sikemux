@@ -24,6 +24,7 @@ pub mod pins;
 pub mod playbook;
 pub mod plugins;
 pub mod prefs;
+pub mod proof;
 pub mod push;
 pub mod questions;
 pub mod rooms;

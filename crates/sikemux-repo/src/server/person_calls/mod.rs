@@ -188,6 +188,7 @@ impl Raise {
             snoozed_until: None,
             answer: None,
             outcome: None,
+            proof: None,
         };
         Entry::Raised {
             call: Box::new(call),

@@ -47,6 +47,13 @@ pub(crate) fn place<'a>(core: &Core, calls: impl IntoIterator<Item = &'a mut Per
             shown_in.push(open.unwrap_or(&call.asker.agent_id).clone());
         }
         call.shown_in = shown_in;
+        let subject = call
+            .about
+            .as_ref()
+            .map_or(call.asker.agent_id.as_str(), |about| {
+                about.agent_id.as_str()
+            });
+        call.proof = super::board::verifier::badge_for_agent(core, &call.project, subject, None);
     }
 }
 

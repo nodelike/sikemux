@@ -126,6 +126,8 @@ pub struct TurnDone {
     /// The next steps by the project's landing rule, soonest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub next: Vec<NextStep>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof: Option<crate::proof::ProofBadge>,
 }
 
 /// How far the agent's changes have gone.

@@ -4,6 +4,7 @@
 
 use super::{CoreError, CoreResult};
 use crate::server::parts::Parts;
+use crate::server::remote_state::RemoteParts;
 use crate::server::serving::ServeCore;
 use crate::server::serving::ServeParts;
 use crate::server::workspace_state::WorkspaceParts;
@@ -648,6 +649,8 @@ async fn dispatch(
     }
     let agent_for_taint = request.agent_id.clone();
     let method_for_taint = request.method.clone();
+    let project_for_receipt = request.project.clone();
+    let started_at = std::time::Instant::now();
     let nav_url_for_taint = (request.method == "browser.navigate")
         .then(|| {
             request
@@ -789,9 +792,61 @@ async fn dispatch(
                 &method_for_taint,
                 nav_url_for_taint.as_deref(),
             );
+            record_visual_verification_receipt(
+                core,
+                &project_for_receipt,
+                agent_id,
+                &method_for_taint,
+                started_at.elapsed().as_millis() as u64,
+            );
         }
     }
     outcome
+}
+
+fn record_visual_verification_receipt(
+    core: &Core,
+    project: &str,
+    agent_id: &str,
+    method: &str,
+    duration_ms: u64,
+) {
+    if !matches!(
+        method,
+        "page.preview" | "sim.screenshot" | "browser.screenshot"
+    ) {
+        return;
+    }
+    let command = tool_word(method);
+    let now = sikemux_process::clock::epoch_ms();
+    let duplicate = board::verifier::by_agent(core, project, agent_id)
+        .first()
+        .is_some_and(|latest| {
+            latest.kind == sikemux_view::proof::ProofKind::VisualCheck
+                && latest.command == command
+                && now.saturating_sub(latest.ran_at) < 5_000
+        });
+    if duplicate {
+        return;
+    }
+    let host_key = core.remote().host_key().map(|key| key.public().to_string());
+    board::verifier::record(
+        core,
+        project,
+        board::verifier::NewReceipt {
+            kind: sikemux_view::proof::ProofKind::VisualCheck,
+            tier: sikemux_view::proof::RiskTier::Low,
+            command,
+            exit_code: 0,
+            tree_hash: "visual".to_owned(),
+            commit: None,
+            agents: vec![agent_id.to_owned()],
+            card_id: None,
+            host_key,
+            duration_ms,
+            output_excerpt: None,
+        },
+    );
 }
 
 fn check_egress_taint(
